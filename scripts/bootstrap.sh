@@ -72,6 +72,9 @@ fi
 ########################################
 
 mkdir -p "${PROJECT_DIR}/data/sqlite" "${PROJECT_DIR}/data/media"
+# Ensure data dirs are writable by the deployed container user.
+chmod 0777 "${PROJECT_DIR}/data/sqlite" "${PROJECT_DIR}/data/media"
+
 
 ########################################
 # Sync infrastructure templates

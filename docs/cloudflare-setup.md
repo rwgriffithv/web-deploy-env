@@ -76,3 +76,11 @@ Application-level variables (admin credentials, session secret, etc.) are also r
 ### Caddy fails to start
 
 - Validate the Caddyfile: `docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile`.
+
+
+## Security Notes
+
+- The Caddyfile forwards `CF-Connecting-IP` / `X-Forwarded-For` for apps behind Cloudflare Tunnel. Only trust these headers when traffic reaches the app exclusively through Cloudflare+Caddy.
+- **Do not expose internal health endpoints publicly.** `/healthz` is served only on Caddy localhost for container healthchecks and is blocked on the public domain site block.
+- Keep any public health endpoint minimal (status only). Do not expose debug/config/version details.
+- Do not publish extra origins/ports; Cloudflare Tunnel should route only to `http://caddy:80`.

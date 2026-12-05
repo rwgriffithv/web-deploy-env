@@ -33,10 +33,16 @@ services:
       - MEDIA_DIR=/app/data/media
     networks:
       - backend
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
 
   # The Caddy Reverse Proxy
   caddy:
-    image: caddy:2.11.4-alpine
+    image: caddy:2.11.9-alpine
     restart: unless-stopped
     logging: *default-logging
     ports:
@@ -47,7 +53,7 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile
     depends_on:
       webapp:
-        condition: service_started
+        condition: service_healthy
     networks:
       - frontend
       - backend
@@ -60,7 +66,7 @@ services:
 
   # The Cloudflare Tunnel
   tunnel:
-    image: cloudflare/cloudflared:2026.6.1
+    image: cloudflare/cloudflared:2026.12.0
     restart: unless-stopped
     logging: *default-logging
     command: tunnel --no-autoupdate run
@@ -68,7 +74,7 @@ services:
       - TUNNEL_TOKEN=${TUNNEL_TOKEN}
     depends_on:
       caddy:
-        condition: service_started
+        condition: service_healthy
     networks:
       - frontend
 

@@ -66,6 +66,18 @@ else
     fail "Docker not found. Please install Docker."
 fi
 
+if ! docker info >/dev/null 2>&1; then
+    fail "Docker is installed but the daemon is not reachable. Ensure Docker is running and your user has access."
+fi
+
+if docker compose version >/dev/null 2>&1; then
+    success "Docker Compose plugin available."
+elif command -v docker-compose >/dev/null 2>&1; then
+    success "docker-compose available."
+else
+    fail "Docker Compose not found. Please install Docker Compose v2 plugin (preferred) or docker-compose."
+fi
+
 ########################################
 # Pre-cache Images
 ########################################
@@ -84,8 +96,8 @@ pull_image() {
 }
 
 info "Caching deployment infrastructure images (Force: ${FORCE_OVERWRITE})..."
-pull_image "caddy:2.11.4-alpine"
-pull_image "cloudflare/cloudflared:2026.6.1"
+pull_image "caddy:2.11.9-alpine"
+pull_image "cloudflare/cloudflared:2026.12.0"
 
 ########################################
 # Final Summary

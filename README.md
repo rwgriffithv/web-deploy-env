@@ -10,6 +10,35 @@ The result is a consistent, secure, and easily maintainable deployment stack tha
 
 ## Architecture
 
+### Service Architecture
+
+Three Docker services connected over two isolated networks:
+
+```
+                    Cloudflare Edge
+                          |
+                    Cloudflare Tunnel
+                          |
+                    ┌─────┘
+              [frontend network]
+                    |
+          Caddy (security gateway — reverse proxy, security headers)
+                    |
+              [backend network] (internal, no internet)
+                    |
+          webapp (application server on :3000)
+                    |
+               SQLite (/app/data/sqlite/prod.db)
+```
+
+| Service | Image | Networks | Purpose |
+|---------|-------|----------|---------|
+| **tunnel** | `cloudflare/cloudflared:2026.12.0` | frontend only | Outbound-only connection to Cloudflare edge |
+| **caddy** | `caddy:2.11.9-alpine` | frontend + backend | Security gateway — reverse proxy, security headers, network isolation |
+| **webapp** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000), isolated from internet |
+
+The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the webapp has no internet connectivity, only caddy can reach it.
+
 ### Caddy's Role — Security Gateway, Not TLS Terminator
 
 Caddy sits between the Cloudflare Tunnel and the application as a **security gateway**. It does not terminate TLS — Cloudflare handles that at the edge. Instead, Caddy provides defense-in-depth:
@@ -41,35 +70,6 @@ parent-project/
     └── docs/               # Architecture & setup guides
 ```
 
-### Service Architecture
-
-Three Docker services connected over two isolated networks:
-
-```
-                    Cloudflare Edge
-                          |
-                    Cloudflare Tunnel
-                          |
-                    ┌─────┘
-              [frontend network]
-                    |
-          Caddy (security gateway — reverse proxy, security headers)
-                    |
-              [backend network] (internal, no internet)
-                    |
-          webapp (application server on :3000)
-                    |
-               SQLite (/app/data/sqlite/prod.db)
-```
-
-| Service | Image | Networks | Purpose |
-|---------|-------|----------|---------|
-| **tunnel** | `cloudflare/cloudflared:2026.6.1` | frontend only | Outbound-only connection to Cloudflare edge |
-| **caddy** | `caddy:2.11.4-alpine` | frontend + backend | Security gateway — reverse proxy, security headers, network isolation |
-| **webapp** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000), isolated from internet |
-
-The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the webapp has no internet connectivity, only caddy can reach it.
-
 ### Caddy Configuration
 
 The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`) configures:
@@ -85,7 +85,7 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 | X-Frame-Options | `DENY` |
 | Referrer-Policy | `strict-origin-when-cross-origin` |
 | Permissions-Policy | `camera=(), microphone=(), geolocation=()` |
-| CSP | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'` |
+| CSP | See `templates/Caddyfile` (allows required Google Fonts/image/media sources used by starter apps; tighten per app) |
 
 ### Client IP Forwarding
 
@@ -131,18 +131,26 @@ const clientIp = h.get("cf-connecting-ip")           // preferred — verified b
 
 Each service has a Docker health check configured in `docker-compose.yml`:
 
+- Caddy exposes `/healthz` **only on localhost inside the Caddy container** for Docker healthchecks.
+- The public `{$DOMAIN}` site block explicitly returns 404 for `/healthz` to avoid exposing internal health endpoints via Cloudflare Tunnel.
+- The webapp `/api/health` endpoint is an app route; keep it minimal (status only) and only expose publicly if you intentionally need external monitoring.
+
 | Service | Test | Interval | Retries | Start Period |
 |---------|------|----------|---------|-------------|
-| **webapp** | `GET /api/health` → expect 200 | 30s | 3 | 15s |
-| **caddy** | `wget --spider http://localhost:80/healthz` | 30s | 3 | 10s |
+| **webapp** | Node check: `GET http://localhost:3000/api/health` → expect 200 | 30s | 3 | 15s |
+| **caddy** | `wget --spider http://localhost:80/healthz` (Caddy local health endpoint) | 30s | 3 | 10s |
 
 Check health status at any time:
 
 ```bash
 docker compose ps                    # See overall status
-docker compose inspect --format='{{json .State.Health}}' webapp  # JSON health details
+docker inspect --format='{{json .State.Health}}' $(docker compose ps -q webapp)  # JSON health details
 docker compose logs webapp           # Review application logs
 ```
+
+The deploy script also waits briefly and reports unhealthy services with a non-zero exit code.
+
+**Security note:** do not add debug/metrics endpoints to the public Caddy site. If external monitoring is required, prefer a separate authenticated endpoint, Cloudflare health checks to a dedicated non-sensitive path, or an internal-only listener.
 
 ---
 
@@ -209,7 +217,7 @@ Both scripts are idempotent — running them multiple times is safe.
 |------|--------|
 | 1 | **OS check** — Requires Debian or Ubuntu |
 | 2 | **Verify Docker** — Checks `docker` is installed; exits if missing |
-| 3 | **Cache images** — Pre-pulls `caddy:2.11.4-alpine` and `cloudflare/cloudflared:2026.6.1` for faster deploys |
+| 3 | **Cache images** — Pre-pulls `caddy:2.11.9-alpine` and `cloudflare/cloudflared:2026.12.0` for faster deploys |
 
 #### `bootstrap.sh`
 
@@ -328,7 +336,18 @@ Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific
 
 1. Check the latest stable tags on Docker Hub.
 2. Update the tag in `templates/docker-compose.yml`.
-3. Run `./deploy.sh` to pull and deploy the new versions.
+3. Update the matching `pull_image` entries in `scripts/setup-host.sh` so the pre-cache step stays aligned.
+4. Update the version table and any version references in this README/docs.
+5. Run `./deploy.sh` to pull and deploy the new versions.
+
+**Template change checklist** — whenever `templates/` changes, keep these in sync:
+
+- `templates/docker-compose.yml` ↔ `scripts/setup-host.sh` (image tags pre-cached)
+- `templates/Caddyfile` ↔ this README's **Caddy Configuration** table (CSP, security headers)
+- `templates/Dockerfile` / `templates/.dockerignore` ↔ deployment architecture docs
+- New/changed runtime behavior ↔ `docs/` runbooks and the parent app's maintenance notes
+
+Run `shellcheck` on `scripts/` (CI enforces this) and `./deploy.sh` on a host before committing template changes.
 
 ### Deployment & Backups
 

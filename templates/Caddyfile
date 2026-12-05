@@ -2,7 +2,26 @@
 # {$DOMAIN} is injected by Docker Compose at runtime.
 # Cloudflare handles TLS termination at the edge. Caddy serves
 # HTTP-only behind the Cloudflare Tunnel.
+
+# Local health endpoint for container healthchecks.
+http://127.0.0.1:80, http://localhost:80 {
+    @health path /healthz
+    handle @health {
+        respond "ok" 200
+    }
+
+    handle {
+        respond "not found" 404
+    }
+}
+
 http://{$DOMAIN} {
+    # Never expose internal health endpoints publicly.
+    @internal path /healthz /healthz/* /caddy-healthz /caddy-healthz/*
+    handle @internal {
+        respond "not found" 404
+    }
+
     # Reverse proxy to the internal application container.
     # Pass through Cloudflare's CF-Connecting-IP (real client IP) and
     # X-Forwarded-For so the app can identify the true client, not the

@@ -6,18 +6,20 @@ The `deploy.sh` script orchestrates the multi-stage Docker build and service sta
 
 | # | Stage | Lines | What It Does |
 |---|-------|-------|--------------|
-| 1 | Env Validation | 39–52 | Checks `DOMAIN` and `TUNNEL_TOKEN` are set |
-| 2 | Compose Detection | 70–78 | Picks `docker compose` (plugin) or `docker-compose` (standalone) |
-| 3 | Build | 84–86 | Runs `docker compose build` with `BUILDKIT_INLINE_CACHE=1` (skipped with `--skip-build`) |
-| 4 | Start Services | 98–100 | Runs `docker compose up -d` |
-| 5 | Health Check | 106–119 | Sleeps 5s, then checks each service shows `Up` status |
-| 6 | Summary | 125–131 | Prints success or instructions for troubleshooting |
+| 1 | Env Validation | early | Checks `DOMAIN` and `TUNNEL_TOKEN` are set |
+| 2 | Compose Detection | early | Verifies Docker daemon + picks `docker compose` (plugin) or `docker-compose` (standalone) |
+| 3 | Build | mid | Runs `docker compose build` (supports `--pull`, `--no-cache`; skipped with `--skip-build`) |
+| 4 | Start Services | mid | Runs `docker compose up -d` |
+| 5 | Health Check | late | Sleeps 5s, checks service status/health and prints diagnostics on failure |
+| 6 | Summary | end | Prints success or exits non-zero with troubleshooting hints |
 
 ## Options
 
 | Flag | Effect |
 |------|--------|
 | `--skip-build` | Skip Docker build, restart existing images |
+| `--pull` | Pull newer base images before build |
+| `--no-cache` | Build without Docker cache |
 
 ## Stage Details
 
@@ -30,13 +32,13 @@ Required variables: `DOMAIN`, `TUNNEL_TOKEN`. If either is missing, the script e
 Prefer `docker compose` (v2 plugin). Falls back to `docker-compose` (v1 standalone). If neither is found, exits with an install prompt.
 
 ### 3. Build
-Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_INLINE_CACHE=1` arg embeds cache metadata into the image for faster subsequent builds. Pass `--skip-build` to reuse existing images (useful after config changes or crashes).
+Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_INLINE_CACHE=1` arg embeds cache metadata into the image for faster subsequent builds. Pass `--skip-build` to reuse existing images (useful after config changes or crashes). Use `--pull` after base-image/security updates.
 
 ### 4. Start Services
 Runs `docker compose up -d`. Containers start in dependency order: `webapp` → `caddy` → `tunnel`.
 
 ### 5. Health Check
-After a 5-second settling period, the script enumerates all services and checks each for an `Up` status. Non-running services are flagged as warnings.
+After a 5-second settling period, the script enumerates all services and checks each for an `Up` status. Unhealthy/non-running services are flagged and cause a non-zero exit. Internal healthchecks must not be exposed on the public domain.
 
 ### 6. Summary
 - **All services Up** → "Deployment complete."
@@ -48,7 +50,7 @@ After a 5-second settling period, the script enumerates all services and checks 
 |------|---------|
 | 0 | All services running |
 | 1 | Missing env vars or Docker Compose |
-| 0 (with warnings) | Build/start succeeded but some services unhealthy |
+| 1 | Build/start succeeded but some services unhealthy |
 
 ## Common Failure Modes
 

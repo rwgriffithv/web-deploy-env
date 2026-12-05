@@ -31,10 +31,26 @@ fail()    { echo -e "${RED}*${NC} $*"; exit 1; }
 ########################################
 
 SKIP_BUILD=false
+PULL=false
+NO_CACHE=false
 for arg in "$@"; do
     case "$arg" in
         --skip-build) SKIP_BUILD=true ;;
-        *) warn "Unknown argument: $arg" ;;
+        --pull) PULL=true ;;
+        --no-cache) NO_CACHE=true ;;
+        -h|--help)
+            cat <<EOF
+Usage: deploy.sh [options]
+
+Options:
+  --skip-build   Skip image build and restart using existing images
+  --pull         Pull newer base images before build
+  --no-cache     Build images without cache
+  -h, --help     Show this help
+EOF
+            exit 0
+            ;;
+        *) fail "Unknown argument: $arg" ;;
     esac
 done
 
@@ -69,6 +85,9 @@ fi
 # Compose Command Detection
 ########################################
 
+command -v docker >/dev/null 2>&1 || fail "Docker not found. Please install Docker."
+docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable."
+
 COMPOSE_CMD=""
 if docker compose version &>/dev/null; then
     COMPOSE_CMD="docker compose"
@@ -83,16 +102,20 @@ info "Using: ${COMPOSE_CMD}"
 # Build
 ########################################
 
+mkdir -p ./data/sqlite ./data/media
+
+info "Ensured data/sqlite and data/media directories exist."
+
 if [[ "$SKIP_BUILD" == true ]]; then
     info "Skipping build (--skip-build). Using existing images."
 else
+    build_args=(build --build-arg BUILDKIT_INLINE_CACHE=1)
+    [[ "$PULL" == true ]] && build_args+=(--pull)
+    [[ "$NO_CACHE" == true ]] && build_args+=(--no-cache)
     info "Building images for ${DOMAIN}..."
-    $COMPOSE_CMD build --build-arg BUILDKIT_INLINE_CACHE=1
+    $COMPOSE_CMD "${build_args[@]}"
     success "Build complete."
 fi
-
-mkdir -p ./data/sqlite ./data/media
-info "Ensured data/sqlite and data/media directories exist."
 
 ########################################
 # Deploy
@@ -106,15 +129,19 @@ success "Services started."
 # Health Check
 ########################################
 
-info "Waiting for services to be ready..."
+info "Waiting for services to settle..."
 sleep 5
 
 SERVICES=$($COMPOSE_CMD ps --services 2>/dev/null)
 HEALTHY=true
 for svc in $SERVICES; do
-    status=$($COMPOSE_CMD ps "$svc" --format '{{.Status}}' 2>/dev/null)
-    if echo "$status" | grep -q "^Up"; then
-        success "$svc is running."
+    status=$($COMPOSE_CMD ps "$svc" --format '{{.Status}}' 2>/dev/null || true)
+    if grep -q "^Up" <<< "$status"; then
+        success "$svc is running. (${status})"
+        if grep -qi "unhealthy" <<< "$status"; then
+            warn "$svc reported unhealthy."
+            HEALTHY=false
+        fi
     else
         warn "$svc is not running (status: ${status:-unknown})."
         HEALTHY=false
@@ -129,6 +156,8 @@ echo -e "\n----------------------------------------"
 if [[ "$HEALTHY" == true ]]; then
     success "Deployment complete."
 else
-    warn "Deployment finished but some services are not running."
+    warn "Deployment finished but some services are not healthy/running."
     info "Check logs with: $COMPOSE_CMD logs <service>"
+    info "Check health with: $COMPOSE_CMD ps"
+    exit 1
 fi

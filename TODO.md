@@ -1,3 +1,5 @@
-# TODO
+# TODO (web-deploy-env source of truth)
 
-* more testing!
+> Prune completed items before committing this file.
+
+More work to come.

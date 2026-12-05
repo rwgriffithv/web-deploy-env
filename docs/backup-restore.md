@@ -96,5 +96,11 @@ This recomputes the SHA-256 of the backup file and compares it against the store
 6. **Clean up** the temporary directory:
 
    ```bash
-   rm -rf /tmp/db-restore
+   rm -rf /tmp/data-restore
    ```
+
+## Notes
+
+- Store `./backups/` off-host (encrypted) for disaster recovery.
+- Test restore periodically; a backup that has never been restored is untrusted.
+- The backup includes SQLite DB and media. If you add new persistent data paths under `./data/`, confirm they are included.
