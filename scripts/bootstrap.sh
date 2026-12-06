@@ -7,7 +7,11 @@
 set -euo pipefail
 
 # Load .env file if it exists
-set -a; [ -f .env ] && . .env; set +a
+set -a
+# Guarded source; following scripting standards.
+# shellcheck disable=SC1091
+[[ -f .env ]] && . .env
+set +a
 
 ########################################
 # Logging
@@ -71,8 +75,9 @@ fi
 # Create data directories
 ########################################
 
-HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data}"
-HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./media}"
+HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data/app}"
+HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
+HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
 
 # Guard against destructive roots from a typo or hostile .env (chown -R below).
 safe_data_dir() {
@@ -94,15 +99,16 @@ safe_data_dir() {
 }
 HOST_APP_DATA_DIR="$(safe_data_dir "$HOST_APP_DATA_DIR")"
 HOST_MEDIA_DATA_DIR="$(safe_data_dir "$HOST_MEDIA_DATA_DIR")"
+HOST_AUTH_DATA_DIR="$(safe_data_dir "$HOST_AUTH_DATA_DIR")"
 
-mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}"
+mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}"
 
-if chown -R 1000:1000 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" 2>/dev/null; then
-    chmod -R 0775 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}"
+if chown -R 1000:1000 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" 2>/dev/null; then
+    chmod -R 0775 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}"
 else
-    warn "Could not chown ${HOST_APP_DATA_DIR} and ${HOST_MEDIA_DATA_DIR} to 1000:1000."
-    warn "Run: sudo chown -R 1000:1000 ${HOST_APP_DATA_DIR} ${HOST_MEDIA_DATA_DIR}"
-    chmod -R 0775 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}"
+    warn "Could not chown ${HOST_APP_DATA_DIR}, ${HOST_MEDIA_DATA_DIR}, and ${HOST_AUTH_DATA_DIR} to 1000:1000."
+    warn "Run: sudo chown -R 1000:1000 ${HOST_APP_DATA_DIR} ${HOST_MEDIA_DATA_DIR} ${HOST_AUTH_DATA_DIR}"
+    chmod -R 0775 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}"
 fi
 
 ########################################
@@ -112,8 +118,9 @@ fi
 ENV_FILE="${PROJECT_DIR}/.env"
 APP_ENV_FILE="${PROJECT_DIR}/.env.app"
 MEDIA_ENV_FILE="${PROJECT_DIR}/.env.media"
-touch "$ENV_FILE" "$APP_ENV_FILE" "$MEDIA_ENV_FILE"
-chmod 600 "$ENV_FILE" "$APP_ENV_FILE" "$MEDIA_ENV_FILE" 2>/dev/null || true
+AUTH_ENV_FILE="${PROJECT_DIR}/.env.auth"
+touch "$ENV_FILE" "$APP_ENV_FILE" "$MEDIA_ENV_FILE" "$AUTH_ENV_FILE"
+chmod 600 "$ENV_FILE" "$APP_ENV_FILE" "$MEDIA_ENV_FILE" "$AUTH_ENV_FILE" 2>/dev/null || true
 
 random_hex() {
     if command -v openssl >/dev/null 2>&1; then
@@ -143,9 +150,10 @@ ensure_env_secret() {
     success "Generated ${key} in $(basename "$file")."
 }
 
-ensure_env_secret "$APP_ENV_FILE" SESSION_SECRET
 ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
 ensure_env_secret "$MEDIA_ENV_FILE" MEDIA_SIGNING_SECRET
+ensure_env_secret "$ENV_FILE" AUTH_API_TOKEN
+ensure_env_secret "$AUTH_ENV_FILE" AUTH_SIGNING_SECRET
 
 for var in DOMAIN TUNNEL_TOKEN; do
     if ! grep -qE "^[[:space:]]*(export )?${var}=.+" "$ENV_FILE"; then

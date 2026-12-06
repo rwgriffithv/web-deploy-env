@@ -14,7 +14,6 @@ dist/
 
 # Runtime data
 data/
-media/
 backups/
 
 # Documentation and tests

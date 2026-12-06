@@ -9,7 +9,11 @@
 set -euo pipefail
 
 # Load .env file if it exists
-set -a; [ -f .env ] && . .env; set +a
+set -a
+# Guarded source; following scripting standards.
+# shellcheck disable=SC1091
+[[ -f .env ]] && . .env
+set +a
 
 ########################################
 # Logging
@@ -87,6 +91,20 @@ if [[ -z "${MEDIA_API_TOKEN:-}" ]]; then
 Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
 fi
 
+auth_signing_secret="${AUTH_SIGNING_SECRET:-}"
+if [[ -z "$auth_signing_secret" && -f .env.auth ]]; then
+    auth_signing_secret="$(sed -n 's/^[[:space:]]*\(export \)\{0,1\}AUTH_SIGNING_SECRET=//p' .env.auth | tail -1)"
+fi
+if [[ -z "$auth_signing_secret" ]]; then
+    warn "AUTH_SIGNING_SECRET is not set; login and token issuance stay disabled.
+Run ./web-deploy-env/scripts/bootstrap.sh to generate it in .env.auth."
+fi
+
+if [[ -z "${AUTH_API_TOKEN:-}" ]]; then
+    warn "AUTH_API_TOKEN is not set; the web app cannot use the auth management/introspection APIs until it is set.
+Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
+fi
+
 ########################################
 # Devcontainer guard
 ########################################
@@ -116,9 +134,13 @@ info "Using: ${COMPOSE_CMD}"
 # Build
 ########################################
 
-mkdir -p "${HOST_APP_DATA_DIR:-./data}/sqlite" "${HOST_MEDIA_DATA_DIR:-./media}"
-
-info "Ensured ${HOST_APP_DATA_DIR:-./data}/sqlite and ${HOST_MEDIA_DATA_DIR:-./media} directories exist."
+# Data directories are bootstrap.sh's job (validated paths + ownership);
+# fail fast here instead of creating unvalidated directories deploy-side.
+for dir in "${HOST_APP_DATA_DIR:-./data/app}" "${HOST_MEDIA_DATA_DIR:-./data/media}" "${HOST_AUTH_DATA_DIR:-./data/auth}"; do
+    if [[ ! -d "$dir" ]]; then
+        fail "Data directory '$dir' does not exist. Run ./web-deploy-env/scripts/bootstrap.sh first."
+    fi
+done
 
 if [[ "$SKIP_BUILD" == true ]]; then
     info "Skipping build (--skip-build). Using existing images."

@@ -24,17 +24,24 @@ services:
     restart: unless-stopped
     logging: *default-logging
     volumes:
-      # Everything the web app owns (SQLite database + app files).
-      - ${HOST_APP_DATA_DIR:-./data}:/app/data
+      # Everything the web app owns (SQLite database + app files). Only this
+      # service's directory is mounted — never media/auth data.
+      - ${HOST_APP_DATA_DIR:-./data/app}:/app/data/app
     env_file:
       - .env
       - .env.app
     environment:
       # Infrastructure paths — fixed inside the container
-      - DATABASE_URL=file:/app/data/sqlite/prod.db
+      - DATABASE_URL=file:/app/data/app/sqlite/prod.db
       - MEDIA_SERVICE_URL=http://media:8081
+      - AUTH_SERVICE_URL=http://auth:8082
     networks:
       - backend
+    # First-admin seeding happens at webapp startup (src/instrumentation.ts),
+    # so auth must be accepting requests before the webapp boots.
+    depends_on:
+      auth:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -61,14 +68,14 @@ services:
     logging: *default-logging
     volumes:
       # All media-service state: metadata DB, originals, derivatives, uploads.
-      - ${HOST_MEDIA_DATA_DIR:-./media}:/app/media
+      - ${HOST_MEDIA_DATA_DIR:-./data/media}:/app/data/media
     env_file:
       - .env
       - .env.media
     environment:
-      - MEDIA_DATA_DIR=/app/media
-      - MEDIA_DB_PATH=/app/media/db/media.db
-      - MEDIA_TUS_DIR=/app/media/tmp/tus
+      - MEDIA_DATA_DIR=/app/data/media
+      - MEDIA_DB_PATH=/app/data/media/db/media.db
+      - MEDIA_TUS_DIR=/app/data/media/tmp/tus
     networks:
       - backend
     security_opt:
@@ -80,6 +87,40 @@ services:
       - /tmp
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # The Auth Server (identity only; apps own roles/permissions)
+  auth:
+    build:
+      context: ./web-deploy-env/auth-server
+      args:
+        - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
+    image: ${IMAGE_REGISTRY:-local}/auth-server:latest
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      # All auth-service state: accounts DB and hashed refresh tokens.
+      - ${HOST_AUTH_DATA_DIR:-./data/auth}:/app/data/auth
+    env_file:
+      - .env
+      - .env.auth
+    environment:
+      - AUTH_DATA_DIR=/app/data/auth
+      - AUTH_DB_PATH=/app/data/auth/db/auth.db
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8082/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -101,6 +142,8 @@ services:
       webapp:
         condition: service_healthy
       media:
+        condition: service_started
+      auth:
         condition: service_started
     networks:
       - frontend
@@ -135,5 +178,3 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-
-volumes: {}

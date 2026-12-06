@@ -7,7 +7,11 @@
 set -euo pipefail
 
 # Load .env file if it exists
-set -a; [ -f .env ] && . .env; set +a
+set -a
+# Guarded source; following scripting standards.
+# shellcheck disable=SC1091
+[[ -f .env ]] && . .env
+set +a
 
 ########################################
 # State
@@ -53,6 +57,8 @@ fi
 ########################################
 
 if [[ ! -f /etc/os-release ]]; then fail "Unsupported Linux distribution."; fi
+# Guarded source; following scripting standards.
+# shellcheck disable=SC1091
 source /etc/os-release
 [[ "$ID" =~ ^(debian|ubuntu)$ ]] || fail "This script currently supports Debian and Ubuntu."
 

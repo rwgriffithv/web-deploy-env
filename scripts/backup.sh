@@ -4,20 +4,25 @@
 #
 # Creates a backup of the deployed web-app data.
 # For SQLite, uses `sqlite3 .backup` when available to avoid inconsistent copies.
-# Includes media files and writes a SHA-256 checksum.
+# Includes media and auth files and writes a SHA-256 checksum.
 #
 set -euo pipefail
 
 # Load .env file if it exists
-set -a; [ -f .env ] && . .env; set +a
+set -a
+# Guarded source; following scripting standards.
+# shellcheck disable=SC1091
+[[ -f .env ]] && . .env
+set +a
 
 ########################################
 # Configuration (overridable via env)
 ########################################
 
 BACKUP_DIR="${BACKUP_DIR:-./backups}"
-HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data}"
-HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./media}"
+HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data/app}"
+HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
+HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
 ROTATION_KEEP="${BACKUP_ROTATION_KEEP:-7}"
 DRY_RUN="${BACKUP_DRY_RUN:-false}"
 
@@ -33,8 +38,8 @@ fail()  { printf "[backup] ERROR: %s\n" "$*"; exit 1; }
 # Pre-flight checks
 ########################################
 
-if [[ ! -d "$HOST_APP_DATA_DIR" && ! -d "$HOST_MEDIA_DATA_DIR" ]]; then
-    fail "Neither '$HOST_APP_DATA_DIR' nor '$HOST_MEDIA_DATA_DIR' exists. Nothing to back up."
+if [[ ! -d "$HOST_APP_DATA_DIR" && ! -d "$HOST_MEDIA_DATA_DIR" && ! -d "$HOST_AUTH_DATA_DIR" ]]; then
+    fail "None of '$HOST_APP_DATA_DIR', '$HOST_MEDIA_DATA_DIR', or '$HOST_AUTH_DATA_DIR' exists. Nothing to back up."
 fi
 
 mkdir -p "$BACKUP_DIR"
@@ -58,6 +63,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
     log "[DRY-RUN] Would create: $BACKUP_FILE"
     log "[DRY-RUN] App data dir: $HOST_APP_DATA_DIR"
     log "[DRY-RUN] Media storage dir: $HOST_MEDIA_DATA_DIR"
+    log "[DRY-RUN] Auth storage dir: $HOST_AUTH_DATA_DIR"
     log "[DRY-RUN] Would rotate backups older than $ROTATION_KEEP days"
     exit 0
 fi
@@ -67,7 +73,7 @@ fi
 ########################################
 
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/webapp-backup.XXXXXX")"
-mkdir -p "$STAGING_DIR/data/sqlite" "$STAGING_DIR/media"
+mkdir -p "$STAGING_DIR/data/app/sqlite" "$STAGING_DIR/data/media" "$STAGING_DIR/data/auth"
 
 backup_sqlite_db() {
     local db_file="$1" dest_dir="$2" db_name
@@ -90,7 +96,7 @@ app_dbs=("$HOST_APP_DATA_DIR"/sqlite/*.db)
 shopt -u nullglob
 if (( ${#app_dbs[@]} > 0 )); then
     for db_file in "${app_dbs[@]}"; do
-        backup_sqlite_db "$db_file" "$STAGING_DIR/data/sqlite"
+        backup_sqlite_db "$db_file" "$STAGING_DIR/data/app/sqlite"
     done
 else
     warn "No SQLite DBs found in '$HOST_APP_DATA_DIR/sqlite'."
@@ -101,7 +107,7 @@ if [[ -d "$HOST_APP_DATA_DIR" ]]; then
     for entry in "$HOST_APP_DATA_DIR"/*; do
         [[ -e "$entry" ]] || continue
         [[ "$(basename "$entry")" == "sqlite" ]] && continue
-        cp -a "$entry" "$STAGING_DIR/data/"
+        cp -a "$entry" "$STAGING_DIR/data/app/"
     done
 fi
 
@@ -111,7 +117,7 @@ if [[ -d "$HOST_MEDIA_DATA_DIR" ]]; then
         [[ -e "$entry" ]] || continue
         case "$(basename "$entry")" in
             db|tmp) continue ;; # DBs backed up consistently below; tmp is transient
-            *) cp -a "$entry" "$STAGING_DIR/media/" ;;
+            *) cp -a "$entry" "$STAGING_DIR/data/media/" ;;
         esac
     done
 
@@ -119,10 +125,22 @@ if [[ -d "$HOST_MEDIA_DATA_DIR" ]]; then
     media_dbs=("$HOST_MEDIA_DATA_DIR"/db/*.db)
     shopt -u nullglob
     for db_file in "${media_dbs[@]}"; do
-        backup_sqlite_db "$db_file" "$STAGING_DIR/media/db"
+        backup_sqlite_db "$db_file" "$STAGING_DIR/data/media/db"
     done
 else
     warn "Media storage dir '$HOST_MEDIA_DATA_DIR' not found; skipping media."
+fi
+
+# Auth service state: consistent DB copies (no loose files to stage).
+if [[ -d "$HOST_AUTH_DATA_DIR" ]]; then
+    shopt -s nullglob
+    auth_dbs=("$HOST_AUTH_DATA_DIR"/db/*.db)
+    shopt -u nullglob
+    for db_file in "${auth_dbs[@]}"; do
+        backup_sqlite_db "$db_file" "$STAGING_DIR/data/auth/db"
+    done
+else
+    warn "Auth storage dir '$HOST_AUTH_DATA_DIR' not found; skipping auth."
 fi
 
 ########################################
@@ -130,7 +148,7 @@ fi
 ########################################
 
 log "Backing up staged data → $BACKUP_FILE..."
-tar -czf "$BACKUP_FILE" -C "$STAGING_DIR" data media
+tar -czf "$BACKUP_FILE" -C "$STAGING_DIR" data
 
 ########################################
 # Integrity check
