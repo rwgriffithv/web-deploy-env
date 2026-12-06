@@ -1,0 +1,14 @@
+node_modules
+dist
+data
+backups
+.env
+.env.*
+*.log
+.git
+.github
+docs
+README.md
+TODO.md
+Dockerfile
+.dockerignore
