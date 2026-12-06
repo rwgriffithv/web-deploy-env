@@ -41,6 +41,18 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+/**
+ * Coerce a query value to a finite integer within [min, max]. Absent, empty,
+ * non-numeric, infinite, and fractional inputs all resolve safely instead of
+ * reaching SQLite as a REAL (which fails with `datatype mismatch`).
+ */
+function intQuery(value: unknown, fallback: number, min: number, max: number): number {
+  if (value === undefined || value === null || value === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return clamp(Math.floor(parsed), min, max);
+}
+
 function parseTtl(value: unknown, fallback: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? clamp(Math.floor(parsed), 60, 3600) : fallback;
@@ -114,8 +126,8 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDeps): Promise<
 
         scope.get("/media", async (req) => {
           const query = req.query as Record<string, unknown>;
-          const limit = clamp(Number(query.limit) || 50, 1, 200);
-          const offset = Math.max(Number(query.offset) || 0, 0);
+          const limit = intQuery(query.limit, 50, 1, 200);
+          const offset = intQuery(query.offset, 0, 0, Number.MAX_SAFE_INTEGER);
           const kind = ["image", "video", "audio", "document"].includes(String(query.kind))
             ? (query.kind as "image" | "video" | "audio" | "document")
             : undefined;

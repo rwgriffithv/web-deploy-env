@@ -1,5 +1,6 @@
+import type { FastifyRequest } from "fastify";
 import { describe, expect, it } from "vitest";
-import { limitClass, RateLimiter, trustProxy } from "./rate-limit.js";
+import { clientIp, limitClass, RateLimiter, trustProxy } from "./rate-limit.js";
 
 const NOW = 1_000_000;
 const MAX_ENTRIES = 10_000;
@@ -51,6 +52,32 @@ describe("limitClass", () => {
     expect(limitClass("/media/api/v1/maintenance/gc", "POST")).toBe("gc");
     expect(limitClass("/media/api/v1/settings", "GET")).toBe("api");
     expect(limitClass("/media/api/v1/settings", "PATCH")).toBe("settings_write");
+  });
+});
+
+describe("clientIp", () => {
+  function fakeRequest(
+    remoteAddress: string,
+    headers: Record<string, string> = {},
+    ip = "172.18.0.4",
+  ): FastifyRequest {
+    return { socket: { remoteAddress }, headers, ip } as unknown as FastifyRequest;
+  }
+
+  it("never trusts X-Client-IP from any peer and honors CF-Connecting-IP", () => {
+    expect(clientIp(fakeRequest("172.18.0.4", { "x-client-ip": "203.0.113.7" }))).toBe("172.18.0.4");
+    expect(
+      clientIp(
+        fakeRequest("172.18.0.4", { "x-client-ip": "203.0.113.7", "cf-connecting-ip": "198.51.100.9" }),
+      ),
+    ).toBe("198.51.100.9");
+  });
+
+  it("ignores forwarded headers from a public peer and invalid values", () => {
+    expect(
+      clientIp(fakeRequest("203.0.113.1", { "cf-connecting-ip": "198.51.100.9" }, "203.0.113.1")),
+    ).toBe("203.0.113.1");
+    expect(clientIp(fakeRequest("172.18.0.4", { "cf-connecting-ip": "not-an-ip" }))).toBe("172.18.0.4");
   });
 });
 

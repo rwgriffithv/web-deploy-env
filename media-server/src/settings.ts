@@ -31,25 +31,15 @@ export const SETTING_DEFS: SettingDef[] = [
 
 const DEFS = new Map(SETTING_DEFS.map((def) => [def.key, def]));
 
-const ENV_SEEDS: Record<string, string | undefined> = {
-  rate_limit_public: process.env.MEDIA_RATE_LIMIT_PUBLIC,
-  rate_limit_private: process.env.MEDIA_RATE_LIMIT_PRIVATE,
-  rate_limit_upload: process.env.MEDIA_RATE_LIMIT_UPLOAD,
-  max_upload_mb: process.env.MEDIA_MAX_UPLOAD_MB,
-  max_total_gb: process.env.MEDIA_MAX_TOTAL_GB,
-  private_url_ttl: process.env.MEDIA_PRIVATE_URL_TTL,
-  transform_concurrency: process.env.MEDIA_TRANSFORM_CONCURRENCY,
-  transform_queue: process.env.MEDIA_TRANSFORM_QUEUE,
-  tus_expiration_hours: process.env.MEDIA_TUS_EXPIRATION_HOURS,
-  gc_interval_hours: process.env.MEDIA_GC_INTERVAL_HOURS,
-};
-
+// The env→setting map lives in config.ts (settingsSeeds); tests pass seeds
+// explicitly so this module has no second mapping to drift.
 export class SettingsStore {
   private readonly values = new Map<string, number>();
 
   constructor(
     private readonly db: MediaDb,
     private readonly caps: Record<string, number> = {},
+    private readonly seeds: Record<string, string | undefined> = {},
   ) {
     this.seed();
     this.load();
@@ -68,7 +58,7 @@ export class SettingsStore {
   private seed(): void {
     for (const def of SETTING_DEFS) {
       if (this.db.getSetting(def.key) !== undefined) continue;
-      const raw = ENV_SEEDS[def.key];
+      const raw = this.seeds[def.key];
       const parsed = raw === undefined || raw === "" ? def.default : Number(raw);
       this.db.setSetting(def.key, String(clampSetting(def, parsed)));
     }

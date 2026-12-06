@@ -119,6 +119,14 @@ describe("media server", () => {
     expect((await fetch(`${baseUrl}/media/api/v1/media`, { headers: apiHeaders() })).status).toBe(200);
   });
 
+  it("normalizes malformed pagination parameters", async () => {
+    const response = await fetch(`${baseUrl}/media/api/v1/media?limit=1.5&offset=Infinity`, {
+      headers: apiHeaders(),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ limit: 1, offset: 0 });
+  });
+
   it("exposes and updates admin settings", async () => {
     expect((await fetch(`${baseUrl}/media/api/v1/settings`)).status).toBe(401);
 

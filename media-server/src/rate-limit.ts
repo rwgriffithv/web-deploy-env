@@ -25,14 +25,22 @@ function isPrivateAddress(address: string): boolean {
   return false;
 }
 
-// Behind the tunnel, Cloudflare sets CF-Connecting-IP and Caddy passes it
-// through. Only trust it when the peer is our own proxy network; otherwise use
-// the socket address so clients cannot spoof their identity.
+// The real client IP reaches this service only if an intermediary forwards
+// it: behind the tunnel that is CF-Connecting-IP (set by Cloudflare, passed
+// by Caddy). X-Client-IP is never trusted, from any peer: internal callers
+// are authenticated by tokens (MEDIA_API_TOKEN, signed grants), so a
+// forwarded IP is not an identity input. Trust CF-Connecting-IP only from a
+// private peer and only when it parses as an IP literal; otherwise use the
+// socket address so clients cannot spoof their identity.
+// See agent-dev-env/rules/client-ip-standards.md §5.
 export function clientIp(req: FastifyRequest): string {
   const socket = req.socket.remoteAddress ?? "unknown";
   if (!isPrivateAddress(socket)) return socket;
   const header = req.headers["cf-connecting-ip"];
-  if (typeof header === "string" && header.trim() !== "") return header.trim();
+  if (typeof header === "string") {
+    const candidate = header.split(",")[0]?.trim() ?? "";
+    if (candidate && net.isIP(candidate)) return candidate;
+  }
   return req.ip ?? socket;
 }
 

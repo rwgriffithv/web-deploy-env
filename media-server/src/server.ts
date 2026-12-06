@@ -35,9 +35,11 @@ export async function buildServer(config: Config): Promise<FastifyInstance> {
   const storage = new FileStorage(config.dataDir);
   await storage.init();
   const db = new MediaDb(config.dbPath);
-  const settings = new SettingsStore(db, {
-    max_upload_mb: Math.floor(config.maxUploadBytes / 1024 ** 2),
-  });
+  const settings = new SettingsStore(
+    db,
+    { max_upload_mb: Math.floor(config.maxUploadBytes / 1024 ** 2) },
+    config.settingsSeeds,
+  );
   const semaphore = new Semaphore();
   const variants = new VariantGenerator(storage, db, config.maxPixels, settings, semaphore);
   const ingest = new IngestService(storage, db, config, settings, semaphore);

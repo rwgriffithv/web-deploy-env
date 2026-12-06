@@ -23,6 +23,8 @@ export interface Config {
   allowedMime: string[] | null;
   stripMetadata: boolean;
   logLevel: string;
+  /** Raw env values for first-boot settings seeding (same env map passed to loadConfig). */
+  settingsSeeds: Record<string, string | undefined>;
 }
 
 const DEFAULT_VARIANTS: VariantConfig[] = [
@@ -80,12 +82,12 @@ function parseVariants(env: NodeJS.ProcessEnv): VariantConfig[] {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const dataDir = path.resolve(stringEnv(env, "MEDIA_DATA_DIR", "./media"));
+  const dataDir = path.resolve(stringEnv(env, "MEDIA_DATA_DIR", "./data/media"));
   return {
     host: stringEnv(env, "MEDIA_HOST", "0.0.0.0"),
     port: intEnv(env, "MEDIA_PORT", 8081),
     dataDir,
-    dbPath: path.resolve(stringEnv(env, "MEDIA_DB_PATH", "./media/db/media.db")),
+    dbPath: path.resolve(stringEnv(env, "MEDIA_DB_PATH", "./data/media/db/media.db")),
     tusDir: path.resolve(stringEnv(env, "MEDIA_TUS_DIR", path.join(dataDir, "tmp", "tus"))),
     apiToken: env.MEDIA_API_TOKEN?.trim() || null,
     signingSecret: env.MEDIA_SIGNING_SECRET?.trim() || null,
@@ -97,5 +99,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       : null,
     stripMetadata: boolEnv(env, "MEDIA_STRIP_METADATA", true),
     logLevel: stringEnv(env, "LOG_LEVEL", "info"),
+    settingsSeeds: {
+      rate_limit_public: env.MEDIA_RATE_LIMIT_PUBLIC,
+      rate_limit_private: env.MEDIA_RATE_LIMIT_PRIVATE,
+      rate_limit_upload: env.MEDIA_RATE_LIMIT_UPLOAD,
+      max_upload_mb: env.MEDIA_MAX_UPLOAD_MB,
+      max_total_gb: env.MEDIA_MAX_TOTAL_GB,
+      private_url_ttl: env.MEDIA_PRIVATE_URL_TTL,
+      transform_concurrency: env.MEDIA_TRANSFORM_CONCURRENCY,
+      transform_queue: env.MEDIA_TRANSFORM_QUEUE,
+      tus_expiration_hours: env.MEDIA_TUS_EXPIRATION_HOURS,
+      gc_interval_hours: env.MEDIA_GC_INTERVAL_HOURS,
+    },
   };
 }

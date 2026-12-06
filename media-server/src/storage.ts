@@ -9,7 +9,7 @@ export function isValidHash(hash: string): boolean {
   return HASH_PATTERN.test(hash);
 }
 
-export function assertValidHash(hash: string): void {
+function assertValidHash(hash: string): void {
   if (!isValidHash(hash)) {
     throw new Error("invalid hash");
   }

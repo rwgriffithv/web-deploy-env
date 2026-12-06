@@ -7,7 +7,7 @@ import { Semaphore } from "./semaphore.js";
 import type { SettingsStore } from "./settings.js";
 import type { FileStorage } from "./storage.js";
 
-export const VARIANT_FORMATS = ["avif", "webp", "jpg"] as const;
+const VARIANT_FORMATS = ["avif", "webp", "jpg"] as const;
 export type VariantFormat = (typeof VARIANT_FORMATS)[number];
 
 export interface VariantResult {

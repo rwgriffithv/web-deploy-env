@@ -12,9 +12,9 @@ describe("loadConfig", () => {
       LOG_LEVEL: "  ",
     });
 
-    expect(config.dataDir).toBe(path.resolve("media"));
-    expect(config.dbPath).toBe(path.resolve("media/db/media.db"));
-    expect(config.tusDir).toBe(path.resolve("media/tmp/tus"));
+    expect(config.dataDir).toBe(path.resolve("data/media"));
+    expect(config.dbPath).toBe(path.resolve("data/media/db/media.db"));
+    expect(config.tusDir).toBe(path.resolve("data/media/tmp/tus"));
     expect(config.host).toBe("0.0.0.0");
     expect(config.logLevel).toBe("info");
   });
