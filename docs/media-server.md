@@ -46,7 +46,7 @@ Caddy
 
 ## Storage layout
 
-Content-addressed by SHA-256 of the stored bytes, all under the media storage root (`HOST_MEDIA_DATA_DIR`, default `./media`, mounted at `/app/media`):
+Content-addressed by SHA-256 of the stored bytes, all under the media storage root (`HOST_MEDIA_DATA_DIR`, default `./data/media`, mounted at `/app/data/media`):
 
 ```
 media/
@@ -56,13 +56,14 @@ media/
   db/media.db               # metadata (WAL)
 ```
 
+- Local-disk storage is the design. An S3-compatible backend behind the storage interface (Garage, SeaweedFS, R2, …) is a possible future option, deliberately not chosen today — neither promised nor planned; revisit only if a deployment needs off-host media storage (see `TODO.md`).
 - Identical uploads deduplicate to one file.
 - Files are immutable once written, so public URLs are served with `Cache-Control: public, max-age=31536000, immutable`.
-- Both databases (`prod.db`, `media.db`) are backed up consistently by `backup.sh` using `sqlite3 .backup`.
+- Every service database (`prod.db`, `media.db`, `auth.db`) is backed up consistently by `backup.sh` using `sqlite3 .backup`.
 
 ## Configuration
 
-Runtime limits are stored in SQLite and can be changed by an admin at any time (Admin → Settings in the web app, or `PATCH /media/api/v1/settings`). The environment variables below only seed the defaults on first boot; after that the database is authoritative.
+Runtime limits are stored in SQLite and can be changed by an admin at any time (Admin → Media in the web app, or `PATCH /media/api/v1/settings`). The environment variables below only seed the defaults on first boot; after that the database is authoritative.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -79,8 +80,8 @@ Runtime limits are stored in SQLite and can be changed by an admin at any time (
 | `MEDIA_VARIANTS` | `thumb:256,sm:640,md:1280,lg:1920` | Derivative ladder (`name:width`). |
 | `MEDIA_ALLOWED_MIME` | built-in list | Optional comma-separated allowlist override. |
 | `MEDIA_STRIP_METADATA` | `true` | Re-encode raster images on ingest (strips EXIF/GPS). |
-| `MEDIA_DATA_DIR` | `/app/media` (compose) | Originals + derivatives. |
-| `MEDIA_DB_PATH` | `/app/media/db/media.db` (compose) | Metadata database (keep on local disk). |
+| `MEDIA_DATA_DIR` | `/app/data/media` (compose) | Originals + derivatives. |
+| `MEDIA_DB_PATH` | `/app/data/media/db/media.db` (compose) | Metadata database (keep on local disk). |
 | `MEDIA_TUS_DIR` | `$MEDIA_DATA_DIR/tmp/tus` | In-progress tus uploads. |
 
 `MEDIA_MAX_UPLOAD_MB` and the `max_upload_mb` setting are deliberately separate mechanisms: Caddy enforces the edge cap on proxied request bodies, while the media service enforces its own configured cap for tus and the internal API. The effective limit is the more restrictive of the two. Changing the environment value does not rewrite a value already stored in the database; the settings API reports the effective maximum.
@@ -194,7 +195,7 @@ return redirect(url);
 | Disk | Configurable storage quota checked at upload creation and ingest; soft-delete retention GC (single-flight: a concurrent run returns 409) |
 | Uploads | Short-lived single-upload grants bound to one tus upload; declared length required |
 
-Rate limiting keys on `CF-Connecting-IP` when the request comes from the trusted proxy network (Cloudflare always overwrites that header at the edge, and Caddy forwards it), otherwise it falls back to the socket address. In production clients cannot rotate their identity by forging `X-Forwarded-For`; local development may honor it, which is outside the deployed trust boundary.
+Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the webapp therefore share the webapp container's bucket, which is why the per-user grant limit in the app remains the meaningful per-user control (see Recommended integration).
 
 Tune with the load test (see Development) and watch `GET /media/api/v1/stats`.
 

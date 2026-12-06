@@ -12,7 +12,7 @@ The result is a consistent, secure, and easily maintainable deployment stack tha
 
 ### Service Architecture
 
-Four Docker services connected over two isolated networks:
+Five Docker services connected over two isolated networks:
 
 ```
                     Cloudflare Edge
@@ -26,10 +26,10 @@ Four Docker services connected over two isolated networks:
                     |
               [backend network] (internal, no internet)
                     |
-          ┌─────────┴─────────┐
-     webapp (:3000)      media (:8081)
-          |                   |
-   SQLite (prod.db)    SQLite (media.db) + media files
+     ┌─────────┬─────────┬─────────┐
+     webapp (:3000)  media (:8081)  auth (:8082)
+          |              |              |
+   SQLite (prod.db)  SQLite (media.db) + media files   SQLite (auth.db)
 ```
 
 | Service | Image | Networks | Purpose |
@@ -38,8 +38,9 @@ Four Docker services connected over two isolated networks:
 | **caddy** | `caddy:2.11.9-alpine` | frontend + backend | Security gateway — reverse proxy, security headers, network isolation |
 | **webapp** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000), isolated from internet |
 | **media** | Build from `media-server/Dockerfile` | backend only | Media storage, image derivatives, tus uploads, signed private reads |
+| **auth** | Build from `auth-server/Dockerfile` | backend only | Identity: accounts, password login, access/refresh tokens, revocation (apps own roles) |
 
-The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the webapp and media service have no internet connectivity, only caddy can reach them.
+The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the webapp, media, and auth services have no internet connectivity, only caddy can reach them.
 
 Caddy publishes **no host ports**: the Cloudflare Tunnel is the sole ingress. For local development, run your application's dev server outside the Docker stack; the Dockerized stack is reached through the tunnel hostname.
 
@@ -49,9 +50,21 @@ Every service in the compose template runs with:
 
 - `no-new-privileges` and `cap_drop: ALL` (`caddy` keeps only `NET_BIND_SERVICE` to bind :80)
 - no published host ports (tunnel-only ingress)
-- `webapp` and `media` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/app/.next/cache` for the webapp)
+- `webapp`, `media`, and `auth` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/app/.next/cache` for the webapp)
 
-Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data}` (webapp) and `${HOST_MEDIA_DATA_DIR:-./media}` (media service), owned by UID/GID 1000. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run.
+Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data/app}` (webapp), `${HOST_MEDIA_DATA_DIR:-./data/media}` (media service), and `${HOST_AUTH_DATA_DIR:-./data/auth}` (auth service), owned by UID/GID 1000. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run. **Each service mounts only its own directory** (`/app/data/app`, `/app/data/media`, `/app/data/auth` respectively) — there is no shared data volume: the webapp cannot see media/auth files, and neither service container can see the webapp's or each other's data. Services reach each other over the backend network only.
+
+### Data Initialization (Three Tiers)
+
+Every service — auth, media, and the parent webapp alike — initializes its data in the same three layers:
+
+| Tier | Owner | What happens |
+|---|---|---|
+| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates the empty, correctly-owned directories (`./data/app`, `./data/media`, `./data/auth`), generates secrets, symlinks templates. Never writes database *content*. |
+| **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by the webapp at startup from `.env.app` credentials when auth has no accounts yet; demo extras via the parent's own seed script (dev only). |
+
+The symmetry is deliberate: the webapp follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the app bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle (see `migration-standards.md` in `agent-dev-env`).
 
 ### Caddy's Role — Security Gateway, Not TLS Terminator
 
@@ -67,14 +80,17 @@ A typical project using this submodule looks like this:
 parent-project/
 ├── .dockerignore           # Symlinked from submodule (reduces build context)
 ├── Dockerfile              # Symlinked from submodule (multi-stage build)
-├── data/                   # HOST_APP_DATA_DIR: webapp volume (./data:/app/data)
-│   └── sqlite/             # Web app SQLite database
-├── media/                  # HOST_MEDIA_DATA_DIR: media volume (./media:/app/media)
-│   ├── db/                 # Media metadata SQLite database
-│   ├── originals/          # Uploaded originals
-│   └── derivatives/        # Generated image variants
+├── data/                   # All service data (gitignored)
+│   ├── app/                # HOST_APP_DATA_DIR: webapp volume (./data/app:/app/data/app)
+│   │   └── sqlite/         # Web app SQLite database
+│   ├── media/              # HOST_MEDIA_DATA_DIR: media volume (./data/media:/app/data/media)
+│   │   ├── db/             # Media metadata SQLite database
+│   │   ├── originals/      # Uploaded originals
+│   │   └── derivatives/    # Generated image variants
+│   └── auth/               # HOST_AUTH_DATA_DIR: auth volume (./data/auth:/app/data/auth)
+│       └── db/             # Auth accounts SQLite database
 ├── backups/                # Backup snapshots (outside Docker volume)
-├── .env                    # Compose interpolation + service env files (.env.app, .env.media)
+├── .env                    # Compose interpolation + service env files (.env.app, .env.media, .env.auth)
 ├── docker-compose.yml      # Symlinked from submodule
 ├── Caddyfile               # Symlinked from submodule
 ├── deploy.sh               # Symlinked utility
@@ -95,7 +111,7 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 |---------|-------|
 | TLS | None — Cloudflare terminates TLS at the edge. Traffic arrives at Caddy over HTTP through the tunnel. |
 | Reverse proxy | `webapp:3000`; `/media/*` routes to `media:8081` (see [docs/media-server.md](docs/media-server.md)) |
-| Client IP forwarding | Passes `CF-Connecting-IP` and `X-Forwarded-For` through to the app (see below) |
+| Client IP forwarding | Preserves `CF-Connecting-IP` and strips `X-Client-IP` (see [docs/client-ip.md](docs/client-ip.md)) |
 | Compression | `gzip` (skipped for media responses) |
 | HSTS | `max-age=31536000; includeSubDomains; preload` |
 | X-Content-Type-Options | `nosniff` |
@@ -106,43 +122,9 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 
 ### Client IP Forwarding
 
-Without explicit configuration, Caddy replaces proxy headers with the connecting client's IP. In this stack, the connecting client is the Cloudflare Tunnel container — a Docker-internal IP (`172.x.x.x`), not the real user. The application would see all traffic as coming from the same internal address.
+How the client IP is resolved — which header each service trusts, the Caddy header handling, and the per-service consequences — is documented once in [docs/client-ip.md](docs/client-ip.md). The generic policy is [`agent-dev-env/rules/client-ip-standards.md`](../agent-dev-env/rules/client-ip-standards.md).
 
-The Caddyfile uses `header_up` to preserve the original headers from Cloudflare:
-
-```
-reverse_proxy webapp:3000 {
-    header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
-    header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-}
-```
-
-**How the headers work:**
-
-| Header | Set by | Contains |
-|--------|--------|----------|
-| `CF-Connecting-IP` | Cloudflare edge | The real client IP (verified by Cloudflare, cannot be spoofed by clients) |
-| `X-Forwarded-For` | Cloudflare edge | The real client IP; Caddy appends the tunnel IP, so the app sees `<real-ip>, <tunnel-ip>` |
-
-**Accessing the client IP in your application:**
-
-```typescript
-// Next.js (App Router)
-import { headers } from "next/headers";
-
-const h = await headers();
-const clientIp = h.get("cf-connecting-ip")           // preferred — verified by Cloudflare
-  ?? h.get("x-forwarded-for")?.split(",")[0]?.trim() // fallback — first entry is the real IP
-  ?? h.get("x-real-ip")
-  ?? "127.0.0.1";
-```
-
-**Why this matters:**
-
-- **Rate limiting** — Per-IP rate limits work correctly (each user gets their own bucket, not all sharing the tunnel IP).
-- **IP banning** — Bans target the actual offending IP, not the Docker container.
-- **Logging** — Server logs show real client IPs for debugging and audit trails.
-- **Geo/restriction** — Applications that need geolocation or IP-based access control get accurate data.
+In short: `CF-Connecting-IP` is the only trusted edge header; `X-Forwarded-For` is never used as identity; `X-Client-IP` is asserted by the webapp only for the backend-only auth service, and Caddy strips it from every public route.
 
 ### Health Checks
 
@@ -156,6 +138,7 @@ Each service has a Docker health check configured in `docker-compose.yml`:
 |---------|------|----------|---------|-------------|
 | **webapp** | Node check: `GET http://localhost:3000/api/health` → expect 200 | 30s | 3 | 15s |
 | **media** | Node check: `GET http://localhost:8081/healthz` → expect 200 | 30s | 3 | 15s |
+| **auth** | Node check: `GET http://localhost:8082/healthz` → expect 200 | 30s | 3 | 15s |
 | **caddy** | `wget --spider http://localhost:80/healthz` (Caddy local health endpoint) | 30s | 3 | 10s |
 
 Check health status at any time:
@@ -179,6 +162,7 @@ The deploy script also waits briefly and reports unhealthy services with a non-z
 | **Configuration** | Setup the host with dependencies and bootstrap project configs. |
 | **Templates** | Standardized `Caddyfile`, `docker-compose.yml`, `Dockerfile`, and `.dockerignore`. |
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, signed private reads. |
+| **Auth service** | Shared identity server (`auth-server/`): accounts, password login, access/refresh tokens, revocation, sessions, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
@@ -197,15 +181,16 @@ git submodule update --init --recursive
 
 ### 1. Configuration
 
-Configuration is split across three files, all created by `bootstrap.sh` (mode 600):
+Configuration is split across four files, all created by `bootstrap.sh` (mode 600):
 
 | File | Loaded by | Contents |
 |---|---|---|
-| `.env` | Compose interpolation + both services | `DOMAIN`, `TUNNEL_TOKEN`, `HOST_*_DIR`, `MEDIA_API_TOKEN`, `MEDIA_MAX_UPLOAD_MB` |
-| `.env.app` | `webapp` only | admin credentials, `SESSION_SECRET`, `APP_NAME`, upload-grant limits |
+| `.env` | Compose interpolation + all services | `DOMAIN`, `TUNNEL_TOKEN`, `HOST_*_DIR`, `MEDIA_API_TOKEN`, `AUTH_API_TOKEN`, `MEDIA_MAX_UPLOAD_MB` |
+| `.env.app` | `webapp` only | admin seed credentials, `APP_NAME`, upload-grant limits |
 | `.env.media` | `media` only | `MEDIA_SIGNING_SECRET`, image/private-media tuning |
+| `.env.auth` | `auth` only | `AUTH_SIGNING_SECRET`, token TTLs, password/login limits |
 
-Examples live in [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), and [`templates/.env.media.example`](templates/.env.media.example).
+Examples live in [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.media.example`](templates/.env.media.example), and [`templates/.env.auth.example`](templates/.env.auth.example).
 
 **Convention:** required values are uncommented; optional values are commented out with their default noted; generated secrets are created by `bootstrap.sh` when missing. The same convention applies to the parent project's `.env.example`.
 
@@ -218,11 +203,11 @@ TUNNEL_TOKEN=your_cloudflare_tunnel_token
 
 Application variables (admin credentials, etc.) belong in `.env.app`; the parent project's `.env.example` documents them.
 
-`bootstrap.sh` generates `SESSION_SECRET`, `MEDIA_API_TOKEN`, and `MEDIA_SIGNING_SECRET` if they are missing. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, private-media model, limits).
+`bootstrap.sh` generates `MEDIA_API_TOKEN`, `MEDIA_SIGNING_SECRET`, `AUTH_API_TOKEN`, and `AUTH_SIGNING_SECRET` if they are missing. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, private-media model, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, token model, revocation, app integration).
 
 Application variables can be added and forwarded to the container via `env_file` without touching `docker-compose.yml`.
 
-> **How it works:** `docker-compose.yml` declares `env_file` for both services: `webapp` loads `.env` + `.env.app`, while `media` loads `.env` + `.env.media`. Container-internal paths (`DATABASE_URL`, `MEDIA_DATA_DIR`, `MEDIA_DB_PATH`, `MEDIA_TUS_DIR`) are fixed in the compose file. Host-side locations are controlled by `HOST_APP_DATA_DIR` (default `./data`, mounted into the webapp) and `HOST_MEDIA_DATA_DIR` (default `./media`, mounted into the media service), which are interpolated into the volume mounts. Note that Docker Compose gives `environment:` precedence over `env_file`, so setting `DATABASE_URL` in `.env` does not override the container's value.
+> **How it works:** `docker-compose.yml` declares `env_file` per service: `webapp` loads `.env` + `.env.app`, `media` loads `.env` + `.env.media`, and `auth` loads `.env` + `.env.auth`. Container-internal paths (`DATABASE_URL`, `MEDIA_DATA_DIR`, `MEDIA_DB_PATH`, `MEDIA_TUS_DIR`, `AUTH_DATA_DIR`, `AUTH_DB_PATH`) are fixed in the compose file. Host-side locations are controlled by `HOST_APP_DATA_DIR` (default `./data/app`), `HOST_MEDIA_DATA_DIR` (default `./data/media`), and `HOST_AUTH_DATA_DIR` (default `./data/auth`), which are interpolated into the volume mounts. Note that Docker Compose gives `environment:` precedence over `env_file`, so setting `DATABASE_URL` in `.env` does not override the container's value.
 
 `bootstrap.sh` runs `chown -R 1000:1000` on those host directories, so it refuses paths outside the project root unless `ALLOW_EXTERNAL_DATA_DIRS=true` is set (for data on a separate volume).
 
@@ -260,8 +245,8 @@ Both scripts are idempotent — running them multiple times is safe.
 |------|--------|
 | 1 | **Path validation** — Ensures script is run from the parent repo, not the submodule |
 | 2 | **Build default base image** — Builds `web-deploy-base:latest` from `Dockerfile.base` (skips if already exists, unless `--force`) |
-| 3 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite` and `HOST_MEDIA_DATA_DIR` exist and are owned by UID/GID 1000 |
-| 4 | **Generate secrets** — Adds `SESSION_SECRET` (`.env.app`), `MEDIA_API_TOKEN` (`.env`) and `MEDIA_SIGNING_SECRET` (`.env.media`) if missing (idempotent) |
+| 3 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR` exist and are owned by UID/GID 1000 |
+| 4 | **Generate secrets** — Adds `MEDIA_API_TOKEN` (`.env`), `MEDIA_SIGNING_SECRET` (`.env.media`), `AUTH_API_TOKEN` (`.env`), and `AUTH_SIGNING_SECRET` (`.env.auth`) if missing (idempotent) |
 | 5 | **Symlink infrastructure templates** — Links `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `Caddyfile` to project root |
 | 6 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, and `backup.sh` to project root |
 
@@ -287,12 +272,11 @@ Both scripts are idempotent — running them multiple times is safe.
 Before deploying, verify these items:
 
 1. **DOMAIN** and **TUNNEL_TOKEN** are set in `.env`
-2. **Ports 80** is not in use on the host
-3. **Docker Compose** is available (`docker compose version`)
-4. **Base images** are built (run `bootstrap.sh` if not)
-5. **Cloudflare tunnel** is created and pointing to `caddy:80` (HTTP)
-6. **DNS** resolves the domain to Cloudflare (nameservers or proxied DNS)
-7. **Backup** of existing data has been created (`./backup.sh`)
+2. **Docker Compose** is available (`docker compose version`)
+3. **Base images** are built (run `bootstrap.sh` if not)
+4. **Cloudflare tunnel** is created and pointing to `caddy:80` (HTTP)
+5. **DNS** resolves the domain to Cloudflare (nameservers or proxied DNS)
+6. **Backup** of existing data has been created (`./backup.sh`)
 
 ---
 
@@ -314,7 +298,7 @@ docker compose logs -f caddy
 docker compose ps --format 'table {{.Name}}\t{{.Status}}\t{{.Health}}'
 
 # Execute a command inside a running container
-docker compose exec webapp ls /app/data
+docker compose exec webapp ls /app/data/app
 
 # Restart a single service
 docker compose restart caddy
@@ -336,9 +320,9 @@ The production image includes Node.js and your application's installed dependenc
 ```bash
 # Run an ad-hoc Node.js command
 docker compose run --rm webapp node -e "
-  const db = require('better-sqlite3')('/app/data/sqlite/prod.db');
-  const row = db.prepare('SELECT COUNT(*) as count FROM users').get();
-  console.log('User count:', row.count);
+  const db = require('better-sqlite3')('/app/data/app/sqlite/prod.db');
+  const row = db.prepare('SELECT COUNT(*) as count FROM user_roles').get();
+  console.log('Role assignment count:', row.count);
 "
 
 # Run a local script by mounting it at runtime (no need to rebuild the image)
@@ -382,6 +366,7 @@ Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific
 - `templates/Caddyfile` ↔ this README's **Caddy Configuration** table (CSP, security headers)
 - `templates/Dockerfile` / `templates/.dockerignore` ↔ deployment architecture docs
 - `media-server/` changes ↔ `docs/media-server.md` and the media env vars in `templates/.env.example`
+- `auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `templates/.env.auth.example` / `templates/.env.example`
 - New/changed runtime behavior ↔ `docs/` runbooks and the parent app's maintenance notes
 
 Run `shellcheck` on `scripts/` (CI enforces this) and `./deploy.sh` on a host before committing template changes.
@@ -410,8 +395,10 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 
 ## Documentation
 
+* **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across webapp, media, auth, and Caddy).
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
 * **`docs/media-server.md`**: Media service API, storage layout, uploads, and private-media access.
+* **`docs/auth-server.md`**: Auth service API, token model, revocation, identity-vs-roles boundary, and app integration.
 * **`docs/cloudflare-setup.md`**: Step-by-step Cloudflare configuration guide.
 * **`docs/deploy-script.md`**: Detailed walkthrough of the `deploy.sh` script stages, exit codes, and troubleshooting.
 * **`docs/backup-restore.md`**: Creating backups, listing snapshots, verifying integrity, and restoring from a backup.

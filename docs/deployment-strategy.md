@@ -23,16 +23,16 @@ Our platform follows a "Common Base → Agent-Enabled Dev → Project-Specific" 
 We use Docker `ARG` defaults for build-time configuration and runtime environment variables for configuration:
 
 * **Dockerfile ARGs** — The `templates/Dockerfile` is a static file symlinked to the project root `Dockerfile`. It declares `DEV_BASE_IMAGE` and `PROD_BASE_IMAGE` as `ARG`s with defaults, avoiding any template processing step.
-* **Runtime environment variables** — The `webapp` service loads `.env` + `.env.app`; the `media` service loads `.env` + `.env.media`, keeping each service's secrets out of the other. Container-internal paths (`DATABASE_URL`, `MEDIA_DATA_DIR`, `MEDIA_DB_PATH`, `MEDIA_TUS_DIR`) are set as fixed `environment:` entries in docker-compose.yml. Host-side locations come from `HOST_APP_DATA_DIR` and `HOST_MEDIA_DATA_DIR`, which are interpolated into the volume mounts. `DOMAIN` and `TUNNEL_TOKEN` are used directly in the compose file for interpolation (e.g., `${DOMAIN}` in `Caddyfile`).
+* **Runtime environment variables** — The `webapp` service loads `.env` + `.env.app`; the `media` service loads `.env` + `.env.media`; the `auth` service loads `.env` + `.env.auth`, keeping each service's secrets out of the others. Container-internal paths (`DATABASE_URL`, `MEDIA_DATA_DIR`, `MEDIA_DB_PATH`, `MEDIA_TUS_DIR`, `AUTH_DATA_DIR`, `AUTH_DB_PATH`) are set as fixed `environment:` entries in docker-compose.yml. Host-side locations come from `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR`, which are interpolated into the volume mounts. `DOMAIN` and `TUNNEL_TOKEN` are used directly in the compose file for interpolation (e.g., `${DOMAIN}` in `Caddyfile`).
 
 | Template | Configuration Method | Variables |
 |---|---|---|
 | `Dockerfile` | Docker `ARG` defaults in template | `DEV_BASE_IMAGE`, `PROD_BASE_IMAGE` (both default to `${IMAGE_REGISTRY}/web-deploy-base:latest`) |
 | `.dockerignore` | Static exclusion list | — |
-| `docker-compose.yml` | Build args (from `.env`) + `env_file` + fixed `environment:` paths + volume interpolation | `DEV_BASE_IMAGE`, `PROD_BASE_IMAGE` (build); `DATABASE_URL`, `MEDIA_*` (container paths); `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR` (host mounts); all `.env` vars forwarded via `env_file` |
+| `docker-compose.yml` | Build args (from `.env`) + `env_file` + fixed `environment:` paths + volume interpolation | `DEV_BASE_IMAGE`, `PROD_BASE_IMAGE` (build); `DATABASE_URL`, `MEDIA_*`, `AUTH_*` (container paths); `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR` (host mounts); all `.env` vars forwarded via `env_file` |
 | `Caddyfile` | Caddy native `{$DOMAIN}` | `DOMAIN` |
 
-> **Why `env_file` instead of listing vars in `environment:`:** Application-level configuration (admin credentials, session secrets, app name) varies per project. Listing each var individually in `docker-compose.yml` would require updating the template every time a project adds a new env var. With `env_file` (`.env` plus the per-service file), the template never needs to change — just add the var to the right file and it's available in the container. Container-internal paths (`DATABASE_URL`, `MEDIA_*`) stay explicit because they must always resolve inside the mounted volumes; host locations are the `HOST_APP_DATA_DIR`/`HOST_MEDIA_DATA_DIR` interpolation.
+> **Why `env_file` instead of listing vars in `environment:`:** Application-level configuration (admin credentials, app name) varies per project. Listing each var individually in `docker-compose.yml` would require updating the template every time a project adds a new env var. With `env_file` (`.env` plus the per-service file), the template never needs to change — just add the var to the right file and it's available in the container. Container-internal paths (`DATABASE_URL`, `MEDIA_*`, `AUTH_*`) stay explicit because they must always resolve inside the mounted volumes; host locations are the `HOST_*_DATA_DIR` interpolations.
 
 The `IMAGE_REGISTRY` ARG controls the registry prefix for all base images. Override at build time or in `.env`:
 
@@ -65,7 +65,7 @@ User (203.0.113.42)
   → webapp (HTTP on :3000, sees CF-Connecting-IP: 203.0.113.42)
 ```
 
-Caddy's `header_up` directives preserve Cloudflare's `CF-Connecting-IP` and `X-Forwarded-For` headers. Without them, the webapp would see the Docker-internal tunnel IP (`172.x.x.x`) instead of the real client IP. See the [README](../README.md#client-ip-forwarding) for details on accessing the client IP in application code.
+Client-IP handling (which headers are trusted, and by which service) is documented in [client-ip.md](client-ip.md). The webapp sees the real client IP from `CF-Connecting-IP`; `X-Forwarded-For` is never trusted.
 
 ## 5. Deployment Interface
 

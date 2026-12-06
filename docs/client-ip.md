@@ -1,0 +1,77 @@
+# Client IP Handling
+
+This is the single source of truth for how the client IP is resolved in this deployment. The generic policy lives in `agent-dev-env/rules/client-ip-standards.md`; this document records the concrete topology, headers, and per-service behavior. Other documents reference this page instead of restating it.
+
+The model is two-tier: **public traffic carries `CF-Connecting-IP` from the edge; internal traffic is authenticated by tokens.**
+
+## Topology
+
+```
+browser
+  → Cloudflare edge (TLS termination, sets CF-Connecting-IP)
+  → Cloudflare Tunnel (cloudflared)
+  → Caddy :80
+      ├─ /media/*  → media:8081   (edge-facing, backend network)
+      ├─ /auth/*   → 404         (backend-only; no public route)
+      └─ /*        → webapp:3000
+                       └─ X-Client-IP ─→ auth:8082  (backend-only)
+```
+
+## Trust table
+
+| Header | Set by | Trusted | Never trusted |
+|---|---|---|---|
+| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | webapp, media, auth — only from a private peer and only as a validated IP literal | any public peer |
+| `X-Forwarded-For` | Proxies, append semantics | **nowhere** | everywhere |
+| `X-Client-IP` | The webapp (app tier) | auth only — from a private peer, validated | webapp, media, anything reaching Caddy |
+
+Why `X-Forwarded-For` is never used: Cloudflare preserves an incoming value and appends to it, so its leftmost entry is client-controlled and can rotate rate-limit buckets. Why `X-Client-IP` is not an edge header: Cloudflare does not set it and a browser can send it, so only a service with no edge route may accept it from the app tier.
+
+## Edge (Caddy)
+
+`templates/Caddyfile`:
+
+- preserves `CF-Connecting-IP` for the webapp (explicitly) and media (Caddy passes headers through by default);
+- does **not** preserve an incoming `X-Forwarded-For` chain (Caddy's default overwrites it);
+- deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the webapp and all media routes;
+- answers `404` for `/auth/*`.
+
+## Services
+
+| Service | Exposure | Resolution (source) | Consequence |
+|---|---|---|---|
+| **webapp** | edge-facing | reads `CF-Connecting-IP` only, validates it as an IP, and asserts it as `X-Client-IP` for auth login/refresh and the verify confirm (`src/lib/auth.ts` `forwardedClientIp`) | never reads `X-Forwarded-For` or `X-Client-IP` |
+| **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket/`req.ip`; forwarded headers only from a private peer, each validated (`auth-server/src/rate-limit.ts`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
+| **media** | edge-facing | `CF-Connecting-IP`, then socket/`req.ip`; forwarded headers only from a private peer, validated (`media-server/src/rate-limit.ts`) | never trusts `X-Client-IP`; internal API calls from the webapp share the webapp container's bucket, so the app's per-user grant limit is the meaningful per-user control |
+
+Auth's per-identifier login limit counts **failed** attempts only and is cleared by a successful login, so a known username cannot be locked out. Per-IP buckets remain the per-client control.
+
+## Who must forward the client IP
+
+The auth service **never requires** the header: it accepts `X-Client-IP` only from a private peer, then falls back to `CF-Connecting-IP`, then the socket. Forwarding is the webapp's responsibility exactly when all of these hold:
+
+1. the request is made on behalf of a **browser user** (not an operator or service-to-service call);
+2. the auth endpoint applies a **per-IP limit** (or uses the IP for abuse response);
+3. the webapp is the only path to the auth service.
+
+The principled minimum set today:
+
+| Auth endpoint | Forward? | Why |
+|---|---|---|
+| `POST /login` | **Always** | Always browser-originated; limits password guessing per source. |
+| `POST /refresh` | **Always** | Always browser-originated; limits refresh-token guessing per source. |
+| `POST /password-reset/confirm`, `POST /tokens/confirm` | **When an app proxies them for a browser** | Per-IP limited; the starter's `/verify` demo does this for `tokens/confirm`. |
+
+Not required:
+
+- bearer-authenticated calls (`/me`, `/change-password`, sessions, revoke) - the access token identifies the caller;
+- `POST /logout` - not per-IP limited;
+- management/admin calls with the service token - the caller acts on another account, so the end-user IP is not the caller's identity.
+
+This table is the requirement set, not a description of the demo app: the demo forwards for the paths it proxies and may not exercise the others. The auth server records the asserted IP in audit metadata when present; other calls audit the calling container's address.
+
+## Operationally
+
+- Bans in the auth service are **account-level** (`banned_until` on an identity), not IP-level. Any app that adds an IP-based block list must key it on the IP resolved here, never on a raw header.
+- Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Fastify's `req.ip` may honor a local `X-Forwarded-For` there; that is outside the deployed trust boundary.
+- The resolution is pinned by unit tests in all three services: `src/lib/auth.test.ts`, `auth-server/src/rate-limit.test.ts`, `media-server/src/rate-limit.test.ts`.

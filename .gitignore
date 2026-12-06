@@ -50,7 +50,6 @@ yarn-error.log*
 # =========================
 # Runtime data when testing the templates locally
 /data/
-/media/
 /backups/
 
 # In case you write Python or Node helper scripts in the future

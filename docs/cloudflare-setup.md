@@ -54,7 +54,7 @@ DOMAIN=app.yourdomain.com
 TUNNEL_TOKEN=your_cloudflare_tunnel_token_here
 ```
 
-Application-level variables (admin credentials, session secret, etc.) go in `.env.app`. The `webapp` loads `.env` + `.env.app`, and the `media` service loads `.env` + `.env.media` — see the [Configuration section](../README.md#1-configuration) in the main README. Any variable added to the matching file is available at runtime without touching compose.
+Application-level variables (admin seed credentials, app name, etc.) go in `.env.app`. The `webapp` loads `.env` + `.env.app`, the `media` service loads `.env` + `.env.media`, and the `auth` service loads `.env` + `.env.auth` — see the [Configuration section](../README.md#1-configuration) in the main README. Any variable added to the matching file is available at runtime without touching compose. No Cloudflare rule is needed for auth: it has no public route (Caddy 404s `/auth/*`).
 
 ## 4. Deploy
 
@@ -82,7 +82,7 @@ Application-level variables (admin credentials, session secret, etc.) go in `.en
 
 ## Security Notes
 
-- The Caddyfile forwards `CF-Connecting-IP` / `X-Forwarded-For` for apps behind Cloudflare Tunnel. Only trust these headers when traffic reaches the app exclusively through Cloudflare+Caddy.
+- Client-IP trust is documented in [client-ip.md](client-ip.md): `CF-Connecting-IP` is the only trusted edge header (validated, private peer only); `X-Forwarded-For` is never trusted.
 - **Do not expose internal health endpoints publicly.** `/healthz` is served only on Caddy localhost for container healthchecks and is blocked on the public domain site block.
 - Keep any public health endpoint minimal (status only). Do not expose debug/config/version details.
 - Do not publish extra origins/ports; Cloudflare Tunnel should route only to `http://caddy:80`. The compose template publishes no host ports.

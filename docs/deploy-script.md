@@ -26,7 +26,7 @@ The `deploy.sh` script orchestrates the multi-stage Docker build and service sta
 ### 1. Env Validation
 Required variables: `DOMAIN`, `TUNNEL_TOKEN`. If either is missing, the script exits with a warning listing which variables are unset. Define them in `.env` at the project root.
 
-> Environment files are split by ownership: Compose reads `.env` for interpolation, the `webapp` loads `.env` + `.env.app`, and the `media` service loads `.env` + `.env.media` (see `env_file` in `docker-compose.yml`). Application-level vars like `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `SESSION_SECRET` belong in `.env.app` and need no compose changes. See the Configuration section of the README.
+> Environment files are split by ownership: Compose reads `.env` for interpolation, the `webapp` loads `.env` + `.env.app`, the `media` service loads `.env` + `.env.media`, and the `auth` service loads `.env` + `.env.auth` (see `env_file` in `docker-compose.yml`). Application-level vars like `ADMIN_USERNAME` and `ADMIN_PASSWORD` belong in `.env.app` and need no compose changes; auth/media signing secrets live in their own service files. See the Configuration section of the README.
 
 ### 2. Compose Detection
 Prefer `docker compose` (v2 plugin). Falls back to `docker-compose` (v1 standalone). If neither is found, exits with an install prompt.
@@ -35,7 +35,7 @@ Prefer `docker compose` (v2 plugin). Falls back to `docker-compose` (v1 standalo
 Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_INLINE_CACHE=1` arg embeds cache metadata into the image for faster subsequent builds. Pass `--skip-build` to reuse existing images (useful after config changes or crashes). Use `--pull` after base-image/security updates.
 
 ### 4. Start Services
-Runs `docker compose up -d`. Containers start in dependency order: `webapp` and `media` → `caddy` → `tunnel`.
+Runs `docker compose up -d`. Containers start in dependency order: `webapp`, `media`, and `auth` → `caddy` → `tunnel`.
 
 ### 5. Health Check
 After a 5-second settling period, the script enumerates all services and checks each for an `Up` status. Unhealthy/non-running services are flagged and cause a non-zero exit. Internal healthchecks must not be exposed on the public domain.

@@ -6,7 +6,7 @@
 ./backup.sh
 ```
 
-This creates a compressed tarball of the app data and media storage at `./backups/` with a timestamped filename:
+This creates a compressed tarball of the app data, media storage, and auth storage at `./backups/` with a timestamped filename:
 
 ```
 backups/
@@ -19,8 +19,9 @@ Backups are stored **outside** the Docker volumes (`./backups/`). This means the
 
 The archive mirrors the host layout:
 
-- `data/` → `HOST_APP_DATA_DIR` (SQLite databases under `sqlite/`, plus any other app files)
-- `media/` → `HOST_MEDIA_DATA_DIR` (media files plus a consistent `db/media.db`; `tmp/` excluded)
+- `data/app/` → `HOST_APP_DATA_DIR` (SQLite databases under `sqlite/`, plus any other app files)
+- `data/media/` → `HOST_MEDIA_DATA_DIR` (media files plus a consistent `db/media.db`; `tmp/` excluded)
+- `data/auth/` → `HOST_AUTH_DATA_DIR` (a consistent `db/auth.db`)
 
 Each backup is accompanied by a SHA-256 checksum for integrity verification. Backups older than 7 days are automatically rotated (deleted).
 
@@ -31,8 +32,9 @@ The script respects these environment variables (can be set in `.env`):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `BACKUP_DIR` | `./backups` | Where backup files are stored (outside Docker volumes) |
-| `HOST_APP_DATA_DIR` | `./data` | App data root (SQLite databases and app files) |
-| `HOST_MEDIA_DATA_DIR` | `./media` | Media service root (media files and `db/media.db`) |
+| `HOST_APP_DATA_DIR` | `./data/app` | App data root (SQLite databases and app files) |
+| `HOST_MEDIA_DATA_DIR` | `./data/media` | Media service root (media files and `db/media.db`) |
+| `HOST_AUTH_DATA_DIR` | `./data/auth` | Auth service root (`db/auth.db`) |
 | `BACKUP_ROTATION_KEEP` | `7` | Days of backups to retain |
 | `BACKUP_DRY_RUN` | `false` | Set to `true` to preview without creating |
 
@@ -83,7 +85,6 @@ This recomputes the SHA-256 of the backup file and compares it against the store
 
    ```bash
    cp -a /tmp/data-restore/data/. ./data/
-   cp -a /tmp/data-restore/media/. ./media/
    ```
 
 4. **Start the services**:
@@ -106,7 +107,7 @@ This recomputes the SHA-256 of the backup file and compares it against the store
 
 ## Notes
 
-- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite` and `HOST_MEDIA_DATA_DIR/db` using `sqlite3 .backup` when available, plus media files and other app data.
+- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR/db`, and `HOST_AUTH_DATA_DIR/db` using `sqlite3 .backup` when available, plus media files and other app data.
 - `HOST_MEDIA_DATA_DIR/tmp` (in-progress uploads) is intentionally excluded.
 - Store `./backups/` off-host (encrypted) for disaster recovery.
 - Test restore periodically; a backup that has never been restored is untrusted.
