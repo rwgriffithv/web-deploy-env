@@ -6,7 +6,7 @@
 ./backup.sh
 ```
 
-This creates a compressed tarball of the `./data/` directory at `./backups/` with a timestamped filename:
+This creates a compressed tarball of the app data and media storage at `./backups/` with a timestamped filename:
 
 ```
 backups/
@@ -15,9 +15,12 @@ backups/
 └── ...
 ```
 
-Backups are stored **outside** the Docker volume (`./backups/` instead of `./data/backups/`). This means they survive `docker compose down -v` and are safe from disk failure scenarios that only affect the data directory.
+Backups are stored **outside** the Docker volumes (`./backups/`). This means they survive `docker compose down -v` and are safe from disk failure scenarios that only affect the data directories.
 
-The archive preserves the `data/` directory structure — it contains `data/sqlite/`, `data/media/`, and any other `data/` subdirectories.
+The archive mirrors the host layout:
+
+- `data/` → `HOST_APP_DATA_DIR` (SQLite databases under `sqlite/`, plus any other app files)
+- `media/` → `HOST_MEDIA_DATA_DIR` (media files plus a consistent `db/media.db`; `tmp/` excluded)
 
 Each backup is accompanied by a SHA-256 checksum for integrity verification. Backups older than 7 days are automatically rotated (deleted).
 
@@ -27,8 +30,9 @@ The script respects these environment variables (can be set in `.env`):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BACKUP_DIR` | `./backups` | Where backup files are stored (outside Docker volume) |
-| `DATA_DIR` | `./data` | The data directory to back up |
+| `BACKUP_DIR` | `./backups` | Where backup files are stored (outside Docker volumes) |
+| `HOST_APP_DATA_DIR` | `./data` | App data root (SQLite databases and app files) |
+| `HOST_MEDIA_DATA_DIR` | `./media` | Media service root (media files and `db/media.db`) |
 | `BACKUP_ROTATION_KEEP` | `7` | Days of backups to retain |
 | `BACKUP_DRY_RUN` | `false` | Set to `true` to preview without creating |
 
@@ -75,10 +79,11 @@ This recomputes the SHA-256 of the backup file and compares it against the store
    tar -xzf ./backups/db_backup_20260629_120000.tar.gz -C /tmp/data-restore
    ```
 
-3. **Replace the current data directory**:
+3. **Replace the current data directories**:
 
    ```bash
    cp -a /tmp/data-restore/data/. ./data/
+   cp -a /tmp/data-restore/media/. ./media/
    ```
 
 4. **Start the services**:
@@ -101,6 +106,8 @@ This recomputes the SHA-256 of the backup file and compares it against the store
 
 ## Notes
 
+- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite` and `HOST_MEDIA_DATA_DIR/db` using `sqlite3 .backup` when available, plus media files and other app data.
+- `HOST_MEDIA_DATA_DIR/tmp` (in-progress uploads) is intentionally excluded.
 - Store `./backups/` off-host (encrypted) for disaster recovery.
 - Test restore periodically; a backup that has never been restored is untrusted.
-- The backup includes SQLite DB and media. If you add new persistent data paths under `./data/`, confirm they are included.
+- If you add new persistent data paths, confirm they are included in the backup script.

@@ -24,17 +24,62 @@ services:
     restart: unless-stopped
     logging: *default-logging
     volumes:
-      # Keep your data persistent (SQLite database + uploaded media)
-      - ./data:/app/data
-    env_file: .env
+      # Everything the web app owns (SQLite database + app files).
+      - ${HOST_APP_DATA_DIR:-./data}:/app/data
+    env_file:
+      - .env
+      - .env.app
     environment:
-      # Infrastructure paths — keep explicit for production safety
+      # Infrastructure paths — fixed inside the container
       - DATABASE_URL=file:/app/data/sqlite/prod.db
-      - MEDIA_DIR=/app/data/media
+      - MEDIA_SERVICE_URL=http://media:8081
     networks:
       - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # The Media File Server
+  media:
+    build:
+      context: ./web-deploy-env/media-server
+      args:
+        - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
+    image: ${IMAGE_REGISTRY:-local}/media-server:latest
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      # All media-service state: metadata DB, originals, derivatives, uploads.
+      - ${HOST_MEDIA_DATA_DIR:-./media}:/app/media
+    env_file:
+      - .env
+      - .env.media
+    environment:
+      - MEDIA_DATA_DIR=/app/media
+      - MEDIA_DB_PATH=/app/media/db/media.db
+      - MEDIA_TUS_DIR=/app/media/tmp/tus
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -45,18 +90,27 @@ services:
     image: caddy:2.11.9-alpine
     restart: unless-stopped
     logging: *default-logging
-    ports:
-      - "80:80"
+    # No host ports: the Cloudflare Tunnel reaches caddy:80 over the compose
+    # network. Local development uses `npm run dev` instead.
     environment:
       - DOMAIN=${DOMAIN}
+      - MEDIA_MAX_UPLOAD_MB=${MEDIA_MAX_UPLOAD_MB:-100}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile
     depends_on:
       webapp:
         condition: service_healthy
+      media:
+        condition: service_started
     networks:
       - frontend
       - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:80/healthz"]
       interval: 30s
@@ -77,5 +131,9 @@ services:
         condition: service_healthy
     networks:
       - frontend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
 volumes: {}

@@ -73,6 +73,20 @@ if [[ "$missing_vars" == true ]]; then
     fail "Missing required environment variables"
 fi
 
+media_signing_secret="${MEDIA_SIGNING_SECRET:-}"
+if [[ -z "$media_signing_secret" && -f .env.media ]]; then
+    media_signing_secret="$(sed -n 's/^[[:space:]]*\(export \)\{0,1\}MEDIA_SIGNING_SECRET=//p' .env.media | tail -1)"
+fi
+if [[ -z "$media_signing_secret" ]]; then
+    warn "MEDIA_SIGNING_SECRET is not set; media uploads and private media stay disabled.
+Run ./web-deploy-env/scripts/bootstrap.sh to generate it in .env.media."
+fi
+
+if [[ -z "${MEDIA_API_TOKEN:-}" ]]; then
+    warn "MEDIA_API_TOKEN is not set; the web app cannot manage media (uploads, signing) until it is set.
+Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
+fi
+
 ########################################
 # Devcontainer guard
 ########################################
@@ -102,9 +116,9 @@ info "Using: ${COMPOSE_CMD}"
 # Build
 ########################################
 
-mkdir -p ./data/sqlite ./data/media
+mkdir -p "${HOST_APP_DATA_DIR:-./data}/sqlite" "${HOST_MEDIA_DATA_DIR:-./media}"
 
-info "Ensured data/sqlite and data/media directories exist."
+info "Ensured ${HOST_APP_DATA_DIR:-./data}/sqlite and ${HOST_MEDIA_DATA_DIR:-./media} directories exist."
 
 if [[ "$SKIP_BUILD" == true ]]; then
     info "Skipping build (--skip-build). Using existing images."

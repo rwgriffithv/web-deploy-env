@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+data/
+media/
+backups/
+*.log
+.env
+.env.*

@@ -14,12 +14,15 @@ dist/
 
 # Runtime data
 data/
+media/
+backups/
 
 # Documentation and tests
 *.md
 docs/
 e2e/
 test-results/
+.playwright-mcp/
 
 # Development environment
 .devcontainer/

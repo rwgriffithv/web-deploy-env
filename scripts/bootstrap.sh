@@ -22,7 +22,7 @@ NC="\033[0m"
 info()    { echo -e "${BLUE}==>${NC} $*"; }
 success() { echo -e "${GREEN}*${NC} $*"; }
 warn()    { echo -e "${YELLOW}*${NC} $*"; }
-fail()    { echo -e "${RED}*${NC} $*"; exit 1; }
+fail()    { echo -e "${RED}*${NC} $*" >&2; exit 1; }
 
 ########################################
 # Pathing
@@ -71,9 +71,87 @@ fi
 # Create data directories
 ########################################
 
-mkdir -p "${PROJECT_DIR}/data/sqlite" "${PROJECT_DIR}/data/media"
-# Ensure data dirs are writable by the deployed container user.
-chmod 0777 "${PROJECT_DIR}/data/sqlite" "${PROJECT_DIR}/data/media"
+HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data}"
+HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./media}"
+
+# Guard against destructive roots from a typo or hostile .env (chown -R below).
+safe_data_dir() {
+    local dir="$1" resolved
+    resolved="$(realpath -m "$dir")"
+    case "$resolved" in
+        /|/bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/proc|/root|/run|/sbin|/sys|/usr|/var)
+            fail "Refusing to use '$dir' (resolves to '$resolved') as a data directory."
+            ;;
+    esac
+    if [[ "$PROJECT_DIR" == "$resolved" || "$PROJECT_DIR" == "$resolved"/* ]]; then
+        fail "Refusing to use '$dir' (resolves to '$resolved') as a data directory."
+    fi
+    if [[ "$resolved" != "$PROJECT_DIR" && "$resolved" != "$PROJECT_DIR"/* ]] \
+        && [[ "${ALLOW_EXTERNAL_DATA_DIRS:-false}" != "true" ]]; then
+        fail "Refusing external data directory '$dir' (resolves to '$resolved'). Set ALLOW_EXTERNAL_DATA_DIRS=true to allow it."
+    fi
+    printf '%s' "$resolved"
+}
+HOST_APP_DATA_DIR="$(safe_data_dir "$HOST_APP_DATA_DIR")"
+HOST_MEDIA_DATA_DIR="$(safe_data_dir "$HOST_MEDIA_DATA_DIR")"
+
+mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}"
+
+if chown -R 1000:1000 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" 2>/dev/null; then
+    chmod -R 0775 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}"
+else
+    warn "Could not chown ${HOST_APP_DATA_DIR} and ${HOST_MEDIA_DATA_DIR} to 1000:1000."
+    warn "Run: sudo chown -R 1000:1000 ${HOST_APP_DATA_DIR} ${HOST_MEDIA_DATA_DIR}"
+    chmod -R 0775 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}"
+fi
+
+########################################
+# Ensure secrets
+########################################
+
+ENV_FILE="${PROJECT_DIR}/.env"
+APP_ENV_FILE="${PROJECT_DIR}/.env.app"
+MEDIA_ENV_FILE="${PROJECT_DIR}/.env.media"
+touch "$ENV_FILE" "$APP_ENV_FILE" "$MEDIA_ENV_FILE"
+chmod 600 "$ENV_FILE" "$APP_ENV_FILE" "$MEDIA_ENV_FILE" 2>/dev/null || true
+
+random_hex() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 32
+    else
+        od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
+    fi
+}
+
+env_secret_set() {
+    local file="$1" key="$2"
+    grep -qE "^[[:space:]]*(export )?${key}=.+" "$file"
+}
+
+ensure_env_secret() {
+    local file="$1" key="$2" value
+    if env_secret_set "$file" "$key"; then
+        success "${key} already set in $(basename "$file")."
+        return
+    fi
+    value="$(random_hex)"
+    if grep -qE "^[[:space:]]*(export )?${key}=" "$file"; then
+        sed -i -E "s|^[[:space:]]*(export )?${key}=.*|\1${key}=${value}|" "$file"
+    else
+        printf '%s=%s\n' "$key" "$value" >> "$file"
+    fi
+    success "Generated ${key} in $(basename "$file")."
+}
+
+ensure_env_secret "$APP_ENV_FILE" SESSION_SECRET
+ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
+ensure_env_secret "$MEDIA_ENV_FILE" MEDIA_SIGNING_SECRET
+
+for var in DOMAIN TUNNEL_TOKEN; do
+    if ! grep -qE "^[[:space:]]*(export )?${var}=.+" "$ENV_FILE"; then
+        warn "${var} is not set in .env (required before deploying)."
+    fi
+done
 
 
 ########################################

@@ -5,44 +5,68 @@
 
 # Local health endpoint for container healthchecks.
 http://127.0.0.1:80, http://localhost:80 {
-    @health path /healthz
-    handle @health {
-        respond "ok" 200
-    }
+	@health path /healthz
+	handle @health {
+		respond "ok" 200
+	}
 
-    handle {
-        respond "not found" 404
-    }
+	handle {
+		respond "not found" 404
+	}
 }
 
 http://{$DOMAIN} {
-    # Never expose internal health endpoints publicly.
-    @internal path /healthz /healthz/* /caddy-healthz /caddy-healthz/*
-    handle @internal {
-        respond "not found" 404
-    }
+	# Never expose internal health endpoints publicly.
+	@internal path /healthz /healthz/* /caddy-healthz /caddy-healthz/*
+	handle @internal {
+		respond "not found" 404
+	}
 
-    # Reverse proxy to the internal application container.
-    # Pass through Cloudflare's CF-Connecting-IP (real client IP) and
-    # X-Forwarded-For so the app can identify the true client, not the
-    # Docker-internal tunnel IP.
-    reverse_proxy webapp:3000 {
-        header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
-        header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
-    }
+	# Media service: public reads and signed private reads.
+	handle /media/public/* {
+		reverse_proxy media:8081
+	}
+	handle /media/private/* {
+		reverse_proxy media:8081
+	}
 
-    # Compression
-    encode gzip
+	# Resumable uploads (authorized by short-lived upload grants).
+	handle /media/uploads* {
+		request_body {
+			max_size {$MEDIA_MAX_UPLOAD_MB:100}MB
+		}
+		reverse_proxy media:8081
+	}
 
-    # Security headers — HSTS is safe here because Cloudflare
-    # serves the HTTPS response; Caddy only sees HTTP from the tunnel.
-    header / {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-        X-Content-Type-Options "nosniff"
-        X-Frame-Options "DENY"
-        X-XSS-Protection "1; mode=block"
-        Referrer-Policy "strict-origin-when-cross-origin"
-        Permissions-Policy "camera=(), microphone=(), geolocation=()"
-        Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https://images.unsplash.com https:; font-src 'self' https://fonts.gstatic.com; media-src 'self' https:; connect-src 'self'"
-    }
+	# The management API is internal-only (webapp over the backend network).
+	handle /media/api* {
+		respond "not found" 404
+	}
+
+	# Reverse proxy to the internal application container.
+	# Pass through Cloudflare's CF-Connecting-IP (real client IP) and
+	# X-Forwarded-For so the app can identify the true client, not the
+	# Docker-internal tunnel IP.
+	handle {
+		reverse_proxy webapp:3000 {
+			header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
+			header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
+		}
+	}
+
+	# Compression (skip already-compressed media)
+	@compressible not path /media/*
+	encode @compressible gzip
+
+	# Security headers — HSTS is safe here because Cloudflare
+	# serves the HTTPS response; Caddy only sees HTTP from the tunnel.
+	header / {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		X-XSS-Protection "1; mode=block"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https://images.unsplash.com https:; font-src 'self' https://fonts.gstatic.com; media-src 'self' https:; connect-src 'self'"
+	}
 }

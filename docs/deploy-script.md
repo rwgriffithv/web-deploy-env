@@ -26,7 +26,7 @@ The `deploy.sh` script orchestrates the multi-stage Docker build and service sta
 ### 1. Env Validation
 Required variables: `DOMAIN`, `TUNNEL_TOKEN`. If either is missing, the script exits with a warning listing which variables are unset. Define them in `.env` at the project root.
 
-> The `.env` file is also forwarded to the `webapp` container via `env_file: .env` in `docker-compose.yml`. Application-level vars like `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `SESSION_SECRET` do not need to be listed in docker-compose.yml — they're available in the container automatically as long as they're in `.env`.
+> Environment files are split by ownership: Compose reads `.env` for interpolation, the `webapp` loads `.env` + `.env.app`, and the `media` service loads `.env` + `.env.media` (see `env_file` in `docker-compose.yml`). Application-level vars like `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and `SESSION_SECRET` belong in `.env.app` and need no compose changes. See the Configuration section of the README.
 
 ### 2. Compose Detection
 Prefer `docker compose` (v2 plugin). Falls back to `docker-compose` (v1 standalone). If neither is found, exits with an install prompt.
@@ -35,7 +35,7 @@ Prefer `docker compose` (v2 plugin). Falls back to `docker-compose` (v1 standalo
 Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_INLINE_CACHE=1` arg embeds cache metadata into the image for faster subsequent builds. Pass `--skip-build` to reuse existing images (useful after config changes or crashes). Use `--pull` after base-image/security updates.
 
 ### 4. Start Services
-Runs `docker compose up -d`. Containers start in dependency order: `webapp` → `caddy` → `tunnel`.
+Runs `docker compose up -d`. Containers start in dependency order: `webapp` and `media` → `caddy` → `tunnel`.
 
 ### 5. Health Check
 After a 5-second settling period, the script enumerates all services and checks each for an `Up` status. Unhealthy/non-running services are flagged and cause a non-zero exit. Internal healthchecks must not be exposed on the public domain.
@@ -49,8 +49,7 @@ After a 5-second settling period, the script enumerates all services and checks 
 | Code | Meaning |
 |------|---------|
 | 0 | All services running |
-| 1 | Missing env vars or Docker Compose |
-| 1 | Build/start succeeded but some services unhealthy |
+| 1 | Missing env vars, Docker Compose not found, or services started but unhealthy |
 
 ## Common Failure Modes
 

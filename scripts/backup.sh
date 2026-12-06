@@ -16,9 +16,8 @@ set -a; [ -f .env ] && . .env; set +a
 ########################################
 
 BACKUP_DIR="${BACKUP_DIR:-./backups}"
-DATA_DIR="${DATA_DIR:-./data}"
-SQLITE_DB_PATH="${SQLITE_DB_PATH:-${DATA_DIR}/sqlite/prod.db}"
-MEDIA_DIR="${MEDIA_DIR:-${DATA_DIR}/media}"
+HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data}"
+HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./media}"
 ROTATION_KEEP="${BACKUP_ROTATION_KEEP:-7}"
 DRY_RUN="${BACKUP_DRY_RUN:-false}"
 
@@ -34,8 +33,8 @@ fail()  { printf "[backup] ERROR: %s\n" "$*"; exit 1; }
 # Pre-flight checks
 ########################################
 
-if [[ ! -d "$DATA_DIR" ]]; then
-    fail "Data directory '$DATA_DIR' not found. Nothing to back up."
+if [[ ! -d "$HOST_APP_DATA_DIR" && ! -d "$HOST_MEDIA_DATA_DIR" ]]; then
+    fail "Neither '$HOST_APP_DATA_DIR' nor '$HOST_MEDIA_DATA_DIR' exists. Nothing to back up."
 fi
 
 mkdir -p "$BACKUP_DIR"
@@ -57,9 +56,8 @@ trap cleanup EXIT
 
 if [[ "$DRY_RUN" == "true" ]]; then
     log "[DRY-RUN] Would create: $BACKUP_FILE"
-    log "[DRY-RUN] Data dir: $DATA_DIR"
-    log "[DRY-RUN] SQLite DB: $SQLITE_DB_PATH"
-    log "[DRY-RUN] Media dir: $MEDIA_DIR"
+    log "[DRY-RUN] App data dir: $HOST_APP_DATA_DIR"
+    log "[DRY-RUN] Media storage dir: $HOST_MEDIA_DATA_DIR"
     log "[DRY-RUN] Would rotate backups older than $ROTATION_KEEP days"
     exit 0
 fi
@@ -69,47 +67,70 @@ fi
 ########################################
 
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/webapp-backup.XXXXXX")"
-mkdir -p "$STAGING_DIR/data"
+mkdir -p "$STAGING_DIR/data/sqlite" "$STAGING_DIR/media"
 
-# Backup SQLite DB consistently when present.
-if [[ -f "$SQLITE_DB_PATH" ]]; then
-    mkdir -p "$STAGING_DIR/data/sqlite"
-    db_name="$(basename "$SQLITE_DB_PATH")"
+backup_sqlite_db() {
+    local db_file="$1" dest_dir="$2" db_name
+    db_name="$(basename "$db_file")"
+    mkdir -p "$dest_dir"
     if command -v sqlite3 >/dev/null 2>&1; then
-        log "Creating consistent SQLite backup via sqlite3 .backup..."
-        sqlite3 "$SQLITE_DB_PATH" ".backup '$STAGING_DIR/data/sqlite/$db_name'"
+        log "Creating consistent SQLite backup of ${db_name} via sqlite3 .backup..."
+        sqlite3 "$db_file" ".backup '$dest_dir/$db_name'"
     else
-        warn "sqlite3 not found; falling back to file copy (may be inconsistent if DB is being written)."
-        cp -a "$SQLITE_DB_PATH" "$STAGING_DIR/data/sqlite/$db_name"
-        [[ -f "${SQLITE_DB_PATH}-wal" ]] && cp -a "${SQLITE_DB_PATH}-wal" "$STAGING_DIR/data/sqlite/${db_name}-wal"
-        [[ -f "${SQLITE_DB_PATH}-shm" ]] && cp -a "${SQLITE_DB_PATH}-shm" "$STAGING_DIR/data/sqlite/${db_name}-shm"
+        warn "sqlite3 not found; falling back to file copy of ${db_name} (may be inconsistent if DB is being written)."
+        cp -a "$db_file" "$dest_dir/$db_name"
+        [[ -f "${db_file}-wal" ]] && cp -a "${db_file}-wal" "$dest_dir/${db_name}-wal"
+        [[ -f "${db_file}-shm" ]] && cp -a "${db_file}-shm" "$dest_dir/${db_name}-shm"
     fi
+}
+
+# App-owned SQLite databases.
+shopt -s nullglob
+app_dbs=("$HOST_APP_DATA_DIR"/sqlite/*.db)
+shopt -u nullglob
+if (( ${#app_dbs[@]} > 0 )); then
+    for db_file in "${app_dbs[@]}"; do
+        backup_sqlite_db "$db_file" "$STAGING_DIR/data/sqlite"
+    done
 else
-    warn "SQLite DB not found at '$SQLITE_DB_PATH'; continuing with media/data files only."
+    warn "No SQLite DBs found in '$HOST_APP_DATA_DIR/sqlite'."
 fi
 
-# Copy media directory if present.
-if [[ -d "$MEDIA_DIR" ]]; then
-    mkdir -p "$STAGING_DIR/data/media"
-    cp -a "$MEDIA_DIR/." "$STAGING_DIR/data/media/" 2>/dev/null || true
+# Other app-owned files (everything except the SQLite dir).
+if [[ -d "$HOST_APP_DATA_DIR" ]]; then
+    for entry in "$HOST_APP_DATA_DIR"/*; do
+        [[ -e "$entry" ]] || continue
+        [[ "$(basename "$entry")" == "sqlite" ]] && continue
+        cp -a "$entry" "$STAGING_DIR/data/"
+    done
 fi
 
-# Include any other top-level data files/dirs except sqlite/media already handled.
-for entry in "$DATA_DIR"/*; do
-    [[ -e "$entry" ]] || continue
-    base="$(basename "$entry")"
-    if [[ "$base" == "sqlite" || "$base" == "media" ]]; then
-        continue
-    fi
-    cp -a "$entry" "$STAGING_DIR/data/"
-done
+# Media service state: files first, then consistent DB copies.
+if [[ -d "$HOST_MEDIA_DATA_DIR" ]]; then
+    for entry in "$HOST_MEDIA_DATA_DIR"/*; do
+        [[ -e "$entry" ]] || continue
+        case "$(basename "$entry")" in
+            db|tmp) continue ;; # DBs backed up consistently below; tmp is transient
+            *) cp -a "$entry" "$STAGING_DIR/media/" ;;
+        esac
+    done
+
+    shopt -s nullglob
+    media_dbs=("$HOST_MEDIA_DATA_DIR"/db/*.db)
+    shopt -u nullglob
+    for db_file in "${media_dbs[@]}"; do
+        backup_sqlite_db "$db_file" "$STAGING_DIR/media/db"
+    done
+else
+    warn "Media storage dir '$HOST_MEDIA_DATA_DIR' not found; skipping media."
+fi
 
 ########################################
 # Create backup
 ########################################
 
 log "Backing up staged data → $BACKUP_FILE..."
-tar -czf "$BACKUP_FILE" -C "$STAGING_DIR" data
+tar -czf "$BACKUP_FILE" -C "$STAGING_DIR" data media
 
 ########################################
 # Integrity check

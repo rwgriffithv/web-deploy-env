@@ -23,16 +23,16 @@ Our platform follows a "Common Base → Agent-Enabled Dev → Project-Specific" 
 We use Docker `ARG` defaults for build-time configuration and runtime environment variables for configuration:
 
 * **Dockerfile ARGs** — The `templates/Dockerfile` is a static file symlinked to the project root `Dockerfile`. It declares `DEV_BASE_IMAGE` and `PROD_BASE_IMAGE` as `ARG`s with defaults, avoiding any template processing step.
-* **Runtime environment variables** — The `webapp` service uses `env_file: .env` to forward ALL variables from the project's `.env` file into the container automatically. Infrastructure paths like `DATABASE_URL` and `MEDIA_DIR` are set as `environment:` defaults in docker-compose.yml for production safety. `DOMAIN` and `TUNNEL_TOKEN` are used directly in the compose file for interpolation (e.g., `${DOMAIN}` in `Caddyfile`).
+* **Runtime environment variables** — The `webapp` service loads `.env` + `.env.app`; the `media` service loads `.env` + `.env.media`, keeping each service's secrets out of the other. Container-internal paths (`DATABASE_URL`, `MEDIA_DATA_DIR`, `MEDIA_DB_PATH`, `MEDIA_TUS_DIR`) are set as fixed `environment:` entries in docker-compose.yml. Host-side locations come from `HOST_APP_DATA_DIR` and `HOST_MEDIA_DATA_DIR`, which are interpolated into the volume mounts. `DOMAIN` and `TUNNEL_TOKEN` are used directly in the compose file for interpolation (e.g., `${DOMAIN}` in `Caddyfile`).
 
 | Template | Configuration Method | Variables |
 |---|---|---|
 | `Dockerfile` | Docker `ARG` defaults in template | `DEV_BASE_IMAGE`, `PROD_BASE_IMAGE` (both default to `${IMAGE_REGISTRY}/web-deploy-base:latest`) |
 | `.dockerignore` | Static exclusion list | — |
-| `docker-compose.yml` | Build args (from `.env`) + `env_file` + `environment:` defaults | `DEV_BASE_IMAGE`, `PROD_BASE_IMAGE` (build); `DATABASE_URL`, `MEDIA_DIR` (infrastructure defaults); all `.env` vars forwarded via `env_file` |
+| `docker-compose.yml` | Build args (from `.env`) + `env_file` + fixed `environment:` paths + volume interpolation | `DEV_BASE_IMAGE`, `PROD_BASE_IMAGE` (build); `DATABASE_URL`, `MEDIA_*` (container paths); `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR` (host mounts); all `.env` vars forwarded via `env_file` |
 | `Caddyfile` | Caddy native `{$DOMAIN}` | `DOMAIN` |
 
-> **Why `env_file` instead of listing vars in `environment:`:** Application-level configuration (admin credentials, session secrets, app name) varies per project. Listing each var individually in `docker-compose.yml` would require updating the template every time a project adds a new env var. With `env_file: .env`, the template never needs to change — just add the var to `.env` and it's available in the container. Infrastructure paths (`DATABASE_URL`, `MEDIA_DIR`) are kept as explicit `environment:` entries because they must always resolve to correct paths regardless of `.env` content.
+> **Why `env_file` instead of listing vars in `environment:`:** Application-level configuration (admin credentials, session secrets, app name) varies per project. Listing each var individually in `docker-compose.yml` would require updating the template every time a project adds a new env var. With `env_file` (`.env` plus the per-service file), the template never needs to change — just add the var to the right file and it's available in the container. Container-internal paths (`DATABASE_URL`, `MEDIA_*`) stay explicit because they must always resolve inside the mounted volumes; host locations are the `HOST_APP_DATA_DIR`/`HOST_MEDIA_DATA_DIR` interpolation.
 
 The `IMAGE_REGISTRY` ARG controls the registry prefix for all base images. Override at build time or in `.env`:
 
@@ -73,7 +73,7 @@ The `web-deploy-env` submodule acts as a toolkit for your project:
 
 * **`scripts/bootstrap.sh`**: The master orchestrator. It generates infrastructure files and creates symlinks for configuration and utility scripts.
 * **`scripts/deploy.sh`**: Symlinked to the project root. Handles the standardized multi-stage build and container orchestration.
-* **`scripts/backup.sh`**: Symlinked to the project root. Handles disaster recovery by snapshotting the SQLite data volume, with automatic rotation and integrity verification.
+* **`scripts/backup.sh`**: Symlinked to the project root. Handles disaster recovery by snapshotting the app data and media storage, with automatic rotation and integrity verification.
 
 ## 6. Maintenance Workflow
 
