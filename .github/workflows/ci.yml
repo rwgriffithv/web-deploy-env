@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       media: ${{ steps.filter.outputs.media }}
+      auth: ${{ steps.filter.outputs.auth }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -24,6 +25,8 @@ jobs:
           filters: |
             media:
               - 'media-server/**'
+            auth:
+              - 'auth-server/**'
 
   media-server:
     needs: changes
@@ -39,6 +42,27 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: media-server/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --omit=dev
+
+  auth-server:
+    needs: changes
+    if: needs.changes.outputs.auth == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: auth-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: auth-server/package-lock.json
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
