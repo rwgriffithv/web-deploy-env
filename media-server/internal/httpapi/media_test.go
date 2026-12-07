@@ -95,6 +95,17 @@ func TestDocumentLifecycle(t *testing.T) {
 		t.Fatalf("metadata must expose the blob id: %v", metadata["blobId"])
 	}
 
+	// A public asset may still be read through a signed URL.
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media/"+hash+"/sign", []byte(`{"file":"original.pdf","ttl":300}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("sign public asset = %d %s", response.StatusCode, payload)
+	}
+	signedURL := decode(t, payload)["url"].(string)
+	response, body = e.request(t, http.MethodGet, signedURL, nil, nil)
+	if response.StatusCode != http.StatusOK || string(body) != string(samplePDF) {
+		t.Fatalf("signed read of public asset = %d %q", response.StatusCode, body)
+	}
+
 	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+hash+"?purge=true", nil)
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"purged":true`) {
 		t.Fatalf("purge = %d %s", response.StatusCode, payload)
@@ -102,6 +113,29 @@ func TestDocumentLifecycle(t *testing.T) {
 	response, _ = e.request(t, http.MethodGet, originalPath, nil, nil)
 	if response.StatusCode != http.StatusNotFound {
 		t.Fatalf("after purge = %d", response.StatusCode)
+	}
+}
+
+func TestMissingOriginalReturns404(t *testing.T) {
+	e := newEnv(t)
+	response, payload := e.upload(t, samplePDF, "application/pdf", "doc.pdf", "public", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("upload = %d %s", response.StatusCode, payload)
+	}
+	media := decode(t, payload)
+	assetID := media["id"].(string)
+	blobID := media["blobId"].(string)
+	original, err := e.server.storage.OriginalPath(blobID, "pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(original); err != nil {
+		t.Fatal(err)
+	}
+
+	response, _ = e.request(t, http.MethodGet, "/media/public/"+assetID+"/original.pdf", nil, nil)
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing bytes must return 404, got %d", response.StatusCode)
 	}
 }
 

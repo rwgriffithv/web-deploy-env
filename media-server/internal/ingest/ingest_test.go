@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -159,6 +161,10 @@ func TestDeduplicatesBlobButKeepsVisibilityPerAsset(t *testing.T) {
 	}
 	if first.BlobID != second.BlobID || second.BlobID != third.BlobID {
 		t.Fatalf("identical bytes must share a blob: %s / %s / %s", first.BlobID, second.BlobID, third.BlobID)
+	}
+	sum := sha256.Sum256([]byte(content))
+	if expected := hex.EncodeToString(sum[:]); first.BlobID != expected {
+		t.Fatalf("blob id must be the content hash: %s != %s", first.BlobID, expected)
 	}
 	if first.Visibility != store.VisibilityPrivate || second.Visibility != store.VisibilityPublic || third.Visibility != store.VisibilityPrivate {
 		t.Fatalf("visibility must stay per asset: %s / %s / %s", first.Visibility, second.Visibility, third.Visibility)
