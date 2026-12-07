@@ -302,6 +302,14 @@ func TestAccountTokens(t *testing.T) {
 	if status, _ := env.do(t, "POST", "/auth/api/v1/tokens/confirm", map[string]any{"token": raw, "purpose": "verify"}, serviceHeaders()); status != 401 {
 		t.Fatal("token is single use")
 	}
+
+	events, err := env.server.db.ListEvents(sub, "token.consumed", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].IP == nil || *events[0].IP != "127.0.0.1" {
+		t.Fatalf("token.consumed audit must record the resolved client IP: %+v", events)
+	}
 }
 
 func TestSettingsIntrospectionAndGC(t *testing.T) {

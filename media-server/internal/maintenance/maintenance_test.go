@@ -133,6 +133,42 @@ func TestKeepsSharedBlobWhenOneAssetExpires(t *testing.T) {
 	}
 }
 
+func TestReclaimsOrphanedBlob(t *testing.T) {
+	deps := newDeps(t)
+	if _, err := deps.DB.InsertBlob(store.NewBlob{
+		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	original, err := deps.Storage.OriginalPath(hash, "png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(original), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deps.Settings.Update(map[string]any{"deleted_retention_days": float64(0)}); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := RunGC(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.PurgedAssets != 0 || result.PurgedBlobs != 1 || result.RemovedFiles != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+	if row, _ := deps.DB.GetBlob(hash); row != nil {
+		t.Fatal("orphaned blob should be purged")
+	}
+	if deps.Storage.Exists(original) {
+		t.Fatal("orphaned bytes should be removed")
+	}
+}
+
 func TestRunsUploadSweep(t *testing.T) {
 	deps := newDeps(t)
 	calls := 0

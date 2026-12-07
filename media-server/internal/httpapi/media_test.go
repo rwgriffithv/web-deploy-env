@@ -87,8 +87,12 @@ func TestDocumentLifecycle(t *testing.T) {
 	}
 
 	response, payload = e.api(t, http.MethodGet, "/media/api/v1/media/"+hash, nil)
-	if response.StatusCode != http.StatusOK || decode(t, payload)["originalName"] != "doc.pdf" {
+	metadata := decode(t, payload)
+	if response.StatusCode != http.StatusOK || metadata["originalName"] != "doc.pdf" {
 		t.Fatalf("metadata = %d %s", response.StatusCode, payload)
+	}
+	if blobID, ok := metadata["blobId"].(string); !ok || len(blobID) != 64 {
+		t.Fatalf("metadata must expose the blob id: %v", metadata["blobId"])
 	}
 
 	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+hash+"?purge=true", nil)
@@ -302,6 +306,31 @@ func TestTusUploads(t *testing.T) {
 	}, nil)
 	if response.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized = %d", response.StatusCode)
+	}
+}
+
+func TestTusKeepsInfoWhenIngestFails(t *testing.T) {
+	e := newEnv(t)
+	grant := e.createGrant(t)
+	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>`)
+
+	response, location := e.tusCreate(t, grant, len(svg))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d", response.StatusCode)
+	}
+	id := strings.TrimPrefix(location, "/media/uploads/")
+
+	response, payload := e.request(t, http.MethodPatch, location, map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+		"Authorization": "Upload " + grant,
+	}, svg)
+	if response.StatusCode == http.StatusNoContent {
+		t.Fatalf("svg ingest should fail: %d %s", response.StatusCode, payload)
+	}
+	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id+".info")); err != nil {
+		t.Fatalf("failed ingest must keep the .info file for the expiration sweep: %v", err)
 	}
 }
 

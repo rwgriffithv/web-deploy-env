@@ -115,6 +115,18 @@ func TestRejectsGIF(t *testing.T) {
 	}
 }
 
+func isAssetID(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func TestDeduplicatesBlobButKeepsVisibilityPerAsset(t *testing.T) {
 	f := newFixture(t)
 	content := "identical bytes"
@@ -139,6 +151,11 @@ func TestDeduplicatesBlobButKeepsVisibilityPerAsset(t *testing.T) {
 	}
 	if first.ID == second.ID || second.ID == third.ID || first.ID == third.ID {
 		t.Fatalf("each upload must be its own asset: %s / %s / %s", first.ID, second.ID, third.ID)
+	}
+	for _, id := range []string{first.ID, second.ID, third.ID} {
+		if !isAssetID(id) {
+			t.Fatalf("asset id must be 64 lowercase hex: %q", id)
+		}
 	}
 	if first.BlobID != second.BlobID || second.BlobID != third.BlobID {
 		t.Fatalf("identical bytes must share a blob: %s / %s / %s", first.BlobID, second.BlobID, third.BlobID)
