@@ -16,53 +16,71 @@ Deployment and development images are separate lineages. Nothing built for devel
 
 Deployment (runtime only):
 
-1. **`web-deploy-ts-base`**: The TypeScript/Node webapp runtime (OS, Node.js, UID 1000 `developer`). Built by bootstrap from `Dockerfile.ts-base`.
-2. **`project-repo` (build stage `dev-base`)**: Inherits from `web-deploy-ts-base`. Installs project dependencies and runs the build. Does **not** include agent/dev tooling.
-3. **`project-repo` (prod stage)**: Copies only the build artifacts from `dev-base` into a fresh `web-deploy-ts-base` layer for the smallest possible production image and framework for extensibility.
+1. **`web-deploy-ts-base`**: The TypeScript/Node app runtime (OS, Node.js, UID 1000 `developer`). Built by bootstrap from `Dockerfile.ts-base`.
+2. **`project-repo` (build stage `build`)**: Inherits from `web-deploy-ts-base`. Installs project dependencies and runs the build. Does **not** include agent/dev tooling.
+3. **`project-repo` (prod stage)**: Copies only the build artifacts from the `build` stage into a fresh `web-deploy-ts-base` layer for the smallest possible production image and framework for extensibility.
 4. **`web-deploy-go-base`**: The Go backend service runtime: Debian slim + CA certificates + UID 1000 `developer`, with **no Node.js and no Go toolchain**. Built by bootstrap from `Dockerfile.go-base`.
 5. **Go service image**: A `golang` builder stage compiles each service binary. The auth service is static and runs on `web-deploy-go-base` (`templates/Dockerfile.go`); the media service is built with cgo against libvips and carries `libvips42` in its runtime image (`media-server/Dockerfile`).
 
 Development (never deployed):
 
-6. **`web-deploy-dev-base`**: Inherits `web-deploy-ts-base` and adds the Go toolchain plus native build dependencies (C compiler, `pkg-config`, libvips headers). Built by bootstrap from `Dockerfile.dev-base`. Parent-project development containers build on it.
+6. **`web-deploy-dev-base`**: Inherits `web-deploy-ts-base` and adds the Go toolchain plus native build dependencies (C compiler, `pkg-config`, libvips headers). Built by bootstrap from `Dockerfile.dev-base` with a fixed registry-relative name. The media service uses it as its cgo builder, and parent-project development containers build on it; it is never a runtime base.
 
-Docker images are single-parent, so the development base cannot inherit both runtime bases. It inherits the webapp base and layers the Go toolchain on top; the Go runtime base stays minimal and toolchain-free. The Go toolchain therefore lives in exactly one place - the development base - while both runtime bases remain deployment-only.
+Docker images are single-parent, so the development base cannot inherit both runtime bases. It inherits the app base and layers the Go toolchain on top; the Go runtime base stays minimal and toolchain-free. The Go toolchain therefore lives in exactly one place - the development base - while both runtime bases remain deployment-only. The auth service's `Dockerfile.go` also has a `golang` *builder* stage that compiles the binary; it is discarded and never part of a runtime base.
 
-> **Optional override:** Set `DEV_BASE_IMAGE` in `.env` to use a custom build base for including extra dependencies at build time. Set `PROD_BASE_IMAGE` in `.env` to use a custom production image instead of the image provided by this toolkit.
+> **Optional override:** Set `APP_DEV_BASE_IMAGE` in `.env` to use a custom build base for including extra dependencies at build time. Set `APP_PROD_BASE_IMAGE` in `.env` to use a custom production image instead of the image provided by this toolkit.
 
 ## 3. Implementation: Templates & Variable Injection
 
 We use Docker `ARG` defaults for build-time configuration and runtime environment variables for configuration:
 
-* **Dockerfile ARGs** — The `templates/Dockerfile.ts` is a static file symlinked to the project root `Dockerfile`. It declares `DEV_BASE_IMAGE` and `PROD_BASE_IMAGE` as `ARG`s with defaults, avoiding any template processing step.
-* **Runtime environment variables** — The `webapp` service loads `.env` + `.env.app`; the `media` service loads `.env` + `.env.media`; the `auth` service loads `.env` + `.env.auth`, keeping each service's secrets out of the others. Container-internal paths (`DATABASE_URL`, `MEDIA_DATA_DIR`, `MEDIA_DB_PATH`, `MEDIA_TUS_DIR`, `AUTH_DATA_DIR`, `AUTH_DB_PATH`) are set as fixed `environment:` entries in docker-compose.yml. Host-side locations come from `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR`, which are interpolated into the volume mounts. `DOMAIN` and `TUNNEL_TOKEN` are used directly in the compose file for interpolation (e.g., `${DOMAIN}` in `Caddyfile`).
+* **Build-time** — the Dockerfile templates declare registry-relative `ARG` defaults, so a build works without any `.env` values. `IMAGE_REGISTRY` is the single prefix for every base and final image; the per-image names and their defaults live in the Dockerfile templates and `templates/.env.example`.
+* **Runtime** — each service loads only its own `.env.<service>` file. The shared `.env` is Compose interpolation input and is never injected wholesale; Compose forwards the few shared values a service needs (such as a service token) explicitly under `environment:`. A service therefore never receives another service's secrets or the tunnel token.
+* **Container internals** — container-internal paths and service ports are fixed in `docker-compose.yml`; host paths and optional overrides are interpolated from `.env`.
+* **Caddy** — reads the small set of runtime values it needs through its native `{$VAR:default}` syntax.
 
-| Template | Configuration Method | Variables |
-|---|---|---|
-| `Dockerfile.ts` | Docker `ARG` defaults in template | `DEV_BASE_IMAGE`, `PROD_BASE_IMAGE` (both default to `${IMAGE_REGISTRY}/web-deploy-ts-base:latest`) |
-| `Dockerfile.go` | Docker `ARG` defaults in template | `IMAGE_REGISTRY`, `GO_IMAGE` (builder), `MAIN_PACKAGE` (default `./cmd/server`); runtime is `${IMAGE_REGISTRY}/web-deploy-go-base:latest` |
-| `.dockerignore` | Static exclusion list | — |
-| `docker-compose.yml` | Build args (from `.env`) + `env_file` + fixed `environment:` paths + volume interpolation | `DEV_BASE_IMAGE`, `PROD_BASE_IMAGE` (build); `DATABASE_URL`, `MEDIA_*`, `AUTH_*` (container paths); `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR` (host mounts); all `.env` vars forwarded via `env_file` |
-| `Caddyfile` | Caddy native `{$DOMAIN}` | `DOMAIN` |
+The authoritative list of variable names, defaults, and comments is the `.env.example` family ([`templates/.env.example`](../templates/.env.example), [`.env.app.example`](../templates/.env.app.example), [`.env.media.example`](../templates/.env.media.example), [`.env.auth.example`](../templates/.env.auth.example)) plus the Dockerfile and Compose templates. This document describes the ownership and injection model, not a second copy of that list.
 
-> **Why `env_file` instead of listing vars in `environment:`:** Application-level configuration (admin credentials, app name) varies per project. Listing each var individually in `docker-compose.yml` would require updating the template every time a project adds a new env var. With `env_file` (`.env` plus the per-service file), the template never needs to change — just add the var to the right file and it's available in the container. Container-internal paths (`DATABASE_URL`, `MEDIA_*`, `AUTH_*`) stay explicit because they must always resolve inside the mounted volumes; host locations are the `HOST_*_DATA_DIR` interpolations.
+| Template | Configuration method |
+|---|---|
+| `Dockerfile.ts` | Docker `ARG` defaults for the registry prefix and the app build/prod base names |
+| `Dockerfile.go` | Docker `ARG` defaults for the registry prefix, builder image, and main package |
+| `.dockerignore` | Static exclusion list |
+| `docker-compose.yml` | Build args from `.env`, per-service `env_file`, explicit shared `environment:` values, and volume/port interpolation |
+| `Caddyfile` | Caddy native `{$VAR:default}` for the domain, ports, and upload cap |
 
-The `IMAGE_REGISTRY` ARG controls the registry prefix for all base images. Override at build time or in `.env`:
+> **Why `env_file` for service config:** application-level configuration (admin credentials, app name, service tuning) varies per project. Listing each variable individually in `docker-compose.yml` would require editing the template every time a project adds one; with a per-service `env_file`, adding it to the right file is enough. Shared values that more than one service needs are the exception: they live once in `.env` and are forwarded explicitly. Container-internal paths stay explicit because they must always resolve inside the mounted volumes.
+
+### Deployment Identity
+
+The deployment name derivation, its `.env` persistence, the design assumptions, and the namespacing rules live in [deployment-identity.md](deployment-identity.md).
+
+`IMAGE_REGISTRY` prefixes both the base images and the final deployment-scoped service images. Set it in `.env` (or export it) before deploying; Compose uses the same value for the `args:` and `image:` fields:
 
 ```bash
-docker compose build --build-arg IMAGE_REGISTRY=ghcr.io/myorg
+# .env
+IMAGE_REGISTRY=ghcr.io/myorg
 ```
 
-Defaults to `local` (for locally-built images). When set, the base image references resolve under that registry.
+```bash
+./deploy.sh
+```
 
-Individual base images can be overridden independently via `.env`:
+Passing `--build-arg IMAGE_REGISTRY=...` only changes the Dockerfile `ARG`; it does not change the `image:` tag. Defaults to `local` for locally-built images.
+
+Direct Compose commands require the `DEPLOYMENT_NAME` written by `deploy.sh`; see [Direct Compose commands](deployment-identity.md#direct-compose-commands).
+
+Individual base images can be overridden independently via `.env`. Every override is a **registry-relative name**; `IMAGE_REGISTRY` is always prefixed by the Dockerfile. The example file owns the available names and their defaults:
 
 ```env
-# .env — override the build base for the dev stage
-DEV_BASE_IMAGE=local/my-build-base:latest
+# .env — use a different build base in the same registry
+APP_DEV_BASE_IMAGE=my-build-base:latest
+
+# or point at a different registry namespace
+IMAGE_REGISTRY=ghcr.io/myorg
 ```
 
-Because `docker-compose.yml` declares these as build args referencing `${VAR:-default}`, Docker Compose resolves them from `.env` automatically — no script changes needed.
+Because `docker-compose.yml` declares the app bases as build args referencing `${VAR:-default}`, Docker Compose resolves them from `.env` automatically — no script changes needed.
 
 ## 4. Network Architecture
 
@@ -75,23 +93,24 @@ User (203.0.113.42)
   → Cloudflare Edge (TLS termination, sets CF-Connecting-IP: 203.0.113.42)
   → Cloudflare Tunnel (encrypted)
   → cloudflared → Caddy (HTTP on :80)
-  → webapp (HTTP on :3000, sees CF-Connecting-IP: 203.0.113.42)
+  → app (HTTP on :3000, sees CF-Connecting-IP: 203.0.113.42)
 ```
 
-Client-IP handling (which headers are trusted, and by which service) is documented in [client-ip.md](client-ip.md). The webapp sees the real client IP from `CF-Connecting-IP`; `X-Forwarded-For` is never trusted.
+Client-IP handling (which headers are trusted, and by which service) is documented in [client-ip.md](client-ip.md). The app sees the real client IP from `CF-Connecting-IP`; `X-Forwarded-For` is never trusted.
 
 ## 5. Deployment Interface
 
 The `web-deploy-env` submodule acts as a toolkit for your project:
 
-* **`scripts/bootstrap.sh`**: The master orchestrator. It generates infrastructure files and creates symlinks for configuration and utility scripts.
+* **`scripts/bootstrap.sh`**: The master orchestrator. It generates infrastructure files and creates symlinks (default) or copies (`--copy`) for configuration, plus symlinks for utility scripts.
 * **`scripts/deploy.sh`**: Symlinked to the project root. Handles the standardized multi-stage build and container orchestration.
-* **`scripts/backup.sh`**: Symlinked to the project root. Handles disaster recovery by snapshotting the app data and media storage, with automatic rotation and integrity verification.
+* **`scripts/backup.sh`**: Symlinked to the project root. Handles disaster recovery by snapshotting the app, media, and auth data directories, with automatic rotation and integrity verification.
+* **`scripts/restore.sh`**: Symlinked to the project root. Restores a backup into the configured data directories after checking that services are stopped and the targets are empty.
 
 ## 6. Maintenance Workflow
 
 To keep environments synchronized:
 
-* **New Dependency?** Update your project's Dockerfile logic within the `dev-base` stage.
+* **New Dependency?** Add it to `package.json` / `package-lock.json`; the template Dockerfile installs it. If the build itself must change, run `bootstrap.sh --copy` to make the Dockerfile project-owned, or point `APP_DEV_BASE_IMAGE`/`APP_PROD_BASE_IMAGE` at a different registry-relative base image.
 * **Configuration Update?** Update your local `.env` file with new credentials or domain settings, then rerun `./web-deploy-env/scripts/bootstrap.sh`.
-* **Upgrade Infrastructure?** Update the `web-deploy-env` submodule. Rerunning `bootstrap.sh` will refresh the symlinked templates and scripts to the latest standard defined in the submodule.
+* **Upgrade Infrastructure?** Update the `web-deploy-env` submodule. Rerunning `bootstrap.sh` refreshes symlinked templates and scripts to the latest standard defined in the submodule. Copied templates (`--copy`) are project-owned and are not overwritten without `--force`.

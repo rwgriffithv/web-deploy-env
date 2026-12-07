@@ -6,16 +6,16 @@
 ./backup.sh
 ```
 
-This creates a compressed tarball of the app data, media storage, and auth storage at `./backups/` with a timestamped filename:
+`backup.sh` resolves the parent project root, so it can be run from any directory (including cron). This creates a compressed tarball of the app data, media storage, and auth storage at `./backups/` with a timestamped filename:
 
 ```
 backups/
-├── db_backup_20260629_120000.tar.gz
-├── db_backup_20260629_120000.tar.gz.sha256
+├── db_backup_20260629_120000_123456789.tar.gz
+├── db_backup_20260629_120000_123456789.tar.gz.sha256
 └── ...
 ```
 
-Backups are stored **outside** the Docker volumes (`./backups/`). This means they survive `docker compose down -v` and are safe from disk failure scenarios that only affect the data directories.
+Backups are stored **outside** the Docker volumes (`./backups/`) and are written with mode `600` because they contain credentials material and private media. Copy them off-host for disk-failure recovery.
 
 The archive mirrors the host layout:
 
@@ -27,16 +27,7 @@ Each backup is accompanied by a SHA-256 checksum for integrity verification. Bac
 
 ### Configuration
 
-The script respects these environment variables (can be set in `.env`):
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `BACKUP_DIR` | `./backups` | Where backup files are stored (outside Docker volumes) |
-| `HOST_APP_DATA_DIR` | `./data/app` | App data root (SQLite databases and app files) |
-| `HOST_MEDIA_DATA_DIR` | `./data/media` | Media service root (media files and `db/media.db`) |
-| `HOST_AUTH_DATA_DIR` | `./data/auth` | Auth service root (`db/auth.db`) |
-| `BACKUP_ROTATION_KEEP` | `7` | Days of backups to retain |
-| `BACKUP_DRY_RUN` | `false` | Set to `true` to preview without creating |
+`backup.sh` reads the host data paths and backup settings from `.env` using the same keys as `bootstrap.sh`, `deploy.sh`, and `restore.sh`. The authoritative names, defaults, and comments live in [`templates/.env.example`](../templates/.env.example); this runbook does not keep a second table. The settings cover the three host data roots, the backup directory, rotation retention, and the dry-run switch.
 
 ### Dry Run
 
@@ -55,37 +46,59 @@ ls -lh ./backups/
 ```
 
 Each backup pair consists of:
-- `db_backup_YYYYMMDD_HHMMSS.tar.gz` — the compressed data
-- `db_backup_YYYYMMDD_HHMMSS.tar.gz.sha256` — integrity checksum
+- `db_backup_YYYYMMDD_HHMMSS_NNNNNNNNN.tar.gz` — the compressed data (nanoseconds keep same-second backups distinct)
+- `db_backup_YYYYMMDD_HHMMSS_NNNNNNNNN.tar.gz.sha256` — integrity checksum
 
 ## Verifying Backup Integrity
 
 ```bash
-sha256sum -c ./backups/db_backup_20260629_120000.tar.gz.sha256
+sha256sum -c ./backups/db_backup_20260629_120000_123456789.tar.gz.sha256
 ```
 
 This recomputes the SHA-256 of the backup file and compares it against the stored checksum.
 
 ## Restoring from a Backup
 
+`restore.sh` only moves data: it does not stop services, move old data aside, or
+restart anything. The Compose commands below use the `DEPLOYMENT_NAME` written
+to `.env` by `deploy.sh`; run them from the project root.
+
 1. **Stop the running services** to prevent data corruption:
 
    ```bash
-   docker compose down
+   ./down.sh
    ```
 
-2. **Extract the backup to a temporary location**:
+2. **Move or empty the configured data directories**. `restore.sh` refuses to
+   run if `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, or `HOST_AUTH_DATA_DIR`
+   exists and is non-empty, so keep the old data until the restore is verified.
+   With the default layout:
 
    ```bash
-   mkdir -p /tmp/data-restore
-   tar -xzf ./backups/db_backup_20260629_120000.tar.gz -C /tmp/data-restore
+   mv ./data ./data.before-restore
    ```
 
-3. **Replace the current data directories**:
+   If you overrode `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, or
+   `HOST_AUTH_DATA_DIR`, move those directories instead.
+
+3. **Restore** the newest backup, or pass a specific file. A relative path is
+   resolved against the directory you run the command from:
 
    ```bash
-   cp -a /tmp/data-restore/data/. ./data/
+   ./restore.sh
+   # or: ./restore.sh ./backups/db_backup_20260629_120000_123456789.tar.gz
+   # non-interactive: ./restore.sh --yes
    ```
+
+   The script requires Docker and fails if the daemon is unavailable, requires
+   and verifies the `.sha256` checksum (a backup without one cannot be
+   verified), checks that no containers for `DEPLOYMENT_NAME` are running, and
+   extracts `data/{app,media,auth}` into the configured `HOST_*_DATA_DIR`
+   paths. When `sqlite3` is available, it also runs `PRAGMA integrity_check` on
+   every restored database and fails on anything other than `ok`.
+
+   If the script cannot chown the restored files to UID 1000, run
+   `sudo chown -R 1000:1000` on the configured data directories.
 
 4. **Start the services**:
 
@@ -93,16 +106,27 @@ This recomputes the SHA-256 of the backup file and compares it against the store
    ./deploy.sh
    ```
 
-5. **Verify the data** is accessible:
+5. **Verify the data** is accessible (the app has no published host port):
 
    ```bash
-   docker compose exec webapp node -e "require('http').get('http://localhost:3000/api/health', r => process.exit(r.statusCode === 200 ? 0 : 1))"
+   docker compose exec app node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
    ```
 
-6. **Clean up** the temporary directory:
+   `/api/health` only proves the app can query the database. Check the restored
+   databases directly when `sqlite3` is available:
 
    ```bash
-   rm -rf /tmp/data-restore
+   sqlite3 ./data/app/sqlite/prod.db "PRAGMA integrity_check;"
+   sqlite3 ./data/media/db/media.db "PRAGMA integrity_check;"
+   sqlite3 ./data/auth/db/auth.db "PRAGMA integrity_check;"
+   ```
+
+   Each must print `ok`.
+
+6. **Clean up** the old data directory once the restore is verified:
+
+   ```bash
+   rm -rf ./data.before-restore
    ```
 
 ## Notes

@@ -73,6 +73,26 @@ func TestInvalidValues(t *testing.T) {
 	}
 }
 
+func TestWhitespaceVariants(t *testing.T) {
+	// Whitespace-only means unset: keep the default variants.
+	cfg, err := Load(getenv(map[string]string{"MEDIA_VARIANTS": "   "}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Variants) != len(defaultVariants) {
+		t.Fatalf("variants = %+v", cfg.Variants)
+	}
+
+	// Spaces around the name and width are normalization, not an error.
+	cfg, err = Load(getenv(map[string]string{"MEDIA_VARIANTS": " small : 100 "}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Variants) != 1 || cfg.Variants[0].Name != "small" || cfg.Variants[0].Width != 100 {
+		t.Fatalf("variants = %+v", cfg.Variants)
+	}
+}
+
 func TestAllowedMimeList(t *testing.T) {
 	cfg, err := Load(getenv(map[string]string{"MEDIA_ALLOWED_MIME": "image/png, application/pdf ,"}))
 	if err != nil {
@@ -80,5 +100,43 @@ func TestAllowedMimeList(t *testing.T) {
 	}
 	if len(cfg.AllowedMime) != 2 || cfg.AllowedMime[0] != "image/png" || cfg.AllowedMime[1] != "application/pdf" {
 		t.Fatalf("allowed mime = %v", cfg.AllowedMime)
+	}
+}
+
+func TestWhitespaceAndBoolNormalization(t *testing.T) {
+	cfg, err := Load(getenv(map[string]string{
+		"MEDIA_PORT":              " 9091 ",
+		"MEDIA_STRIP_METADATA":    " TRUE ",
+		"MEDIA_RATE_LIMIT_PUBLIC": " 10 ",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 9091 {
+		t.Fatalf("port = %d", cfg.Port)
+	}
+	if !cfg.StripMetadata {
+		t.Fatal("expected strip metadata to be true")
+	}
+	if got := cfg.SettingsSeeds["rate_limit_public"]; got != "10" {
+		t.Fatalf("settings seed = %q, want %q", got, "10")
+	}
+
+	cfg, err = Load(getenv(map[string]string{"MEDIA_STRIP_METADATA": " false "}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StripMetadata {
+		t.Fatal("expected strip metadata to be false")
+	}
+
+	// Unknown boolean values fall back to the default rather than silently
+	// becoming false.
+	cfg, err = Load(getenv(map[string]string{"MEDIA_STRIP_METADATA": "yes"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.StripMetadata {
+		t.Fatal("expected unknown boolean to fall back to the default")
 	}
 }

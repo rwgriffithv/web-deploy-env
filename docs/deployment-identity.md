@@ -1,0 +1,89 @@
+# Deployment Identity
+
+One project directory is one deployment. `deploy.sh` derives a deployment name,
+writes it to `.env`, and uses it to namespace the Compose project, networks,
+containers, and built images so a host can run several deployments without
+collisions.
+
+## Derivation
+
+```text
+<directory-slug>-<domain-slug>-<hash8>
+```
+
+- **`directory-slug`** — basename of the project directory, lowercased, every run
+  of non-alphanumeric characters replaced with `-`, leading/trailing `-` removed.
+- **`domain-slug`** — the same normalization applied to `DOMAIN`.
+- **`hash8`** — the first 8 hex characters of SHA-256 over the raw
+  `<directory-basename>\n<DOMAIN>` pair.
+
+Example: `web-starter-app` + `blog.example.com` →
+`web-starter-app-blog-example-com-aabbe777`.
+
+The hash exists because slug normalization is lossy: `foo.bar.com` and
+`foo-bar.com` both become `foo-bar-com`, and `my_app` / `my-app` both become
+`my-app`. Hashing the raw pair keeps those distinct. Hashes can theoretically
+collide too; if Compose reports a project/name collision, verify `DOMAIN` (and
+the project directory basename) first.
+
+`deploy.sh` writes the result to `.env` as `DEPLOYMENT_NAME`. The directory name
+and `DOMAIN` are fixed inputs for a deployment, so the stored value is a cached
+identity, not a second source of truth: every `deploy.sh` run recomputes it and
+replaces the line idempotently. Persisting it is what lets `docker compose`
+commands run from any host shell — an export would only affect the shell that
+ran the script. `down.sh` reads the same value.
+
+## What is namespaced
+
+| Scope | Name |
+|---|---|
+| Compose project | `<deployment>` (template `name:`) |
+| Networks | `<deployment>_frontend`, `<deployment>_backend` |
+| Containers | `<deployment>-app-1`, `<deployment>-media-1`, … |
+| Built images | `<IMAGE_REGISTRY>/<deployment>-app:latest`, `<IMAGE_REGISTRY>/<deployment>-media:latest`, `<IMAGE_REGISTRY>/<deployment>-auth:latest` (default `IMAGE_REGISTRY=local`) |
+| Labels | `com.web-deploy-env.{deployment,domain,managed,role}` |
+
+`IMAGE_REGISTRY` prefixes both the base images and the final deployment-scoped
+service images. Pushing to a remote registry is a separate step; `deploy.sh`
+builds and runs the images on the host.
+
+## Assumptions
+
+- **One deployment per project directory.** Two deployments are two directories
+  (a clone or a `git worktree`); they do not share `.env*`, `data/`, or
+  `backups/`.
+- **Directory names are user-owned.** The basename is used as a readable prefix;
+  no naming rule, enforcement, or migration is imposed.
+- **`DOMAIN` and `TUNNEL_TOKEN` are required only by `deploy.sh`.** Host setup
+  and `bootstrap.sh` do not need a domain.
+- **Reusing a `DOMAIN`, or the same directory basename and `DOMAIN`, is
+  configuration error the toolkit does not detect.**
+- **The directory name and `DOMAIN` are fixed inputs.** `deploy.sh` treats them
+  as the identity of the deployment, not as values to reconcile after the fact.
+  **Stop the deployment (`./down.sh`) before changing `DOMAIN` or renaming the
+  directory.** `deploy.sh` derives a new name and overwrites `DEPLOYMENT_NAME`,
+  so the old Compose project, networks, containers, and tunnel are not torn down
+  by the toolkit afterwards.
+- **One tunnel per deployment.** Each deployment has its own `DOMAIN` and
+  `TUNNEL_TOKEN`; the tunnel's service URL is always `http://caddy:80`, resolved
+  on that deployment's own network.
+
+## Direct Compose commands
+
+After `./deploy.sh` has run once, `DEPLOYMENT_NAME` is in `.env`, so ordinary
+commands work from any host shell:
+
+```bash
+docker compose ps
+docker compose logs -f caddy
+docker compose down
+```
+
+Run `./deploy.sh` first; before it has written the name, `docker compose` stops
+at the required `DEPLOYMENT_NAME` interpolation.
+
+## Related
+
+- [README](../README.md) — service architecture and operation
+- [`.env.example`](../templates/.env.example) — authoritative variable list
+- [Cloudflare setup](cloudflare-setup.md) — one tunnel per deployment

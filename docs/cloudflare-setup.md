@@ -1,6 +1,6 @@
 # Cloudflare Setup Guide
 
-This document explains how to configure Cloudflare to work with the `web-deploy-env` deployment stack.
+This document explains how to configure Cloudflare to work with the `web-deploy-env` deployment toolkit.
 
 ## Prerequisites
 
@@ -8,6 +8,8 @@ This document explains how to configure Cloudflare to work with the `web-deploy-
 - A Cloudflare account
 
 ## Quick Start (Recommended — Tunnel Only)
+
+Host setup and bootstrap must run first; see the [Quick Start](../README.md#quick-start) in the main README. The steps below cover only Cloudflare.
 
 If you're using Cloudflare Tunnel (the default), you only need to create a tunnel and point it at Caddy:
 
@@ -18,7 +20,12 @@ If you're using Cloudflare Tunnel (the default), you only need to create a tunne
 
 No SSL/TLS configuration changes are needed — the tunnel encrypts traffic end-to-end. Cloudflare handles TLS at the edge; Caddy receives HTTP through the tunnel.
 
-The deployment is **tunnel-only**: Caddy publishes no host ports, so the Cloudflare Tunnel is the sole ingress. Local development uses your application's dev server instead of the Docker stack.
+The deployment is **tunnel-only**: Caddy publishes no host ports, so the Cloudflare Tunnel is the sole ingress. Local development uses your application's dev server instead of the Dockerized deployment.
+
+**One deployment per project directory, one tunnel per deployment.** Each deployment has
+its own `DOMAIN` and `TUNNEL_TOKEN`; see [Deployment identity](deployment-identity.md) for
+the naming and isolation rules. The tunnel's service URL is always `http://caddy:80` —
+each cloudflared resolves `caddy` inside its own deployment's network.
 
 ---
 
@@ -54,7 +61,7 @@ DOMAIN=app.yourdomain.com
 TUNNEL_TOKEN=your_cloudflare_tunnel_token_here
 ```
 
-Application-level variables (admin seed credentials, app name, etc.) go in `.env.app`. The `webapp` loads `.env` + `.env.app`, the `media` service loads `.env` + `.env.media`, and the `auth` service loads `.env` + `.env.auth` — see the [Configuration section](../README.md#1-configuration) in the main README. Any variable added to the matching file is available at runtime without touching compose. No Cloudflare rule is needed for auth: it has no public route (Caddy 404s `/auth/*`).
+Application-level variables (admin seed credentials, app name, etc.) go in `.env.app`. Each service loads only its own file; the shared `.env` is Compose interpolation input and is not loaded wholesale. See the [Configuration section](../README.md#1-configuration) in the main README. Any variable added to the matching file is available at runtime without touching compose, unless it is a shared value that Compose must forward explicitly. No Cloudflare rule is needed for auth: it has no public route (Caddy 404s `/auth/*`).
 
 ## 4. Deploy
 
@@ -63,6 +70,8 @@ Application-level variables (admin seed credentials, app name, etc.) go in `.env
 ```
 
 ## Troubleshooting
+
+The commands below work after `./deploy.sh` has written `DEPLOYMENT_NAME` to `.env`.
 
 ### Tunnel shows "Connected" but site returns 502
 
@@ -77,7 +86,7 @@ Application-level variables (admin seed credentials, app name, etc.) go in `.env
 
 ### Caddy fails to start
 
-- Validate the Caddyfile: `docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile`.
+- Validate the Caddyfile: `docker compose run --rm caddy caddy validate --config /etc/caddy/Caddyfile`.
 
 
 ## Security Notes

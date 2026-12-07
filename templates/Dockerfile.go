@@ -1,13 +1,17 @@
 # Multi-stage build for Go backend services (auth-server, media-server).
 # Build context: the service directory (go.mod at its root).
 #
-#   docker build -t local/auth-server:latest \
+# Compose tags the built service as
+# <IMAGE_REGISTRY>/<DEPLOYMENT_NAME>-<service>:latest.
+# For a standalone manual build:
+#
+#   docker build -t local/auth-server:dev \
 #     --build-arg IMAGE_REGISTRY=local \
-#     -f Dockerfile.go web-deploy-env/auth-server
+#     -f web-deploy-env/templates/Dockerfile.go web-deploy-env/auth-server
 #
 # Runtime is web-deploy-go-base (Debian slim + CA certs + UID 1000 developer),
 # built by bootstrap.sh from Dockerfile.go-base. It is separate from the Node
-# webapp image on purpose: Go services ship static binaries and need no Node.
+# app image on purpose: Go services ship static binaries and need no Node.
 ARG IMAGE_REGISTRY=local
 ARG GO_IMAGE=golang:1.27.4-bookworm
 

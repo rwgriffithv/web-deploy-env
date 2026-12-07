@@ -2,16 +2,19 @@
 
 The `deploy.sh` script orchestrates the multi-stage Docker build and service startup. It is symlinked to the project root by `bootstrap.sh`.
 
+Direct Compose commands work after `deploy.sh` has written `DEPLOYMENT_NAME` to `.env`; see [Deployment identity](deployment-identity.md#direct-compose-commands).
+
 ## Stages
 
 | # | Stage | Lines | What It Does |
 |---|-------|-------|--------------|
 | 1 | Env Validation | early | Checks `DOMAIN` and `TUNNEL_TOKEN` are set |
-| 2 | Compose Detection | early | Verifies Docker daemon + picks `docker compose` (plugin) or `docker-compose` (standalone) |
-| 3 | Build | mid | Runs `docker compose build` (supports `--pull`, `--no-cache`; skipped with `--skip-build`) |
-| 4 | Start Services | mid | Runs `docker compose up -d` |
-| 5 | Health Check | late | Sleeps 5s, checks service status/health and prints diagnostics on failure |
-| 6 | Summary | end | Prints success or exits non-zero with troubleshooting hints |
+| 2 | Deployment Identity | early | Derives `<directory-slug>-<domain-slug>-<hash8>` and writes `DEPLOYMENT_NAME` to `.env` |
+| 3 | Compose Detection | early | Verifies Docker daemon + requires the `docker compose` v2 plugin |
+| 4 | Build | mid | Runs `docker compose build` (supports `--pull`, `--no-cache`; skipped with `--skip-build`) |
+| 5 | Start Services | mid | Runs `docker compose up -d` |
+| 6 | Health Check | late | Polls for up to 90 seconds; healthchecked services must be `healthy`, others `running`; prints diagnostics on failure |
+| 7 | Summary | end | Prints success or exits non-zero with troubleshooting hints |
 
 ## Options
 
@@ -20,43 +23,55 @@ The `deploy.sh` script orchestrates the multi-stage Docker build and service sta
 | `--skip-build` | Skip Docker build, restart existing images |
 | `--pull` | Pull newer base images before build |
 | `--no-cache` | Build without Docker cache |
+| `-h`, `--help` | Show usage and exit |
 
 ## Stage Details
 
 ### 1. Env Validation
 Required variables: `DOMAIN`, `TUNNEL_TOKEN`. If either is missing, the script exits with a warning listing which variables are unset. Define them in `.env` at the project root.
 
-> Environment files are split by ownership: Compose reads `.env` for interpolation, the `webapp` loads `.env` + `.env.app`, the `media` service loads `.env` + `.env.media`, and the `auth` service loads `.env` + `.env.auth` (see `env_file` in `docker-compose.yml`). Application-level vars like `ADMIN_USERNAME` and `ADMIN_PASSWORD` belong in `.env.app` and need no compose changes; auth/media signing secrets live in their own service files. See the Configuration section of the README.
+> Environment files are split by ownership: Compose reads `.env` for interpolation, and each service loads only its own file (`.env.app`, `.env.media`, or `.env.auth`; see `env_file` in `docker-compose.yml`). Shared values that more than one service needs are forwarded explicitly under `environment:`. Application-level vars belong in `.env.app` and need no compose changes; service signing secrets live in their own files. See the Configuration section of the README.
 
-### 2. Compose Detection
-Prefer `docker compose` (v2 plugin). Falls back to `docker-compose` (v1 standalone). If neither is found, exits with an install prompt.
+### 2. Deployment Identity
+`deploy.sh` derives the deployment name from the project directory basename and `DOMAIN`, writes it to `.env` as `DEPLOYMENT_NAME`, and exports it for the Compose commands in this run. The stored value lets later `docker compose` commands from any host shell target the same project. See [Deployment identity](deployment-identity.md).
 
-### 3. Build
+### 3. Compose Detection
+Requires the Docker Compose v2 plugin (`docker compose`). The standalone Python `docker-compose` v1 tool is not supported. If the plugin is missing, the script exits with an install prompt.
+
+### 4. Build
 Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_INLINE_CACHE=1` arg embeds cache metadata into the image for faster subsequent builds. Pass `--skip-build` to reuse existing images (useful after config changes or crashes). Use `--pull` after base-image/security updates.
 
-### 4. Start Services
-Runs `docker compose up -d`. Containers start in dependency order: `webapp`, `media`, and `auth` → `caddy` → `tunnel`.
+### 5. Start Services
+Runs `docker compose up -d`. With the provided compose template, `app` waits for `auth` to be healthy; `caddy` waits for `app` to be healthy and for `media` and `auth` to be started; and `tunnel` waits for `caddy` to be healthy. A parent project that copies and edits the compose file can change that order or add/remove services.
 
-### 5. Health Check
-After a 5-second settling period, the script enumerates all services and checks each for an `Up` status. Unhealthy/non-running services are flagged and cause a non-zero exit. Internal healthchecks must not be exposed on the public domain.
+### 6. Health Check
+The script polls `docker compose ps --format` for up to 90 seconds. Services that define a healthcheck must reach `healthy`; services without one (for example the third-party `cloudflared` tunnel) only need to be `running`. Anything still starting, unhealthy, or not running at the timeout is reported and causes a non-zero exit. Internal healthchecks must not be exposed on the public domain.
 
-### 6. Summary
-- **All services Up** → "Deployment complete."
-- **Some services not running** → "Deployment finished but some services are not running." with a hint to run `docker compose logs <service>`.
+### 7. Summary
+- **All services ready** → "Deployment complete."
+- **Some services not ready** → "Deployment finished but some services are not healthy/running." with a hint to run `docker compose logs <service>`.
+
+## Down
+
+`down.sh` loads `.env` and uses the `DEPLOYMENT_NAME` written by `deploy.sh`. On a fresh checkout it derives the same name from the project directory and `DOMAIN`, so it stops the same deployment from any host shell. Data directories and backups are untouched.
+
+## Restore
+
+`restore.sh` restores a backup created by `backup.sh` (newest by default, or an explicit file). It requires Docker (to prove the deployment is stopped), requires the `.sha256` checksum and verifies it, refuses to run while containers for `DEPLOYMENT_NAME` are running, and requires the configured data directories to be absent or empty. After extracting, it runs `PRAGMA integrity_check` on each restored SQLite database when `sqlite3` is available. It only moves data: stop the deployment with `./down.sh`, move the old data aside, run `./restore.sh`, then `./deploy.sh`. See [Backup & Restore](backup-restore.md).
 
 ## Exit Codes
 
 | Code | Meaning |
 |------|---------|
-| 0 | All services running |
-| 1 | Missing env vars, Docker Compose not found, or services started but unhealthy |
+| 0 | All services ready (healthchecks passing; services without a healthcheck running) |
+| 1 | Unknown argument, missing env vars, Docker/daemon unavailable, Compose v2 plugin missing, missing data directories, or services not ready after the health-check timeout |
 
 ## Common Failure Modes
 
 | Symptom | Likely Cause | Fix |
 |---------|--------------|-----|
-| `Required env var 'X' not set` | Missing `.env` or variable | Add to `.env` at project root |
-| `Docker Compose not found` | Docker Compose not installed | Install Docker Compose v2 plugin |
+| `Required environment variable 'X' is not set` | Missing `.env` or variable | Add to `.env` at project root |
+| `Docker Compose v2 plugin not found` | Compose v2 plugin not installed | Install the `docker compose` plugin |
 | Tunnel shows `Connected` but site returns 502 | Caddy not running or health check failing | `docker compose logs caddy` |
 | Redirect loop (too many redirects) | Caddyfile uses `{$DOMAIN}` instead of `http://{$DOMAIN}` | Run `bootstrap.sh` to refresh the template |
-| Build fails on `npm install` | Network issue or package lock conflict | Check network, try `npm install` locally first |
+| Build fails on `npm ci` | Network issue or package lock conflict | Check network, try `npm ci` locally first |

@@ -1,20 +1,29 @@
-# Multi-stage build for the Next.js webapp (TypeScript/Node).
-# Build context: the parent project root (bootstrap.sh symlinks this file to
-# ./Dockerfile; .dockerignore is symlinked from templates/.dockerignore).
+# Multi-stage build for the Next.js app (TypeScript/Node).
+# Build context: the parent project root (bootstrap.sh syncs this file to
+# ./Dockerfile: symlink by default, copy with --copy; .dockerignore is synced
+# from templates/.dockerignore the same way).
 #
-#   docker build -t local/webapp:latest \
-#     --build-arg DEV_BASE_IMAGE=local/web-deploy-ts-base:latest \
-#     --build-arg PROD_BASE_IMAGE=local/web-deploy-ts-base:latest \
+# Compose tags the built app as
+# <IMAGE_REGISTRY>/<DEPLOYMENT_NAME>-app:latest.
+# For a standalone manual build:
+#
+#   docker build -t local/app:dev \
+#     --build-arg IMAGE_REGISTRY=local \
+#     --build-arg APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest \
+#     --build-arg APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest \
 #     --target prod .
 #
 # Both stages use web-deploy-ts-base (Node runtime + UID 1000 developer). The
 # build stage compiles the app from the project manifests; prod ships the
 # Next.js standalone output and runs as the non-root developer user.
+#
+# APP_DEV_BASE_IMAGE and APP_PROD_BASE_IMAGE are registry-relative names;
+# IMAGE_REGISTRY is the single registry prefix (matching Dockerfile.go).
 ARG IMAGE_REGISTRY=local
-ARG DEV_BASE_IMAGE=${IMAGE_REGISTRY}/web-deploy-ts-base:latest
-ARG PROD_BASE_IMAGE=${IMAGE_REGISTRY}/web-deploy-ts-base:latest
+ARG APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest
+ARG APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest
 
-FROM ${DEV_BASE_IMAGE} AS build
+FROM ${IMAGE_REGISTRY}/${APP_DEV_BASE_IMAGE} AS build
 WORKDIR /app
 USER root
 # Manifests first so dependency installs stay cached when only source changes.
@@ -23,7 +32,7 @@ RUN npm ci --ignore-scripts
 COPY . .
 RUN npm run build
 
-FROM ${PROD_BASE_IMAGE} AS prod
+FROM ${IMAGE_REGISTRY}/${APP_PROD_BASE_IMAGE} AS prod
 ENV NODE_ENV=production
 ENV HOSTNAME=0.0.0.0
 ENV PORT=3000

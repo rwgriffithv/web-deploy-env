@@ -6,13 +6,6 @@
 #
 set -euo pipefail
 
-# Load .env file if it exists
-set -a
-# Guarded source; following scripting standards.
-# shellcheck disable=SC1091
-[[ -f .env ]] && . .env
-set +a
-
 ########################################
 # State
 ########################################
@@ -32,17 +25,35 @@ NC="\033[0m"
 info()    { echo -e "${BLUE}==>${NC} $*"; }
 success() { echo -e "${GREEN}*${NC} $*"; }
 warn()    { echo -e "${YELLOW}*${NC} $*"; }
-fail()    { echo -e "${RED}*${NC} $*"; exit 1; }
+fail()    { echo -e "${RED}*${NC} $*" >&2; exit 1; }
 
 ########################################
 # Parse Arguments
 ########################################
 
 FORCE_OVERWRITE=false
-if [[ "${1:-}" == "--force" ]]; then
-    FORCE_OVERWRITE=true
-    info "Forcing overwrites..."
-fi
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --force)
+            FORCE_OVERWRITE=true
+            info "Forcing overwrites..."
+            ;;
+        --help|-h)
+            cat <<EOF
+Usage: setup-host.sh [options]
+
+Options:
+  --force       Re-pull cached images even when they already exist
+  --help        Show this help message
+EOF
+            exit 0
+            ;;
+        *)
+            fail "Unknown option: $1"
+            ;;
+    esac
+    shift
+done
 
 ########################################
 # Devcontainer guard
@@ -66,23 +77,12 @@ source /etc/os-release
 # Docker
 ########################################
 
-if command -v docker >/dev/null; then
-    success "Docker installed."
-else
-    fail "Docker not found. Please install Docker."
-fi
+command -v docker >/dev/null 2>&1 || fail "Docker not found. Please install Docker."
+docker info >/dev/null 2>&1 || fail "Docker is installed but the daemon is not reachable. Ensure Docker is running and your user has access."
+success "Docker installed and daemon reachable."
 
-if ! docker info >/dev/null 2>&1; then
-    fail "Docker is installed but the daemon is not reachable. Ensure Docker is running and your user has access."
-fi
-
-if docker compose version >/dev/null 2>&1; then
-    success "Docker Compose plugin available."
-elif command -v docker-compose >/dev/null 2>&1; then
-    success "docker-compose available."
-else
-    fail "Docker Compose not found. Please install Docker Compose v2 plugin (preferred) or docker-compose."
-fi
+docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
+success "Docker Compose v2 plugin available."
 
 ########################################
 # Pre-cache Images

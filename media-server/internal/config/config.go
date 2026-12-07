@@ -53,7 +53,7 @@ func stringEnv(getenv func(string) string, name, fallback string) string {
 }
 
 func intEnv(getenv func(string) string, name string, fallback int) (int, error) {
-	raw := getenv(name)
+	raw := strings.TrimSpace(getenv(name))
 	if raw == "" {
 		return fallback, nil
 	}
@@ -65,29 +65,40 @@ func intEnv(getenv func(string) string, name string, fallback int) (int, error) 
 }
 
 func boolEnv(getenv func(string) string, name string, fallback bool) bool {
-	raw := getenv(name)
-	if raw == "" {
+	switch strings.ToLower(strings.TrimSpace(getenv(name))) {
+	case "":
+		return fallback
+	case "true", "1":
+		return true
+	case "false", "0":
+		return false
+	default:
 		return fallback
 	}
-	return raw == "true" || raw == "1"
+}
+
+// trimmedEnv normalizes a raw setting seed at the environment boundary, so the
+// settings store can parse `MEDIA_RATE_LIMIT_PUBLIC=" 10 "` like `10`.
+func trimmedEnv(getenv func(string) string, name string) string {
+	return strings.TrimSpace(getenv(name))
 }
 
 func parseVariants(getenv func(string) string) ([]VariantConfig, error) {
-	raw := getenv("MEDIA_VARIANTS")
+	raw := strings.TrimSpace(getenv("MEDIA_VARIANTS"))
 	if raw == "" {
 		return defaultVariants, nil
 	}
 	variants := []VariantConfig{}
 	for _, entry := range strings.Split(raw, ",") {
 		parts := strings.Split(strings.TrimSpace(entry), ":")
-		if len(parts) != 2 || !variantName.MatchString(parts[0]) {
+		if len(parts) != 2 || !variantName.MatchString(strings.TrimSpace(parts[0])) {
 			return nil, fmt.Errorf("invalid MEDIA_VARIANTS entry: %s", entry)
 		}
-		width, err := strconv.Atoi(parts[1])
+		width, err := strconv.Atoi(strings.TrimSpace(parts[1]))
 		if err != nil || width <= 0 {
 			return nil, fmt.Errorf("invalid MEDIA_VARIANTS width: %s", entry)
 		}
-		variants = append(variants, VariantConfig{Name: parts[0], Width: width})
+		variants = append(variants, VariantConfig{Name: strings.TrimSpace(parts[0]), Width: width})
 	}
 	if len(variants) == 0 {
 		return nil, fmt.Errorf("MEDIA_VARIANTS must contain at least one entry")
@@ -147,16 +158,16 @@ func Load(getenv func(string) string) (Config, error) {
 		StripMetadata:  boolEnv(getenv, "MEDIA_STRIP_METADATA", true),
 		LogLevel:       stringEnv(getenv, "LOG_LEVEL", "info"),
 		SettingsSeeds: map[string]string{
-			"rate_limit_public":     getenv("MEDIA_RATE_LIMIT_PUBLIC"),
-			"rate_limit_private":    getenv("MEDIA_RATE_LIMIT_PRIVATE"),
-			"rate_limit_upload":     getenv("MEDIA_RATE_LIMIT_UPLOAD"),
-			"max_upload_mb":         getenv("MEDIA_MAX_UPLOAD_MB"),
-			"max_total_gb":          getenv("MEDIA_MAX_TOTAL_GB"),
-			"private_url_ttl":       getenv("MEDIA_PRIVATE_URL_TTL"),
-			"transform_concurrency": getenv("MEDIA_TRANSFORM_CONCURRENCY"),
-			"transform_queue":       getenv("MEDIA_TRANSFORM_QUEUE"),
-			"tus_expiration_hours":  getenv("MEDIA_TUS_EXPIRATION_HOURS"),
-			"gc_interval_hours":     getenv("MEDIA_GC_INTERVAL_HOURS"),
+			"rate_limit_public":     trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PUBLIC"),
+			"rate_limit_private":    trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PRIVATE"),
+			"rate_limit_upload":     trimmedEnv(getenv, "MEDIA_RATE_LIMIT_UPLOAD"),
+			"max_upload_mb":         trimmedEnv(getenv, "MEDIA_MAX_UPLOAD_MB"),
+			"max_total_gb":          trimmedEnv(getenv, "MEDIA_MAX_TOTAL_GB"),
+			"private_url_ttl":       trimmedEnv(getenv, "MEDIA_PRIVATE_URL_TTL"),
+			"transform_concurrency": trimmedEnv(getenv, "MEDIA_TRANSFORM_CONCURRENCY"),
+			"transform_queue":       trimmedEnv(getenv, "MEDIA_TRANSFORM_QUEUE"),
+			"tus_expiration_hours":  trimmedEnv(getenv, "MEDIA_TUS_EXPIRATION_HOURS"),
+			"gc_interval_hours":     trimmedEnv(getenv, "MEDIA_GC_INTERVAL_HOURS"),
 		},
 	}, nil
 }

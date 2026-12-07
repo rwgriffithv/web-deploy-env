@@ -11,19 +11,19 @@ browser
   → Cloudflare edge (TLS termination, sets CF-Connecting-IP)
   → Cloudflare Tunnel (cloudflared)
   → Caddy :80
-      ├─ /media/*  → media:8081   (edge-facing, backend network)
+      ├─ /media/*  → media:${MEDIA_PORT:-8081}   (edge-facing, backend network)
       ├─ /auth/*   → 404         (backend-only; no public route)
-      └─ /*        → webapp:3000
-                       └─ X-Client-IP ─→ auth:8082  (backend-only)
+      └─ /*        → app:${APP_PORT:-3000}   (APP_PORT from PORT)
+                       └─ X-Client-IP ─→ auth:${AUTH_PORT:-8082}  (backend-only)
 ```
 
 ## Trust table
 
 | Header | Set by | Trusted | Never trusted |
 |---|---|---|---|
-| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | webapp, media, auth — only from a private peer and only as a validated IP literal | any public peer |
+| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | app, media, auth — only from a private peer and only as a validated IP literal | any public peer |
 | `X-Forwarded-For` | Proxies, append semantics | **nowhere** | everywhere |
-| `X-Client-IP` | The webapp (app tier) | auth only — from a private peer, validated | webapp, media, anything reaching Caddy |
+| `X-Client-IP` | The app (app tier) | auth only — from a private peer, validated | app, media, anything reaching Caddy |
 
 Why `X-Forwarded-For` is never used: Cloudflare preserves an incoming value and appends to it, so its leftmost entry is client-controlled and can rotate rate-limit buckets. Why `X-Client-IP` is not an edge header: Cloudflare does not set it and a browser can send it, so only a service with no edge route may accept it from the app tier.
 
@@ -31,28 +31,28 @@ Why `X-Forwarded-For` is never used: Cloudflare preserves an incoming value and 
 
 `templates/Caddyfile`:
 
-- preserves `CF-Connecting-IP` for the webapp (explicitly) and media (Caddy passes headers through by default);
+- preserves `CF-Connecting-IP` for the app (explicitly) and media (Caddy passes headers through by default);
 - does **not** preserve an incoming `X-Forwarded-For` chain (Caddy's default overwrites it);
-- deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the webapp and all media routes;
+- deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the app and all media routes;
 - answers `404` for `/auth/*`.
 
 ## Services
 
 | Service | Exposure | Resolution (source) | Consequence |
 |---|---|---|---|
-| **webapp** | edge-facing | reads `CF-Connecting-IP` only, validates it as an IP, and asserts it as `X-Client-IP` for auth login/refresh and the verify confirm (`src/lib/auth.ts` `forwardedClientIp`) | never reads `X-Forwarded-For` or `X-Client-IP` |
+| **app** | edge-facing | reads `CF-Connecting-IP` only, validates it as an IP, and asserts it as `X-Client-IP` for auth login/refresh and the verify confirm (`src/lib/auth.ts` `forwardedClientIp`) | never reads `X-Forwarded-For` or `X-Client-IP` |
 | **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
-| **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the webapp share the webapp container's bucket, so the app's per-user grant limit is the meaningful per-user control |
+| **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
 
 Auth's per-identifier login limit counts **failed** attempts only and is cleared by a successful login, so a known username cannot be locked out. Per-IP buckets remain the per-client control.
 
 ## Who must forward the client IP
 
-The auth service **never requires** the header: it accepts `X-Client-IP` only from a private peer, then falls back to `CF-Connecting-IP`, then the socket. Forwarding is the webapp's responsibility exactly when all of these hold:
+The auth service **never requires** the header: it accepts `X-Client-IP` only from a private peer, then falls back to `CF-Connecting-IP`, then the socket. Forwarding is the app's responsibility exactly when all of these hold:
 
 1. the request is made on behalf of a **browser user** (not an operator or service-to-service call);
 2. the auth endpoint applies a **per-IP limit** (or uses the IP for abuse response);
-3. the webapp is the only path to the auth service.
+3. the app is the only path to the auth service.
 
 The principled minimum set today:
 

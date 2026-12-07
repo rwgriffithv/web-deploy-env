@@ -1,6 +1,9 @@
 # Media service image. The builder is the shared development base (Go
 # toolchain + libvips headers); the runtime is the common Go service base plus
 # the libvips shared library. Neither deployment base carries dev tooling.
+#
+# Compose tags the built service as
+# <IMAGE_REGISTRY>/<DEPLOYMENT_NAME>-media:latest.
 ARG IMAGE_REGISTRY=local
 
 FROM ${IMAGE_REGISTRY}/web-deploy-dev-base:latest AS build

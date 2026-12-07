@@ -1,6 +1,10 @@
-# Development base for parent-project devcontainers and for working on the Go
-# backend services this toolkit ships. It is never deployed: deployment uses
-# web-deploy-ts-base (webapp) or web-deploy-go-base (Go services).
+# Development/toolchain base for parent-project devcontainers and for building
+# the Go backend services this toolkit ships. It is never a runtime base:
+# deployment runs on web-deploy-ts-base (app) or web-deploy-go-base (Go
+# services). The media service uses this image as its cgo builder.
+#
+# The image name is fixed (web-deploy-dev-base:latest) and registry-relative;
+# IMAGE_REGISTRY relocates it. Consumers that need a different base own it.
 #
 # Docker images are single-parent, so this inherits the TS/Node base and layers
 # the Go toolchain plus the native build dependencies on top. The Go service

@@ -8,12 +8,32 @@
 #
 set -euo pipefail
 
-# Load .env file if it exists
-set -a
-# Guarded source; following scripting standards.
+# Backups contain credentials material (auth DB, private media). Keep the
+# archive and its checksum private even on a shared host.
+umask 077
+
+# Resolve the real script directory so the committed helper is found when this
+# script is invoked through the root symlink created by bootstrap.sh.
+SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# Committed helper; CI runs plain shellcheck without -x.
+# shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
-[[ -f .env ]] && . .env
-set +a
+source "${SCRIPT_DIR}/lib/project-root.sh"
+# shellcheck source=lib/env.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/env.sh"
+# shellcheck source=lib/data-dir.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/data-dir.sh"
+
+# Anchor relative paths (.env, data/, backups/) to the parent project root even
+# when this script is invoked through a symlink or from another directory.
+PROJECT_DIR="$(project_root "${BASH_SOURCE[0]}")"
+pushd "$PROJECT_DIR" >/dev/null
+trap 'popd >/dev/null 2>&1 || true' EXIT
+
+# Load .env without overriding values already set in the shell.
+load_env .env
 
 ########################################
 # Configuration (overridable via env)
@@ -32,23 +52,56 @@ DRY_RUN="${BACKUP_DRY_RUN:-false}"
 
 log()   { printf "[backup] %s\n" "$*"; }
 warn()  { printf "[backup] WARNING: %s\n" "$*"; }
-fail()  { printf "[backup] ERROR: %s\n" "$*"; exit 1; }
+fail()  { printf "[backup] ERROR: %s\n" "$*" >&2; exit 1; }
+
+usage() {
+    cat <<EOF
+Usage: backup.sh
+
+Creates a backup of the configured data directories. Takes no arguments.
+Configure it with BACKUP_* environment variables (see docs/backup-restore.md).
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            fail "This script takes no arguments; configure it with BACKUP_* environment variables."
+            ;;
+    esac
+done
 
 ########################################
 # Pre-flight checks
 ########################################
 
+# The same small, user-scoped validator as bootstrap/deploy/restore: a backup
+# should not read or archive a path that a typo turned into the project root.
+validate_or_fail() {
+    local name="$1" value="$2" resolved
+    if ! resolved="$(validate_data_dir "$value" "$PROJECT_DIR" "$name")"; then
+        fail "Refusing to use ${name}='${value}' as a data directory."
+    fi
+    printf '%s' "$resolved"
+}
+HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"
+HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"
+HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"
+
 if [[ ! -d "$HOST_APP_DATA_DIR" && ! -d "$HOST_MEDIA_DATA_DIR" && ! -d "$HOST_AUTH_DATA_DIR" ]]; then
     fail "None of '$HOST_APP_DATA_DIR', '$HOST_MEDIA_DATA_DIR', or '$HOST_AUTH_DATA_DIR' exists. Nothing to back up."
 fi
 
-mkdir -p "$BACKUP_DIR"
-
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S_%N")
 BACKUP_FILE="${BACKUP_DIR}/db_backup_${TIMESTAMP}.tar.gz"
 STAGING_DIR=""
 
 cleanup() {
+    popd >/dev/null 2>&1 || true
     if [[ -n "$STAGING_DIR" && -d "$STAGING_DIR" ]]; then
         rm -rf "$STAGING_DIR"
     fi
@@ -68,11 +121,13 @@ if [[ "$DRY_RUN" == "true" ]]; then
     exit 0
 fi
 
+mkdir -p "$BACKUP_DIR"
+
 ########################################
 # Stage backup contents
 ########################################
 
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/webapp-backup.XXXXXX")"
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/app-backup.XXXXXX")"
 mkdir -p "$STAGING_DIR/data/app/sqlite" "$STAGING_DIR/data/media" "$STAGING_DIR/data/auth"
 
 backup_sqlite_db() {
@@ -155,6 +210,7 @@ tar -czf "$BACKUP_FILE" -C "$STAGING_DIR" data
 ########################################
 
 sha256sum "$BACKUP_FILE" > "${BACKUP_FILE}.sha256"
+chmod 600 "$BACKUP_FILE" "${BACKUP_FILE}.sha256"
 log "Checksum written: ${BACKUP_FILE}.sha256"
 
 if sha256sum -c "${BACKUP_FILE}.sha256" --quiet; then

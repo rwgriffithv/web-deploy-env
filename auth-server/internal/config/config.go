@@ -35,8 +35,14 @@ func stringEnv(getenv Getenv, name, fallback string) string {
 	return fallback
 }
 
+// trimmedEnv normalizes a raw setting seed at the environment boundary, so the
+// settings store can parse `AUTH_ACCESS_TTL_SECONDS=" 3600 "` like `3600`.
+func trimmedEnv(getenv func(string) string, name string) string {
+	return strings.TrimSpace(getenv(name))
+}
+
 func intEnv(getenv Getenv, name string, fallback int) (int, error) {
-	raw := getenv(name)
+	raw := strings.TrimSpace(getenv(name))
 	if raw == "" {
 		return fallback, nil
 	}
@@ -69,16 +75,16 @@ func Load(getenv Getenv) (Config, error) {
 		SigningSecret: strings.TrimSpace(getenv("AUTH_SIGNING_SECRET")),
 		LogLevel:      stringEnv(getenv, "LOG_LEVEL", "info"),
 		SettingsSeeds: map[string]string{
-			"access_ttl_seconds":              getenv("AUTH_ACCESS_TTL_SECONDS"),
-			"refresh_ttl_seconds":             getenv("AUTH_REFRESH_TTL_SECONDS"),
-			"token_ttl_seconds":               getenv("AUTH_TOKEN_TTL_SECONDS"),
-			"password_min_length":             getenv("AUTH_PASSWORD_MIN_LENGTH"),
-			"login_rate_limit_per_ip":         getenv("AUTH_LOGIN_RATE_LIMIT_PER_IP"),
-			"login_rate_limit_per_identifier": getenv("AUTH_LOGIN_RATE_LIMIT_PER_IDENTIFIER"),
-			"refresh_rate_limit_per_ip":       getenv("AUTH_REFRESH_RATE_LIMIT_PER_IP"),
-			"token_confirm_rate_limit_per_ip": getenv("AUTH_TOKEN_CONFIRM_RATE_LIMIT_PER_IP"),
-			"rate_limit_window_seconds":       getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS"),
-			"audit_retention_days":            getenv("AUTH_AUDIT_RETENTION_DAYS"),
+			"access_ttl_seconds":              trimmedEnv(getenv, "AUTH_ACCESS_TTL_SECONDS"),
+			"refresh_ttl_seconds":             trimmedEnv(getenv, "AUTH_REFRESH_TTL_SECONDS"),
+			"token_ttl_seconds":               trimmedEnv(getenv, "AUTH_TOKEN_TTL_SECONDS"),
+			"password_min_length":             trimmedEnv(getenv, "AUTH_PASSWORD_MIN_LENGTH"),
+			"login_rate_limit_per_ip":         trimmedEnv(getenv, "AUTH_LOGIN_RATE_LIMIT_PER_IP"),
+			"login_rate_limit_per_identifier": trimmedEnv(getenv, "AUTH_LOGIN_RATE_LIMIT_PER_IDENTIFIER"),
+			"refresh_rate_limit_per_ip":       trimmedEnv(getenv, "AUTH_REFRESH_RATE_LIMIT_PER_IP"),
+			"token_confirm_rate_limit_per_ip": trimmedEnv(getenv, "AUTH_TOKEN_CONFIRM_RATE_LIMIT_PER_IP"),
+			"rate_limit_window_seconds":       trimmedEnv(getenv, "AUTH_RATE_LIMIT_WINDOW_SECONDS"),
+			"audit_retention_days":            trimmedEnv(getenv, "AUTH_AUDIT_RETENTION_DAYS"),
 		},
 	}, nil
 }

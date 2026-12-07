@@ -1,5 +1,6 @@
 # templates/Caddyfile
-# {$DOMAIN} is injected by Docker Compose at runtime.
+# {$DOMAIN}, {$MEDIA_PORT}, and {$APP_PORT} are injected by Docker Compose
+# at runtime.
 # Cloudflare handles TLS termination at the edge. Caddy serves
 # HTTP-only behind the Cloudflare Tunnel.
 
@@ -16,8 +17,9 @@ http://127.0.0.1:80, http://localhost:80 {
 }
 
 http://{$DOMAIN} {
-	# Never expose internal health endpoints publicly.
-	@internal path /healthz /healthz/* /caddy-healthz /caddy-healthz/*
+	# Never expose internal health endpoints publicly. The app health route is
+	# for Docker/Compose probes inside the backend network only.
+	@internal path /healthz /healthz/* /caddy-healthz /caddy-healthz/* /api/health /api/health/*
 	handle @internal {
 		respond "not found" 404
 	}
@@ -26,12 +28,12 @@ http://{$DOMAIN} {
 	# Services never trust X-Client-IP; strip any client-supplied value so
 	# edge traffic cannot choose its rate-limit bucket.
 	handle /media/public/* {
-		reverse_proxy media:8081 {
+		reverse_proxy media:{$MEDIA_PORT:8081} {
 			header_up -X-Client-IP
 		}
 	}
 	handle /media/private/* {
-		reverse_proxy media:8081 {
+		reverse_proxy media:{$MEDIA_PORT:8081} {
 			header_up -X-Client-IP
 		}
 	}
@@ -41,18 +43,18 @@ http://{$DOMAIN} {
 		request_body {
 			max_size {$MEDIA_MAX_UPLOAD_MB:100}MB
 		}
-		reverse_proxy media:8081 {
+		reverse_proxy media:{$MEDIA_PORT:8081} {
 			header_up -X-Client-IP
 		}
 	}
 
-	# The management API is internal-only (webapp over the backend network).
+	# The management API is internal-only (app over the backend network).
 	handle /media/api* {
 		respond "not found" 404
 	}
 
 	# The auth service is backend-only: browsers never talk to it directly.
-	# The webapp proxies login/refresh/logout over the backend network.
+	# The app proxies login/refresh/logout over the backend network.
 	handle /auth/* {
 		respond "not found" 404
 	}
@@ -62,7 +64,7 @@ http://{$DOMAIN} {
 	# X-Forwarded-For is deliberately NOT preserved: its leftmost entry is
 	# client-controlled, and services must never use it as identity.
 	handle {
-		reverse_proxy webapp:3000 {
+		reverse_proxy app:{$APP_PORT:3000} {
 			header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
 			# X-Client-IP is an app-tier assertion, never an edge header.
 			header_up -X-Client-IP
@@ -75,7 +77,9 @@ http://{$DOMAIN} {
 
 	# Security headers — HSTS is safe here because Cloudflare
 	# serves the HTTPS response; Caddy only sees HTTP from the tunnel.
-	header / {
+	# No matcher: `header /` is an exact path matcher and would apply only to
+	# the root URL. A bare block applies to every response.
+	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
