@@ -140,7 +140,7 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 |---------|-------|
 | TLS | None — Cloudflare terminates TLS at the edge. Traffic arrives at Caddy over HTTP through the tunnel. |
 | Reverse proxy | `app:${APP_PORT:-3000}` (`APP_PORT` is mapped from `PORT`); `/media/*` routes to `media:${MEDIA_PORT:-8081}` (see [docs/media-server.md](docs/media-server.md)) |
-| Client IP forwarding | Preserves `CF-Connecting-IP` and strips `X-Client-IP` (see [docs/client-ip.md](docs/client-ip.md)) |
+| Client IP forwarding | Preserves `CF-Connecting-IP`, strips `X-Client-IP` and `X-Forwarded-For` (see [docs/client-ip.md](docs/client-ip.md)) |
 | Compression | `gzip` (skipped for media responses) |
 | HSTS | `max-age=31536000; includeSubDomains; preload` |
 | X-Content-Type-Options | `nosniff` |

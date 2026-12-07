@@ -25,16 +25,19 @@ http://{$DOMAIN} {
 	}
 
 	# Media service: public reads and signed private reads.
-	# Services never trust X-Client-IP; strip any client-supplied value so
-	# edge traffic cannot choose its rate-limit bucket.
+	# Services never trust X-Client-IP or X-Forwarded-For; strip any
+	# client-supplied values so edge traffic cannot choose its rate-limit
+	# bucket. Caddy would otherwise add its own X-Forwarded-For entry.
 	handle /media/public/* {
 		reverse_proxy media:{$MEDIA_PORT:8081} {
 			header_up -X-Client-IP
+			header_up -X-Forwarded-For
 		}
 	}
 	handle /media/private/* {
 		reverse_proxy media:{$MEDIA_PORT:8081} {
 			header_up -X-Client-IP
+			header_up -X-Forwarded-For
 		}
 	}
 
@@ -45,6 +48,7 @@ http://{$DOMAIN} {
 		}
 		reverse_proxy media:{$MEDIA_PORT:8081} {
 			header_up -X-Client-IP
+			header_up -X-Forwarded-For
 		}
 	}
 
@@ -61,13 +65,15 @@ http://{$DOMAIN} {
 
 	# Reverse proxy to the internal application container.
 	# Preserve Cloudflare's CF-Connecting-IP (the verified real client IP).
-	# X-Forwarded-For is deliberately NOT preserved: its leftmost entry is
+	# Strip X-Forwarded-For explicitly: its leftmost entry is
 	# client-controlled, and services must never use it as identity.
 	handle {
 		reverse_proxy app:{$APP_PORT:3000} {
 			header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
 			# X-Client-IP is an app-tier assertion, never an edge header.
 			header_up -X-Client-IP
+			# Remove the header Caddy adds by default; no service reads it.
+			header_up -X-Forwarded-For
 		}
 	}
 

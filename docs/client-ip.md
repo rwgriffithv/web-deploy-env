@@ -32,7 +32,7 @@ Why `X-Forwarded-For` is never used: Cloudflare preserves an incoming value and 
 `templates/Caddyfile`:
 
 - preserves `CF-Connecting-IP` for the app (explicitly) and media (Caddy passes headers through by default);
-- does **not** preserve an incoming `X-Forwarded-For` chain (Caddy's default overwrites it);
+- removes `X-Forwarded-For` on every public route (`header_up -X-Forwarded-For`), so neither a client-supplied chain nor Caddy's default peer entry reaches any service — it is never trusted as identity or used for rate limiting;
 - deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the app and all media routes;
 - answers `404` for `/auth/*`.
 

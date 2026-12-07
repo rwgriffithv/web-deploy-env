@@ -631,7 +631,8 @@ func (s *Server) maintenanceGC(w http.ResponseWriter, _ *http.Request) error {
 
 func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) error {
 	now := time.Now()
-	limited := s.limiter.Hit("token-confirm-ip:"+clientIP(r), s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
+	ip := clientIP(r)
+	limited := s.limiter.Hit("token-confirm-ip:"+ip, s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
 	if !limited.Allowed {
 		return s.rateLimited(w, limited.ResetAt)
 	}
@@ -665,7 +666,7 @@ func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) err
 	if !consumed {
 		return apierr.New(401, "invalid_token")
 	}
-	access.Audit(s.db, &user.Sub, "token.consumed", map[string]any{"purpose": purpose}, nil)
+	access.Audit(s.db, &user.Sub, "token.consumed", map[string]any{"purpose": purpose}, &ip)
 	writeJSON(w, 200, map[string]any{"sub": user.Sub, "username": user.Username, "purpose": purpose})
 	return nil
 }
