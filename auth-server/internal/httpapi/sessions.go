@@ -1,0 +1,457 @@
+package httpapi
+
+import (
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/access"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/password"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/token"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/validate"
+)
+
+// Verified against when the identifier names no account, so unknown-user
+// logins cost the same scrypt work as wrong-password logins.
+var dummyPasswordHash = func() string {
+	hash, err := password.Hash("dummy-password-for-timing-equalization")
+	if err != nil {
+		panic(err)
+	}
+	return hash
+}()
+
+func subOrNil(user *store.UserRecord) *string {
+	if user == nil {
+		return nil
+	}
+	return &user.Sub
+}
+
+func (s *Server) requireAccess(r *http.Request) (*accessClaims, error) {
+	if s.cfg.SigningSecret == "" {
+		return nil, apierr.New(503, "signing_secret_not_configured")
+	}
+	claims, user := access.ResolveAccessUser(s.cfg, s.db, access.BearerToken(r.Header.Get("Authorization")), time.Now())
+	if claims == nil || user == nil {
+		return nil, apierr.New(401, "invalid_access_token")
+	}
+	return &accessClaims{claims: claims, user: user}, nil
+}
+
+type accessClaims struct {
+	claims *token.Claims
+	user   *store.UserRecord
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
+	body, err := readJSON(w, r)
+	if err != nil {
+		return err
+	}
+	record, err := validate.BodyRecord(body)
+	if err != nil {
+		return err
+	}
+	identifier, err := validate.RequireString(record, "identifier", 254)
+	if err != nil {
+		return err
+	}
+	identifier = strings.TrimSpace(identifier)
+	submitted, ok := record["password"].(string)
+	if !ok || submitted == "" {
+		return apierr.New(400, "password_required")
+	}
+
+	now := time.Now()
+	ip := clientIP(r)
+	window := s.window()
+	byIP := s.limiter.Hit("login-ip:"+ip, s.settings.Get("login_rate_limit_per_ip"), window, now)
+	if !byIP.Allowed {
+		return s.rateLimited(w, byIP.ResetAt)
+	}
+
+	// Username is the only identifier (it may itself be email-shaped).
+	user, err := s.db.GetUserByUsername(identifier)
+	if err != nil {
+		return err
+	}
+	stored := dummyPasswordHash
+	if user != nil {
+		stored = user.PasswordHash
+	}
+	passwordOK := password.Verify(submitted, stored)
+	if user == nil || !passwordOK {
+		// The per-identifier limit counts failures only, and a correct
+		// password is never blocked by it: otherwise anyone who knows a
+		// username could lock its owner out for the window.
+		byID := s.limiter.Hit("login-id:"+strings.ToLower(identifier), s.settings.Get("login_rate_limit_per_identifier"), window, now)
+		if !byID.Allowed {
+			return s.rateLimited(w, byID.ResetAt)
+		}
+		s.metrics.loginFailures.Add(1)
+		access.Audit(s.db, subOrNil(user), "login.failed", map[string]any{"identifier": identifier}, &ip)
+		return apierr.New(401, "invalid_credentials")
+	}
+	// A proven password clears earlier failures for this identifier.
+	s.limiter.Reset("login-id:" + strings.ToLower(identifier))
+	if user.DeletedAt != nil || !user.IsActive {
+		s.metrics.loginFailures.Add(1)
+		access.Audit(s.db, &user.Sub, "login.failed", map[string]any{"identifier": identifier, "reason": "account_disabled"}, &ip)
+		return apierr.New(403, "account_disabled")
+	}
+	if user.IsBanned(now.Unix()) {
+		s.metrics.loginFailures.Add(1)
+		access.Audit(s.db, &user.Sub, "login.failed", map[string]any{"identifier": identifier, "reason": "account_banned"}, &ip)
+		writeJSON(w, 403, map[string]any{"error": "account_banned", "bannedUntil": user.BannedUntil})
+		return nil
+	}
+	s.metrics.logins.Add(1)
+	access.Audit(s.db, &user.Sub, "login.succeeded", nil, &ip)
+	pair, err := access.IssueTokenPair(s.cfg, s.db, s.settings, user, access.NewFamilyID())
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, pair)
+	return nil
+}
+
+func (s *Server) refresh(w http.ResponseWriter, r *http.Request) error {
+	body, err := readJSON(w, r)
+	if err != nil {
+		return err
+	}
+	record, err := validate.BodyRecord(body)
+	if err != nil {
+		return err
+	}
+	raw, err := validate.RequireString(record, "refreshToken", 512)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	byIP := s.limiter.Hit("refresh-ip:"+clientIP(r), s.settings.Get("refresh_rate_limit_per_ip"), s.window(), now)
+	if !byIP.Allowed {
+		return s.rateLimited(w, byIP.ResetAt)
+	}
+
+	row, err := s.db.GetRefreshByHash(token.HashOpaque(raw))
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return apierr.New(401, "invalid_refresh_token")
+	}
+	if row.RevokedAt != nil {
+		// A rotated-away token presented again means it leaked: kill the family.
+		if row.ReplacedByJti != nil {
+			_, _ = s.db.RevokeRefreshFamily(row.FamilyID)
+			ip := clientIP(r)
+			access.Audit(s.db, &row.Sub, "session.reuse_detected", map[string]any{"familyId": row.FamilyID}, &ip)
+			return apierr.New(401, "refresh_reuse_detected")
+		}
+		return apierr.New(401, "invalid_refresh_token")
+	}
+	if row.ExpiresAt <= now.Unix() {
+		return apierr.New(401, "invalid_refresh_token")
+	}
+	user, err := s.db.GetUserBySub(row.Sub)
+	if err != nil {
+		return err
+	}
+	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now.Unix()) || user.TokenVersion != row.TokenVersion {
+		return apierr.New(401, "invalid_refresh_token")
+	}
+	issued, err := access.BuildTokenPair(s.cfg, s.settings, user, row.FamilyID, now)
+	if err != nil {
+		return err
+	}
+	rotated, err := s.db.RotateRefreshToken(row.Jti, issued.RefreshRow)
+	if err != nil {
+		return err
+	}
+	if !rotated {
+		// Lost a race with a concurrent rotation: indistinguishable from
+		// reuse, so fail closed and kill the family.
+		_, _ = s.db.RevokeRefreshFamily(row.FamilyID)
+		ip := clientIP(r)
+		access.Audit(s.db, &row.Sub, "session.reuse_detected", map[string]any{"familyId": row.FamilyID}, &ip)
+		return apierr.New(401, "refresh_reuse_detected")
+	}
+	s.metrics.refreshes.Add(1)
+	writeJSON(w, 200, issued.Pair)
+	return nil
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
+	body, err := readJSON(w, r)
+	if err != nil {
+		return err
+	}
+	record, err := validate.BodyRecord(body)
+	if err != nil {
+		return err
+	}
+	if raw, ok := record["refreshToken"]; ok && raw != nil {
+		value, isString := raw.(string)
+		if !isString || value == "" {
+			return apierr.New(400, "invalid_refresh_token")
+		}
+		row, err := s.db.GetRefreshByHash(token.HashOpaque(value))
+		if err != nil {
+			return err
+		}
+		if row != nil {
+			_, _ = s.db.RevokeRefreshFamily(row.FamilyID)
+			ip := clientIP(r)
+			access.Audit(s.db, &row.Sub, "session.revoked", map[string]any{"familyId": row.FamilyID}, &ip)
+		}
+	}
+	writeJSON(w, 200, map[string]bool{"success": true})
+	return nil
+}
+
+func (s *Server) getMe(w http.ResponseWriter, r *http.Request) error {
+	auth, err := s.requireAccess(r)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, map[string]any{"user": auth.user.IdentityUser, "expiresAt": int64(auth.claims.Exp)})
+	return nil
+}
+
+func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
+	auth, err := s.requireAccess(r)
+	if err != nil {
+		return err
+	}
+	if err := s.db.RevokeTokenJti(auth.claims.Jti, auth.user.Sub, int64(auth.claims.Exp)); err != nil {
+		return err
+	}
+	ip := clientIP(r)
+	access.Audit(s.db, &auth.user.Sub, "token.revoked", map[string]any{"jti": auth.claims.Jti}, &ip)
+
+	body, err := readJSON(w, r)
+	if err != nil {
+		return err
+	}
+	if record, ok := body.(map[string]any); ok {
+		if raw, ok := record["refreshToken"].(string); ok && raw != "" {
+			row, err := s.db.GetRefreshByHash(token.HashOpaque(raw))
+			if err != nil {
+				return err
+			}
+			if row != nil && row.Sub == auth.user.Sub {
+				_, _ = s.db.RevokeRefreshFamily(row.FamilyID)
+				access.Audit(s.db, &auth.user.Sub, "session.revoked", map[string]any{"familyId": row.FamilyID}, &ip)
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]bool{"success": true})
+	return nil
+}
+
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
+	auth, err := s.requireAccess(r)
+	if err != nil {
+		return err
+	}
+	body, err := readJSON(w, r)
+	if err != nil {
+		return err
+	}
+	record, err := validate.BodyRecord(body)
+	if err != nil {
+		return err
+	}
+	current, ok := record["currentPassword"].(string)
+	if !ok || current == "" {
+		return apierr.New(400, "currentPassword_required")
+	}
+	if !password.Verify(current, auth.user.PasswordHash) {
+		return apierr.New(401, "invalid_credentials")
+	}
+	next, err := validate.RequirePassword(record, "newPassword", s.settings.Get("password_min_length"))
+	if err != nil {
+		return err
+	}
+	newHash, err := password.Hash(next)
+	if err != nil {
+		return err
+	}
+	if err := s.db.SetPassword(auth.user.Sub, newHash); err != nil {
+		return err
+	}
+	_, _ = s.db.RevokeAllRefreshTokens(auth.user.Sub)
+	// Any password change invalidates outstanding reset links for this user.
+	_, _ = s.db.ConsumeAllAccountTokens(auth.user.Sub, "password_reset")
+	ip := clientIP(r)
+	access.Audit(s.db, &auth.user.Sub, "password.changed", nil, &ip)
+
+	updated, err := s.db.GetUserBySub(auth.user.Sub)
+	if err != nil {
+		return err
+	}
+	if updated == nil {
+		return apierr.New(401, "invalid_access_token")
+	}
+	pair, err := access.IssueTokenPair(s.cfg, s.db, s.settings, updated, access.NewFamilyID())
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, pair)
+	return nil
+}
+
+func (s *Server) getConfig(w http.ResponseWriter, _ *http.Request) error {
+	writeJSON(w, 200, map[string]int{
+		"passwordMinLength": s.settings.Get("password_min_length"),
+		"accessTtlSeconds":  s.settings.Get("access_ttl_seconds"),
+		"refreshTtlSeconds": s.settings.Get("refresh_ttl_seconds"),
+		"tokenTtlSeconds":   s.settings.Get("token_ttl_seconds"),
+	})
+	return nil
+}
+
+func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
+	auth, err := s.requireAccess(r)
+	if err != nil {
+		return err
+	}
+	items, err := s.db.ListActiveSessions(auth.user.Sub, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, map[string]any{"items": items})
+	return nil
+}
+
+func (s *Server) revokeSession(w http.ResponseWriter, r *http.Request) error {
+	auth, err := s.requireAccess(r)
+	if err != nil {
+		return err
+	}
+	familyID := r.PathValue("familyID")
+	revoked, err := s.db.RevokeRefreshFamilyForUser(auth.user.Sub, familyID)
+	if err != nil {
+		return err
+	}
+	if revoked == 0 {
+		return apierr.New(404, "session_not_found")
+	}
+	ip := clientIP(r)
+	access.Audit(s.db, &auth.user.Sub, "session.revoked", map[string]any{"familyId": familyID}, &ip)
+	writeJSON(w, 200, map[string]bool{"success": true})
+	return nil
+}
+
+func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
+	auth, err := s.requireAccess(r)
+	if err != nil {
+		return err
+	}
+	body, err := readJSON(w, r)
+	if err != nil {
+		return err
+	}
+	record, err := validate.BodyRecord(body)
+	if err != nil {
+		return err
+	}
+	var name, username *string
+	changed := []string{}
+	if raw, ok := record["name"]; ok && raw != nil {
+		value, err := validate.RequireString(record, "name", 128)
+		if err != nil {
+			return err
+		}
+		trimmed := strings.TrimSpace(value)
+		name = &trimmed
+		changed = append(changed, "name")
+	}
+	if raw, ok := record["username"]; ok && raw != nil {
+		value, err := validate.RequireUsername(record)
+		if err != nil {
+			return err
+		}
+		clash, err := s.db.GetUserByUsername(value)
+		if err != nil {
+			return err
+		}
+		if clash != nil && clash.Sub != auth.user.Sub {
+			return apierr.New(409, "username_taken")
+		}
+		username = &value
+		changed = append(changed, "username")
+	}
+	if name == nil && username == nil {
+		return apierr.New(400, "no_fields_provided")
+	}
+	updated, err := s.db.UpdateProfile(auth.user.Sub, store.ProfilePatch{Username: username, Name: name})
+	if err != nil {
+		if store.IsUniqueViolation(err) {
+			return apierr.New(409, "username_taken")
+		}
+		return err
+	}
+	if len(changed) > 0 {
+		ip := clientIP(r)
+		access.Audit(s.db, &auth.user.Sub, "user.updated", map[string]any{"fields": changed}, &ip)
+	}
+	if updated == nil {
+		return apierr.New(401, "invalid_access_token")
+	}
+	writeJSON(w, 200, updated.IdentityUser)
+	return nil
+}
+
+func (s *Server) passwordResetConfirm(w http.ResponseWriter, r *http.Request) error {
+	now := time.Now()
+	byIP := s.limiter.Hit("token-confirm-ip:"+clientIP(r), s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
+	if !byIP.Allowed {
+		return s.rateLimited(w, byIP.ResetAt)
+	}
+	body, err := readJSON(w, r)
+	if err != nil {
+		return err
+	}
+	record, err := validate.BodyRecord(body)
+	if err != nil {
+		return err
+	}
+	raw, err := validate.RequireString(record, "token", 512)
+	if err != nil {
+		return err
+	}
+	newPassword, err := validate.RequirePassword(record, "newPassword", s.settings.Get("password_min_length"))
+	if err != nil {
+		return err
+	}
+	jti, user, err := access.ResolveAccountToken(s.db, raw, "password_reset", now)
+	if err != nil {
+		return err
+	}
+	consumed, err := s.db.ConsumeAccountToken(jti)
+	if err != nil {
+		return err
+	}
+	if !consumed {
+		return apierr.New(401, "invalid_token")
+	}
+	newHash, err := password.Hash(newPassword)
+	if err != nil {
+		return err
+	}
+	if err := s.db.SetPassword(user.Sub, newHash); err != nil {
+		return err
+	}
+	_, _ = s.db.RevokeAllRefreshTokens(user.Sub)
+	_, _ = s.db.ConsumeAllAccountTokens(user.Sub, "password_reset")
+	ip := clientIP(r)
+	access.Audit(s.db, &user.Sub, "password.reset_completed", nil, &ip)
+	writeJSON(w, 200, map[string]bool{"success": true})
+	return nil
+}

@@ -1,0 +1,84 @@
+// Package config loads deployment configuration from the environment.
+// Runtime-tunable policy (TTLs, limits, password minimum) lives in the
+// database-backed settings store, seeded from these values on first boot.
+package config
+
+import (
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// JSONBodyLimit is the only body type this service accepts.
+const JSONBodyLimit = 1024 * 1024
+
+type Config struct {
+	Host          string
+	Port          int
+	DataDir       string
+	DBPath        string
+	APIToken      string
+	SigningSecret string
+	LogLevel      string
+	// SettingsSeeds holds raw env values for first-boot settings seeding.
+	SettingsSeeds map[string]string
+}
+
+// Getenv mirrors os.Getenv; tests inject a map-backed function.
+type Getenv func(string) string
+
+func stringEnv(getenv Getenv, name, fallback string) string {
+	if raw := strings.TrimSpace(getenv(name)); raw != "" {
+		return raw
+	}
+	return fallback
+}
+
+func intEnv(getenv Getenv, name string, fallback int) (int, error) {
+	raw := getenv(name)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return value, nil
+}
+
+func Load(getenv Getenv) (Config, error) {
+	port, err := intEnv(getenv, "AUTH_PORT", 8082)
+	if err != nil {
+		return Config{}, err
+	}
+	dataDir, err := filepath.Abs(stringEnv(getenv, "AUTH_DATA_DIR", "./data/auth"))
+	if err != nil {
+		return Config{}, err
+	}
+	dbPath, err := filepath.Abs(stringEnv(getenv, "AUTH_DB_PATH", "./data/auth/db/auth.db"))
+	if err != nil {
+		return Config{}, err
+	}
+	return Config{
+		Host:          stringEnv(getenv, "AUTH_HOST", "0.0.0.0"),
+		Port:          port,
+		DataDir:       dataDir,
+		DBPath:        dbPath,
+		APIToken:      strings.TrimSpace(getenv("AUTH_API_TOKEN")),
+		SigningSecret: strings.TrimSpace(getenv("AUTH_SIGNING_SECRET")),
+		LogLevel:      stringEnv(getenv, "LOG_LEVEL", "info"),
+		SettingsSeeds: map[string]string{
+			"access_ttl_seconds":              getenv("AUTH_ACCESS_TTL_SECONDS"),
+			"refresh_ttl_seconds":             getenv("AUTH_REFRESH_TTL_SECONDS"),
+			"token_ttl_seconds":               getenv("AUTH_TOKEN_TTL_SECONDS"),
+			"password_min_length":             getenv("AUTH_PASSWORD_MIN_LENGTH"),
+			"login_rate_limit_per_ip":         getenv("AUTH_LOGIN_RATE_LIMIT_PER_IP"),
+			"login_rate_limit_per_identifier": getenv("AUTH_LOGIN_RATE_LIMIT_PER_IDENTIFIER"),
+			"refresh_rate_limit_per_ip":       getenv("AUTH_REFRESH_RATE_LIMIT_PER_IP"),
+			"token_confirm_rate_limit_per_ip": getenv("AUTH_TOKEN_CONFIRM_RATE_LIMIT_PER_IP"),
+			"rate_limit_window_seconds":       getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS"),
+			"audit_retention_days":            getenv("AUTH_AUDIT_RETENTION_DAYS"),
+		},
+	}, nil
+}

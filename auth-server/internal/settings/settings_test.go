@@ -1,0 +1,86 @@
+package settings
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
+)
+
+func makeStore(t *testing.T) (*store.Store, *Store) {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	policy, err := New(db, map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, policy
+}
+
+func TestSeedsFirstBootOnly(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	first, err := New(db, map[string]string{
+		"access_ttl_seconds":  "120",
+		"token_ttl_seconds":   "99999",
+		"password_min_length": "not-a-number",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Get("access_ttl_seconds") != 120 {
+		t.Fatalf("seeded access ttl = %d", first.Get("access_ttl_seconds"))
+	}
+	if first.Get("token_ttl_seconds") != 3600 {
+		t.Fatal("out-of-range seed must clamp to the definition max")
+	}
+	if first.Get("password_min_length") != 8 {
+		t.Fatal("non-numeric seed must fall back to the default")
+	}
+	if first.Get("refresh_ttl_seconds") != 2592000 {
+		t.Fatal("absent seed must fall back to the default")
+	}
+
+	// The database is authoritative afterwards.
+	if _, err := first.Update(map[string]any{"access_ttl_seconds": float64(300)}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := New(db, map[string]string{"access_ttl_seconds": "999"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Get("access_ttl_seconds") != 300 {
+		t.Fatal("env must not rewrite a stored setting")
+	}
+}
+
+func TestUpdateValidation(t *testing.T) {
+	_, policy := makeStore(t)
+	updated, err := policy.Update(map[string]any{
+		"login_rate_limit_per_ip": float64(42),
+		"audit_retention_days":    float64(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated["login_rate_limit_per_ip"] != 42 || updated["audit_retention_days"] != 0 {
+		t.Fatalf("unexpected update: %v", updated)
+	}
+	if _, err := policy.Update(map[string]any{"nope": float64(1)}); err == nil {
+		t.Fatal("unknown key must fail")
+	}
+	if _, err := policy.Update(map[string]any{"access_ttl_seconds": float64(1)}); err == nil {
+		t.Fatal("out-of-range value must fail")
+	}
+	if _, err := policy.Update(map[string]any{}); err == nil {
+		t.Fatal("empty patch must fail")
+	}
+}

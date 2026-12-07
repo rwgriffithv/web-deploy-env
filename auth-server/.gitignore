@@ -1,8 +1,2 @@
-node_modules/
-dist/
-coverage/
-data/
-backups/
-*.log
-.env
-.env.*
+# Built binaries
+server

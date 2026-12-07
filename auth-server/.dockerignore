@@ -1,14 +1,9 @@
-node_modules
-dist
-data
-backups
+# Build artifacts
+server
+
+# Runtime data and secrets
+data/
 .env
 .env.*
+
 *.log
-.git
-.github
-docs
-README.md
-TODO.md
-Dockerfile
-.dockerignore

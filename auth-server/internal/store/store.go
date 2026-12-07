@@ -1,0 +1,428 @@
+// Package store owns the SQLite schema and every query. It is the single
+// mapping point between snake_case rows and domain records, mirroring the
+// TypeScript service's AuthDb.
+package store
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+const updatedAt = `strftime('%Y-%m-%dT%H:%M:%fZ','now')`
+
+const schema = `
+CREATE TABLE IF NOT EXISTS users (
+  sub TEXT PRIMARY KEY,
+  username TEXT NOT NULL COLLATE NOCASE,
+  banned_until INTEGER,
+  ban_reason TEXT,
+  name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  token_version INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  deleted_at TEXT
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username ON users(username);
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  jti TEXT PRIMARY KEY,
+  sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
+  family_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_version INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  replaced_by_jti TEXT,
+  revoked_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_sub ON refresh_tokens(sub);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id);
+CREATE TABLE IF NOT EXISTS account_tokens (
+  jti TEXT PRIMARY KEY,
+  sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
+  purpose TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL,
+  consumed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_account_tokens_sub_purpose ON account_tokens(sub, purpose);
+CREATE TABLE IF NOT EXISTS audit_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sub TEXT REFERENCES users(sub) ON DELETE SET NULL,
+  type TEXT NOT NULL,
+  metadata TEXT,
+  ip TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+) STRICT;
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  jti TEXT PRIMARY KEY,
+  sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+) STRICT;
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_audit_events_sub_created ON audit_events(sub, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_created ON audit_events(created_at DESC);
+`
+
+type IdentityUser struct {
+	Sub         string  `json:"sub"`
+	Username    string  `json:"username"`
+	BannedUntil *int64  `json:"bannedUntil"`
+	BanReason   *string `json:"banReason"`
+	Name        string  `json:"name"`
+	IsActive    bool    `json:"isActive"`
+	CreatedAt   string  `json:"createdAt"`
+	UpdatedAt   string  `json:"updatedAt"`
+}
+
+// UserRecord is the internal record for login and token paths.
+type UserRecord struct {
+	IdentityUser
+	PasswordHash string
+	TokenVersion int
+	DeletedAt    *string
+}
+
+func (u *UserRecord) IsBanned(now int64) bool {
+	return u.BannedUntil != nil && *u.BannedUntil > now
+}
+
+type NewUser struct {
+	Sub          string
+	Username     string
+	Name         string
+	PasswordHash string
+}
+
+type ListUsersOptions struct {
+	Limit    int
+	Offset   int
+	Q        string
+	Username string
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		return nil, err
+	}
+	dsn := "file:" + dbPath + "?_txlock=immediate"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	// One connection: SQLite has a single writer, and per-connection pragmas
+	// (foreign_keys, busy_timeout) then apply to every query.
+	db.SetMaxOpenConns(1)
+	for _, pragma := range []string{
+		"journal_mode = WAL",
+		"synchronous = NORMAL",
+		"foreign_keys = ON",
+		"busy_timeout = 5000",
+	} {
+		if _, err := db.Exec("PRAGMA " + pragma); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	// One current schema only (migration-standards.md): no runtime upgrades
+	// of older tables. Pre-release databases are recreated by operator
+	// tooling, never migrated by this code path.
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) Ping() bool {
+	var one int
+	return s.db.QueryRow("SELECT 1").Scan(&one) == nil
+}
+
+// IsUniqueViolation reports only SQLite uniqueness errors; other failures
+// must surface as 500s.
+func IsUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
+}
+
+const userColumns = `sub, username, banned_until, ban_reason, name, password_hash,
+	is_active, token_version, created_at, updated_at, deleted_at`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanUser(row rowScanner) (*UserRecord, error) {
+	var (
+		u         UserRecord
+		banned    sql.NullInt64
+		banReason sql.NullString
+		isActive  int
+		deletedAt sql.NullString
+	)
+	if err := row.Scan(
+		&u.Sub, &u.Username, &banned, &banReason, &u.Name, &u.PasswordHash,
+		&isActive, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt, &deletedAt,
+	); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if banned.Valid {
+		v := banned.Int64
+		u.BannedUntil = &v
+	}
+	if banReason.Valid {
+		v := banReason.String
+		u.BanReason = &v
+	}
+	if deletedAt.Valid {
+		v := deletedAt.String
+		u.DeletedAt = &v
+	}
+	u.IsActive = isActive == 1
+	return &u, nil
+}
+
+func (s *Store) InsertUser(user NewUser) (*UserRecord, error) {
+	_, err := s.db.Exec(
+		`INSERT INTO users (sub, username, name, password_hash) VALUES (?, ?, ?, ?)`,
+		user.Sub, user.Username, user.Name, user.PasswordHash,
+	)
+	if err != nil {
+		return nil, err
+	}
+	record, err := s.GetUserBySub(user.Sub)
+	if err != nil {
+		return nil, err
+	}
+	if record == nil {
+		return nil, fmt.Errorf("failed to read user row %s", user.Sub)
+	}
+	return record, nil
+}
+
+func (s *Store) GetUserBySub(sub string) (*UserRecord, error) {
+	return scanUser(s.db.QueryRow(`SELECT `+userColumns+` FROM users WHERE sub = ?`, sub))
+}
+
+func (s *Store) GetUserByUsername(username string) (*UserRecord, error) {
+	return scanUser(
+		s.db.QueryRow(`SELECT `+userColumns+` FROM users WHERE username = ? COLLATE NOCASE`, username),
+	)
+}
+
+const visibleUsers = "deleted_at IS NULL"
+
+func userFilter(options ListUsersOptions) (string, []any) {
+	clauses := []string{visibleUsers}
+	args := []any{}
+	if options.Q != "" {
+		pattern := "%" + escapeLike(options.Q) + "%"
+		clauses = append(clauses, `(username LIKE ? ESCAPE '\' OR name LIKE ? ESCAPE '\')`)
+		args = append(args, pattern, pattern)
+	}
+	if options.Username != "" {
+		clauses = append(clauses, "username = ? COLLATE NOCASE")
+		args = append(args, options.Username)
+	}
+	return strings.Join(clauses, " AND "), args
+}
+
+func escapeLike(value string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return replacer.Replace(value)
+}
+
+func (s *Store) ListUsers(options ListUsersOptions) ([]IdentityUser, error) {
+	where, args := userFilter(options)
+	args = append(args, options.Limit, options.Offset)
+	rows, err := s.db.Query(
+		`SELECT `+userColumns+` FROM users WHERE `+where+`
+		 ORDER BY created_at DESC, sub DESC LIMIT ? OFFSET ?`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	users := []IdentityUser{}
+	for rows.Next() {
+		record, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, record.IdentityUser)
+	}
+	return users, rows.Err()
+}
+
+func (s *Store) CountMatchingUsers(options ListUsersOptions) (int, error) {
+	where, args := userFilter(options)
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE `+where, args...).Scan(&count)
+	return count, err
+}
+
+type ProfilePatch struct {
+	Username *string
+	Name     *string
+	IsActive *bool
+}
+
+func (s *Store) UpdateProfile(sub string, patch ProfilePatch) (*UserRecord, error) {
+	sets := []string{"updated_at = " + updatedAt}
+	args := []any{}
+	if patch.Username != nil {
+		sets = append(sets, "username = ?")
+		args = append(args, *patch.Username)
+	}
+	if patch.Name != nil {
+		sets = append(sets, "name = ?")
+		args = append(args, *patch.Name)
+	}
+	if patch.IsActive != nil {
+		sets = append(sets, "is_active = ?")
+		if *patch.IsActive {
+			args = append(args, 1)
+		} else {
+			args = append(args, 0)
+		}
+	}
+	args = append(args, sub)
+	if _, err := s.db.Exec(`UPDATE users SET `+strings.Join(sets, ", ")+` WHERE sub = ?`, args...); err != nil {
+		return nil, err
+	}
+	return s.GetUserBySub(sub)
+}
+
+func (s *Store) SetPassword(sub, passwordHash string) error {
+	_, err := s.db.Exec(
+		`UPDATE users SET password_hash = ?, token_version = token_version + 1,
+		   updated_at = `+updatedAt+` WHERE sub = ?`,
+		passwordHash, sub,
+	)
+	return err
+}
+
+// BumpTokenVersion invalidates every outstanding access token for the user.
+func (s *Store) BumpTokenVersion(sub string) error {
+	_, err := s.db.Exec(
+		`UPDATE users SET token_version = token_version + 1, updated_at = `+updatedAt+` WHERE sub = ?`,
+		sub,
+	)
+	return err
+}
+
+func (s *Store) BanUser(sub string, bannedUntil int64, reason *string) (*UserRecord, error) {
+	if _, err := s.db.Exec(
+		`UPDATE users SET banned_until = ?, ban_reason = ?, updated_at = `+updatedAt+` WHERE sub = ?`,
+		bannedUntil, reason, sub,
+	); err != nil {
+		return nil, err
+	}
+	return s.GetUserBySub(sub)
+}
+
+func (s *Store) UnbanUser(sub string) (*UserRecord, error) {
+	if _, err := s.db.Exec(
+		`UPDATE users SET banned_until = NULL, ban_reason = NULL, updated_at = `+updatedAt+` WHERE sub = ?`,
+		sub,
+	); err != nil {
+		return nil, err
+	}
+	return s.GetUserBySub(sub)
+}
+
+func (s *Store) SoftDeleteUser(sub string) (bool, error) {
+	result, err := s.db.Exec(
+		`UPDATE users SET deleted_at = `+updatedAt+`, is_active = 0,
+		   token_version = token_version + 1, updated_at = `+updatedAt+`
+		 WHERE sub = ? AND deleted_at IS NULL`,
+		sub,
+	)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed > 0, err
+}
+
+func (s *Store) RestoreUser(sub string) (*UserRecord, error) {
+	result, err := s.db.Exec(
+		`UPDATE users SET deleted_at = NULL, is_active = 1, updated_at = `+updatedAt+`
+		 WHERE sub = ? AND deleted_at IS NOT NULL`,
+		sub,
+	)
+	if err != nil {
+		return nil, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil || changed == 0 {
+		return nil, err
+	}
+	return s.GetUserBySub(sub)
+}
+
+// PurgeUser hard-deletes a soft-deleted user. Refresh/account tokens cascade;
+// audit rows survive anonymized.
+func (s *Store) PurgeUser(sub string) (bool, error) {
+	result, err := s.db.Exec("DELETE FROM users WHERE sub = ? AND deleted_at IS NOT NULL", sub)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed > 0, err
+}
+
+func (s *Store) CountUsers() (total, active int, err error) {
+	err = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE ` + visibleUsers).Scan(&total)
+	if err != nil {
+		return 0, 0, err
+	}
+	err = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE ` + visibleUsers + ` AND is_active = 1`).Scan(&active)
+	return total, active, err
+}
+
+func (s *Store) GetSetting(key string) *string {
+	var value string
+	if err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value); err != nil {
+		return nil
+	}
+	return &value
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(
+		`INSERT INTO settings (key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+		   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+		key, value,
+	)
+	return err
+}
