@@ -1,4 +1,7 @@
-FROM node:22-bookworm-slim
+# Node/TypeScript webapp runtime base: Node 22 (slim) with UID/GID 1000
+# `developer`. Built by bootstrap.sh; the webapp image and the development base
+# inherit from it.
+FROM node:22.22.3-bookworm-slim
 
 # Prevent unnecessary npm noise
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
@@ -7,14 +10,14 @@ ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
 # Install core system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-&& rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/*
 
 # Remove pre-existing node user (uid 1000) to avoid uid conflict with host
 RUN userdel node 2>/dev/null; groupdel node 2>/dev/null; true
 
 # Create standard developer user at uid 1000 (matches common host uid)
-RUN groupadd -g 1000 developer && \
-    useradd -m -u 1000 -g developer -s /bin/bash developer
+RUN groupadd -g 1000 developer \
+    && useradd -m -u 1000 -g developer -s /bin/bash developer
 
 WORKDIR /app
 USER developer

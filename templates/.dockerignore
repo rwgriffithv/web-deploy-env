@@ -27,6 +27,7 @@ test-results/
 .devcontainer/
 .devc*/
 .opencode/
+.opencode-state/
 agent-dev-env/
 web-deploy-env/
 

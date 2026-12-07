@@ -57,18 +57,42 @@ if [[ -n "${REMOTE_CONTAINERS:-}" ]] || [[ -n "${CODESPACES:-}" ]]; then
 fi
 
 ########################################
-# Build Default Prod Base Image
+# Build Base Images
 ########################################
 
 IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
-DEFAULT_PROD_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-base:latest"
 
-if [[ "$FORCE_OVERWRITE" == true ]] || [[ -z "$(docker images -q "${DEFAULT_PROD_BASE_IMAGE}")" ]]; then
-    info "Building default prod base image: ${DEFAULT_PROD_BASE_IMAGE}..."
-    docker build -t "${DEFAULT_PROD_BASE_IMAGE}" -f "${SUBMODULE_DIR}/Dockerfile.base" "${SUBMODULE_DIR}"
-    success "Built base image."
+# Webapp deployment base (Node/TypeScript runtime).
+DEFAULT_TS_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-ts-base:latest"
+if [[ "$FORCE_OVERWRITE" == true ]] || [[ -z "$(docker images -q "${DEFAULT_TS_BASE_IMAGE}")" ]]; then
+    info "Building webapp base image: ${DEFAULT_TS_BASE_IMAGE}..."
+    docker build -t "${DEFAULT_TS_BASE_IMAGE}" -f "${SUBMODULE_DIR}/Dockerfile.ts-base" "${SUBMODULE_DIR}"
+    success "Built webapp base image."
 else
-    success "Default prod base image ${DEFAULT_PROD_BASE_IMAGE} already exists."
+    success "Webapp base image ${DEFAULT_TS_BASE_IMAGE} already exists."
+fi
+
+# Go service runtime base (never the Node webapp image).
+DEFAULT_GO_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-go-base:latest"
+if [[ "$FORCE_OVERWRITE" == true ]] || [[ -z "$(docker images -q "${DEFAULT_GO_BASE_IMAGE}")" ]]; then
+    info "Building Go service base image: ${DEFAULT_GO_BASE_IMAGE}..."
+    docker build -t "${DEFAULT_GO_BASE_IMAGE}" -f "${SUBMODULE_DIR}/Dockerfile.go-base" "${SUBMODULE_DIR}"
+    success "Built Go service base image."
+else
+    success "Go service base image ${DEFAULT_GO_BASE_IMAGE} already exists."
+fi
+
+# Development base for parent-project devcontainers (TS + Go toolchains).
+# Built from the webapp base and never deployed.
+DEFAULT_DEV_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-dev-base:latest"
+if [[ "$FORCE_OVERWRITE" == true ]] || [[ -z "$(docker images -q "${DEFAULT_DEV_BASE_IMAGE}")" ]]; then
+    info "Building development base image: ${DEFAULT_DEV_BASE_IMAGE}..."
+    docker build -t "${DEFAULT_DEV_BASE_IMAGE}" \
+        --build-arg IMAGE_REGISTRY="${IMAGE_REGISTRY}" \
+        -f "${SUBMODULE_DIR}/Dockerfile.dev-base" "${SUBMODULE_DIR}"
+    success "Built development base image."
+else
+    success "Development base image ${DEFAULT_DEV_BASE_IMAGE} already exists."
 fi
 
 ########################################
@@ -167,7 +191,7 @@ done
 ########################################
 
 info "Syncing infrastructure templates..."
-ln -sf "${SUBMODULE_REL}/templates/Dockerfile" "${PROJECT_DIR}/Dockerfile"
+ln -sf "${SUBMODULE_REL}/templates/Dockerfile.ts" "${PROJECT_DIR}/Dockerfile"
 ln -sf "${SUBMODULE_REL}/templates/docker-compose.yml" "${PROJECT_DIR}/docker-compose.yml"
 ln -sf "${SUBMODULE_REL}/templates/Caddyfile" "${PROJECT_DIR}/Caddyfile"
 ln -sf "${SUBMODULE_REL}/templates/.dockerignore" "${PROJECT_DIR}/.dockerignore"

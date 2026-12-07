@@ -1,0 +1,15 @@
+# Common runtime base for Go backend services (auth-server, media-server).
+# Deliberately separate from Dockerfile.ts-base, which is the Node/TypeScript
+# webapp image: Go services ship static binaries and need no Node runtime.
+FROM debian:bookworm-20261123-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Same UID/GID as the rest of the stack so bind-mounted data stays 1000:1000.
+RUN groupadd -g 1000 developer \
+    && useradd -m -u 1000 -g developer -s /bin/bash developer
+
+WORKDIR /app
+USER developer
