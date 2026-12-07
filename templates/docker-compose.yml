@@ -19,8 +19,8 @@ services:
       dockerfile: Dockerfile
       target: prod
       args:
-      - DEV_BASE_IMAGE=${DEV_BASE_IMAGE:-local/web-deploy-base:latest}
-      - PROD_BASE_IMAGE=${PROD_BASE_IMAGE:-local/web-deploy-base:latest}
+      - DEV_BASE_IMAGE=${DEV_BASE_IMAGE:-local/web-deploy-ts-base:latest}
+      - PROD_BASE_IMAGE=${PROD_BASE_IMAGE:-local/web-deploy-ts-base:latest}
     restart: unless-stopped
     logging: *default-logging
     volumes:
@@ -50,6 +50,10 @@ services:
     tmpfs:
       - /tmp
       - /app/.next/cache
+      # Next.js writes response-cache entries to .next/server/route-cache at
+      # runtime; the root filesystem is read-only, so only that subdirectory
+      # gets a tmpfs (the rest of .next/server holds the server bundles).
+      - /app/.next/server/route-cache
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -61,6 +65,7 @@ services:
   media:
     build:
       context: ./web-deploy-env/media-server
+      dockerfile: Dockerfile
       args:
         - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
     image: ${IMAGE_REGISTRY:-local}/media-server:latest
@@ -86,7 +91,7 @@ services:
     tmpfs:
       - /tmp
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "/app/server", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -96,6 +101,7 @@ services:
   auth:
     build:
       context: ./web-deploy-env/auth-server
+      dockerfile: ../templates/Dockerfile.go
       args:
         - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
     image: ${IMAGE_REGISTRY:-local}/auth-server:latest
@@ -120,7 +126,7 @@ services:
     tmpfs:
       - /tmp
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8082/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "/app/server", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3
