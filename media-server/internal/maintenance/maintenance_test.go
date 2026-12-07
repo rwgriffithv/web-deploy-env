@@ -1,0 +1,127 @@
+package maintenance
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/singleflight"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
+)
+
+const hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+func newDeps(t *testing.T) Deps {
+	t.Helper()
+	dir := t.TempDir()
+	fileStorage := storage.New(filepath.Join(dir, "media"))
+	if err := fileStorage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	policy, err := settings.New(db, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Deps{DB: db, Storage: fileStorage, Settings: policy, Flight: &singleflight.Flight{}}
+}
+
+func TestPurgesSoftDeletedMedia(t *testing.T) {
+	deps := newDeps(t)
+	if _, err := deps.DB.InsertMedia(store.NewMedia{
+		ID: hash, OriginalName: "old.png", Mime: "image/png", Ext: "png",
+		Size: 1, Kind: store.KindImage, Visibility: store.VisibilityPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	original, err := deps.Storage.OriginalPath(hash, "png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(original), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deps.DB.SoftDelete(hash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deps.Settings.Update(map[string]any{"deleted_retention_days": float64(0)}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := RunGC(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.PurgedMedia != 1 || result.RemovedFiles != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+	if row, _ := deps.DB.GetMedia(hash); row != nil {
+		t.Fatal("row should be purged")
+	}
+	if deps.Storage.Exists(original) {
+		t.Fatal("file should be removed")
+	}
+}
+
+func TestRunsUploadSweep(t *testing.T) {
+	deps := newDeps(t)
+	calls := 0
+	deps.CleanUpExpiredUploads = func() (int, error) {
+		calls++
+		return 3, nil
+	}
+	result, err := RunGC(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || result.RemovedUploads != 3 {
+		t.Fatalf("calls = %d, result = %+v", calls, result)
+	}
+}
+
+func TestKeepsTusFilesOutOfTempSweep(t *testing.T) {
+	deps := newDeps(t)
+	tusFile := filepath.Join(deps.Storage.TmpDir(), "tus", "active-upload")
+	if err := os.MkdirAll(filepath.Dir(tusFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tusFile, []byte("in progress"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := timeHoursAgo(48)
+	if err := os.Chtimes(tusFile, old, old); err != nil {
+		t.Fatal(err)
+	}
+	result, err := RunGC(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RemovedTmp != 0 || !deps.Storage.Exists(tusFile) {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestStartStopsWithContext(t *testing.T) {
+	deps := newDeps(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := Start(ctx, deps, logger)
+	cancel()
+	stop()
+}
+
+func timeHoursAgo(hours int) (result time.Time) {
+	return time.Now().Add(-time.Duration(hours) * time.Hour)
+}

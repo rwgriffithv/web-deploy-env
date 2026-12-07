@@ -1,0 +1,162 @@
+// Package config loads deployment configuration from the environment.
+// Runtime-tunable policy lives in the database-backed settings store, seeded
+// from these values on first boot.
+package config
+
+import (
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// JSONBodyLimit bounds buffered JSON/form bodies; file bytes stream.
+const JSONBodyLimit = 1024 * 1024
+
+type VariantConfig struct {
+	Name  string `json:"name"`
+	Width int    `json:"width"`
+}
+
+type Config struct {
+	Host           string
+	Port           int
+	DataDir        string
+	DBPath         string
+	TusDir         string
+	APIToken       string
+	SigningSecret  string
+	MaxUploadBytes int64
+	MaxPixels      int
+	Variants       []VariantConfig
+	AllowedMime    []string
+	StripMetadata  bool
+	LogLevel       string
+	SettingsSeeds  map[string]string
+}
+
+var defaultVariants = []VariantConfig{
+	{Name: "thumb", Width: 256},
+	{Name: "sm", Width: 640},
+	{Name: "md", Width: 1280},
+	{Name: "lg", Width: 1920},
+}
+
+var variantName = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+
+func stringEnv(getenv func(string) string, name, fallback string) string {
+	if raw := strings.TrimSpace(getenv(name)); raw != "" {
+		return raw
+	}
+	return fallback
+}
+
+func intEnv(getenv func(string) string, name string, fallback int) (int, error) {
+	raw := getenv(name)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return value, nil
+}
+
+func boolEnv(getenv func(string) string, name string, fallback bool) bool {
+	raw := getenv(name)
+	if raw == "" {
+		return fallback
+	}
+	return raw == "true" || raw == "1"
+}
+
+func parseVariants(getenv func(string) string) ([]VariantConfig, error) {
+	raw := getenv("MEDIA_VARIANTS")
+	if raw == "" {
+		return defaultVariants, nil
+	}
+	variants := []VariantConfig{}
+	for _, entry := range strings.Split(raw, ",") {
+		parts := strings.Split(strings.TrimSpace(entry), ":")
+		if len(parts) != 2 || !variantName.MatchString(parts[0]) {
+			return nil, fmt.Errorf("invalid MEDIA_VARIANTS entry: %s", entry)
+		}
+		width, err := strconv.Atoi(parts[1])
+		if err != nil || width <= 0 {
+			return nil, fmt.Errorf("invalid MEDIA_VARIANTS width: %s", entry)
+		}
+		variants = append(variants, VariantConfig{Name: parts[0], Width: width})
+	}
+	if len(variants) == 0 {
+		return nil, fmt.Errorf("MEDIA_VARIANTS must contain at least one entry")
+	}
+	return variants, nil
+}
+
+func Load(getenv func(string) string) (Config, error) {
+	port, err := intEnv(getenv, "MEDIA_PORT", 8081)
+	if err != nil {
+		return Config{}, err
+	}
+	maxUploadMB, err := intEnv(getenv, "MEDIA_MAX_UPLOAD_MB", 100)
+	if err != nil {
+		return Config{}, err
+	}
+	maxPixels, err := intEnv(getenv, "MEDIA_MAX_PIXELS", 50_000_000)
+	if err != nil {
+		return Config{}, err
+	}
+	variants, err := parseVariants(getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	dataDir, err := filepath.Abs(stringEnv(getenv, "MEDIA_DATA_DIR", "./data/media"))
+	if err != nil {
+		return Config{}, err
+	}
+	dbPath, err := filepath.Abs(stringEnv(getenv, "MEDIA_DB_PATH", "./data/media/db/media.db"))
+	if err != nil {
+		return Config{}, err
+	}
+	tusDir, err := filepath.Abs(stringEnv(getenv, "MEDIA_TUS_DIR", filepath.Join(dataDir, "tmp", "tus")))
+	if err != nil {
+		return Config{}, err
+	}
+	allowed := []string{}
+	if raw := getenv("MEDIA_ALLOWED_MIME"); raw != "" {
+		for _, value := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				allowed = append(allowed, trimmed)
+			}
+		}
+	}
+	return Config{
+		Host:           stringEnv(getenv, "MEDIA_HOST", "0.0.0.0"),
+		Port:           port,
+		DataDir:        dataDir,
+		DBPath:         dbPath,
+		TusDir:         tusDir,
+		APIToken:       strings.TrimSpace(getenv("MEDIA_API_TOKEN")),
+		SigningSecret:  strings.TrimSpace(getenv("MEDIA_SIGNING_SECRET")),
+		MaxUploadBytes: int64(maxUploadMB) * 1024 * 1024,
+		MaxPixels:      maxPixels,
+		Variants:       variants,
+		AllowedMime:    allowed,
+		StripMetadata:  boolEnv(getenv, "MEDIA_STRIP_METADATA", true),
+		LogLevel:       stringEnv(getenv, "LOG_LEVEL", "info"),
+		SettingsSeeds: map[string]string{
+			"rate_limit_public":     getenv("MEDIA_RATE_LIMIT_PUBLIC"),
+			"rate_limit_private":    getenv("MEDIA_RATE_LIMIT_PRIVATE"),
+			"rate_limit_upload":     getenv("MEDIA_RATE_LIMIT_UPLOAD"),
+			"max_upload_mb":         getenv("MEDIA_MAX_UPLOAD_MB"),
+			"max_total_gb":          getenv("MEDIA_MAX_TOTAL_GB"),
+			"private_url_ttl":       getenv("MEDIA_PRIVATE_URL_TTL"),
+			"transform_concurrency": getenv("MEDIA_TRANSFORM_CONCURRENCY"),
+			"transform_queue":       getenv("MEDIA_TRANSFORM_QUEUE"),
+			"tus_expiration_hours":  getenv("MEDIA_TUS_EXPIRATION_HOURS"),
+			"gc_interval_hours":     getenv("MEDIA_GC_INTERVAL_HOURS"),
+		},
+	}, nil
+}

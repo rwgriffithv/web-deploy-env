@@ -1,0 +1,335 @@
+package httpapi
+
+import (
+	"encoding/base64"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+var samplePDF = []byte("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<<>>\n%%EOF\n")
+var privatePDF = []byte("%PDF-1.5\nprivate document\n%%EOF\n")
+
+func (e *env) upload(t *testing.T, content []byte, contentType, filename, visibility, allowedKinds string) (*http.Response, []byte) {
+	t.Helper()
+	headers := map[string]string{
+		"Authorization": "Bearer " + apiToken,
+		"Content-Type":  contentType,
+		"X-Filename":    filename,
+		"X-Visibility":  visibility,
+	}
+	if allowedKinds != "" {
+		headers["X-Allowed-Kinds"] = allowedKinds
+	}
+	return e.request(t, http.MethodPost, "/media/api/v1/media", headers, content)
+}
+
+func TestDocumentLifecycle(t *testing.T) {
+	e := newEnv(t)
+	response, payload := e.upload(t, samplePDF, "application/pdf", "doc.pdf", "public", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("upload = %d %s", response.StatusCode, payload)
+	}
+	media := decode(t, payload)
+	hash := media["id"].(string)
+	if media["mime"] != "application/pdf" || media["ext"] != "pdf" || media["kind"] != "document" {
+		t.Fatalf("media = %v", media)
+	}
+
+	originalPath := "/media/public/" + hash + "/original.pdf"
+	response, body := e.request(t, http.MethodGet, originalPath, nil, nil)
+	if response.StatusCode != http.StatusOK || string(body) != string(samplePDF) {
+		t.Fatalf("read = %d %q", response.StatusCode, body)
+	}
+	if response.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("cache-control = %q", response.Header.Get("Cache-Control"))
+	}
+	if response.Header.Get("Content-Type") != "application/pdf" {
+		t.Fatalf("content-type = %q", response.Header.Get("Content-Type"))
+	}
+	if disposition := response.Header.Get("Content-Disposition"); !strings.HasPrefix(disposition, "attachment;") {
+		t.Fatalf("content-disposition = %q", disposition)
+	}
+	if response.Header.Get("Content-Security-Policy") != "sandbox; default-src 'none'" {
+		t.Fatal("missing document sandbox")
+	}
+	if response.Header.Get("Accept-Ranges") != "bytes" {
+		t.Fatal("missing accept-ranges")
+	}
+
+	response, body = e.request(t, http.MethodGet, originalPath, map[string]string{"Range": "bytes=0-3"}, nil)
+	if response.StatusCode != http.StatusPartialContent || string(body) != "%PDF" {
+		t.Fatalf("range = %d %q", response.StatusCode, body)
+	}
+
+	response, _ = e.request(t, http.MethodHead, originalPath, nil, nil)
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Length") == "" {
+		t.Fatalf("head = %d", response.StatusCode)
+	}
+
+	etag := response.Header.Get("ETag")
+	if etag == "" {
+		t.Fatal("missing etag")
+	}
+	response, _ = e.request(t, http.MethodGet, originalPath, map[string]string{"If-None-Match": etag}, nil)
+	if response.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional = %d", response.StatusCode)
+	}
+
+	_, payload = e.api(t, http.MethodGet, "/media/api/v1/media?visibility=public", nil)
+	items := decode(t, payload)["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("items = %v", items)
+	}
+
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/media/"+hash, nil)
+	if response.StatusCode != http.StatusOK || decode(t, payload)["originalName"] != "doc.pdf" {
+		t.Fatalf("metadata = %d %s", response.StatusCode, payload)
+	}
+
+	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+hash+"?purge=true", nil)
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"purged":true`) {
+		t.Fatalf("purge = %d %s", response.StatusCode, payload)
+	}
+	response, _ = e.request(t, http.MethodGet, originalPath, nil, nil)
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("after purge = %d", response.StatusCode)
+	}
+}
+
+func TestPrivateMediaAndSigning(t *testing.T) {
+	e := newEnv(t)
+	response, payload := e.upload(t, privatePDF, "application/pdf", "secret.pdf", "private", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("upload = %d %s", response.StatusCode, payload)
+	}
+	hash := decode(t, payload)["id"].(string)
+
+	if response, _ := e.request(t, http.MethodGet, "/media/public/"+hash+"/original.pdf", nil, nil); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("public read of private media = %d", response.StatusCode)
+	}
+
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media/"+hash+"/sign", []byte(`{"file":"original.pdf","ttl":300}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("sign = %d %s", response.StatusCode, payload)
+	}
+	signed := decode(t, payload)
+	signedURL := signed["url"].(string)
+	if signed["ttl"] != float64(300) {
+		t.Fatalf("signed = %v", signed)
+	}
+
+	response, body := e.request(t, http.MethodGet, signedURL, nil, nil)
+	if response.StatusCode != http.StatusOK || string(body) != string(privatePDF) {
+		t.Fatalf("signed read = %d %q", response.StatusCode, body)
+	}
+	if response.Header.Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("cache-control = %q", response.Header.Get("Cache-Control"))
+	}
+	if response.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatal("missing referrer policy")
+	}
+
+	tampered := strings.Replace(signedURL, "sig=", "sig=00", 1)
+	if response, _ := e.request(t, http.MethodGet, tampered, nil, nil); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered = %d", response.StatusCode)
+	}
+	expired := signedURL[:strings.Index(signedURL, "exp=")] + "exp=1&sig=" + signedURL[strings.Index(signedURL, "sig=")+4:]
+	if response, _ := e.request(t, http.MethodGet, expired, nil, nil); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired = %d", response.StatusCode)
+	}
+
+	response, _ = e.api(t, http.MethodPost, "/media/api/v1/media/"+hash+"/sign", []byte(`{"file":"bogus.avif"}`))
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid file = %d", response.StatusCode)
+	}
+	if response, _ := e.request(t, http.MethodGet, "/media/private/"+hash+"/original.pdf?exp=9999999999&sig=deadbeef", nil, nil); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unsigned private read = %d", response.StatusCode)
+	}
+}
+
+func metadataHeader(values map[string]string) string {
+	parts := []string{}
+	for key, value := range values {
+		parts = append(parts, key+" "+base64.StdEncoding.EncodeToString([]byte(value)))
+	}
+	return strings.Join(parts, ",")
+}
+
+func (e *env) createGrant(t *testing.T) string {
+	t.Helper()
+	response, payload := e.api(t, http.MethodPost, "/media/api/v1/upload-grants", []byte(`{"maxBytes":1048576,"ttl":300}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("grant = %d %s", response.StatusCode, payload)
+	}
+	return decode(t, payload)["token"].(string)
+}
+
+func (e *env) tusCreate(t *testing.T, grant string, length int) (*http.Response, string) {
+	t.Helper()
+	headers := map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   strconv.Itoa(length),
+		"Upload-Metadata": metadataHeader(map[string]string{"filename": "tus.pdf", "visibility": "public"}),
+		"Authorization":   "Upload " + grant,
+	}
+	response, _ := e.request(t, http.MethodPost, "/media/uploads", headers, nil)
+	return response, response.Header.Get("Location")
+}
+
+func TestTusUploads(t *testing.T) {
+	e := newEnv(t)
+	grant := e.createGrant(t)
+
+	response, location := e.tusCreate(t, grant, len(samplePDF))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d", response.StatusCode)
+	}
+	if !strings.HasPrefix(location, "/media/uploads/") {
+		t.Fatalf("location = %q", location)
+	}
+	id := strings.TrimPrefix(location, "/media/uploads/")
+
+	response, payload := e.request(t, http.MethodPatch, location, map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+		"Authorization": "Upload " + grant,
+	}, samplePDF)
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("patch = %d %s", response.StatusCode, payload)
+	}
+	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id+".info")); !os.IsNotExist(err) {
+		t.Fatalf("tus metadata should be cleaned, err = %v", err)
+	}
+	_, payload = e.api(t, http.MethodGet, "/media/api/v1/media", nil)
+	items := decode(t, payload)["items"].([]any)
+	found := false
+	for _, entry := range items {
+		if entry.(map[string]any)["originalName"] == "tus.pdf" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("ingested media missing: %v", items)
+	}
+
+	// The grant is bound to the first upload it created.
+	response, _ = e.tusCreate(t, grant, 4)
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("grant reuse = %d", response.StatusCode)
+	}
+
+	// A different grant cannot touch an upload it did not create.
+	other := e.createGrant(t)
+	response, _ = e.request(t, http.MethodHead, location, map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Authorization": "Upload " + other,
+	}, nil)
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("grant mismatch = %d", response.StatusCode)
+	}
+
+	response, _ = e.request(t, http.MethodPost, "/media/uploads", map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Authorization": "Upload " + other,
+	}, nil)
+	if response.StatusCode != http.StatusLengthRequired {
+		t.Fatalf("missing length = %d", response.StatusCode)
+	}
+	response, _ = e.request(t, http.MethodPost, "/media/uploads", map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Length": "99999999",
+		"Authorization": "Upload " + other,
+	}, nil)
+	if response.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized = %d", response.StatusCode)
+	}
+}
+
+func TestTusExpirationSweep(t *testing.T) {
+	e := newEnv(t)
+	grant := e.createGrant(t)
+	response, location := e.tusCreate(t, grant, 4)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create = %d", response.StatusCode)
+	}
+	id := strings.TrimPrefix(location, "/media/uploads/")
+	infoPath := filepath.Join(e.cfg.TusDir, id+".info")
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(infoPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	response, payload := e.api(t, http.MethodPost, "/media/api/v1/maintenance/gc", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("gc = %d %s", response.StatusCode, payload)
+	}
+	body := decode(t, payload)
+	if body["removedUploads"].(float64) < 1 {
+		t.Fatalf("removedUploads = %v", body["removedUploads"])
+	}
+	if _, err := os.Stat(infoPath); !os.IsNotExist(err) {
+		t.Fatalf("expired info file remains: %v", err)
+	}
+}
+
+func TestInternalUploadLimits(t *testing.T) {
+	e := newEnv(t)
+
+	oversized := make([]byte, 1024*1024+1)
+	response, _ := e.upload(t, oversized, "application/octet-stream", "big.bin", "public", "")
+	if response.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("streamed oversized = %d", response.StatusCode)
+	}
+
+	jsonBody := []byte(`{"padding":"` + strings.Repeat("x", 1024*1024) + `"}`)
+	response, _ = e.upload(t, jsonBody, "application/json", "body.json", "public", "")
+	if response.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("json oversized = %d", response.StatusCode)
+	}
+
+	response, _ = e.upload(t, []byte(`{}`), "application/json", "body.json", "public", "")
+	if response.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("buffered json = %d", response.StatusCode)
+	}
+
+	response, _ = e.upload(t, samplePDF, "application/pdf", "doc.pdf", "public", "video")
+	if response.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("allowed kinds = %d", response.StatusCode)
+	}
+}
+
+func TestStatsAndGC(t *testing.T) {
+	e := newEnv(t)
+	response, payload := e.api(t, http.MethodGet, "/media/api/v1/stats", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("stats = %d", response.StatusCode)
+	}
+	body := decode(t, payload)
+	counters := body["counters"].(map[string]any)
+	if counters["requests"].(float64) <= 0 {
+		t.Fatalf("counters = %v", counters)
+	}
+	storage := body["storage"].(map[string]any)
+	for _, key := range []string{"bytes", "media", "variants"} {
+		if _, ok := storage[key]; !ok {
+			t.Fatalf("storage missing %q: %v", key, storage)
+		}
+	}
+
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/maintenance/gc", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("gc = %d %s", response.StatusCode, payload)
+	}
+	gc := decode(t, payload)
+	for _, key := range []string{"purgedMedia", "removedFiles", "removedGrants", "removedUploads", "removedTmp"} {
+		if _, ok := gc[key]; !ok {
+			t.Fatalf("gc missing %q: %v", key, gc)
+		}
+	}
+}

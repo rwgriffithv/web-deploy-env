@@ -1,0 +1,103 @@
+package settings
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
+)
+
+func newSettings(t *testing.T, caps map[string]int, seeds map[string]string) (*Store, *store.Store) {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	policy, err := New(db, caps, seeds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return policy, db
+}
+
+func TestSeedsEveryDefinition(t *testing.T) {
+	policy, _ := newSettings(t, nil, nil)
+	if len(policy.All()) != len(Definitions) {
+		t.Fatalf("settings = %d, definitions = %d", len(policy.All()), len(Definitions))
+	}
+	if policy.Get("max_total_gb") != 20 {
+		t.Fatalf("max_total_gb = %d", policy.Get("max_total_gb"))
+	}
+}
+
+func TestUpdateValidatesAndPersists(t *testing.T) {
+	policy, db := newSettings(t, nil, nil)
+	updated, err := policy.Update(map[string]any{"rate_limit_public": float64(99)})
+	if err != nil || updated["rate_limit_public"] != 99 {
+		t.Fatalf("update: %v, %v", updated, err)
+	}
+	if policy.Get("rate_limit_public") != 99 {
+		t.Fatal("value not applied")
+	}
+	for _, patch := range []map[string]any{
+		{"rate_limit_public": float64(0)},
+		{"not_a_setting": float64(1)},
+		{},
+	} {
+		if _, err := policy.Update(patch); err == nil {
+			t.Fatalf("expected rejection for %v", patch)
+		}
+	}
+	if policy.Get("rate_limit_public") != 99 {
+		t.Fatal("rejected update changed the value")
+	}
+	reloaded, err := New(db, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Get("rate_limit_public") != 99 {
+		t.Fatal("value did not persist")
+	}
+}
+
+func TestUpdateRoundsLikeTypeScript(t *testing.T) {
+	policy, _ := newSettings(t, nil, nil)
+	updated, err := policy.Update(map[string]any{"rate_limit_public": 99.7})
+	if err != nil || updated["rate_limit_public"] != 100 {
+		t.Fatalf("fractional update: %v, %v", updated, err)
+	}
+	updated, err = policy.Update(map[string]any{"rate_limit_public": "120"})
+	if err != nil || updated["rate_limit_public"] != 120 {
+		t.Fatalf("string update: %v, %v", updated, err)
+	}
+}
+
+func TestRuntimeCaps(t *testing.T) {
+	policy, _ := newSettings(t, map[string]int{"max_upload_mb": 150}, nil)
+	for _, def := range policy.Definitions() {
+		if def.Key == "max_upload_mb" && def.Max != 150 {
+			t.Fatalf("max_upload_mb max = %d, want 150", def.Max)
+		}
+	}
+	if _, err := policy.Update(map[string]any{"max_upload_mb": float64(151)}); err == nil {
+		t.Fatal("expected cap rejection")
+	}
+	if updated, err := policy.Update(map[string]any{"max_upload_mb": float64(150)}); err != nil || updated["max_upload_mb"] != 150 {
+		t.Fatalf("cap update: %v, %v", updated, err)
+	}
+}
+
+func TestSeedsOnlyFirstBoot(t *testing.T) {
+	policy, db := newSettings(t, nil, map[string]string{"private_url_ttl": "120"})
+	if policy.Get("private_url_ttl") != 120 {
+		t.Fatalf("seeded ttl = %d", policy.Get("private_url_ttl"))
+	}
+	policy2, err := New(db, nil, map[string]string{"private_url_ttl": "300"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy2.Get("private_url_ttl") != 120 {
+		t.Fatal("existing setting was overwritten by a seed")
+	}
+}

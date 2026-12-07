@@ -1,0 +1,191 @@
+// Package settings owns the media service's runtime policy stored in
+// SQLite. Environment values seed the first boot only.
+package settings
+
+import (
+	"math"
+	"strconv"
+	"sync"
+
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
+)
+
+type Definition struct {
+	Key     string `json:"key"`
+	Label   string `json:"label"`
+	Default int    `json:"default"`
+	Min     int    `json:"min"`
+	Max     int    `json:"max"`
+	Unit    string `json:"unit,omitempty"`
+}
+
+var Definitions = []Definition{
+	{Key: "rate_limit_public", Label: "Public read requests per IP", Default: 240, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_private", Label: "Private read requests per IP", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_upload", Label: "Upload requests per IP", Default: 20, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_api", Label: "Internal API requests per IP", Default: 120, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_gc", Label: "Maintenance GC runs per IP", Default: 2, Min: 1, Max: 1000, Unit: "req/window"},
+	{Key: "rate_limit_settings_write", Label: "Settings updates per IP", Default: 10, Min: 1, Max: 1000, Unit: "req/window"},
+	{Key: "rate_limit_window_seconds", Label: "Rate limit window", Default: 60, Min: 1, Max: 3600, Unit: "seconds"},
+	{Key: "rate_limit_max_entries", Label: "Rate limit tracked IPs", Default: 10000, Min: 100, Max: 1000000},
+	{Key: "max_upload_mb", Label: "Maximum upload size", Default: 100, Min: 1, Max: 10240, Unit: "MB"},
+	{Key: "max_total_gb", Label: "Total storage quota (0 = unlimited)", Default: 20, Min: 0, Max: 102400, Unit: "GB"},
+	{Key: "private_url_ttl", Label: "Signed URL lifetime", Default: 600, Min: 60, Max: 3600, Unit: "seconds"},
+	{Key: "transform_concurrency", Label: "Concurrent image transforms", Default: 2, Min: 1, Max: 32},
+	{Key: "transform_queue", Label: "Queued image transforms", Default: 32, Min: 0, Max: 1024},
+	{Key: "deleted_retention_days", Label: "Soft-deleted retention", Default: 30, Min: 0, Max: 3650, Unit: "days"},
+	{Key: "tus_expiration_hours", Label: "Abandoned upload expiration", Default: 24, Min: 1, Max: 720, Unit: "hours"},
+	{Key: "gc_interval_hours", Label: "Maintenance GC interval (0 = off)", Default: 24, Min: 0, Max: 720, Unit: "hours"},
+}
+
+var byKey = func() map[string]Definition {
+	index := make(map[string]Definition, len(Definitions))
+	for _, def := range Definitions {
+		index[def.Key] = def
+	}
+	return index
+}()
+
+type Store struct {
+	mu     sync.RWMutex
+	db     *store.Store
+	caps   map[string]int
+	values map[string]int
+}
+
+// New seeds absent rows from raw env values, then loads the stored values.
+// caps holds deployment-enforced upper bounds (e.g. max_upload_mb from
+// MEDIA_MAX_UPLOAD_MB); a stored row is never rewritten by the environment.
+func New(db *store.Store, caps map[string]int, seeds map[string]string) (*Store, error) {
+	s := &Store{db: db, caps: caps, values: map[string]int{}}
+	for _, def := range Definitions {
+		if db.GetSetting(def.Key) != nil {
+			continue
+		}
+		parsed := def.Default
+		if raw := seeds[def.Key]; raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil {
+				parsed = n
+			}
+		}
+		if err := db.SetSetting(def.Key, strconv.Itoa(clamp(def, parsed))); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, def := range Definitions {
+		value := def.Default
+		if raw := db.GetSetting(def.Key); raw != nil {
+			if n, err := strconv.Atoi(*raw); err == nil {
+				value = n
+			}
+		}
+		s.values[def.Key] = clamp(def, value)
+	}
+	return s, nil
+}
+
+func (s *Store) Get(key string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	value, ok := s.values[key]
+	if !ok {
+		panic("unknown setting: " + key)
+	}
+	return value
+}
+
+func (s *Store) All() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]int, len(s.values))
+	for key, value := range s.values {
+		out[key] = value
+	}
+	return out
+}
+
+// Definitions reports each definition with its effective (capped) maximum.
+func (s *Store) Definitions() []Definition {
+	out := make([]Definition, 0, len(Definitions))
+	for _, def := range Definitions {
+		capped := def
+		capped.Max = s.effectiveMax(def.Key)
+		out = append(out, capped)
+	}
+	return out
+}
+
+func (s *Store) effectiveMax(key string) int {
+	def := byKey[key]
+	if cap, ok := s.caps[key]; ok && cap < def.Max {
+		return cap
+	}
+	return def.Max
+}
+
+// clamp bounds a stored value to the definition's own range. Runtime caps
+// are enforced on writes only; an existing stored value is never rewritten.
+func clamp(def Definition, value int) int {
+	if value < def.Min {
+		return def.Min
+	}
+	if value > def.Max {
+		return def.Max
+	}
+	return value
+}
+
+func toNumber(value any) (float64, bool) {
+	switch v := value.(type) {
+	case float64:
+		return v, true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case string:
+		parsed, err := strconv.ParseFloat(v, 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func (s *Store) Update(patch map[string]any) (map[string]int, error) {
+	type update struct {
+		key   string
+		value int
+	}
+	updates := []update{}
+	for key, raw := range patch {
+		def, ok := byKey[key]
+		if !ok {
+			return nil, apierr.New(400, "unknown_setting: "+key)
+		}
+		number, ok := toNumber(raw)
+		maxValue := s.effectiveMax(key)
+		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < float64(def.Min) || number > float64(maxValue) {
+			return nil, apierr.New(400, "invalid_setting: "+key+" ("+strconv.Itoa(def.Min)+"-"+strconv.Itoa(maxValue)+")")
+		}
+		updates = append(updates, update{key: key, value: int(math.Round(number))})
+	}
+	if len(updates) == 0 {
+		return nil, apierr.New(400, "no_settings_provided")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, item := range updates {
+		if err := s.db.SetSetting(item.key, strconv.Itoa(item.value)); err != nil {
+			return nil, err
+		}
+		s.values[item.key] = item.value
+	}
+	out := make(map[string]int, len(s.values))
+	for key, value := range s.values {
+		out[key] = value
+	}
+	return out, nil
+}

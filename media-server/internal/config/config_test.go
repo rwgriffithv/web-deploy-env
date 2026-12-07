@@ -1,0 +1,84 @@
+package config
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+func getenv(values map[string]string) func(string) string {
+	return func(name string) string { return values[name] }
+}
+
+func TestEmptyValuesAreUnset(t *testing.T) {
+	cfg, err := Load(getenv(map[string]string{
+		"MEDIA_DATA_DIR": "", "MEDIA_DB_PATH": "", "MEDIA_TUS_DIR": "",
+		"MEDIA_HOST": "", "LOG_LEVEL": "  ",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd, _ := filepath.Abs(".")
+	if cfg.DataDir != filepath.Join(wd, "data", "media") {
+		t.Fatalf("data dir = %q", cfg.DataDir)
+	}
+	if cfg.DBPath != filepath.Join(wd, "data", "media", "db", "media.db") {
+		t.Fatalf("db path = %q", cfg.DBPath)
+	}
+	if cfg.TusDir != filepath.Join(wd, "data", "media", "tmp", "tus") {
+		t.Fatalf("tus dir = %q", cfg.TusDir)
+	}
+	if cfg.Host != "0.0.0.0" || cfg.Port != 8081 || cfg.LogLevel != "info" {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if len(cfg.Variants) != 4 || cfg.Variants[3].Name != "lg" || cfg.Variants[3].Width != 1920 {
+		t.Fatalf("variants = %+v", cfg.Variants)
+	}
+}
+
+func TestExplicitValues(t *testing.T) {
+	cfg, err := Load(getenv(map[string]string{
+		"MEDIA_DATA_DIR": "/data/media",
+		"MEDIA_DB_PATH":  "/data/media.db",
+		"MEDIA_TUS_DIR":  "/data/tus",
+		"MEDIA_HOST":     "127.0.0.1",
+		"MEDIA_PORT":     "9091",
+		"LOG_LEVEL":      "debug",
+		"MEDIA_VARIANTS": "small:100,large:1000",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DataDir != "/data/media" || cfg.DBPath != "/data/media.db" || cfg.TusDir != "/data/tus" {
+		t.Fatalf("paths = %+v", cfg)
+	}
+	if cfg.Host != "127.0.0.1" || cfg.Port != 9091 || cfg.LogLevel != "debug" {
+		t.Fatalf("host/port/log = %+v", cfg)
+	}
+	if len(cfg.Variants) != 2 || cfg.Variants[0].Name != "small" || cfg.Variants[1].Width != 1000 {
+		t.Fatalf("variants = %+v", cfg.Variants)
+	}
+}
+
+func TestInvalidValues(t *testing.T) {
+	for name, values := range map[string]map[string]string{
+		"port":     {"MEDIA_PORT": "abc"},
+		"variants": {"MEDIA_VARIANTS": "UPPER:100"},
+		"width":    {"MEDIA_VARIANTS": "sm:0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(getenv(values)); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestAllowedMimeList(t *testing.T) {
+	cfg, err := Load(getenv(map[string]string{"MEDIA_ALLOWED_MIME": "image/png, application/pdf ,"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.AllowedMime) != 2 || cfg.AllowedMime[0] != "image/png" || cfg.AllowedMime[1] != "application/pdf" {
+		t.Fatalf("allowed mime = %v", cfg.AllowedMime)
+	}
+}

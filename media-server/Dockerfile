@@ -1,27 +1,24 @@
+# Media service image. The builder is the shared development base (Go
+# toolchain + libvips headers); the runtime is the common Go service base plus
+# the libvips shared library. Neither deployment base carries dev tooling.
 ARG IMAGE_REGISTRY=local
-FROM ${IMAGE_REGISTRY}/web-deploy-base:latest AS build
 
+FROM ${IMAGE_REGISTRY}/web-deploy-dev-base:latest AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+# The development base runs as the non-root developer user, so the artifact
+# goes to /tmp (writable) instead of a root-owned /out.
+RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /tmp/server ./cmd/server
+
+FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest AS prod
+# libvips is a shared library: the runtime image needs it even though the Go
+# binary itself is the only application artifact.
 USER root
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --ignore-scripts
-
-COPY tsconfig.json tsconfig.build.json ./
-COPY src ./src
-RUN npm run build
-
-FROM ${IMAGE_REGISTRY}/web-deploy-base:latest AS prod
-
-USER root
-ENV NODE_ENV=production
-ENV MEDIA_PORT=8081
-WORKDIR /app
-
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts
-
-COPY --from=build /app/dist ./dist
-
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libvips42 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /tmp/server /app/server
 USER developer
-EXPOSE 8081
-CMD ["node", "dist/server.js"]
+CMD ["/app/server"]
