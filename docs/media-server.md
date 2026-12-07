@@ -57,7 +57,7 @@ media/
 ```
 
 - Local-disk storage is the design. An S3-compatible backend behind the storage interface (Garage, SeaweedFS, R2, …) is a possible future option, deliberately not chosen today — neither promised nor planned; revisit only if a deployment needs off-host media storage (see `TODO.md`).
-- Identical uploads deduplicate to one file.
+- Identical bytes deduplicate to one **blob** (`originals/<sha256>.<ext>`), while every upload records its own **asset** row. Visibility and lifecycle belong to the asset, so the same bytes can be referenced both publicly and privately.
 - Files are immutable once written, so public URLs are served with `Cache-Control: public, max-age=31536000, immutable`.
 - Every service database (`prod.db`, `media.db`, `auth.db`) is backed up consistently by `backup.sh` using `sqlite3 .backup`.
 
@@ -71,20 +71,30 @@ The service reads only `.env.media` plus the shared values Compose forwards expl
 
 Two body limits apply inside the media service: JSON and form bodies are capped at 1 MiB, while file bytes stream through the upload routes and are bounded by the upload cap (`MEDIA_MAX_UPLOAD_MB` / `max_upload_mb`) and the Caddy edge cap. File bytes must go through the streamed/tus routes, never a JSON body.
 
+### Blobs and assets
+
+The database separates immutable content from mutable access:
+
+- **`blobs`** — one row per unique byte sequence, keyed by the SHA-256 of the stored bytes. Immutable content facts only (MIME, extension, size, dimensions, kind).
+- **`assets`** — one row per upload/reference, with a random 64-hex `id`, a `blob_id`, the cleaned original name, `visibility` (`public`/`private`), and `deleted_at`.
+- **`variants`** — content-derived derivatives, keyed by `blob_id`.
+
+Reads and mutations address the **asset id**. A public read requires that asset's `visibility=public`; a private read uses the asset id plus a signature. Deleting an asset never deletes a blob another asset still references. GC reclaims a blob (and its variants and bytes) only when no asset rows remain.
+
 ## API
 
 ### Public reads
 
 ```
-GET /media/public/:hash/:file
+GET /media/public/:mediaId/:file
 ```
 
-`:file` is `original.<ext>` or `<variant>.<format>` (`thumb`, `sm`, `md`, `lg`; `avif`, `webp`, `jpg`). Supports `Range`, `If-None-Match`, and `HEAD`. A media row with `visibility=private` returns 404 here, even with the correct hash.
+`:file` is `original.<ext>` or `<variant>.<format>` (`thumb`, `sm`, `md`, `lg`; `avif`, `webp`, `jpg`). Supports `Range`, `If-None-Match`, and `HEAD`. An asset with `visibility=private` returns 404 here, even with the correct id.
 
 ### Private reads
 
 ```
-GET /media/private/:hash/:file?exp=<unix>&sig=<hex>
+GET /media/private/:mediaId/:file?exp=<unix>&sig=<hex>
 ```
 
 The signature is HMAC-SHA256 over `<path>\n<exp>` and is minted by the management API after the web app has authorized the user. Responses are `Cache-Control: private, no-store`.
@@ -106,14 +116,14 @@ Upload metadata (`Upload-Metadata`): `filename`, `visibility` (`public`/`private
 
 ```
 GET    /media/api/v1/media              list (?limit=&offset=&kind=&visibility=)
-GET    /media/api/v1/media/:hash        metadata
-DELETE /media/api/v1/media/:hash        soft delete (?purge=true removes bytes)
-POST   /media/api/v1/media/:hash/sign   mint a private URL: { "file": "original.png", "ttl": 600 }
+GET    /media/api/v1/media/:mediaId     metadata (asset fields plus blobId)
+DELETE /media/api/v1/media/:mediaId     soft delete (?purge=true removes this reference; orphaned blobs are reclaimed later)
+POST   /media/api/v1/media/:mediaId/sign  mint a private URL: { "file": "original.png", "ttl": 600 }
 POST   /media/api/v1/upload-grants      mint an upload grant: { "maxBytes": ..., "ttl": ... }
 GET    /media/api/v1/settings           effective settings + definitions + configured variants
 PATCH  /media/api/v1/settings           update limits (validated per definition)
 GET    /media/api/v1/stats              counters, storage usage, settings
-POST   /media/api/v1/maintenance/gc     purge soft-deleted media, stale grants and temp files
+POST   /media/api/v1/maintenance/gc     purge soft-deleted assets, orphaned blobs, stale grants and temp files
 ```
 
 ### Health
@@ -124,7 +134,7 @@ GET /healthz -> { "status": "ok" }
 
 ### Scheduled maintenance
 
-The media service runs GC in the background shortly after boot and then every `gc_interval_hours` (default 24, `0` disables). It purges soft-deleted media past `deleted_retention_days`, tus uploads abandoned for `tus_expiration_hours`, stale upload grants, and temp files. No host cron is required; `POST /media/api/v1/maintenance/gc` remains available on the internal API for manual runs.
+The media service runs GC in the background shortly after boot and then every `gc_interval_hours` (default 24, `0` disables). It hard-deletes soft-deleted assets past `deleted_retention_days`, then reclaims blobs no asset references (with their variants and bytes), plus tus uploads abandoned for `tus_expiration_hours`, stale upload grants, and temp files. No host cron is required; `POST /media/api/v1/maintenance/gc` remains available on the internal API for manual runs.
 
 ## Authentication Model
 
@@ -145,11 +155,11 @@ Three credentials, each with a different holder and lifetime:
 1. **Keep the service token server-side.** Never ship `MEDIA_API_TOKEN` to the browser (no `NEXT_PUBLIC_`-style exposure, no client bundles, no logs). Treat it like a database password.
 2. **Authorize in your app first.** Every media mutation and every private read must pass your own session/role check before you call the media API or mint a credential. The media server enforces the credential, not your user model.
 3. **Never expose the management API publicly.** Route only `/media/public/*`, `/media/private/*`, and (if needed) `/media/uploads*` through your reverse proxy; keep `/media/api/*` internal.
-4. **Choose visibility at ingest.** Upload public media for anything every visitor may see (logos, hero images) and private media for user-owned or restricted content. Visibility is stored with the row and enforced on read.
+4. **Choose visibility at ingest.** Upload public media for anything every visitor may see (logos, hero images) and private media for user-owned or restricted content. Visibility belongs to the asset/reference and is enforced on read; identical bytes can have both public and private references.
 5. **Serve public media by URL, private media by signed URL.** Public URLs are immutable and cacheable; private responses are `no-store`, so sign them just in time and keep the TTL short.
 6. **Do not proxy media bytes through your app** unless you need per-request authorization. Signed URLs keep large transfers out of your application server.
 7. **Use tus for uploads that may exceed the edge limit.** Request a grant, then let the client send chunks; this survives the common 100 MB request cap and network interruptions.
-8. **Store metadata, not copies.** Persist the returned hash, MIME type, dimensions, and your own ownership/ACL fields. Re-fetch or re-sign rather than duplicating bytes into your app database or filesystem.
+8. **Store metadata, not copies.** Persist the returned asset `id`, MIME type, dimensions, and your own ownership/ACL fields. Re-fetch or re-sign rather than duplicating bytes into your app database or filesystem.
 9. **Handle backpressure explicitly.** `429` (rate limit), `503` (transform queue full), `507` (storage quota), and `413` (too large) are expected states; show a clear error and retry later rather than crashing the request.
 10. **Rate-limit per user, not only per IP.** The media server sees every request from your app as one IP, so per-IP limits there are a backstop. Apply per-user/per-account limits in your app before minting upload grants or signed URLs.
 
@@ -185,9 +195,9 @@ Tune with the load test (see Development) and watch `GET /media/api/v1/stats`.
 ## Security model
 
 - **Uploads are authenticated only.** The web app verifies its user session, then mints a short-lived upload grant. The media service never accepts anonymous writes.
-- **Private media is enforced at the storage boundary**, not only by app routing: the private namespace requires a valid HMAC signature, and the public namespace checks the row's visibility.
-- **Untrusted content**: magic-byte sniffing, MIME allowlist, decode pixel cap and timeout, EXIF stripping, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` for documents, CSP sandbox for documents. SVG uploads are rejected (`415 unsupported_media_type`) because SVG can carry script; no SVG is ever stored or served.
-- Paths are derived from validated hashes only; there are no user-controlled path segments.
+- **Private media is enforced at the storage boundary**, not only by app routing: the private namespace requires a valid HMAC signature, and the public namespace checks the resolved asset's visibility.
+- **Untrusted content**: magic-byte sniffing, MIME allowlist, decode pixel cap and timeout, EXIF stripping, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` for documents, CSP sandbox for documents. SVG uploads are rejected (`415 unsupported_media_type`) because SVG can carry script; no SVG is ever stored or served. GIF uploads are likewise rejected as a legacy format with no advantage over modern image/video formats.
+- Paths are derived from validated ids only; there are no user-controlled path segments.
 
 ## Cloudflare limits
 
@@ -206,4 +216,4 @@ go test -race ./...
 
 The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library at runtime.
 
-On the reference devcontainer this gives ~8k req/s for cheap paths with p99 under 10 ms; hitting `/media/public/<hash>/original.png` with 20 concurrent clients shows exactly the configured limit of 2xx/404 responses followed by 429s.
+On the reference devcontainer this gives ~8k req/s for cheap paths with p99 under 10 ms; hitting `/media/public/<mediaId>/original.png` with 20 concurrent clients shows exactly the configured limit of 2xx/404 responses followed by 429s.

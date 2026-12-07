@@ -262,12 +262,12 @@ func (s *Server) routes() {
 		http.MethodGet: s.wrap(s.health),
 	})
 
-	s.route("/media/public/{hash}/{file}", map[string]http.HandlerFunc{
+	s.route("/media/public/{mediaId}/{file}", map[string]http.HandlerFunc{
 		http.MethodGet: s.wrap(func(w http.ResponseWriter, r *http.Request) error {
 			return s.readMedia(w, r, false)
 		}),
 	})
-	s.route("/media/private/{hash}/{file}", map[string]http.HandlerFunc{
+	s.route("/media/private/{mediaId}/{file}", map[string]http.HandlerFunc{
 		http.MethodGet: s.wrap(func(w http.ResponseWriter, r *http.Request) error {
 			return s.readMedia(w, r, true)
 		}),
@@ -281,11 +281,11 @@ func (s *Server) routes() {
 		http.MethodGet:  s.mgmt(s.listMedia),
 		http.MethodPost: s.mgmt(s.uploadMedia),
 	})
-	s.route("/media/api/v1/media/{hash}", map[string]http.HandlerFunc{
+	s.route("/media/api/v1/media/{mediaId}", map[string]http.HandlerFunc{
 		http.MethodGet:    s.mgmt(s.getMedia),
 		http.MethodDelete: s.mgmt(s.deleteMedia),
 	})
-	s.route("/media/api/v1/media/{hash}/sign", map[string]http.HandlerFunc{
+	s.route("/media/api/v1/media/{mediaId}/sign", map[string]http.HandlerFunc{
 		http.MethodPost: s.mgmt(s.signMedia),
 	})
 	s.route("/media/api/v1/upload-grants", map[string]http.HandlerFunc{

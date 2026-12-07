@@ -104,7 +104,7 @@ These are dashboard settings (they cannot live in the repo). The media service a
 
 - **Rule:** `URI Path starts with /media/public/` → **Cache eligibility: Eligible for cache**, Edge TTL e.g. 30 days.
 - Public media is immutable and already sends long-lived cache headers, so this only matters for forcing caching of extensionless paths or overriding the TTL. Never include `/media/private/` or `/media/uploads`.
-- Verify the default first: `curl -sI https://<domain>/media/public/<hash>/<file> | grep -i cf-cache-status`.
+- Verify the default first: `curl -sI https://<domain>/media/public/<mediaId>/<file> | grep -i cf-cache-status`.
 
 ### Rate Limiting Rule (optional)
 

@@ -52,7 +52,7 @@ func parseReadFile(file string, cfg config.Config) (parsedFile, error) {
 	return parsedFile{variant: variant, format: variants.Format(format)}, nil
 }
 
-func (s *Server) authorizePrivate(r *http.Request, hash, file string) error {
+func (s *Server) authorizePrivate(r *http.Request, mediaID, file string) error {
 	query := r.URL.Query()
 	rawExp := query.Get("exp")
 	expValue, err := strconv.ParseFloat(rawExp, 64)
@@ -62,7 +62,7 @@ func (s *Server) authorizePrivate(r *http.Request, hash, file string) error {
 	if s.cfg.SigningSecret == "" || !validExp || sig == "" {
 		return apierr.New(401, "invalid_signature")
 	}
-	urlPath := "/media/private/" + hash + "/" + file
+	urlPath := "/media/private/" + mediaID + "/" + file
 	if !token.VerifySignedURL(s.cfg.SigningSecret, urlPath, int64(expValue), sig, time.Now()) {
 		return apierr.New(401, "invalid_signature")
 	}
@@ -70,12 +70,12 @@ func (s *Server) authorizePrivate(r *http.Request, hash, file string) error {
 }
 
 func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool) error {
-	hash := r.PathValue("hash")
+	mediaID := r.PathValue("mediaId")
 	file := r.PathValue("file")
-	if !storage.IsValidHash(hash) {
+	if !storage.IsValidHash(mediaID) {
 		return apierr.New(404, "not_found")
 	}
-	media, err := s.db.GetActiveMedia(hash)
+	media, err := s.db.GetActiveMedia(mediaID)
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 		return apierr.New(404, "not_found")
 	}
 	if private {
-		if err := s.authorizePrivate(r, hash, file); err != nil {
+		if err := s.authorizePrivate(r, mediaID, file); err != nil {
 			return err
 		}
 	}
@@ -100,7 +100,7 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 		if parsed.ext != media.Ext {
 			return apierr.New(404, "not_found")
 		}
-		original, err := s.storage.OriginalPath(hash, media.Ext)
+		original, err := s.storage.OriginalPath(media.BlobID, media.Ext)
 		if err != nil {
 			return err
 		}

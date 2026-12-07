@@ -59,11 +59,11 @@ func NewGenerator(
 }
 
 func (g *Generator) Get(ctx context.Context, media *store.MediaRow, variant string, width int, format Format) (Result, error) {
-	filePath, err := g.storage.VariantPath(media.ID, variant, string(format))
+	filePath, err := g.storage.VariantPath(media.BlobID, variant, string(format))
 	if err != nil {
 		return Result{}, err
 	}
-	existing, err := g.db.GetVariant(media.ID, variant, string(format))
+	existing, err := g.db.GetVariant(media.BlobID, variant, string(format))
 	if err != nil {
 		return Result{}, err
 	}
@@ -71,7 +71,7 @@ func (g *Generator) Get(ctx context.Context, media *store.MediaRow, variant stri
 		return Result{Row: *existing, Path: filePath}, nil
 	}
 
-	key := media.ID + ":" + variant + ":" + string(format)
+	key := media.BlobID + ":" + variant + ":" + string(format)
 	g.mu.Lock()
 	if running, ok := g.inflight[key]; ok {
 		g.mu.Unlock()
@@ -109,7 +109,7 @@ func (g *Generator) generate(
 	}
 	defer release()
 
-	source, err := g.storage.OriginalPath(media.ID, media.Ext)
+	source, err := g.storage.OriginalPath(media.BlobID, media.Ext)
 	if err != nil {
 		return Result{}, err
 	}
@@ -125,7 +125,7 @@ func (g *Generator) generate(
 	}
 	g.counters.Transforms().Add(1)
 	if err := g.db.UpsertVariant(store.VariantRow{
-		MediaID: media.ID,
+		BlobID:  media.BlobID,
 		Variant: variant,
 		Format:  string(format),
 		Width:   generated.Width,
@@ -134,7 +134,7 @@ func (g *Generator) generate(
 	}); err != nil {
 		return Result{}, err
 	}
-	row, err := g.db.GetVariant(media.ID, variant, string(format))
+	row, err := g.db.GetVariant(media.BlobID, variant, string(format))
 	if err != nil {
 		return Result{}, err
 	}

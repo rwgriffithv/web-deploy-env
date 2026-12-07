@@ -101,7 +101,21 @@ func TestRejectsSVG(t *testing.T) {
 	}
 }
 
-func TestDeduplicatesAndPromotesVisibility(t *testing.T) {
+func TestRejectsGIF(t *testing.T) {
+	f := newFixture(t)
+	// 1x1 transparent GIF89a; enough for magic-byte detection.
+	source := f.write(t, "anim.gif", "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
+	_, err := f.service.Ingest(context.Background(), source, Options{
+		OriginalName: "anim.gif",
+		Visibility:   store.VisibilityPublic,
+	})
+	var apiErr *apierr.Error
+	if !errors.As(err, &apiErr) || apiErr.Status != 415 {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestDeduplicatesBlobButKeepsVisibilityPerAsset(t *testing.T) {
 	f := newFixture(t)
 	content := "identical bytes"
 
@@ -111,17 +125,11 @@ func TestDeduplicatesAndPromotesVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Visibility != store.VisibilityPrivate {
-		t.Fatalf("first visibility = %s", first.Visibility)
-	}
 	second, err := f.service.Ingest(context.Background(), f.write(t, "b.txt", content), Options{
 		OriginalName: "b.txt", Visibility: store.VisibilityPublic,
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if second.ID != first.ID || second.Visibility != store.VisibilityPublic {
-		t.Fatalf("second = %+v", second)
 	}
 	third, err := f.service.Ingest(context.Background(), f.write(t, "c.txt", content), Options{
 		OriginalName: "c.txt", Visibility: store.VisibilityPrivate,
@@ -129,12 +137,18 @@ func TestDeduplicatesAndPromotesVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if third.Visibility != store.VisibilityPublic {
-		t.Fatalf("third visibility = %s", third.Visibility)
+	if first.ID == second.ID || second.ID == third.ID || first.ID == third.ID {
+		t.Fatalf("each upload must be its own asset: %s / %s / %s", first.ID, second.ID, third.ID)
+	}
+	if first.BlobID != second.BlobID || second.BlobID != third.BlobID {
+		t.Fatalf("identical bytes must share a blob: %s / %s / %s", first.BlobID, second.BlobID, third.BlobID)
+	}
+	if first.Visibility != store.VisibilityPrivate || second.Visibility != store.VisibilityPublic || third.Visibility != store.VisibilityPrivate {
+		t.Fatalf("visibility must stay per asset: %s / %s / %s", first.Visibility, second.Visibility, third.Visibility)
 	}
 }
 
-func TestRevivesSoftDeletedMedia(t *testing.T) {
+func TestSoftDeletedAssetIsNotRevived(t *testing.T) {
 	f := newFixture(t)
 	content := "revive me"
 	first, err := f.service.Ingest(context.Background(), f.write(t, "a.txt", content), Options{
@@ -146,22 +160,25 @@ func TestRevivesSoftDeletedMedia(t *testing.T) {
 	if _, err := f.db.SoftDelete(first.ID); err != nil {
 		t.Fatal(err)
 	}
-	revived, err := f.service.Ingest(context.Background(), f.write(t, "b.txt", content), Options{
+	second, err := f.service.Ingest(context.Background(), f.write(t, "b.txt", content), Options{
 		OriginalName: "b.txt", Visibility: store.VisibilityPublic,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revived.ID != first.ID || revived.DeletedAt != nil {
-		t.Fatalf("revived = %+v", revived)
+	if second.ID == first.ID || second.BlobID != first.BlobID || second.DeletedAt != nil {
+		t.Fatalf("second upload should be a new active asset: %+v / %+v", first, second)
+	}
+	if old, _ := f.db.GetMedia(first.ID); old == nil || old.DeletedAt == nil {
+		t.Fatalf("old asset should stay soft-deleted: %+v", old)
 	}
 }
 
 func TestQuota(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.db.InsertMedia(store.NewMedia{
-		ID: "d" + repeat("0", 63), OriginalName: "huge.bin", Mime: "application/pdf",
-		Ext: "pdf", Size: 21 * 1024 * 1024 * 1024, Kind: store.KindDocument, Visibility: store.VisibilityPublic,
+	if _, err := f.db.InsertBlob(store.NewBlob{
+		ID: "d" + repeat("0", 63), Mime: "application/pdf",
+		Ext: "pdf", Size: 21 * 1024 * 1024 * 1024, Kind: store.KindDocument,
 	}); err != nil {
 		t.Fatal(err)
 	}

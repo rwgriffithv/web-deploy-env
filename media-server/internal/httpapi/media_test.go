@@ -152,6 +152,60 @@ func TestPrivateMediaAndSigning(t *testing.T) {
 	}
 }
 
+func TestSharedBlobKeepsPerAssetVisibility(t *testing.T) {
+	e := newEnv(t)
+	publicResponse, publicPayload := e.upload(t, samplePDF, "application/pdf", "public.pdf", "public", "")
+	if publicResponse.StatusCode != http.StatusOK {
+		t.Fatalf("public upload = %d %s", publicResponse.StatusCode, publicPayload)
+	}
+	privateResponse, privatePayload := e.upload(t, samplePDF, "application/pdf", "private.pdf", "private", "")
+	if privateResponse.StatusCode != http.StatusOK {
+		t.Fatalf("private upload = %d %s", privateResponse.StatusCode, privatePayload)
+	}
+	publicAsset := decode(t, publicPayload)
+	privateAsset := decode(t, privatePayload)
+	publicID := publicAsset["id"].(string)
+	privateID := privateAsset["id"].(string)
+	if publicID == privateID {
+		t.Fatal("identical bytes must still be distinct assets")
+	}
+	if publicAsset["blobId"] != privateAsset["blobId"] {
+		t.Fatalf("identical bytes must share a blob: %v / %v", publicAsset["blobId"], privateAsset["blobId"])
+	}
+
+	if response, _ := e.request(t, http.MethodGet, "/media/public/"+publicID+"/original.pdf", nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("public asset read = %d", response.StatusCode)
+	}
+	if response, _ := e.request(t, http.MethodGet, "/media/public/"+privateID+"/original.pdf", nil, nil); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("private asset must not be public = %d", response.StatusCode)
+	}
+
+	_, signedPayload := e.api(t, http.MethodPost, "/media/api/v1/media/"+privateID+"/sign", []byte(`{"file":"original.pdf"}`))
+	signedURL := decode(t, signedPayload)["url"].(string)
+	if response, body := e.request(t, http.MethodGet, signedURL, nil, nil); response.StatusCode != http.StatusOK || string(body) != string(samplePDF) {
+		t.Fatalf("private signed read = %d %q", response.StatusCode, body)
+	}
+
+	response, payload := e.api(t, http.MethodDelete, "/media/api/v1/media/"+publicID+"?purge=true", nil)
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"purged":false`) {
+		t.Fatalf("deleting a shared reference must not purge the blob: %d %s", response.StatusCode, payload)
+	}
+	if response, _ := e.request(t, http.MethodGet, "/media/public/"+publicID+"/original.pdf", nil, nil); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("deleted public asset read = %d", response.StatusCode)
+	}
+	if response, _ := e.request(t, http.MethodGet, signedURL, nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("private asset should still read after the public asset is deleted: %d", response.StatusCode)
+	}
+
+	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+privateID+"?purge=true", nil)
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"purged":true`) {
+		t.Fatalf("deleting the last reference should purge the blob: %d %s", response.StatusCode, payload)
+	}
+	if response, _ := e.request(t, http.MethodGet, signedURL, nil, nil); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("signed read after last asset = %d", response.StatusCode)
+	}
+}
+
 func metadataHeader(values map[string]string) string {
 	parts := []string{}
 	for key, value := range values {
@@ -327,7 +381,7 @@ func TestStatsAndGC(t *testing.T) {
 		t.Fatalf("gc = %d %s", response.StatusCode, payload)
 	}
 	gc := decode(t, payload)
-	for _, key := range []string{"purgedMedia", "removedFiles", "removedGrants", "removedUploads", "removedTmp"} {
+	for _, key := range []string{"purgedAssets", "purgedBlobs", "removedFiles", "removedGrants", "removedUploads", "removedTmp"} {
 		if _, ok := gc[key]; !ok {
 			t.Fatalf("gc missing %q: %v", key, gc)
 		}

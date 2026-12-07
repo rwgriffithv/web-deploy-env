@@ -14,7 +14,8 @@ import (
 )
 
 type GcResult struct {
-	PurgedMedia    int   `json:"purgedMedia"`
+	PurgedAssets   int   `json:"purgedAssets"`
+	PurgedBlobs    int   `json:"purgedBlobs"`
 	RemovedFiles   int   `json:"removedFiles"`
 	RemovedGrants  int64 `json:"removedGrants"`
 	RemovedUploads int   `json:"removedUploads"`
@@ -29,31 +30,82 @@ type Deps struct {
 	CleanUpExpiredUploads func() (int, error)
 }
 
+func purgeBlob(deps Deps, blob store.BlobRow) (files int, purged bool, err error) {
+	variants, err := deps.DB.ListVariants(blob.ID)
+	if err != nil {
+		return 0, false, err
+	}
+	removed, err := deps.DB.DeleteBlobIfOrphaned(blob.ID)
+	if err != nil || !removed {
+		return 0, false, err
+	}
+	for _, variant := range variants {
+		if path, pathErr := deps.Storage.VariantPath(blob.ID, variant.Variant, variant.Format); pathErr == nil {
+			if deps.Storage.Exists(path) {
+				_ = deps.Storage.Remove(path)
+				files++
+			}
+		}
+	}
+	if path, pathErr := deps.Storage.OriginalPath(blob.ID, blob.Ext); pathErr == nil {
+		if deps.Storage.Exists(path) {
+			_ = deps.Storage.Remove(path)
+			files++
+		}
+	}
+	return files, true, nil
+}
+
 func RunGC(deps Deps) (GcResult, error) {
-	deleted, err := deps.DB.ListDeletedMediaOlderThan(deps.Settings.Get("deleted_retention_days"))
+	retention := deps.Settings.Get("deleted_retention_days")
+	deleted, err := deps.DB.ListDeletedMediaOlderThan(retention)
 	if err != nil {
 		return GcResult{}, err
 	}
-	removedFiles := 0
-	for _, media := range deleted {
-		variants, err := deps.DB.DeleteVariants(media.ID)
+	result := GcResult{}
+	for _, asset := range deleted {
+		removed, err := deps.DB.DeleteAsset(asset.ID)
 		if err != nil {
 			return GcResult{}, err
 		}
-		for _, variant := range variants {
-			if path, err := deps.Storage.VariantPath(media.ID, variant.Variant, variant.Format); err == nil {
-				_ = deps.Storage.Remove(path)
-				removedFiles++
-			}
+		if !removed {
+			continue
 		}
-		if path, err := deps.Storage.OriginalPath(media.ID, media.Ext); err == nil {
-			_ = deps.Storage.Remove(path)
-			removedFiles++
-		}
-		if err := deps.DB.DeleteMedia(media.ID); err != nil {
+		result.PurgedAssets++
+		blob, err := deps.DB.GetBlob(asset.BlobID)
+		if err != nil {
 			return GcResult{}, err
 		}
+		if blob == nil {
+			continue
+		}
+		files, purged, err := purgeBlob(deps, *blob)
+		if err != nil {
+			return GcResult{}, err
+		}
+		result.RemovedFiles += files
+		if purged {
+			result.PurgedBlobs++
+		}
 	}
+
+	// Clean up blobs orphaned by a failed upload between the blob insert and
+	// the asset insert. The age filter avoids racing an in-flight upload.
+	orphans, err := deps.DB.ListOrphanedBlobsOlderThan(retention)
+	if err != nil {
+		return GcResult{}, err
+	}
+	for _, blob := range orphans {
+		files, purged, err := purgeBlob(deps, blob)
+		if err != nil {
+			return GcResult{}, err
+		}
+		result.RemovedFiles += files
+		if purged {
+			result.PurgedBlobs++
+		}
+	}
+
 	grants, err := deps.DB.CleanupUploadGrants(7)
 	if err != nil {
 		return GcResult{}, err
@@ -69,13 +121,10 @@ func RunGC(deps Deps) (GcResult, error) {
 	if err != nil {
 		return GcResult{}, err
 	}
-	return GcResult{
-		PurgedMedia:    len(deleted),
-		RemovedFiles:   removedFiles,
-		RemovedGrants:  grants,
-		RemovedUploads: uploads,
-		RemovedTmp:     tmp,
-	}, nil
+	result.RemovedGrants = grants
+	result.RemovedUploads = uploads
+	result.RemovedTmp = tmp
+	return result, nil
 }
 
 const startupDelay = time.Minute
@@ -102,7 +151,8 @@ func Start(ctx context.Context, deps Deps, logger *slog.Logger) func() {
 				logger.Warn("maintenance gc skipped", "err", err)
 			} else {
 				logger.Info("maintenance gc complete",
-					"purgedMedia", result.PurgedMedia,
+					"purgedAssets", result.PurgedAssets,
+					"purgedBlobs", result.PurgedBlobs,
 					"removedFiles", result.RemovedFiles,
 					"removedGrants", result.RemovedGrants,
 					"removedUploads", result.RemovedUploads,

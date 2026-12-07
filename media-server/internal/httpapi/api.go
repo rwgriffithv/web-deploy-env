@@ -193,11 +193,11 @@ func (s *Server) listMedia(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) activeOr404(r *http.Request) (*store.MediaRow, error) {
-	hash := r.PathValue("hash")
-	if !storage.IsValidHash(hash) {
+	mediaID := r.PathValue("mediaId")
+	if !storage.IsValidHash(mediaID) {
 		return nil, apierr.New(404, "not_found")
 	}
-	media, err := s.db.GetActiveMedia(hash)
+	media, err := s.db.GetActiveMedia(mediaID)
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +216,30 @@ func (s *Server) getMedia(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *Server) purgeBlobIfOrphaned(blobID, ext string) (bool, error) {
+	variants, err := s.db.ListVariants(blobID)
+	if err != nil {
+		return false, err
+	}
+	removed, err := s.db.DeleteBlobIfOrphaned(blobID)
+	if err != nil || !removed {
+		return false, err
+	}
+	for _, variant := range variants {
+		if path, err := s.storage.VariantPath(blobID, variant.Variant, variant.Format); err == nil {
+			if err := s.storage.Remove(path); err != nil {
+				s.logger.Warn("remove purged variant file", "path", path, "err", err)
+			}
+		}
+	}
+	if path, err := s.storage.OriginalPath(blobID, ext); err == nil {
+		if err := s.storage.Remove(path); err != nil {
+			s.logger.Warn("remove purged original file", "path", path, "err", err)
+		}
+	}
+	return true, nil
+}
+
 func (s *Server) deleteMedia(w http.ResponseWriter, r *http.Request) error {
 	media, err := s.activeOr404(r)
 	if err != nil {
@@ -228,22 +252,16 @@ func (s *Server) deleteMedia(w http.ResponseWriter, r *http.Request) error {
 		writeJSON(w, http.StatusOK, map[string]bool{"success": true, "purged": false})
 		return nil
 	}
-	stale, err := s.db.DeleteVariants(media.ID)
+	// Purge means "remove this reference". The blob and its bytes are removed
+	// only when no other asset still references them.
+	if _, err := s.db.DeleteAsset(media.ID); err != nil {
+		return err
+	}
+	purged, err := s.purgeBlobIfOrphaned(media.BlobID, media.Ext)
 	if err != nil {
 		return err
 	}
-	for _, variant := range stale {
-		if path, err := s.storage.VariantPath(media.ID, variant.Variant, variant.Format); err == nil {
-			_ = s.storage.Remove(path)
-		}
-	}
-	if path, err := s.storage.OriginalPath(media.ID, media.Ext); err == nil {
-		_ = s.storage.Remove(path)
-	}
-	if err := s.db.DeleteMedia(media.ID); err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"success": true, "purged": true})
+	writeJSON(w, http.StatusOK, map[string]bool{"success": true, "purged": purged})
 	return nil
 }
 

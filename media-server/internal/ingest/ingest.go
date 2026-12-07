@@ -4,6 +4,8 @@ package ingest
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path"
@@ -24,7 +26,6 @@ var defaultAllowedMime = map[string]bool{
 	"image/png":       true,
 	"image/webp":      true,
 	"image/avif":      true,
-	"image/gif":       true,
 	"application/pdf": true,
 	"video/mp4":       true,
 	"video/webm":      true,
@@ -245,70 +246,77 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 	if err != nil {
 		return nil, err
 	}
-	if existing, err := s.db.GetMedia(hash); err != nil {
+	existingBlob, err := s.db.GetBlob(hash)
+	if err != nil {
 		return nil, err
-	} else if existing != nil {
-		if storedPath, pathErr := s.storage.OriginalPath(hash, existing.Ext); pathErr == nil && s.storage.Exists(storedPath) {
-			revived, err := s.db.ReviveMedia(hash, options.Visibility)
-			if err != nil {
-				return nil, err
-			}
-			if revived != nil {
-				return revived, nil
-			}
-		}
-		// Metadata without matching bytes (or an inconsistent row): discard
-		// the row and its variants, then store the upload fresh below.
-		stale, err := s.db.DeleteVariants(hash)
+	}
+	blobExt := ext
+	if existingBlob != nil {
+		blobExt = existingBlob.Ext
+	}
+	destination, err := s.storage.OriginalPath(hash, blobExt)
+	if err != nil {
+		return nil, err
+	}
+	// Dedupe is storage-level: identical bytes keep one original and one
+	// variant set. Only the asset/reference row is new per upload.
+	if existingBlob == nil || !s.storage.Exists(destination) {
+		info, err := os.Stat(workingPath)
 		if err != nil {
 			return nil, err
 		}
-		for _, variant := range stale {
-			if variantPath, pathErr := s.storage.VariantPath(hash, variant.Variant, variant.Format); pathErr == nil {
-				_ = s.storage.Remove(variantPath)
-			}
-		}
-		if err := s.db.DeleteMedia(hash); err != nil {
+		if err := s.assertQuota(info.Size()); err != nil {
 			return nil, err
+		}
+		if err := s.storage.PutFromTemp(workingPath, destination); err != nil {
+			return nil, err
+		}
+		if cleanupPath == workingPath {
+			cleanupPath = ""
+		}
+		stored, err := os.Stat(destination)
+		if err != nil {
+			return nil, err
+		}
+		if existingBlob == nil {
+			if _, err := s.db.InsertBlob(store.NewBlob{
+				ID:     hash,
+				Mime:   mime,
+				Ext:    blobExt,
+				Size:   stored.Size(),
+				Width:  width,
+				Height: height,
+				Kind:   kindFor(mime),
+			}); err != nil {
+				return nil, fmt.Errorf("record blob: %w", err)
+			}
 		}
 	}
 
-	destination, err := s.storage.OriginalPath(hash, ext)
+	assetID, err := newAssetID()
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(workingPath)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.assertQuota(info.Size()); err != nil {
-		return nil, err
-	}
-	if err := s.storage.PutFromTemp(workingPath, destination); err != nil {
-		return nil, err
-	}
-	if cleanupPath == workingPath {
-		cleanupPath = ""
-	}
-	stored, err := os.Stat(destination)
-	if err != nil {
-		return nil, err
-	}
-	row, err := s.db.InsertMedia(store.NewMedia{
-		ID:           hash,
+	row, err := s.db.InsertAsset(store.NewAsset{
+		ID:           assetID,
+		BlobID:       hash,
 		OriginalName: cleanName(options.OriginalName),
-		Mime:         mime,
-		Ext:          ext,
-		Size:         stored.Size(),
-		Width:        width,
-		Height:       height,
-		Kind:         kindFor(mime),
 		Visibility:   options.Visibility,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("record media: %w", err)
+		return nil, fmt.Errorf("record asset: %w", err)
 	}
 	return row, nil
+}
+
+// newAssetID returns an opaque 64-hex asset id, keeping the app and URL
+// validators hash-shaped while the blob id remains the content hash.
+func newAssetID() (string, error) {
+	buffer := make([]byte, 32)
+	if _, err := rand.Read(buffer); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buffer), nil
 }
 
 // BaseName keeps the original-name normalization testable.

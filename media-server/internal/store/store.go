@@ -32,8 +32,23 @@ const (
 	VisibilityPrivate Visibility = "private"
 )
 
+// BlobRow is immutable content metadata, keyed by the sha256 of the bytes.
+type BlobRow struct {
+	ID        string    `json:"id"`
+	Mime      string    `json:"mime"`
+	Ext       string    `json:"ext"`
+	Size      int64     `json:"size"`
+	Width     *int      `json:"width"`
+	Height    *int      `json:"height"`
+	Kind      MediaKind `json:"kind"`
+	CreatedAt string    `json:"createdAt"`
+}
+
+// MediaRow is an asset/reference joined with its blob. ID is the app-facing
+// asset id; BlobID is the content hash used for storage and dedupe.
 type MediaRow struct {
 	ID           string     `json:"id"`
+	BlobID       string     `json:"blobId"`
 	OriginalName string     `json:"originalName"`
 	Mime         string     `json:"mime"`
 	Ext          string     `json:"ext"`
@@ -46,20 +61,25 @@ type MediaRow struct {
 	DeletedAt    *string    `json:"deletedAt"`
 }
 
-type NewMedia struct {
+type NewBlob struct {
+	ID     string
+	Mime   string
+	Ext    string
+	Size   int64
+	Width  *int
+	Height *int
+	Kind   MediaKind
+}
+
+type NewAsset struct {
 	ID           string
+	BlobID       string
 	OriginalName string
-	Mime         string
-	Ext          string
-	Size         int64
-	Width        *int
-	Height       *int
-	Kind         MediaKind
 	Visibility   Visibility
 }
 
 type VariantRow struct {
-	MediaID   string
+	BlobID    string
 	Variant   string
 	Format    string
 	Width     int
@@ -76,30 +96,36 @@ type ListOptions struct {
 }
 
 const schema = `
-CREATE TABLE IF NOT EXISTS media (
+CREATE TABLE IF NOT EXISTS blobs (
   id TEXT PRIMARY KEY,
-  original_name TEXT NOT NULL,
   mime TEXT NOT NULL,
   ext TEXT NOT NULL,
   size INTEGER NOT NULL,
   width INTEGER,
   height INTEGER,
   kind TEXT NOT NULL CHECK (kind IN ('image','video','audio','document')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+) STRICT;
+CREATE TABLE IF NOT EXISTS assets (
+  id TEXT PRIMARY KEY,
+  blob_id TEXT NOT NULL REFERENCES blobs(id) ON DELETE RESTRICT,
+  original_name TEXT NOT NULL,
   visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public','private')),
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   deleted_at TEXT
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_assets_blob ON assets(blob_id);
+CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS variants (
-  media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+  blob_id TEXT NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
   variant TEXT NOT NULL,
   format TEXT NOT NULL,
   width INTEGER NOT NULL,
   height INTEGER NOT NULL,
   size INTEGER NOT NULL,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  PRIMARY KEY (media_id, variant, format)
+  PRIMARY KEY (blob_id, variant, format)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_media_created ON media(created_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -150,8 +176,9 @@ func (s *Store) Ping() bool {
 	return s.db.QueryRow("SELECT 1").Scan(&one) == nil
 }
 
-const mediaColumns = `id, original_name, mime, ext, size, width, height, kind,
-	visibility, created_at, deleted_at`
+const mediaColumns = `a.id, a.blob_id, a.original_name, b.mime, b.ext, b.size,
+	b.width, b.height, b.kind, a.visibility, a.created_at, a.deleted_at`
+const mediaFrom = `assets a JOIN blobs b ON b.id = a.blob_id`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -165,8 +192,9 @@ func scanMedia(row rowScanner) (*MediaRow, error) {
 		deletedAt sql.NullString
 	)
 	if err := row.Scan(
-		&media.ID, &media.OriginalName, &media.Mime, &media.Ext, &media.Size,
-		&width, &height, &media.Kind, &media.Visibility, &media.CreatedAt, &deletedAt,
+		&media.ID, &media.BlobID, &media.OriginalName, &media.Mime, &media.Ext,
+		&media.Size, &width, &height, &media.Kind, &media.Visibility,
+		&media.CreatedAt, &deletedAt,
 	); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -188,49 +216,105 @@ func scanMedia(row rowScanner) (*MediaRow, error) {
 	return &media, nil
 }
 
-func (s *Store) InsertMedia(media NewMedia) (*MediaRow, error) {
+func scanBlob(row rowScanner) (*BlobRow, error) {
+	var (
+		blob   BlobRow
+		width  sql.NullInt64
+		height sql.NullInt64
+	)
+	if err := row.Scan(
+		&blob.ID, &blob.Mime, &blob.Ext, &blob.Size, &width, &height,
+		&blob.Kind, &blob.CreatedAt,
+	); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if width.Valid {
+		v := int(width.Int64)
+		blob.Width = &v
+	}
+	if height.Valid {
+		v := int(height.Int64)
+		blob.Height = &v
+	}
+	return &blob, nil
+}
+
+// InsertBlob records immutable content metadata. Identical bytes are
+// idempotent: an existing blob row is returned unchanged.
+func (s *Store) InsertBlob(blob NewBlob) (*BlobRow, error) {
 	_, err := s.db.Exec(
-		`INSERT INTO media (id, original_name, mime, ext, size, width, height, kind, visibility)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO blobs (id, mime, ext, size, width, height, kind)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO NOTHING`,
-		media.ID, media.OriginalName, media.Mime, media.Ext, media.Size,
-		media.Width, media.Height, media.Kind, media.Visibility,
+		blob.ID, blob.Mime, blob.Ext, blob.Size, blob.Width, blob.Height, blob.Kind,
 	)
 	if err != nil {
 		return nil, err
 	}
-	row, err := s.GetMedia(media.ID)
+	row, err := s.GetBlob(blob.ID)
 	if err != nil {
 		return nil, err
 	}
 	if row == nil {
-		return nil, fmt.Errorf("failed to read media row %s", media.ID)
+		return nil, fmt.Errorf("failed to read blob row %s", blob.ID)
+	}
+	return row, nil
+}
+
+func (s *Store) GetBlob(id string) (*BlobRow, error) {
+	return scanBlob(
+		s.db.QueryRow(`SELECT id, mime, ext, size, width, height, kind, created_at FROM blobs WHERE id = ?`, id),
+	)
+}
+
+// InsertAsset records one logical reference to a blob. Every upload creates a
+// new asset, even when the bytes already exist.
+func (s *Store) InsertAsset(asset NewAsset) (*MediaRow, error) {
+	_, err := s.db.Exec(
+		`INSERT INTO assets (id, blob_id, original_name, visibility)
+		 VALUES (?, ?, ?, ?)`,
+		asset.ID, asset.BlobID, asset.OriginalName, asset.Visibility,
+	)
+	if err != nil {
+		return nil, err
+	}
+	row, err := s.GetMedia(asset.ID)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("failed to read asset row %s", asset.ID)
 	}
 	return row, nil
 }
 
 func (s *Store) GetMedia(id string) (*MediaRow, error) {
-	return scanMedia(s.db.QueryRow(`SELECT `+mediaColumns+` FROM media WHERE id = ?`, id))
+	return scanMedia(
+		s.db.QueryRow(`SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ?`, id),
+	)
 }
 
 func (s *Store) GetActiveMedia(id string) (*MediaRow, error) {
 	return scanMedia(
-		s.db.QueryRow(`SELECT `+mediaColumns+` FROM media WHERE id = ? AND deleted_at IS NULL`, id),
+		s.db.QueryRow(`SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ? AND a.deleted_at IS NULL`, id),
 	)
 }
 
 func (s *Store) ListMedia(options ListOptions) ([]MediaRow, error) {
-	query := `SELECT ` + mediaColumns + ` FROM media WHERE deleted_at IS NULL`
+	query := `SELECT ` + mediaColumns + ` FROM ` + mediaFrom + ` WHERE a.deleted_at IS NULL`
 	args := []any{}
 	if options.Kind != "" {
-		query += " AND kind = ?"
+		query += " AND b.kind = ?"
 		args = append(args, options.Kind)
 	}
 	if options.Visibility != "" {
-		query += " AND visibility = ?"
+		query += " AND a.visibility = ?"
 		args = append(args, options.Visibility)
 	}
-	query += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+	query += " ORDER BY a.created_at DESC, a.id DESC LIMIT ? OFFSET ?"
 	args = append(args, options.Limit, options.Offset)
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -248,25 +332,9 @@ func (s *Store) ListMedia(options ListOptions) ([]MediaRow, error) {
 	return items, rows.Err()
 }
 
-// ReviveMedia restores a soft-deleted row. Visibility is monotonic upward:
-// public stays public, and a public request promotes a private row.
-func (s *Store) ReviveMedia(id string, visibility Visibility) (*MediaRow, error) {
-	_, err := s.db.Exec(
-		`UPDATE media SET deleted_at = NULL,
-		   visibility = CASE WHEN visibility = 'public' OR ? = 'public'
-		     THEN 'public' ELSE 'private' END
-		 WHERE id = ?`,
-		visibility, id,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return s.GetMedia(id)
-}
-
 func (s *Store) SoftDelete(id string) (bool, error) {
 	result, err := s.db.Exec(
-		"UPDATE media SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND deleted_at IS NULL",
+		"UPDATE assets SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND deleted_at IS NULL",
 		id,
 	)
 	if err != nil {
@@ -276,18 +344,38 @@ func (s *Store) SoftDelete(id string) (bool, error) {
 	return changed > 0, err
 }
 
-func (s *Store) DeleteMedia(id string) error {
-	_, err := s.db.Exec("DELETE FROM media WHERE id = ?", id)
-	return err
+// DeleteAsset hard-deletes one reference. The blob is untouched.
+func (s *Store) DeleteAsset(id string) (bool, error) {
+	result, err := s.db.Exec("DELETE FROM assets WHERE id = ?", id)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed > 0, err
 }
 
-func (s *Store) GetVariant(mediaID, variant, format string) (*VariantRow, error) {
+// DeleteBlobIfOrphaned deletes the blob only when no asset references it.
+// Variants cascade. Returns true when the blob row was removed.
+func (s *Store) DeleteBlobIfOrphaned(id string) (bool, error) {
+	result, err := s.db.Exec(
+		`DELETE FROM blobs WHERE id = ?
+		   AND NOT EXISTS (SELECT 1 FROM assets WHERE blob_id = ?)`,
+		id, id,
+	)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed > 0, err
+}
+
+func (s *Store) GetVariant(blobID, variant, format string) (*VariantRow, error) {
 	var row VariantRow
 	err := s.db.QueryRow(
-		`SELECT media_id, variant, format, width, height, size, created_at
-		 FROM variants WHERE media_id = ? AND variant = ? AND format = ?`,
-		mediaID, variant, format,
-	).Scan(&row.MediaID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt)
+		`SELECT blob_id, variant, format, width, height, size, created_at
+		 FROM variants WHERE blob_id = ? AND variant = ? AND format = ?`,
+		blobID, variant, format,
+	).Scan(&row.BlobID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -296,42 +384,38 @@ func (s *Store) GetVariant(mediaID, variant, format string) (*VariantRow, error)
 
 func (s *Store) UpsertVariant(row VariantRow) error {
 	_, err := s.db.Exec(
-		`INSERT INTO variants (media_id, variant, format, width, height, size)
+		`INSERT INTO variants (blob_id, variant, format, width, height, size)
 		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(media_id, variant, format) DO UPDATE SET
+		 ON CONFLICT(blob_id, variant, format) DO UPDATE SET
 		   width = excluded.width, height = excluded.height, size = excluded.size`,
-		row.MediaID, row.Variant, row.Format, row.Width, row.Height, row.Size,
+		row.BlobID, row.Variant, row.Format, row.Width, row.Height, row.Size,
 	)
 	return err
 }
 
-func (s *Store) DeleteVariants(mediaID string) ([]VariantRow, error) {
+func (s *Store) ListVariants(blobID string) ([]VariantRow, error) {
 	rows, err := s.db.Query(
-		"SELECT media_id, variant, format, width, height, size, created_at FROM variants WHERE media_id = ?",
-		mediaID,
+		"SELECT blob_id, variant, format, width, height, size, created_at FROM variants WHERE blob_id = ?",
+		blobID,
 	)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 	items := []VariantRow{}
 	for rows.Next() {
 		var row VariantRow
-		if err := rows.Scan(&row.MediaID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt); err != nil {
-			_ = rows.Close()
+		if err := rows.Scan(&row.BlobID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, row)
 	}
-	_ = rows.Close()
-	if _, err := s.db.Exec("DELETE FROM variants WHERE media_id = ?", mediaID); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return items, rows.Err()
 }
 
 func (s *Store) UsageBytes() (int64, error) {
 	var total int64
-	if err := s.db.QueryRow("SELECT COALESCE(SUM(size), 0) FROM media").Scan(&total); err != nil {
+	if err := s.db.QueryRow("SELECT COALESCE(SUM(size), 0) FROM blobs").Scan(&total); err != nil {
 		return 0, err
 	}
 	var variants int64
@@ -342,7 +426,7 @@ func (s *Store) UsageBytes() (int64, error) {
 }
 
 func (s *Store) CountMedia() (media, variants int, err error) {
-	if err = s.db.QueryRow("SELECT COUNT(*) FROM media").Scan(&media); err != nil {
+	if err = s.db.QueryRow("SELECT COUNT(*) FROM assets").Scan(&media); err != nil {
 		return 0, 0, err
 	}
 	err = s.db.QueryRow("SELECT COUNT(*) FROM variants").Scan(&variants)
@@ -372,8 +456,9 @@ func (s *Store) GetUploadGrant(jti string) (string, bool, error) {
 
 func (s *Store) ListDeletedMediaOlderThan(days int) ([]MediaRow, error) {
 	rows, err := s.db.Query(
-		`SELECT `+mediaColumns+` FROM media WHERE deleted_at IS NOT NULL
-		 AND deleted_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)`,
+		`SELECT `+mediaColumns+` FROM `+mediaFrom+`
+		 WHERE a.deleted_at IS NOT NULL
+		   AND a.deleted_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)`,
 		"-"+strconv.Itoa(days)+" days",
 	)
 	if err != nil {
@@ -383,6 +468,31 @@ func (s *Store) ListDeletedMediaOlderThan(days int) ([]MediaRow, error) {
 	items := []MediaRow{}
 	for rows.Next() {
 		row, err := scanMedia(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, *row)
+	}
+	return items, rows.Err()
+}
+
+// ListOrphanedBlobsOlderThan returns blobs with no asset rows. The age filter
+// gives an upload a grace period between blob insertion and asset insertion.
+func (s *Store) ListOrphanedBlobsOlderThan(days int) ([]BlobRow, error) {
+	rows, err := s.db.Query(
+		`SELECT b.id, b.mime, b.ext, b.size, b.width, b.height, b.kind, b.created_at
+		 FROM blobs b
+		 WHERE NOT EXISTS (SELECT 1 FROM assets a WHERE a.blob_id = b.id)
+		   AND b.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)`,
+		"-"+strconv.Itoa(days)+" days",
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	items := []BlobRow{}
+	for rows.Next() {
+		row, err := scanBlob(rows)
 		if err != nil {
 			return nil, err
 		}

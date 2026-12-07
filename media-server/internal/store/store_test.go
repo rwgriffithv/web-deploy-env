@@ -6,6 +6,8 @@ import (
 )
 
 const testHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const testAsset = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const secondAsset = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
@@ -19,19 +21,30 @@ func openTestStore(t *testing.T) *Store {
 
 func intPtr(value int) *int { return &value }
 
-func TestInsertReadList(t *testing.T) {
-	db := openTestStore(t)
-	row, err := db.InsertMedia(NewMedia{
-		ID: testHash, OriginalName: "photo.png", Mime: "image/png", Ext: "png",
-		Size: 123, Width: intPtr(10), Height: intPtr(20), Kind: KindImage, Visibility: VisibilityPublic,
+func insertAsset(t *testing.T, db *Store, id, visibility string) *MediaRow {
+	t.Helper()
+	if _, err := db.InsertBlob(NewBlob{
+		ID: testHash, Mime: "image/png", Ext: "png", Size: 123,
+		Width: intPtr(10), Height: intPtr(20), Kind: KindImage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.InsertAsset(NewAsset{
+		ID: id, BlobID: testHash, OriginalName: "photo.png", Visibility: Visibility(visibility),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.ID != testHash || row.Width == nil || *row.Width != 10 {
+	return row
+}
+
+func TestInsertReadList(t *testing.T) {
+	db := openTestStore(t)
+	row := insertAsset(t, db, testAsset, "public")
+	if row.ID != testAsset || row.BlobID != testHash || row.Width == nil || *row.Width != 10 {
 		t.Fatalf("unexpected row: %+v", row)
 	}
-	active, err := db.GetActiveMedia(testHash)
+	active, err := db.GetActiveMedia(testAsset)
 	if err != nil || active == nil || active.OriginalName != "photo.png" {
 		t.Fatalf("active media: %+v, %v", active, err)
 	}
@@ -45,79 +58,109 @@ func TestInsertReadList(t *testing.T) {
 	}
 }
 
-func TestInsertIsIdempotent(t *testing.T) {
+func TestBlobIsIdempotentAndAssetsAreDistinct(t *testing.T) {
 	db := openTestStore(t)
-	first, err := db.InsertMedia(NewMedia{
-		ID: testHash, OriginalName: "photo.png", Mime: "image/png", Ext: "png",
-		Size: 123, Width: intPtr(10), Height: intPtr(20), Kind: KindImage, Visibility: VisibilityPublic,
+	first, err := db.InsertBlob(NewBlob{
+		ID: testHash, Mime: "image/png", Ext: "png", Size: 123,
+		Width: intPtr(10), Height: intPtr(20), Kind: KindImage,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := db.InsertMedia(NewMedia{
-		ID: testHash, OriginalName: "other.png", Mime: "image/png", Ext: "png",
-		Size: 999, Width: intPtr(1), Height: intPtr(1), Kind: KindImage, Visibility: VisibilityPrivate,
+	second, err := db.InsertBlob(NewBlob{
+		ID: testHash, Mime: "image/png", Ext: "png", Size: 999,
+		Width: intPtr(1), Height: intPtr(1), Kind: KindImage,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.OriginalName != first.OriginalName || second.Visibility != VisibilityPublic {
-		t.Fatalf("duplicate insert changed the row: %+v", second)
+	if second.Size != first.Size || second.Width == nil || *second.Width != 10 {
+		t.Fatalf("duplicate blob changed the row: %+v", second)
+	}
+
+	public, err := db.InsertAsset(NewAsset{
+		ID: testAsset, BlobID: testHash, OriginalName: "public.png", Visibility: VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := db.InsertAsset(NewAsset{
+		ID: secondAsset, BlobID: testHash, OriginalName: "private.png", Visibility: VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if public.ID == private.ID || public.BlobID != private.BlobID {
+		t.Fatalf("assets should be distinct references: %+v / %+v", public, private)
+	}
+	if public.Visibility != VisibilityPublic || private.Visibility != VisibilityPrivate {
+		t.Fatalf("visibility changed: %+v / %+v", public, private)
 	}
 }
 
 func TestVariants(t *testing.T) {
 	db := openTestStore(t)
-	if _, err := db.InsertMedia(NewMedia{
-		ID: testHash, OriginalName: "photo.png", Mime: "image/png", Ext: "png",
-		Size: 10, Kind: KindImage, Visibility: VisibilityPublic,
+	if _, err := db.InsertBlob(NewBlob{
+		ID: testHash, Mime: "image/png", Ext: "png", Size: 10, Kind: KindImage,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpsertVariant(VariantRow{MediaID: testHash, Variant: "thumb", Format: "webp", Width: 32, Height: 16, Size: 42}); err != nil {
+	if err := db.UpsertVariant(VariantRow{BlobID: testHash, Variant: "thumb", Format: "webp", Width: 32, Height: 16, Size: 42}); err != nil {
 		t.Fatal(err)
 	}
 	row, err := db.GetVariant(testHash, "thumb", "webp")
 	if err != nil || row == nil || row.Size != 42 {
 		t.Fatalf("variant: %+v, %v", row, err)
 	}
-	stale, err := db.DeleteVariants(testHash)
-	if err != nil || len(stale) != 1 {
-		t.Fatalf("delete variants: %v, %v", stale, err)
-	}
-	row, err = db.GetVariant(testHash, "thumb", "webp")
-	if err != nil || row != nil {
-		t.Fatalf("variant should be gone: %+v, %v", row, err)
+	items, err := db.ListVariants(testHash)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("list variants: %v, %v", items, err)
 	}
 }
 
-func TestSoftDeleteReviveAndPurge(t *testing.T) {
+func TestSoftDeleteAndOrphanPurge(t *testing.T) {
 	db := openTestStore(t)
-	if _, err := db.InsertMedia(NewMedia{
-		ID: testHash, OriginalName: "photo.png", Mime: "image/png", Ext: "png",
-		Size: 10, Kind: KindImage, Visibility: VisibilityPrivate,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	changed, err := db.SoftDelete(testHash)
+	insertAsset(t, db, testAsset, "private")
+	changed, err := db.SoftDelete(testAsset)
 	if err != nil || !changed {
 		t.Fatalf("soft delete: %v, %v", changed, err)
 	}
-	if active, _ := db.GetActiveMedia(testHash); active != nil {
+	if active, _ := db.GetActiveMedia(testAsset); active != nil {
 		t.Fatal("soft-deleted row should not be active")
 	}
-	revived, err := db.ReviveMedia(testHash, VisibilityPublic)
-	if err != nil || revived == nil || revived.Visibility != VisibilityPublic || revived.DeletedAt != nil {
-		t.Fatalf("revive: %+v, %v", revived, err)
+	if blob, _ := db.GetBlob(testHash); blob == nil {
+		t.Fatal("blob must survive a soft-deleted asset")
 	}
-	if _, err := db.DeleteVariants(testHash); err != nil {
+	if removed, err := db.DeleteAsset(testAsset); err != nil || !removed {
+		t.Fatalf("delete asset: %v, %v", removed, err)
+	}
+	if removed, err := db.DeleteBlobIfOrphaned(testHash); err != nil || !removed {
+		t.Fatalf("orphan delete: %v, %v", removed, err)
+	}
+	if row, _ := db.GetBlob(testHash); row != nil {
+		t.Fatal("blob should be purged")
+	}
+}
+
+func TestSharedBlobSurvivesOneAssetDelete(t *testing.T) {
+	db := openTestStore(t)
+	insertAsset(t, db, testAsset, "public")
+	if _, err := db.InsertAsset(NewAsset{
+		ID: secondAsset, BlobID: testHash, OriginalName: "second.png", Visibility: VisibilityPrivate,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.DeleteMedia(testHash); err != nil {
+	if _, err := db.DeleteAsset(testAsset); err != nil {
 		t.Fatal(err)
 	}
-	if row, _ := db.GetMedia(testHash); row != nil {
-		t.Fatal("row should be purged")
+	if removed, err := db.DeleteBlobIfOrphaned(testHash); err != nil || removed {
+		t.Fatalf("shared blob must survive: %v, %v", removed, err)
+	}
+	if _, err := db.DeleteAsset(secondAsset); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := db.DeleteBlobIfOrphaned(testHash); err != nil || !removed {
+		t.Fatalf("orphan blob should be removed: %v, %v", removed, err)
 	}
 }
 
@@ -164,17 +207,12 @@ func TestSettingsAndCounters(t *testing.T) {
 	if value := db.GetSetting("rate_limit_public"); value == nil || *value != "200" {
 		t.Fatalf("setting overwrite = %v", value)
 	}
-	if _, err := db.InsertMedia(NewMedia{
-		ID: testHash, OriginalName: "photo.png", Mime: "image/png", Ext: "png",
-		Size: 5, Kind: KindImage, Visibility: VisibilityPublic,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpsertVariant(VariantRow{MediaID: testHash, Variant: "sm", Format: "jpg", Width: 1, Height: 1, Size: 7}); err != nil {
+	insertAsset(t, db, testAsset, "public")
+	if err := db.UpsertVariant(VariantRow{BlobID: testHash, Variant: "sm", Format: "jpg", Width: 1, Height: 1, Size: 7}); err != nil {
 		t.Fatal(err)
 	}
 	usage, err := db.UsageBytes()
-	if err != nil || usage != 12 {
+	if err != nil || usage != 130 {
 		t.Fatalf("usage = %d, %v", usage, err)
 	}
 	media, variantCount, err := db.CountMedia()
@@ -185,20 +223,31 @@ func TestSettingsAndCounters(t *testing.T) {
 
 func TestListDeletedMediaOlderThan(t *testing.T) {
 	db := openTestStore(t)
-	if _, err := db.InsertMedia(NewMedia{
-		ID: testHash, OriginalName: "old.png", Mime: "image/png", Ext: "png",
-		Size: 1, Kind: KindImage, Visibility: VisibilityPublic,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.SoftDelete(testHash); err != nil {
+	insertAsset(t, db, testAsset, "public")
+	if _, err := db.SoftDelete(testAsset); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := db.ListDeletedMediaOlderThan(0)
-	if err != nil || len(rows) != 1 || rows[0].ID != testHash {
+	if err != nil || len(rows) != 1 || rows[0].ID != testAsset {
 		t.Fatalf("deleted rows = %v, %v", rows, err)
 	}
 	if rows, err := db.ListDeletedMediaOlderThan(30); err != nil || len(rows) != 0 {
 		t.Fatalf("retained rows = %v, %v", rows, err)
+	}
+}
+
+func TestListOrphanedBlobsOlderThan(t *testing.T) {
+	db := openTestStore(t)
+	if _, err := db.InsertBlob(NewBlob{
+		ID: testHash, Mime: "image/png", Ext: "png", Size: 10, Kind: KindImage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec("UPDATE blobs SET created_at = '2000-01-01T00:00:00.000Z'"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.ListOrphanedBlobsOlderThan(0)
+	if err != nil || len(rows) != 1 || rows[0].ID != testHash {
+		t.Fatalf("orphans = %v, %v", rows, err)
 	}
 }

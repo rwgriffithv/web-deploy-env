@@ -36,11 +36,16 @@ func newDeps(t *testing.T) Deps {
 	return Deps{DB: db, Storage: fileStorage, Settings: policy, Flight: &singleflight.Flight{}}
 }
 
-func TestPurgesSoftDeletedMedia(t *testing.T) {
+func TestPurgesSoftDeletedAssetAndOrphanBlob(t *testing.T) {
 	deps := newDeps(t)
-	if _, err := deps.DB.InsertMedia(store.NewMedia{
-		ID: hash, OriginalName: "old.png", Mime: "image/png", Ext: "png",
-		Size: 1, Kind: store.KindImage, Visibility: store.VisibilityPublic,
+	if _, err := deps.DB.InsertBlob(store.NewBlob{
+		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assetID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := deps.DB.InsertAsset(store.NewAsset{
+		ID: assetID, BlobID: hash, OriginalName: "old.png", Visibility: store.VisibilityPublic,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +59,7 @@ func TestPurgesSoftDeletedMedia(t *testing.T) {
 	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := deps.DB.SoftDelete(hash); err != nil {
+	if _, err := deps.DB.SoftDelete(assetID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := deps.Settings.Update(map[string]any{"deleted_retention_days": float64(0)}); err != nil {
@@ -64,14 +69,67 @@ func TestPurgesSoftDeletedMedia(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.PurgedMedia != 1 || result.RemovedFiles != 1 {
+	if result.PurgedAssets != 1 || result.PurgedBlobs != 1 || result.RemovedFiles != 1 {
 		t.Fatalf("result = %+v", result)
 	}
-	if row, _ := deps.DB.GetMedia(hash); row != nil {
-		t.Fatal("row should be purged")
+	if row, _ := deps.DB.GetMedia(assetID); row != nil {
+		t.Fatal("asset should be purged")
+	}
+	if row, _ := deps.DB.GetBlob(hash); row != nil {
+		t.Fatal("blob should be purged")
 	}
 	if deps.Storage.Exists(original) {
 		t.Fatal("file should be removed")
+	}
+}
+
+func TestKeepsSharedBlobWhenOneAssetExpires(t *testing.T) {
+	deps := newDeps(t)
+	if _, err := deps.DB.InsertBlob(store.NewBlob{
+		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	second := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	for id, visibility := range map[string]store.Visibility{first: store.VisibilityPublic, second: store.VisibilityPrivate} {
+		if _, err := deps.DB.InsertAsset(store.NewAsset{
+			ID: id, BlobID: hash, OriginalName: "shared.png", Visibility: visibility,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := deps.Storage.OriginalPath(hash, "png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(original), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deps.DB.SoftDelete(first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deps.Settings.Update(map[string]any{"deleted_retention_days": float64(0)}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := RunGC(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.PurgedAssets != 1 || result.PurgedBlobs != 0 || result.RemovedFiles != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	if row, _ := deps.DB.GetBlob(hash); row == nil {
+		t.Fatal("shared blob must survive")
+	}
+	if row, _ := deps.DB.GetActiveMedia(second); row == nil {
+		t.Fatal("remaining asset must stay active")
+	}
+	if !deps.Storage.Exists(original) {
+		t.Fatal("shared bytes must survive")
 	}
 }
 

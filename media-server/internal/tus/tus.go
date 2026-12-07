@@ -223,7 +223,6 @@ func newUploadID() (string, error) {
 
 func (s *Service) onUploadFinish(hook tusdhandler.HookEvent) (tusdhandler.HTTPResponse, error) {
 	infoPath := filepath.Join(s.cfg.TusDir, hook.Upload.ID+".info")
-	defer func() { _ = os.Remove(infoPath) }()
 
 	storagePath := hook.Upload.Storage[tusdfilestore.StorageKeyPath]
 	if storagePath == "" {
@@ -241,9 +240,13 @@ func (s *Service) onUploadFinish(hook tusdhandler.HookEvent) (tusdhandler.HTTPRe
 		OriginalName: filename,
 		Visibility:   visibility,
 	}); err != nil {
+		// Keep the .info file and completed bytes so the upload can still be
+		// inspected/retried; the expiration sweep removes abandoned uploads.
 		s.logger.Warn("tus ingest failed", "id", hook.Upload.ID, "err", err)
 		return tusdhandler.HTTPResponse{}, toTusError(err)
 	}
+	// Ingest succeeded: the upload is complete and its bytes were consumed.
+	_ = os.Remove(infoPath)
 	s.counters.UploadsCompleted().Add(1)
 	return tusdhandler.HTTPResponse{}, nil
 }
