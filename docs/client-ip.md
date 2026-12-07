@@ -1,6 +1,6 @@
 # Client IP Handling
 
-This is the single source of truth for how the client IP is resolved in this deployment. The generic policy lives in `agent-dev-env/rules/client-ip-standards.md`; this document records the concrete topology, headers, and per-service behavior. Other documents reference this page instead of restating it.
+This is the single source of truth for how the client IP is resolved in this deployment. It records the concrete topology, headers, and per-service behavior; other documents reference this page instead of restating it.
 
 The model is two-tier: **public traffic carries `CF-Connecting-IP` from the edge; internal traffic is authenticated by tokens.**
 
@@ -41,8 +41,8 @@ Why `X-Forwarded-For` is never used: Cloudflare preserves an incoming value and 
 | Service | Exposure | Resolution (source) | Consequence |
 |---|---|---|---|
 | **webapp** | edge-facing | reads `CF-Connecting-IP` only, validates it as an IP, and asserts it as `X-Client-IP` for auth login/refresh and the verify confirm (`src/lib/auth.ts` `forwardedClientIp`) | never reads `X-Forwarded-For` or `X-Client-IP` |
-| **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket/`req.ip`; forwarded headers only from a private peer, each validated (`auth-server/src/rate-limit.ts`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
-| **media** | edge-facing | `CF-Connecting-IP`, then socket/`req.ip`; forwarded headers only from a private peer, validated (`media-server/src/rate-limit.ts`) | never trusts `X-Client-IP`; internal API calls from the webapp share the webapp container's bucket, so the app's per-user grant limit is the meaningful per-user control |
+| **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
+| **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the webapp share the webapp container's bucket, so the app's per-user grant limit is the meaningful per-user control |
 
 Auth's per-identifier login limit counts **failed** attempts only and is cleared by a successful login, so a known username cannot be locked out. Per-IP buckets remain the per-client control.
 
@@ -73,5 +73,5 @@ This table is the requirement set, not a description of the demo app: the demo f
 ## Operationally
 
 - Bans in the auth service are **account-level** (`banned_until` on an identity), not IP-level. Any app that adds an IP-based block list must key it on the IP resolved here, never on a raw header.
-- Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Fastify's `req.ip` may honor a local `X-Forwarded-For` there; that is outside the deployed trust boundary.
-- The resolution is pinned by unit tests in all three services: `src/lib/auth.test.ts`, `auth-server/src/rate-limit.test.ts`, `media-server/src/rate-limit.test.ts`.
+- Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Outside the deployed trust boundary, a local proxy may set forwarded headers; the services still only honor them from a private peer.
+- The resolution is pinned by unit tests in all three services: `src/lib/auth.test.ts`, `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`).

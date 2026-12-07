@@ -38,7 +38,7 @@ Cloudflare Tunnel → Caddy → webapp:3000 ──(backend network)──→ aut
 ```
 
 - `auth` joins only the `backend` network (no internet access, no published ports, no Caddy route).
-- One process: Fastify 5 + SQLite. No Redis, no worker, no JWT library — access tokens are HMAC-signed claims (same pattern as media upload grants), refresh tokens are opaque and hashed at rest.
+- One process: Go (`net/http`) + SQLite (pure-Go driver). No Redis, no worker, no JWT library — access tokens are HMAC-signed claims (same pattern as media upload grants), refresh tokens are opaque and hashed at rest.
 - Runs as the `developer` user (UID 1000), like the other containers.
 
 ## Storage layout
@@ -80,7 +80,7 @@ Secrets and listen/storage paths are deployment environment (`.env.auth` / `.env
 | `AUTH_DB_PATH` | `/app/data/auth/db/auth.db` (compose) | Accounts database (keep on local disk). |
 | `AUTH_HOST` | `0.0.0.0` | Listen address (container-internal; compose sets no host port). |
 | `AUTH_PORT` | `8082` | Listen port (compose-internal). |
-| `LOG_LEVEL` | `info` | Fastify log level. Deliberately the generic, unprefixed name shared by all services — a logging convention, not a secret and not auth-owned configuration. |
+| `LOG_LEVEL` | `info` | Log level. Deliberately the generic, unprefixed name shared by all services — a logging convention, not a secret and not auth-owned configuration. |
 
 `AUTH_DATA_DIR` and `AUTH_DB_PATH` are independent settings (the DB path does not derive from the data dir) — set both together outside compose. Already-issued tokens keep the TTL they were minted with.
 
@@ -245,10 +245,7 @@ See `TODO.md`: these are recorded as not-chosen options requiring explicit direc
 
 ```bash
 cd auth-server
-npm install
-npm run dev        # tsx watch
-npm run lint
-npm run typecheck
-npm test
-npm run build
+go run ./cmd/server   # or: go build -o server ./cmd/server && ./server
+go vet ./...
+go test -race ./...
 ```

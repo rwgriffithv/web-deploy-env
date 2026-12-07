@@ -37,8 +37,8 @@ Five Docker services connected over two isolated networks:
 | **tunnel** | `cloudflare/cloudflared:2026.12.0` | frontend only | Outbound-only connection to Cloudflare edge |
 | **caddy** | `caddy:2.11.9-alpine` | frontend + backend | Security gateway — reverse proxy, security headers, network isolation |
 | **webapp** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000), isolated from internet |
-| **media** | Build from `media-server/Dockerfile` | backend only | Media storage, image derivatives, tus uploads, signed private reads |
-| **auth** | Build from `auth-server/Dockerfile` | backend only | Identity: accounts, password login, access/refresh tokens, revocation (apps own roles) |
+| **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips) | backend only | Media storage, image derivatives, tus uploads, signed private reads |
+| **auth** | Build from `templates/Dockerfile.go` with context `auth-server/` (Go) | backend only | Identity: accounts, password login, access/refresh tokens, revocation (apps own roles) |
 
 The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the webapp, media, and auth services have no internet connectivity, only caddy can reach them.
 
@@ -64,7 +64,7 @@ Every service — auth, media, and the parent webapp alike — initializes its d
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
 | **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by the webapp at startup from `.env.app` credentials when auth has no accounts yet; demo extras via the parent's own seed script (dev only). |
 
-The symmetry is deliberate: the webapp follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the app bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle (see `migration-standards.md` in `agent-dev-env`).
+The symmetry is deliberate: the webapp follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the app bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers.
 
 ### Caddy's Role — Security Gateway, Not TLS Terminator
 
@@ -122,7 +122,7 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 
 ### Client IP Forwarding
 
-How the client IP is resolved — which header each service trusts, the Caddy header handling, and the per-service consequences — is documented once in [docs/client-ip.md](docs/client-ip.md). The generic policy is [`agent-dev-env/rules/client-ip-standards.md`](../agent-dev-env/rules/client-ip-standards.md).
+How the client IP is resolved — which header each service trusts, the Caddy header handling, and the per-service consequences — is documented once in [docs/client-ip.md](docs/client-ip.md).
 
 In short: `CF-Connecting-IP` is the only trusted edge header; `X-Forwarded-For` is never used as identity; `X-Client-IP` is asserted by the webapp only for the backend-only auth service, and Caddy strips it from every public route.
 
@@ -137,8 +137,8 @@ Each service has a Docker health check configured in `docker-compose.yml`:
 | Service | Test | Interval | Retries | Start Period |
 |---------|------|----------|---------|-------------|
 | **webapp** | Node check: `GET http://localhost:3000/api/health` → expect 200 | 30s | 3 | 15s |
-| **media** | Node check: `GET http://localhost:8081/healthz` → expect 200 | 30s | 3 | 15s |
-| **auth** | Node check: `GET http://localhost:8082/healthz` → expect 200 | 30s | 3 | 15s |
+| **media** | Binary check: `/app/server healthcheck` → probes `GET http://localhost:8081/healthz` | 30s | 3 | 15s |
+| **auth** | Binary check: `/app/server healthcheck` → probes `GET http://localhost:8082/healthz` | 30s | 3 | 15s |
 | **caddy** | `wget --spider http://localhost:80/healthz` (Caddy local health endpoint) | 30s | 3 | 10s |
 
 Check health status at any time:
@@ -160,7 +160,7 @@ The deploy script also waits briefly and reports unhealthy services with a non-z
 | Component | Purpose |
 | --- | --- |
 | **Configuration** | Setup the host with dependencies and bootstrap project configs. |
-| **Templates** | Standardized `Caddyfile`, `docker-compose.yml`, `Dockerfile`, and `.dockerignore`. |
+| **Templates** | Standardized `Caddyfile`, `docker-compose.yml`, `Dockerfile.ts` (webapp), `Dockerfile.go` (Go services), and `.dockerignore`. |
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, signed private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, access/refresh tokens, revocation, sessions, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Deployment** | Multi-stage build and container orchestration logic. |
@@ -244,11 +244,13 @@ Both scripts are idempotent — running them multiple times is safe.
 | Step | Action |
 |------|--------|
 | 1 | **Path validation** — Ensures script is run from the parent repo, not the submodule |
-| 2 | **Build default base image** — Builds `web-deploy-base:latest` from `Dockerfile.base` (skips if already exists, unless `--force`) |
-| 3 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR` exist and are owned by UID/GID 1000 |
-| 4 | **Generate secrets** — Adds `MEDIA_API_TOKEN` (`.env`), `MEDIA_SIGNING_SECRET` (`.env.media`), `AUTH_API_TOKEN` (`.env`), and `AUTH_SIGNING_SECRET` (`.env.auth`) if missing (idempotent) |
-| 5 | **Symlink infrastructure templates** — Links `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `Caddyfile` to project root |
-| 6 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, and `backup.sh` to project root |
+| 2 | **Build webapp base image** — Builds `web-deploy-ts-base:latest` from `Dockerfile.ts-base` (skips if already exists, unless `--force`) |
+| 3 | **Build Go service base image** — Builds `web-deploy-go-base:latest` from `Dockerfile.go-base` (separate from the Node webapp image; skips if already exists, unless `--force`) |
+| 4 | **Build development base image** — Builds `web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by devcontainers, never deployed) |
+| 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR` exist and are owned by UID/GID 1000 |
+| 6 | **Generate secrets** — Adds `MEDIA_API_TOKEN` (`.env`), `MEDIA_SIGNING_SECRET` (`.env.media`), `AUTH_API_TOKEN` (`.env`), and `AUTH_SIGNING_SECRET` (`.env.auth`) if missing (idempotent) |
+| 7 | **Symlink infrastructure templates** — Links `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `Caddyfile` to project root |
+| 8 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, and `backup.sh` to project root |
 
 > **Important:** These scripts run on the **host machine**, not inside a devcontainer.
 > They install system packages, pull Docker images, build base images, and symlink
@@ -364,7 +366,7 @@ Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific
 
 - `templates/docker-compose.yml` ↔ `scripts/setup-host.sh` (image tags pre-cached)
 - `templates/Caddyfile` ↔ this README's **Caddy Configuration** table (CSP, security headers)
-- `templates/Dockerfile` / `templates/.dockerignore` ↔ deployment architecture docs
+- `templates/Dockerfile.ts` / `templates/.dockerignore` ↔ deployment architecture docs
 - `media-server/` changes ↔ `docs/media-server.md` and the media env vars in `templates/.env.example`
 - `auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `templates/.env.auth.example` / `templates/.env.example`
 - New/changed runtime behavior ↔ `docs/` runbooks and the parent app's maintenance notes

@@ -41,7 +41,7 @@ Caddy
 ```
 
 - `media` joins only the `backend` network (no internet access).
-- One process: Fastify 5 + `sharp` (libvips) + SQLite. No Redis, no worker.
+- One process: Go (`net/http`) + libvips via govips (cgo) + SQLite. No Redis, no worker.
 - Runs as the `developer` user (UID 1000), like the other containers.
 
 ## Storage layout
@@ -203,7 +203,7 @@ Tune with the load test (see Development) and watch `GET /media/api/v1/stats`.
 
 - **Uploads are authenticated only.** The web app verifies its user session, then mints a short-lived upload grant. The media service never accepts anonymous writes.
 - **Private media is enforced at the storage boundary**, not only by app routing: the private namespace requires a valid HMAC signature, and the public namespace checks the row's visibility.
-- **Untrusted content**: magic-byte sniffing, MIME allowlist, decode pixel cap and timeout, EXIF stripping, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` for documents, CSP sandbox for documents. SVG is rasterized on ingest and never served raw.
+- **Untrusted content**: magic-byte sniffing, MIME allowlist, decode pixel cap and timeout, EXIF stripping, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` for documents, CSP sandbox for documents. SVG uploads are rejected (`415 unsupported_media_type`) because SVG can carry script; no SVG is ever stored or served.
 - Paths are derived from validated hashes only; there are no user-controlled path segments.
 
 ## Cloudflare limits
@@ -216,20 +216,11 @@ Tune with the load test (see Development) and watch `GET /media/api/v1/stats`.
 
 ```bash
 cd media-server
-npm install
-npm run dev        # tsx watch
-npm run lint
-npm run typecheck
-npm test
-npm run build
+go run ./cmd/server   # or: go build -o server ./cmd/server && ./server
+go vet ./...
+go test -race ./...
 ```
 
-### Load test
-
-```bash
-npm run build
-MEDIA_DATA_DIR=/tmp/mt/data MEDIA_DB_PATH=/tmp/mt/data/media.db MEDIA_API_TOKEN=t MEDIA_SIGNING_SECRET=s MEDIA_PORT=8091 node dist/server.js &
-BASE_URL=http://127.0.0.1:8091 TARGET=/healthz CONCURRENCY=20 DURATION=5 npm run load-test
-```
+The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library at runtime.
 
 On the reference devcontainer this gives ~8k req/s for cheap paths with p99 under 10 ms; hitting `/media/public/<hash>/original.png` with 20 concurrent clients shows exactly the configured limit of 2xx/404 responses followed by 429s.
