@@ -37,17 +37,16 @@ jobs:
         working-directory: media-server
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-go@v5
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: media-server/package-lock.json
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
-      - run: npm audit --omit=dev
+          go-version: '1.27.4'
+          cache-dependency-path: media-server/go.sum
+      # govips is CGO and needs libvips headers; the runtime library comes
+      # from the service image.
+      - run: sudo apt-get update && sudo apt-get install -y libvips-dev
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go build ./...
 
   auth-server:
     needs: changes
@@ -58,14 +57,10 @@ jobs:
         working-directory: auth-server
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-go@v5
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: auth-server/package-lock.json
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build
-      - run: npm audit --omit=dev
+          go-version: '1.27.4'
+          cache-dependency-path: auth-server/go.sum
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go build ./...
