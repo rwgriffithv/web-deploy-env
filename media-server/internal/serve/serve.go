@@ -118,8 +118,11 @@ func ServeStoredFile(w http.ResponseWriter, r *http.Request, baseDir, relativePa
 	} else {
 		header.Set("Content-Type", contentType(fullPath))
 	}
-	// Weak validator in the same shape as the Node `send` module.
-	header.Set("ETag", fmt.Sprintf(`W/"%x-%x"`, info.Size(), info.ModTime().UnixMilli()))
+	// Strong validator: http.ServeContent only honours If-Range for strong
+	// ETags, so a weak W/"…" value would make browsers re-download the whole
+	// file on every seek/resume. Stored media is immutable, and size+mtime is
+	// sufficient to distinguish revisions.
+	header.Set("ETag", fmt.Sprintf(`"%x-%x"`, info.Size(), info.ModTime().UnixMilli()))
 	// send() advertises range support on every response, including 304s,
 	// which http.ServeContent does not do.
 	header.Set("Accept-Ranges", "bytes")

@@ -72,6 +72,24 @@ func TestRangeAndConditional(t *testing.T) {
 	if second.Result().StatusCode != http.StatusNotModified {
 		t.Fatalf("conditional status = %d", second.Result().StatusCode)
 	}
+
+	// Browsers resume video with If-Range carrying the ETag we advertised.
+	// ServeContent only matches a strong validator, so the ETag must not be
+	// weak or the range is ignored and the whole file is sent again.
+	if strings.HasPrefix(etag, "W/") {
+		t.Fatalf("ETag must be strong for If-Range: %q", etag)
+	}
+	resume := httptest.NewRequest(http.MethodGet, "/", nil)
+	resume.Header.Set("Range", "bytes=4-6")
+	resume.Header.Set("If-Range", etag)
+	third := httptest.NewRecorder()
+	ServeStoredFile(third, resume, baseDir, relative, Options{})
+	if third.Result().StatusCode != http.StatusPartialContent {
+		t.Fatalf("if-range status = %d", third.Result().StatusCode)
+	}
+	if third.Body.String() != "456" {
+		t.Fatalf("if-range body = %q", third.Body.String())
+	}
 }
 
 func TestPrivateAndDownloadHeaders(t *testing.T) {

@@ -97,7 +97,7 @@ Reads and mutations address the **asset id**. A public read requires a live refe
 GET /media/public/:mediaId/:file
 ```
 
-`:file` is `original.<ext>` or `<variant>.<format>` (`thumb`, `sm`, `md`, `lg`; `avif`, `webp`, `jpg`). Supports `Range`, `If-None-Match`, and `HEAD`. An asset that has no references, or has `visibility=private`, returns 404 here, even with the correct id.
+`:file` is `original.<ext>` or `<variant>.<format>` (`thumb`, `sm`, `md`, `lg`; `avif`, `webp`, `jpg`). Supports `Range`, `If-Range` (strong ETag), `If-None-Match`, and `HEAD`. An asset that has no references, or has `visibility=private`, returns 404 here, even with the correct id.
 
 ### Private reads
 
@@ -105,7 +105,7 @@ GET /media/public/:mediaId/:file
 GET /media/private/:mediaId/:file?exp=<unix>&sig=<hex>
 ```
 
-The signature is HMAC-SHA256 over `<path>\n<exp>` and is minted by the management API after the web app has authorized the user. Responses are `Cache-Control: private, no-store`.
+The signature is HMAC-SHA256 over `<path>\n<exp>` and is minted by the management API after the web app has authorized the user. Reads use the same `Range`/`If-Range`/`If-None-Match` handling as public reads. Responses are `Cache-Control: private, no-store`.
 
 > **Design decision:** private media uses signed URLs rather than Caddy `forward_auth`. Signed URLs keep the web app out of the data path, work for server-to-server fetches, and bound exposure with a short TTL (10 minutes by default, 60 s minimum). Immediate revocation is not a requirement of the projects using this toolkit; forward-auth can be added later if that changes.
 
