@@ -11,7 +11,10 @@ This document explains how to configure Cloudflare to work with the `web-deploy-
 
 Host setup and bootstrap must run first; see the [Quick Start](../README.md#quick-start) in the main README. The steps below cover only Cloudflare.
 
-If you're using Cloudflare Tunnel (the default), you only need to create a tunnel and point it at Caddy:
+If you're using Cloudflare Tunnel (the default), you only need to create a tunnel and point it at Caddy.
+
+**Already have a tunnel?** If you already have a tunnel token and a route to
+`http://caddy:80` for this deployment, skip to step 3.
 
 1. [Create a tunnel](#1-create-a-tunnel) and copy the token.
 2. Configure the tunnel's published route to `http://caddy:80`.
