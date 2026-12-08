@@ -70,7 +70,10 @@ Each project directory is one deployment. `deploy.sh` derives a
 deployment-scoped name and writes it to `.env`, so the Compose project, networks,
 containers, and images do not collide with another deployment on the same host.
 See [Deployment identity](docs/deployment-identity.md) for the derivation, the
-short hash, the design assumptions, and the direct-Compose-command contract.
+short hash, the design assumptions, and the direct-Compose-command contract. For
+the step-by-step procedure (second checkout, env copy, registry prefix, second
+tunnel, isolation checks), see
+[Multiple deployments on one host](docs/host-multi-deployment.md).
 
 ### Container Hardening
 
@@ -440,6 +443,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across app, media, auth, and Caddy).
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
 * **`docs/deployment-identity.md`**: Deployment name derivation, `.env` persistence, namespacing, assumptions, and direct Compose commands.
+* **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/media-server.md`**: Media service API, storage layout, uploads, and private-media access.
 * **`docs/auth-server.md`**: Auth service API, token model, revocation, identity-vs-roles boundary, and app integration.
 * **`docs/cloudflare-setup.md`**: Step-by-step Cloudflare configuration guide.

@@ -28,7 +28,9 @@ The deployment is **tunnel-only**: Caddy publishes no host ports, so the Cloudfl
 **One deployment per project directory, one tunnel per deployment.** Each deployment has
 its own `DOMAIN` and `TUNNEL_TOKEN`; see [Deployment identity](deployment-identity.md) for
 the naming and isolation rules. The tunnel's service URL is always `http://caddy:80` —
-each cloudflared resolves `caddy` inside its own deployment's network.
+each cloudflared resolves `caddy` inside its own deployment's network. For the
+second-deployment procedure, see
+[Multiple deployments on one host](host-multi-deployment.md).
 
 ---
 
