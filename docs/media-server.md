@@ -109,6 +109,8 @@ The signature is HMAC-SHA256 over `<path>\n<exp>` and is minted by the managemen
 
 > **Design decision:** private media uses signed URLs rather than Caddy `forward_auth`. Signed URLs keep the web app out of the data path, work for server-to-server fetches, and bound exposure with a short TTL (10 minutes by default, 60 s minimum). Immediate revocation is not a requirement of the projects using this toolkit; forward-auth can be added later if that changes.
 
+> **Expected log noise:** video clients routinely open a request and cancel it once they have enough data (preload, seeking, or navigation to another page). Reverse proxies then log `aborting with incomplete response` and `connection reset by peer`, and a tunnel logs `stream … canceled by remote with error code 0` (`error code 0` is a normal cancellation). These are client-side cancellations, not media failures. A genuine range problem looks different: the request completes with `200` and the full file is transferred again — which is why responses carry a strong ETag that `If-Range` can match.
+
 ### Uploads (tus 1.0)
 
 ```
