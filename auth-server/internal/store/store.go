@@ -85,6 +85,7 @@ type IdentityUser struct {
 	IsActive    bool    `json:"isActive"`
 	CreatedAt   string  `json:"createdAt"`
 	UpdatedAt   string  `json:"updatedAt"`
+	DeletedAt   *string `json:"deletedAt"`
 }
 
 // UserRecord is the internal record for login and token paths.
@@ -92,7 +93,6 @@ type UserRecord struct {
 	IdentityUser
 	PasswordHash string
 	TokenVersion int
-	DeletedAt    *string
 }
 
 func (u *UserRecord) IsBanned(now int64) bool {
@@ -111,6 +111,8 @@ type ListUsersOptions struct {
 	Offset   int
 	Q        string
 	Username string
+	// Deleted selects tombstones instead of live accounts.
+	Deleted bool
 }
 
 type Store struct {
@@ -240,7 +242,11 @@ func (s *Store) GetUserByUsername(username string) (*UserRecord, error) {
 const visibleUsers = "deleted_at IS NULL"
 
 func userFilter(options ListUsersOptions) (string, []any) {
-	clauses := []string{visibleUsers}
+	scope := visibleUsers
+	if options.Deleted {
+		scope = "deleted_at IS NOT NULL"
+	}
+	clauses := []string{scope}
 	args := []any{}
 	if options.Q != "" {
 		pattern := "%" + escapeLike(options.Q) + "%"
@@ -261,10 +267,14 @@ func escapeLike(value string) string {
 
 func (s *Store) ListUsers(options ListUsersOptions) ([]IdentityUser, error) {
 	where, args := userFilter(options)
+	order := "created_at DESC"
+	if options.Deleted {
+		order = "deleted_at DESC"
+	}
 	args = append(args, options.Limit, options.Offset)
 	rows, err := s.db.Query(
 		`SELECT `+userColumns+` FROM users WHERE `+where+`
-		 ORDER BY created_at DESC, sub DESC LIMIT ? OFFSET ?`,
+		 ORDER BY `+order+`, sub DESC LIMIT ? OFFSET ?`,
 		args...,
 	)
 	if err != nil {

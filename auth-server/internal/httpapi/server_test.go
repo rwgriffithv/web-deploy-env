@@ -405,6 +405,63 @@ func TestAccountTokens(t *testing.T) {
 	}
 }
 
+func TestDeletedUsernameStaysReservedUntilPermanentDelete(t *testing.T) {
+	env := newTestEnv(t)
+	oldSub := env.createUser(t, "reuse-me", "password123")
+
+	if status, _ := env.do(t, "DELETE", "/auth/api/v1/users/"+oldSub, nil, serviceHeaders()); status != 200 {
+		t.Fatalf("delete = %d", status)
+	}
+	if status, _ := env.login(t, "reuse-me", "password123"); status == 200 {
+		t.Fatalf("deleted account must not log in: %d", status)
+	}
+
+	// Tombstones reserve the username: creation must not purge a record.
+	status, body := env.do(t, "POST", "/auth/api/v1/users",
+		map[string]any{"username": "REUSE-ME", "name": "Reuse", "password": "password456"}, serviceHeaders())
+	if status != 409 || body["error"] != "username_reserved" {
+		t.Fatalf("reserved username = %d %v", status, body)
+	}
+
+	// Live listing hides tombstones; the deleted filter exposes them with the
+	// deletion timestamp so an admin can choose to purge.
+	status, live := env.do(t, "GET", "/auth/api/v1/users?username=reuse-me", nil, serviceHeaders())
+	if status != 200 || live["total"] != float64(0) {
+		t.Fatalf("live list = %d %v", status, live)
+	}
+	status, deleted := env.do(t, "GET", "/auth/api/v1/users?deleted=true&username=reuse-me", nil, serviceHeaders())
+	items, _ := deleted["items"].([]any)
+	if status != 200 || len(items) != 1 {
+		t.Fatalf("deleted list = %d %v", status, deleted)
+	}
+	item, _ := items[0].(map[string]any)
+	if item["sub"] != oldSub || item["deletedAt"] == nil {
+		t.Fatalf("deleted list item = %v", item)
+	}
+
+	// Purging is an explicit second step and only applies to tombstones.
+	liveSub := env.createUser(t, "still-here", "password123")
+	status, body = env.do(t, "DELETE", "/auth/api/v1/users/"+liveSub+"?purge=true", nil, serviceHeaders())
+	if status != 409 || body["error"] != "user_not_deleted" {
+		t.Fatalf("purge live account = %d %v", status, body)
+	}
+	if status, _ := env.do(t, "DELETE", "/auth/api/v1/users/"+oldSub+"?purge=true", nil, serviceHeaders()); status != 200 {
+		t.Fatalf("purge = %d", status)
+	}
+
+	// Only now is the username reusable, and it creates a new identity.
+	newSub := env.createUser(t, "REUSE-ME", "password456")
+	if newSub == oldSub {
+		t.Fatal("recreation must create a new identity")
+	}
+	if status, _ := env.login(t, "reuse-me", "password456"); status != 200 {
+		t.Fatalf("new account must log in: %d", status)
+	}
+	if status, _ := env.do(t, "GET", "/auth/api/v1/users/"+oldSub, nil, serviceHeaders()); status != 404 {
+		t.Fatalf("purged tombstone should be gone: %d", status)
+	}
+}
+
 func TestSettingsIntrospectionAndGC(t *testing.T) {
 	env := newTestEnv(t)
 	sub := env.createUser(t, "gina", "password123")

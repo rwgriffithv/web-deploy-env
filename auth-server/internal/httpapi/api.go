@@ -84,7 +84,13 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if existing != nil {
-		return apierr.New(409, "username_taken")
+		if existing.DeletedAt == nil {
+			return apierr.New(409, "username_taken")
+		}
+		// A tombstone keeps the username reserved. Reuse requires an explicit
+		// permanent delete (`DELETE ...?purge=true`), so creation never destroys
+		// an account record as a side effect.
+		return apierr.New(409, "username_reserved")
 	}
 	hash, err := password.Hash(rawPassword)
 	if err != nil {
@@ -119,6 +125,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) error {
 	options := store.ListUsersOptions{
 		Q:        q,
 		Username: username,
+		Deleted:  query.Get("deleted") == "true",
 		Limit:    intQuery(query.Get("limit"), 50, 1, 200),
 		Offset:   intQuery(query.Get("offset"), 0, 0, maxPaginateOffset),
 	}
@@ -169,6 +176,9 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if clash != nil && clash.Sub != existing.Sub {
+			if clash.DeletedAt != nil {
+				return apierr.New(409, "username_reserved")
+			}
 			return apierr.New(409, "username_taken")
 		}
 		patch.Username = &username
