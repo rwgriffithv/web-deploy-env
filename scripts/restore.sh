@@ -182,6 +182,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
+log "Validating archive paths..."
+tar -tzf "$BACKUP_FILE" > "$STAGING_DIR/.entries" || fail "Could not list backup archive."
+while IFS= read -r entry; do
+    if [[ "$entry" == /* || "/$entry/" == *"/../"* ]]; then
+        fail "Backup contains unsafe path: ${entry}"
+    fi
+done < "$STAGING_DIR/.entries"
+rm -f "$STAGING_DIR/.entries"
+
 log "Extracting $BACKUP_FILE..."
 tar -xzf "$BACKUP_FILE" -C "$STAGING_DIR"
 

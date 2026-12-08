@@ -82,6 +82,8 @@ Every service in the compose template runs with:
 
 Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data/app}` (app), `${HOST_MEDIA_DATA_DIR:-./data/media}` (media service), and `${HOST_AUTH_DATA_DIR:-./data/auth}` (auth service), owned by UID/GID 1000, with directories created mode `0770` and files `0660`. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run. **Each service mounts only its own directory** (`/app/data/app`, `/app/data/media`, `/app/data/auth` respectively) — there is no shared data volume: the app cannot see media/auth files, and neither service container can see the app's or each other's data. Services reach each other over the backend network only.
 
+Keep the three host data directories distinct. Each service expects its own directory; pointing two services at the same path (or at the `./data` root) is unsupported and can corrupt or overwrite another service's data. The data-directory validator refuses a project-local path outside a `./data/<service>` subdirectory, but it cannot detect collisions between separate absolute paths — keep those separate too.
+
 ### Data Initialization (Three Tiers)
 
 Every service — auth, media, and the parent app alike — initializes its data in the same three layers:

@@ -19,7 +19,8 @@
 #   1. `/` is never a data directory.
 #   2. `$HOME` and its ancestors are refused; subdirectories are allowed.
 #   3. The project root and its ancestors are refused.
-#   4. A path inside the project must be under `<project>/data/`.
+#   4. A path inside the project must be a subdirectory of `<project>/data/`
+#      (`<project>/data` itself is refused).
 #   5. Everything else (for example an absolute mounted volume) is allowed.
 #
 # Do not grow this into a system-directory blocklist. That is both incomplete
@@ -48,8 +49,8 @@ validate_data_dir() {
         return 1
     fi
 
-    if [[ "$resolved" == "$project"/* && "$resolved" != "$project/data" && "$resolved" != "$project/data/"* ]]; then
-        printf '%s: refusing %q (project-local data must live under %s/data)\n' "$label" "$resolved" "$project" >&2
+    if [[ "$resolved" == "$project"/* && "$resolved" != "$project/data/"* ]]; then
+        printf '%s: refusing %q (project-local data must be a subdirectory of %s/data)\n' "$label" "$resolved" "$project" >&2
         return 1
     fi
 

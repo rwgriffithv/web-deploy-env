@@ -131,12 +131,19 @@ STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/app-backup.XXXXXX")"
 mkdir -p "$STAGING_DIR/data/app/sqlite" "$STAGING_DIR/data/media" "$STAGING_DIR/data/auth"
 
 backup_sqlite_db() {
-    local db_file="$1" dest_dir="$2" db_name
+    local db_file="$1" dest_dir="$2" db_name dest_sql
     db_name="$(basename "$db_file")"
+    if [[ ! "$db_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        fail "Unsupported SQLite filename '${db_name}' (allowed: letters, digits, dot, underscore, hyphen)."
+    fi
     mkdir -p "$dest_dir"
     if command -v sqlite3 >/dev/null 2>&1; then
         log "Creating consistent SQLite backup of ${db_name} via sqlite3 .backup..."
-        sqlite3 "$db_file" ".backup '$dest_dir/$db_name'"
+        # .backup takes a SQL string literal; escape single quotes even though
+        # the filename check above already excludes them.
+        dest_sql="${dest_dir}/${db_name}"
+        dest_sql="${dest_sql//\'/\'\'}"
+        sqlite3 "$db_file" ".backup '${dest_sql}'"
     else
         warn "sqlite3 not found; falling back to file copy of ${db_name} (may be inconsistent if DB is being written)."
         cp -a "$db_file" "$dest_dir/$db_name"
