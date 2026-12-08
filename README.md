@@ -78,7 +78,7 @@ Every service in the compose template runs with:
 
 - `no-new-privileges` and `cap_drop: ALL` (`caddy` keeps only `NET_BIND_SERVICE` to bind :80)
 - no published host ports (tunnel-only ingress)
-- `app`, `media`, and `auth` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/app/.next/cache` plus `/app/.next/server/route-cache` for the app)
+- `app`, `media`, `auth`, `caddy`, and `tunnel` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/config` + `/data` for Caddy, plus `/app/.next/cache` and `/app/.next/server/route-cache` for the app)
 
 Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data/app}` (app), `${HOST_MEDIA_DATA_DIR:-./data/media}` (media service), and `${HOST_AUTH_DATA_DIR:-./data/auth}` (auth service), owned by UID/GID 1000, with directories created mode `0770` and files `0660`. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run. **Each service mounts only its own directory** (`/app/data/app`, `/app/data/media`, `/app/data/auth` respectively) — there is no shared data volume: the app cannot see media/auth files, and neither service container can see the app's or each other's data. Services reach each other over the backend network only.
 

@@ -233,3 +233,6 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # Third-party image: runs as the vendor's nonroot UID (65532) and needs no
+    # writable state for a token-managed tunnel.
+    read_only: true
