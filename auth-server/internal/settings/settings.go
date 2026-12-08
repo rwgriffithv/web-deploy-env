@@ -129,10 +129,14 @@ func (s *Store) Update(patch map[string]any) (map[string]int, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	values := make(map[string]string, len(updates))
 	for _, item := range updates {
-		if err := s.db.SetSetting(item.key, strconv.Itoa(item.value)); err != nil {
-			return nil, err
-		}
+		values[item.key] = strconv.Itoa(item.value)
+	}
+	if err := s.db.SetSettings(values); err != nil {
+		return nil, err
+	}
+	for _, item := range updates {
 		s.values[item.key] = item.value
 	}
 	copyValues := make(map[string]int, len(s.values))

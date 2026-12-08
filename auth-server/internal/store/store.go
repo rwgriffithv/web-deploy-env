@@ -436,3 +436,24 @@ func (s *Store) SetSetting(key, value string) error {
 	)
 	return err
 }
+
+// SetSettings writes several settings in one transaction so a mid-loop
+// failure cannot leave a partially applied policy.
+func (s *Store) SetSettings(values map[string]string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for key, value := range values {
+		if _, err := tx.Exec(
+			`INSERT INTO settings (key, value) VALUES (?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+			   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+			key, value,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

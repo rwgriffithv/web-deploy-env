@@ -83,6 +83,22 @@ func TestUploadRejectsInvalidFilenameEncoding(t *testing.T) {
 	}
 }
 
+func TestUploadStreamsTextBody(t *testing.T) {
+	e := newEnv(t)
+	content := []byte("plain text upload\n")
+	response, payload := e.upload(t, content, "text/plain", "note.txt", "public", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("upload = %d %s", response.StatusCode, payload)
+	}
+	media := decode(t, payload)
+	if media["mime"] != "text/plain" || media["ext"] != "txt" || media["kind"] != "document" {
+		t.Fatalf("media = %v", media)
+	}
+	if media["size"].(float64) != float64(len(content)) {
+		t.Fatalf("size = %v, want %d", media["size"], len(content))
+	}
+}
+
 func TestDocumentLifecycle(t *testing.T) {
 	e := newEnv(t)
 	response, payload := e.upload(t, samplePDF, "application/pdf", "doc.pdf", "public", "")

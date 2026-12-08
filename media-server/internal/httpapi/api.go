@@ -144,45 +144,24 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 		visibility = store.VisibilityPrivate
 	}
 	temp := s.storage.CreateTempPath(".upload")
-	contentType := r.Header.Get("Content-Type")
-	// Fastify's built-in parsers buffer JSON and text bodies under the 1 MiB
-	// limit before the handler sees them; everything else streams raw.
-	buffered := strings.HasPrefix(contentType, "application/json") || strings.HasPrefix(contentType, "text/plain")
-	if buffered {
-		read, err := io.Copy(io.Discard, io.LimitReader(r.Body, config.JSONBodyLimit+1))
-		if err != nil {
-			_ = s.storage.Remove(temp)
-			return err
-		}
-		if read > config.JSONBodyLimit {
-			_ = s.storage.Remove(temp)
-			return apierr.New(413, "payload_too_large")
-		}
-		// Fastify's parser consumed the body; the handler still opens an
-		// (empty) temp file to ingest.
-		if err := os.WriteFile(temp, nil, 0o644); err != nil {
-			return err
-		}
-	} else {
-		limit := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
-		file, err := os.Create(temp)
-		if err != nil {
-			return err
-		}
-		written, copyErr := io.Copy(file, io.LimitReader(r.Body, limit+1))
-		closeErr := file.Close()
-		if copyErr != nil {
-			_ = s.storage.Remove(temp)
-			return copyErr
-		}
-		if closeErr != nil {
-			_ = s.storage.Remove(temp)
-			return closeErr
-		}
-		if written > limit {
-			_ = s.storage.Remove(temp)
-			return apierr.New(413, "payload_too_large")
-		}
+	limit := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
+	file, err := os.Create(temp)
+	if err != nil {
+		return err
+	}
+	written, copyErr := io.Copy(file, io.LimitReader(r.Body, limit+1))
+	closeErr := file.Close()
+	if copyErr != nil {
+		_ = s.storage.Remove(temp)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = s.storage.Remove(temp)
+		return closeErr
+	}
+	if written > limit {
+		_ = s.storage.Remove(temp)
+		return apierr.New(413, "payload_too_large")
 	}
 	media, err := s.ingest.Ingest(r.Context(), temp, ingest.Options{
 		OriginalName: filename,
@@ -324,7 +303,10 @@ func (s *Server) createUploadGrant(w http.ResponseWriter, r *http.Request) error
 	maxAllowed := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
 	maxBytes := maxAllowed
 	if parsed, ok := toFloat(record["maxBytes"]); ok && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed != 0 {
-		maxBytes = int64(clamp(int(parsed), 1, int(maxAllowed)))
+		// Clamp in float space before converting: int() on an out-of-range
+		// float is implementation-defined and can wrap to a negative value.
+		parsed = math.Min(math.Max(parsed, 1), float64(maxAllowed))
+		maxBytes = int64(parsed)
 	}
 	ttl := parseTTL(record["ttl"], 900)
 	value := token.CreateUploadGrant(s.cfg.SigningSecret, maxBytes, time.Duration(ttl)*time.Second, time.Now())

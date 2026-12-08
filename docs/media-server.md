@@ -27,7 +27,7 @@ The shared media service for every site deployed with `web-deploy-env`. One cont
 
 The management API is only reachable from other containers on the `backend` network. It is deliberately not routed through Caddy.
 
-The internal upload endpoint (`POST /media/api/v1/media`) takes the original filename in `X-Filename-B64`: the UTF-8 bytes encoded with base64url (RFC 4648 §5, no padding). This keeps non-Latin names intact because HTTP header values are byte-oriented and Fetch/undici rejects raw values above U+00FF. An absent or empty header stores `upload`. Invalid base64 returns `400 invalid_filename_encoding`.
+The internal upload endpoint (`POST /media/api/v1/media`) takes the original filename in `X-Filename-B64`: the UTF-8 bytes encoded with base64url (RFC 4648 §5, no padding). This keeps non-Latin names intact because HTTP header values are byte-oriented and Fetch/undici rejects raw values above U+00FF. An absent or empty header stores `upload`. Invalid base64 returns `400 invalid_filename_encoding`. The request body is streamed as file bytes regardless of `Content-Type` (which is advisory); the service sniffs the real type, so JSON and text files are ordinary documents.
 
 It also accepts an optional `X-Allowed-Kinds` header (comma-separated `image,video,audio,document`). When present, the sniffed media kind is checked before anything is written to storage, so callers can reject e.g. a mislabeled document without leaving an orphan behind.
 
@@ -123,7 +123,7 @@ HEAD   /media/uploads/:id    offset
 DELETE /media/uploads/:id    abort
 ```
 
-Upload metadata (`Upload-Metadata`): `filename`, `visibility` (`public`/`private`). Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized, hashed, and stored; the upload grant is verified on every request and is **bound to one upload**: it is claimed by the first upload it creates (and reused across that upload's PATCH/HEAD requests), then rejected for any other upload. A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 24), and the maintenance sweep also removes orphan tus binaries without `.info`.
+Upload metadata (`Upload-Metadata`): `filename`, `visibility` (`public`/`private`). Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized, hashed, and stored; the upload grant is verified on every request and is **bound to one upload**: it is claimed by the first upload it creates (and reused across that upload's PATCH/HEAD requests), then rejected for any other upload. A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 24), measured from upload creation (the tus `.info` file's mtime), not from the last chunk; an upload paused or resumed across that window can be reaped. The maintenance sweep also removes orphan tus binaries without `.info`.
 
 Video uploads are also validated by frame extraction: ingest decodes one frame with ffmpeg and stores it as `poster.webp` in the same transaction as the asset. A video whose frame cannot be decoded is rejected (`422 video_decode_failed`) and is not stored. If ffmpeg/ffprobe are missing, every video upload is rejected (`503 video_pipeline_unavailable`); audio, images, and documents are unaffected. Poster width, quality, and the preferred frame offset are configured by `MEDIA_POSTER_WIDTH`, `MEDIA_POSTER_QUALITY`, and `MEDIA_POSTER_SEEK_MS`. An offset at or past the video duration is clamped to the midpoint.
 
@@ -193,7 +193,7 @@ The maintenance tasks are independent; one failure does not stop the others:
 | Reclaim orphan blobs | Crash leftovers with no asset rows | `orphan_grace_hours` |
 | Drain file deletions | Retry durable unlinks with bounded backoff; cancel the unlink if the hash was re-ingested | outbox backoff |
 | Reconcile files | Walk originals and derivatives; remove files with no blob row older than the grace | `orphan_grace_hours` |
-| Sweep uploads | Expired tus uploads and orphan tus binaries without `.info` | `tus_expiration_hours` |
+| Sweep uploads | Expired tus uploads (measured from creation) and orphan tus binaries without `.info` | `tus_expiration_hours` |
 | Sweep grants | Stale single-upload grants | `upload_grant_grace_hours` |
 | Sweep temp files | Abandoned non-tus temporary files | `temp_file_grace_hours` |
 | Diagnose missing files | Report live assets whose original is absent; never deletes metadata | — |
