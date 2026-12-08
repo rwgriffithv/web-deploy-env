@@ -15,6 +15,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ingest"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/maintenance"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/token"
@@ -94,12 +95,18 @@ func parseAllowedKinds(value string) []store.MediaKind {
 	return kinds
 }
 
-func parseSignFile(file any, cfg config.Config) (string, error) {
+func parseSignFile(file any, cfg config.Config, kind store.MediaKind) (string, error) {
 	value, ok := file.(string)
 	if !ok {
 		return "", apierr.New(400, "file_required")
 	}
 	if originalPattern.MatchString(value) {
+		return value, nil
+	}
+	if value == poster.FileName {
+		if kind != store.KindVideo {
+			return "", apierr.New(400, "invalid_file")
+		}
 		return value, nil
 	}
 	match := variantPattern.FindStringSubmatch(value)
@@ -289,7 +296,7 @@ func (s *Server) signMedia(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	record := asRecord(body)
-	file, err := parseSignFile(record["file"], s.cfg)
+	file, err := parseSignFile(record["file"], s.cfg, media.Kind)
 	if err != nil {
 		return err
 	}

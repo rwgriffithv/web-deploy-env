@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     pkg-config \
     libvips-dev \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=go-toolchain /usr/local/go /usr/local/go

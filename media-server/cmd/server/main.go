@@ -15,6 +15,7 @@ import (
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/httpapi"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
@@ -55,6 +56,9 @@ func main() {
 	}
 	if cfg.SigningSecret == "" {
 		fmt.Fprintln(os.Stderr, "media-server: MEDIA_SIGNING_SECRET is not set; private media and uploads are disabled")
+	}
+	if !poster.Available() {
+		logger.Warn("ffmpeg/ffprobe not found; video uploads will be rejected with video_pipeline_unavailable")
 	}
 
 	variants.Startup()

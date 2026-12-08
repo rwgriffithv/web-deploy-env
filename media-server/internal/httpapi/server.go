@@ -71,6 +71,7 @@ func New(cfg config.Config) (*Server, error) {
 	sem := semaphore.New()
 	locks := storage.NewHashLocks()
 	ingestService := ingest.New(fileStorage, db, cfg, policy, sem, locks)
+	ingestService.SetLogger(logger)
 	tusService, err := tus.New(cfg, db, fileStorage, policy, ingestService, counters, logger)
 	if err != nil {
 		_ = db.Close()
@@ -99,6 +100,7 @@ func New(cfg config.Config) (*Server, error) {
 func (s *Server) SetLogger(logger *slog.Logger) {
 	if logger != nil {
 		s.logger = logger
+		s.ingest.SetLogger(logger)
 	}
 }
 

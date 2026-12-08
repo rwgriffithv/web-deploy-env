@@ -55,7 +55,7 @@ Five Docker services connected over two isolated networks:
 | **tunnel** | `cloudflare/cloudflared:2026.12.0` | frontend only | Outbound-only connection to Cloudflare edge |
 | **caddy** | `caddy:2.11.9-alpine` | frontend + backend | Security gateway — reverse proxy, security headers, network isolation |
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
-| **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips) | backend only | Media storage, image derivatives, tus uploads, signed private reads |
+| **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, signed private reads |
 | **auth** | Build from `templates/Dockerfile.go` with context `auth-server/` (Go) | backend only | Identity: accounts, password login, access/refresh tokens, revocation (apps own roles) |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).

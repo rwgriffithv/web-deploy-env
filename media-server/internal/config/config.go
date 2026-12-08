@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // JSONBodyLimit bounds buffered JSON/form bodies; file bytes stream.
@@ -30,10 +31,15 @@ type Config struct {
 	MaxUploadBytes int64
 	MaxPixels      int
 	Variants       []VariantConfig
-	AllowedMime    []string
-	StripMetadata  bool
-	LogLevel       string
-	SettingsSeeds  map[string]string
+	// Poster* control the single still frame extracted from every video at
+	// ingest. Posters are not image variants; the name is reserved.
+	PosterWidth   int
+	PosterQuality int
+	PosterSeek    time.Duration
+	AllowedMime   []string
+	StripMetadata bool
+	LogLevel      string
+	SettingsSeeds map[string]string
 }
 
 var defaultVariants = []VariantConfig{
@@ -44,6 +50,10 @@ var defaultVariants = []VariantConfig{
 }
 
 var variantName = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+
+// reservedVariantNames must never appear in MEDIA_VARIANTS: the media service
+// serves these files from its own fixed namespace.
+var reservedVariantNames = map[string]bool{"poster": true}
 
 func stringEnv(getenv func(string) string, name, fallback string) string {
 	if raw := strings.TrimSpace(getenv(name)); raw != "" {
@@ -60,6 +70,20 @@ func intEnv(getenv func(string) string, name string, fallback int) (int, error) 
 	value, err := strconv.Atoi(raw)
 	if err != nil || value <= 0 {
 		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return value, nil
+}
+
+// intRangeEnv parses an optional integer and rejects values outside an explicit
+// inclusive range. Unlike intEnv it allows zero when minValue is zero.
+func intRangeEnv(getenv func(string) string, name string, fallback, minValue, maxValue int) (int, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < minValue || value > maxValue {
+		return 0, fmt.Errorf("%s must be an integer between %d and %d", name, minValue, maxValue)
 	}
 	return value, nil
 }
@@ -94,11 +118,15 @@ func parseVariants(getenv func(string) string) ([]VariantConfig, error) {
 		if len(parts) != 2 || !variantName.MatchString(strings.TrimSpace(parts[0])) {
 			return nil, fmt.Errorf("invalid MEDIA_VARIANTS entry: %s", entry)
 		}
+		name := strings.TrimSpace(parts[0])
+		if reservedVariantNames[name] {
+			return nil, fmt.Errorf("MEDIA_VARIANTS name %q is reserved for video posters", name)
+		}
 		width, err := strconv.Atoi(strings.TrimSpace(parts[1]))
 		if err != nil || width <= 0 {
 			return nil, fmt.Errorf("invalid MEDIA_VARIANTS width: %s", entry)
 		}
-		variants = append(variants, VariantConfig{Name: strings.TrimSpace(parts[0]), Width: width})
+		variants = append(variants, VariantConfig{Name: name, Width: width})
 	}
 	if len(variants) == 0 {
 		return nil, fmt.Errorf("MEDIA_VARIANTS must contain at least one entry")
@@ -120,6 +148,18 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	variants, err := parseVariants(getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	posterWidth, err := intRangeEnv(getenv, "MEDIA_POSTER_WIDTH", 1280, 1, 8192)
+	if err != nil {
+		return Config{}, err
+	}
+	posterQuality, err := intRangeEnv(getenv, "MEDIA_POSTER_QUALITY", 80, 1, 100)
+	if err != nil {
+		return Config{}, err
+	}
+	posterSeekMS, err := intRangeEnv(getenv, "MEDIA_POSTER_SEEK_MS", 0, 0, 60_000)
 	if err != nil {
 		return Config{}, err
 	}
@@ -154,6 +194,9 @@ func Load(getenv func(string) string) (Config, error) {
 		MaxUploadBytes: int64(maxUploadMB) * 1024 * 1024,
 		MaxPixels:      maxPixels,
 		Variants:       variants,
+		PosterWidth:    posterWidth,
+		PosterQuality:  posterQuality,
+		PosterSeek:     time.Duration(posterSeekMS) * time.Millisecond,
 		AllowedMime:    allowed,
 		StripMetadata:  boolEnv(getenv, "MEDIA_STRIP_METADATA", true),
 		LogLevel:       stringEnv(getenv, "LOG_LEVEL", "info"),

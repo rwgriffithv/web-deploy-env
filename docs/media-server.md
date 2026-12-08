@@ -43,7 +43,7 @@ Caddy
 ```
 
 - `media` joins only the `backend` network (no internet access).
-- One process: Go (`net/http`) + libvips via govips (cgo) + SQLite. No Redis, no worker.
+- One process: Go (`net/http`) + libvips via govips (cgo) + ffmpeg/ffprobe for video posters + SQLite. No Redis, no worker.
 - Runs as the `developer` user (UID 1000), like the other containers.
 
 ## Storage layout
@@ -54,9 +54,12 @@ Content-addressed by SHA-256 of the stored bytes, all under the media storage ro
 media/
   originals/ab/cd/<sha256>.<ext>
   derivatives/ab/cd/<sha256>/<variant>.<format>
+  derivatives/ab/cd/<sha256>/poster.webp
   tmp/                      # uploads in progress + temp files
   db/media.db               # metadata (WAL)
 ```
+
+- `poster.webp` is a video-only derivative extracted at ingest from one frame. It is stored as a `variants` row (`variant=poster`, `format=webp`) so the existing single-flight, quota, cleanup, and deletion paths apply unchanged.
 
 - Local-disk storage is the design. An S3-compatible backend behind the storage interface (Garage, SeaweedFS, R2, …) is a possible future option, deliberately not chosen today — neither promised nor planned; revisit only if a deployment needs off-host media storage (see `TODO.md`).
 - Identical bytes deduplicate to one **blob** (`originals/<sha256>.<ext>`), while every upload records its own **asset** row. Visibility and lifecycle belong to the asset, so the same bytes can be referenced both publicly and privately.
@@ -97,7 +100,7 @@ Reads and mutations address the **asset id**. A public read requires a live refe
 GET /media/public/:mediaId/:file
 ```
 
-`:file` is `original.<ext>` or `<variant>.<format>` (`thumb`, `sm`, `md`, `lg`; `avif`, `webp`, `jpg`). Supports `Range`, `If-Range` (strong ETag), `If-None-Match`, and `HEAD`. An asset that has no references, or has `visibility=private`, returns 404 here, even with the correct id.
+`:file` is `original.<ext>`, `<variant>.<format>` (`thumb`, `sm`, `md`, `lg`; `avif`, `webp`, `jpg`), or `poster.webp` for a video asset. Supports `Range`, `If-Range` (strong ETag), `If-None-Match`, and `HEAD`. An asset that has no references, or has `visibility=private`, returns 404 here, even with the correct id. `poster.webp` is never generated on read: videos ingested before posters existed return 404 until the same bytes are uploaded again.
 
 ### Private reads
 
@@ -121,6 +124,8 @@ DELETE /media/uploads/:id    abort
 ```
 
 Upload metadata (`Upload-Metadata`): `filename`, `visibility` (`public`/`private`). Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized, hashed, and stored; the upload grant is verified on every request and is **bound to one upload**: it is claimed by the first upload it creates (and reused across that upload's PATCH/HEAD requests), then rejected for any other upload. A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 24), and the maintenance sweep also removes orphan tus binaries without `.info`.
+
+Video uploads are also validated by frame extraction: ingest decodes one frame with ffmpeg and stores it as `poster.webp` in the same transaction as the asset. A video whose frame cannot be decoded is rejected (`422 video_decode_failed`) and is not stored. If ffmpeg/ffprobe are missing, every video upload is rejected (`503 video_pipeline_unavailable`); audio, images, and documents are unaffected. Poster width, quality, and the preferred frame offset are configured by `MEDIA_POSTER_WIDTH`, `MEDIA_POSTER_QUALITY`, and `MEDIA_POSTER_SEEK_MS`. An offset at or past the video duration is clamped to the midpoint.
 
 ### References
 
@@ -159,7 +164,7 @@ A reference response looks like:
 GET    /media/api/v1/media                 list live (referenced) assets (?limit=&offset=&kind=&visibility=)
 GET    /media/api/v1/media/:mediaId        metadata for any non-purged asset, including referenced/unreferencedAt
 DELETE /media/api/v1/media/:mediaId        hard-delete an unreferenced asset (409 asset_referenced otherwise)
-POST   /media/api/v1/media/:mediaId/sign   mint a private URL: { "file": "original.png", "ttl": 600 }
+POST   /media/api/v1/media/:mediaId/sign   mint a private URL: { "file": "original.png" | "poster.webp", "ttl": 600 }
 GET    /media/api/v1/refs/:namespace/:key  read a reference and its live asset
 PUT    /media/api/v1/refs/:namespace/:key  atomically create or move a reference
 DELETE /media/api/v1/refs/:namespace/:key  remove a reference (idempotent)
@@ -266,6 +271,7 @@ a load-test script.
 - **Uploads are authenticated only.** The web app verifies its user session, then mints a short-lived upload grant. The media service never accepts anonymous writes.
 - **Private media is enforced at the storage boundary**, not only by app routing: the private namespace requires a valid HMAC signature, and the public namespace checks the resolved asset's visibility.
 - **Untrusted content**: magic-byte sniffing, MIME allowlist, decode pixel cap and timeout, EXIF stripping, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` for documents, CSP sandbox for documents. SVG uploads are rejected (`415 unsupported_media_type`) because SVG can carry script; no SVG is ever stored or served. GIF uploads are likewise rejected as a legacy format with no advantage over modern image/video formats.
+- **Video decoding** runs ffmpeg under the same concurrency/queue semaphore as image transforms, with a hard timeout, a single thread, a minimal subprocess environment (no service tokens or signing secret), and a bounded stderr tail. The container already runs non-root with `cap_drop: ALL`, `no-new-privileges`, and a read-only root filesystem; extraction writes only to the media data directory.
 - Paths are derived from validated ids only; there are no user-controlled path segments.
 
 ## Cloudflare limits
@@ -283,6 +289,7 @@ This revision replaces the soft-delete lifecycle with references. Existing datab
 - `deleted_retention_days` is replaced by `unreferenced_retention_days`; `orphan_file_grace_hours` is replaced by `orphan_grace_hours`.
 - Reads and signed URLs require at least one reference.
 - App integration must call the reference API. The service does not read or migrate application `site_config` rows.
+- `poster` is now a reserved variant name for video posters; remove it from a custom `MEDIA_VARIANTS` list. Existing videos keep working without a poster until their bytes are uploaded again.
 
 ## Development
 
@@ -293,7 +300,7 @@ go vet ./...
 go test -race ./...
 ```
 
-The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library at runtime.
+The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library at runtime. Video posters need `ffmpeg` and `ffprobe` on `PATH`; the media runtime image installs them, and the shared development base includes them so local `go test -race ./...` runs the real extraction test. When the tools are absent, poster tests skip and video uploads return `503`.
 
 Before tuning limits, parent projects should run a load test that matches their
 expected concurrency and file sizes. This repository does not ship a load-test

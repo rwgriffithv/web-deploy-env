@@ -41,9 +41,10 @@ jobs:
         with:
           go-version: '1.27.4'
           cache-dependency-path: media-server/go.sum
-      # govips is CGO and needs libvips headers; the runtime library comes
-      # from the service image.
-      - run: sudo apt-get update && sudo apt-get install -y libvips-dev
+      # govips is CGO and needs libvips headers; ffmpeg drives the video
+      # poster extraction tests. The runtime libraries come from the service
+      # image.
+      - run: sudo apt-get update && sudo apt-get install -y libvips-dev ffmpeg
       - run: go vet ./...
       - run: go test -race ./...
       - run: go build ./...

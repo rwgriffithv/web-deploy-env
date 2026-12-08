@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/semaphore"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
@@ -61,13 +64,15 @@ type Options struct {
 }
 
 type Service struct {
-	storage  *storage.FileStorage
-	db       *store.Store
-	cfg      config.Config
-	settings *settings.Store
-	sem      *semaphore.Semaphore
-	locks    *storage.HashLocks
-	proc     variants.Processor
+	storage   *storage.FileStorage
+	db        *store.Store
+	cfg       config.Config
+	settings  *settings.Store
+	sem       *semaphore.Semaphore
+	locks     *storage.HashLocks
+	proc      variants.Processor
+	extractor poster.Extractor
+	logger    *slog.Logger
 }
 
 func New(
@@ -79,13 +84,22 @@ func New(
 	locks *storage.HashLocks,
 ) *Service {
 	return &Service{
-		storage:  fileStorage,
-		db:       db,
-		cfg:      cfg,
-		settings: policy,
-		sem:      sem,
-		locks:    locks,
-		proc:     variants.NewProcessor(),
+		storage:   fileStorage,
+		db:        db,
+		cfg:       cfg,
+		settings:  policy,
+		sem:       sem,
+		locks:     locks,
+		proc:      variants.NewProcessor(),
+		extractor: poster.NewFFmpeg(),
+		logger:    slog.New(slog.DiscardHandler),
+	}
+}
+
+// SetLogger lets the HTTP layer attach the process logger after construction.
+func (s *Service) SetLogger(logger *slog.Logger) {
+	if logger != nil {
+		s.logger = logger
 	}
 }
 
@@ -176,6 +190,44 @@ func (s *Service) withTransformSlot(ctx context.Context, task func() (variants.S
 	return task()
 }
 
+// extractPoster runs ffmpeg under the same transform slot as image work so
+// video decoding cannot starve or overcommit the service.
+func (s *Service) extractPoster(ctx context.Context, sourcePath string) (string, poster.Result, error) {
+	release, err := s.sem.Acquire(ctx, s.settings.Get("transform_concurrency"), s.settings.Get("transform_queue"))
+	if err != nil {
+		return "", poster.Result{}, err
+	}
+	defer release()
+
+	outputPath := s.storage.CreateTempPath("." + poster.Format)
+	result, err := s.extractor.Extract(ctx, poster.Request{
+		SourcePath: sourcePath,
+		OutputPath: outputPath,
+		Width:      s.cfg.PosterWidth,
+		Quality:    s.cfg.PosterQuality,
+		Seek:       s.cfg.PosterSeek,
+	})
+	if err != nil {
+		_ = s.storage.Remove(outputPath)
+		return "", poster.Result{}, err
+	}
+	return outputPath, result, nil
+}
+
+// posterError maps extraction failures to the API contract. A missing tool is
+// an operator problem (503); an undecodable video is a bad upload (422).
+func (s *Service) posterError(err error) error {
+	switch {
+	case errors.Is(err, poster.ErrUnavailable):
+		return apierr.New(503, "video_pipeline_unavailable")
+	case errors.Is(err, poster.ErrDecode):
+		s.logger.Warn("video poster extraction failed", "err", err)
+		return apierr.New(422, "video_decode_failed")
+	default:
+		return err
+	}
+}
+
 func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options) (*store.MediaRow, error) {
 	workingPath := sourcePath
 	cleanupPath := ""
@@ -248,6 +300,36 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 	if err != nil {
 		return nil, err
 	}
+
+	// Extract the poster before taking the hash lock: decoding is the slow part
+	// and two uploads of the same new bytes must not serialize on it. The lock
+	// still decides which poster file and row commit.
+	var posterTemp string
+	var posterResult poster.Result
+	if kind == store.KindVideo {
+		variantPath, err := s.storage.VariantPath(hash, poster.VariantName, poster.Format)
+		if err != nil {
+			return nil, err
+		}
+		existing, err := s.db.GetVariant(hash, poster.VariantName, poster.Format)
+		if err != nil {
+			return nil, err
+		}
+		// Existing videos created before posters, and blobs whose poster file
+		// disappeared, are filled in by the next upload of the same bytes.
+		if existing == nil || !s.storage.Exists(variantPath) {
+			posterTemp, posterResult, err = s.extractPoster(ctx, workingPath)
+			if err != nil {
+				return nil, s.posterError(err)
+			}
+			defer func() {
+				if posterTemp != "" {
+					_ = s.storage.Remove(posterTemp)
+				}
+			}()
+		}
+	}
+
 	// The hash lock covers "check bytes -> write file -> commit metadata ->
 	// release". Purge and the deletion worker take the same lock.
 	unlock := s.locks.Lock(hash)
@@ -296,11 +378,42 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		size = stored.Size()
 	}
 
+	// Commit the poster under the same lock. Another upload may have won the
+	// race while this one decoded; then its row and file are authoritative.
+	var posterVariant *store.VariantRow
+	if posterTemp != "" {
+		variantPath, err := s.storage.VariantPath(hash, poster.VariantName, poster.Format)
+		if err != nil {
+			return nil, err
+		}
+		existing, err := s.db.GetVariant(hash, poster.VariantName, poster.Format)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil && s.storage.Exists(variantPath) {
+			_ = s.storage.Remove(posterTemp)
+			posterTemp = ""
+		} else {
+			if err := s.storage.PutFromTemp(posterTemp, variantPath); err != nil {
+				return nil, err
+			}
+			posterTemp = ""
+			posterVariant = &store.VariantRow{
+				BlobID:  hash,
+				Variant: poster.VariantName,
+				Format:  poster.Format,
+				Width:   posterResult.Width,
+				Height:  posterResult.Height,
+				Size:    posterResult.Size,
+			}
+		}
+	}
+
 	assetID, err := newAssetID()
 	if err != nil {
 		return nil, err
 	}
-	row, err := s.db.IngestAsset(ctx, store.NewBlob{
+	row, err := s.db.IngestAssetWithVariant(ctx, store.NewBlob{
 		ID:     hash,
 		Mime:   blobMime,
 		Ext:    blobExt,
@@ -313,8 +426,14 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		BlobID:       hash,
 		OriginalName: cleanName(options.OriginalName),
 		Visibility:   options.Visibility,
-	})
+	}, posterVariant)
 	if err != nil {
+		if posterVariant != nil {
+			// The row did not commit, so the derivative on disk has no owner.
+			if variantPath, pathErr := s.storage.VariantPath(hash, poster.VariantName, poster.Format); pathErr == nil {
+				_ = s.storage.Remove(variantPath)
+			}
+		}
 		return nil, fmt.Errorf("record asset: %w", err)
 	}
 	return row, nil

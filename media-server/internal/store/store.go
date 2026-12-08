@@ -397,6 +397,19 @@ func (s *Store) InsertAsset(asset NewAsset) (*MediaRow, error) {
 // IngestAsset inserts blob metadata and the asset in one transaction. A
 // failure cannot leave a blob row without its asset.
 func (s *Store) IngestAsset(ctx context.Context, blob NewBlob, asset NewAsset) (*MediaRow, error) {
+	return s.IngestAssetWithVariant(ctx, blob, asset, nil)
+}
+
+// IngestAssetWithVariant also records one derivative in the same transaction.
+// Video ingest uses it for the poster generated from the uploaded bytes, so a
+// failed metadata commit cannot leave a poster file without its row (or a row
+// without its asset).
+func (s *Store) IngestAssetWithVariant(
+	ctx context.Context,
+	blob NewBlob,
+	asset NewAsset,
+	variant *VariantRow,
+) (*MediaRow, error) {
 	var row *MediaRow
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
@@ -415,6 +428,19 @@ func (s *Store) IngestAsset(ctx context.Context, blob NewBlob, asset NewAsset) (
 		)
 		if err != nil {
 			return err
+		}
+		if variant != nil {
+			_, err = tx.ExecContext(ctx,
+				`INSERT INTO variants (blob_id, variant, format, width, height, size)
+				 VALUES (?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(blob_id, variant, format) DO UPDATE SET
+				   width = excluded.width, height = excluded.height, size = excluded.size`,
+				variant.BlobID, variant.Variant, variant.Format,
+				variant.Width, variant.Height, variant.Size,
+			)
+			if err != nil {
+				return err
+			}
 		}
 		row, err = getMediaTx(ctx, tx, asset.ID)
 		return err

@@ -17,10 +17,13 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /tmp/server ./cmd/serve
 
 FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest AS prod
 # libvips is a shared library: the runtime image needs it even though the Go
-# binary itself is the only application artifact.
+# binary itself is the only application artifact. ffmpeg/ffprobe are the video
+# poster pipeline (ingest extracts one frame per video), so they belong only in
+# this image, never in the shared Go base that auth also uses.
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libvips42 \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /tmp/server /app/server
 USER developer

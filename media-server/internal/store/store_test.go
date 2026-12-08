@@ -258,6 +258,35 @@ func TestDeleteUnreferencedAssetGuardsReferences(t *testing.T) {
 	}
 }
 
+func TestDeleteUnreferencedAssetEnqueuesVariantFiles(t *testing.T) {
+	db := openTestStore(t)
+	insertAsset(t, db, testAsset, "public")
+	if err := db.UpsertVariant(VariantRow{
+		BlobID: testHash, Variant: "poster", Format: "webp",
+		Width: 64, Height: 36, Size: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := db.DeleteUnreferencedAsset(context.Background(), testAsset)
+	if err != nil || !result.BlobPurged {
+		t.Fatalf("delete = %+v, %v", result, err)
+	}
+	items, err := db.ListDueFileDeletions(context.Background(), 10)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("outbox = %+v, %v", items, err)
+	}
+	paths := map[string]bool{}
+	for _, item := range items {
+		paths[filepath.Clean(item.Path)] = true
+	}
+	if !paths[filepath.Join("originals", testHash+".png")] {
+		t.Fatalf("original not enqueued: %v", paths)
+	}
+	if !paths[filepath.Join("derivatives", testHash, "poster.webp")] {
+		t.Fatalf("poster not enqueued: %v", paths)
+	}
+}
+
 func TestDeleteUnreferencedAssetKeepsSharedBlob(t *testing.T) {
 	db := openTestStore(t)
 	insertAsset(t, db, testAsset, "public")

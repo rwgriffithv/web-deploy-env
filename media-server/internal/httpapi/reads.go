@@ -10,6 +10,7 @@ import (
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/serve"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
@@ -40,6 +41,11 @@ func hasVariant(cfg config.Config, name string) bool {
 func parseReadFile(file string, cfg config.Config) (parsedFile, error) {
 	if match := originalPattern.FindStringSubmatch(file); match != nil {
 		return parsedFile{variant: "original", ext: match[1]}, nil
+	}
+	// Posters live in the variant namespace but are generated at ingest, not
+	// on demand, so they are matched before the configured image variants.
+	if file == poster.FileName {
+		return parsedFile{variant: poster.VariantName, format: variants.FormatWebP}, nil
 	}
 	match := variantPattern.FindStringSubmatch(file)
 	if match == nil {
@@ -114,6 +120,31 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 			options.DownloadName = media.OriginalName
 		}
 		serve.ServeStoredFile(w, r, s.storage.BaseDir(), relative, options)
+		return nil
+	}
+
+	if parsed.variant == poster.VariantName {
+		if media.Kind != store.KindVideo {
+			return apierr.New(404, "not_found")
+		}
+		row, err := s.db.GetVariant(media.BlobID, poster.VariantName, poster.Format)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			// Existing videos without a poster stay readable as originals; the
+			// read path never generates one.
+			return apierr.New(404, "not_found")
+		}
+		path, err := s.storage.VariantPath(media.BlobID, poster.VariantName, poster.Format)
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(s.storage.BaseDir(), path)
+		if err != nil {
+			return err
+		}
+		serve.ServeStoredFile(w, r, s.storage.BaseDir(), relative, serve.Options{Private: private})
 		return nil
 	}
 
