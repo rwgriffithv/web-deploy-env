@@ -14,7 +14,7 @@ Host setup and bootstrap must run first; see the [Quick Start](../README.md#quic
 If you're using Cloudflare Tunnel (the default), you only need to create a tunnel and point it at Caddy:
 
 1. [Create a tunnel](#1-create-a-tunnel) and copy the token.
-2. Configure the tunnel's public hostname to `http://caddy:80`.
+2. Configure the tunnel's published route to `http://caddy:80`.
 3. Add `DOMAIN` and `TUNNEL_TOKEN` to your `.env` file.
 4. Run `./deploy.sh`.
 
@@ -39,16 +39,26 @@ each cloudflared resolves `caddy` inside its own deployment's network.
 6. Click **Save tunnel**.
 7. Copy the tunnel token — you'll need it for `TUNNEL_TOKEN` in your `.env` file.
 
-## 2. Configure the Tunnel
+## 2. Configure the Tunnel Route
 
-After creating the tunnel, configure its public hostname:
+Cloudflare's dashboard labels change; the contract is a published route that
+sends the public hostname to `http://caddy:80`. With the current dashboard:
 
-1. In the tunnel details page, click the **Public Hostname** tab.
-2. Click **Add a public hostname**.
-3. Enter your domain (e.g., `app.yourdomain.com`).
-4. Set the **Service** type to `HTTP`.
-5. Set the **URL** to `caddy:80` (the Caddy container on the internal Docker network).
-6. Click **Save hostname**.
+1. Open the tunnel and go to the **Routes** tab.
+2. Click **Add Route** → **Published Application**.
+3. Enter the **Subdomain** and **Domain** (e.g. `app` + `yourdomain.com`); leave
+   the path empty.
+4. Set the **Service URL** to `http://caddy:80` (the Caddy container on the
+   internal Docker network).
+5. Click **Add Route**.
+
+Older dashboards call this **Public Hostname** → **Add a public hostname**; if
+that is what you see, use the same values: HTTP, `caddy:80`.
+
+**Connector detection:** after creating the tunnel, the dashboard may wait for a
+connector before it enables routes. Run the connector once locally to pass the
+check, then stop it; the deployment's `cloudflared` container replaces it. The
+generated token is the value for `TUNNEL_TOKEN`.
 
 **Important:** The tunnel connects to Caddy on port **80** (HTTP). Caddy does not terminate TLS — it acts as a security gateway (reverse proxy, security headers, network isolation). Cloudflare handles TLS at the edge.
 
@@ -75,7 +85,8 @@ The commands below work after `./deploy.sh` has written `DEPLOYMENT_NAME` to `.e
 
 ### Tunnel shows "Connected" but site returns 502
 
-- Verify the tunnel's public hostname points to `caddy:80` (HTTP, not HTTPS).
+- Verify the tunnel's published route points to `http://caddy:80` (HTTP, not HTTPS).
+- Check the route under the tunnel's **Routes** tab (or **Public Hostname** on older dashboards).
 - Check that Caddy is running: `docker compose ps`.
 - Check Caddy logs: `docker compose logs caddy`.
 

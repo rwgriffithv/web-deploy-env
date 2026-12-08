@@ -250,7 +250,7 @@ Application variables can be added to the owning service file and reach the cont
 Before deploying, you need to configure Cloudflare:
 
 1. [Create a tunnel](docs/cloudflare-setup.md#1-create-a-tunnel) and copy the tunnel token.
-2. Point the tunnel's public hostname to `http://caddy:80`.
+2. Add a published route to `http://caddy:80`.
 
 See [docs/cloudflare-setup.md](docs/cloudflare-setup.md) for detailed instructions.
 
