@@ -5,6 +5,7 @@ package maintenance
 import (
 	"context"
 	"log/slog"
+	"path/filepath"
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
@@ -14,12 +15,14 @@ import (
 )
 
 type GcResult struct {
-	PurgedAssets   int   `json:"purgedAssets"`
-	PurgedBlobs    int   `json:"purgedBlobs"`
-	RemovedFiles   int   `json:"removedFiles"`
-	RemovedGrants  int64 `json:"removedGrants"`
-	RemovedUploads int   `json:"removedUploads"`
-	RemovedTmp     int   `json:"removedTmp"`
+	PurgedAssets       int   `json:"purgedAssets"`
+	PurgedBlobs        int   `json:"purgedBlobs"`
+	RemovedFiles       int   `json:"removedFiles"`
+	FailedFiles        int   `json:"failedFiles"`
+	RemovedOrphanFiles int   `json:"removedOrphanFiles"`
+	RemovedGrants      int64 `json:"removedGrants"`
+	RemovedUploads     int   `json:"removedUploads"`
+	RemovedTmp         int   `json:"removedTmp"`
 }
 
 type Deps struct {
@@ -28,32 +31,96 @@ type Deps struct {
 	Settings              *settings.Store
 	Flight                *singleflight.Flight
 	CleanUpExpiredUploads func() (int, error)
+	// RemoveFile overrides Storage.Remove when set. It exists so tests can
+	// inject unlink failures without weakening the production path.
+	RemoveFile func(path string) error
 }
 
-func purgeBlob(deps Deps, blob store.BlobRow) (files int, purged bool, err error) {
+func (d Deps) removeFile(path string) error {
+	if d.RemoveFile != nil {
+		return d.RemoveFile(path)
+	}
+	return d.Storage.Remove(path)
+}
+
+func removeStoredFile(deps Deps, path string, files, failed *int) {
+	if !deps.Storage.Exists(path) {
+		return
+	}
+	if err := deps.removeFile(path); err != nil {
+		*failed++
+		return
+	}
+	*files++
+}
+
+func purgeBlob(deps Deps, blob store.BlobRow) (files int, failed int, purged bool, err error) {
 	variants, err := deps.DB.ListVariants(blob.ID)
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	removed, err := deps.DB.DeleteBlobIfOrphaned(blob.ID)
 	if err != nil || !removed {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	for _, variant := range variants {
 		if path, pathErr := deps.Storage.VariantPath(blob.ID, variant.Variant, variant.Format); pathErr == nil {
-			if deps.Storage.Exists(path) {
-				_ = deps.Storage.Remove(path)
-				files++
-			}
+			removeStoredFile(deps, path, &files, &failed)
 		}
 	}
 	if path, pathErr := deps.Storage.OriginalPath(blob.ID, blob.Ext); pathErr == nil {
-		if deps.Storage.Exists(path) {
-			_ = deps.Storage.Remove(path)
-			files++
-		}
+		removeStoredFile(deps, path, &files, &failed)
 	}
-	return files, true, nil
+	return files, failed, true, nil
+}
+
+// blobHashFromPath extracts the hash from either layout:
+// originals/aa/bb/<hash>.<ext> or derivatives/aa/bb/<hash>/<variant>.<format>.
+func blobHashFromPath(path string) (string, bool) {
+	base := filepath.Base(path)
+	if len(base) >= 64 && storage.IsValidHash(base[:64]) {
+		return base[:64], true
+	}
+	dir := filepath.Base(filepath.Dir(path))
+	if storage.IsValidHash(dir) {
+		return dir, true
+	}
+	return "", false
+}
+
+// reconcileOrphanFiles removes content-addressed files whose blob row no
+// longer exists and whose mtime is older than the grace window. The age check
+// protects the short window in Ingest between writing the original and
+// inserting the blob row. This is the retry path for unlink failures after the
+// row is gone.
+func reconcileOrphanFiles(deps Deps, grace time.Duration) (removed int, failed int, err error) {
+	files, err := deps.Storage.StoredFiles()
+	if err != nil {
+		return 0, 0, err
+	}
+	cutoff := time.Now().Add(-grace)
+	for _, file := range files {
+		if file.ModTime.After(cutoff) {
+			continue
+		}
+		hash, ok := blobHashFromPath(file.Path)
+		if !ok {
+			continue
+		}
+		blob, err := deps.DB.GetBlob(hash)
+		if err != nil {
+			return removed, failed, err
+		}
+		if blob != nil {
+			continue
+		}
+		if err := deps.removeFile(file.Path); err != nil {
+			failed++
+			continue
+		}
+		removed++
+	}
+	return removed, failed, nil
 }
 
 func RunGC(deps Deps) (GcResult, error) {
@@ -79,11 +146,12 @@ func RunGC(deps Deps) (GcResult, error) {
 		if blob == nil {
 			continue
 		}
-		files, purged, err := purgeBlob(deps, *blob)
+		files, failed, purged, err := purgeBlob(deps, *blob)
 		if err != nil {
 			return GcResult{}, err
 		}
 		result.RemovedFiles += files
+		result.FailedFiles += failed
 		if purged {
 			result.PurgedBlobs++
 		}
@@ -96,15 +164,27 @@ func RunGC(deps Deps) (GcResult, error) {
 		return GcResult{}, err
 	}
 	for _, blob := range orphans {
-		files, purged, err := purgeBlob(deps, blob)
+		files, failed, purged, err := purgeBlob(deps, blob)
 		if err != nil {
 			return GcResult{}, err
 		}
 		result.RemovedFiles += files
+		result.FailedFiles += failed
 		if purged {
 			result.PurgedBlobs++
 		}
 	}
+
+	// Retry filesystem leftovers after the blob row is gone, and reclaim files
+	// from older inconsistencies. The grace window keeps in-flight uploads
+	// safe even when deleted_retention_days is 0.
+	grace := time.Duration(deps.Settings.Get("orphan_file_grace_hours")) * time.Hour
+	orphanFiles, failedFiles, err := reconcileOrphanFiles(deps, grace)
+	if err != nil {
+		return GcResult{}, err
+	}
+	result.RemovedOrphanFiles += orphanFiles
+	result.FailedFiles += failedFiles
 
 	grants, err := deps.DB.CleanupUploadGrants(7)
 	if err != nil {
@@ -154,6 +234,8 @@ func Start(ctx context.Context, deps Deps, logger *slog.Logger) func() {
 					"purgedAssets", result.PurgedAssets,
 					"purgedBlobs", result.PurgedBlobs,
 					"removedFiles", result.RemovedFiles,
+					"failedFiles", result.FailedFiles,
+					"removedOrphanFiles", result.RemovedOrphanFiles,
 					"removedGrants", result.RemovedGrants,
 					"removedUploads", result.RemovedUploads,
 					"removedTmp", result.RemovedTmp,

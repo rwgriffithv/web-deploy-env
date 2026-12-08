@@ -46,6 +46,23 @@ type accessClaims struct {
 	user   *store.UserRecord
 }
 
+// enforceAccountMutationLimit bounds authenticated profile/revocation writes
+// per client IP and per account. These endpoints do not verify a password, so
+// the limit is a volume/abuse backstop rather than brute-force proofing.
+func (s *Server) enforceAccountMutationLimit(w http.ResponseWriter, r *http.Request, sub string) error {
+	now := time.Now()
+	window := s.window()
+	byIP := s.limiter.Hit("account-mutation-ip:"+clientIP(r), s.settings.Get("account_mutation_rate_limit_per_ip"), window, now)
+	if !byIP.Allowed {
+		return s.rateLimited(w, byIP.ResetAt)
+	}
+	byID := s.limiter.Hit("account-mutation-id:"+sub, s.settings.Get("account_mutation_rate_limit_per_identifier"), window, now)
+	if !byID.Allowed {
+		return s.rateLimited(w, byID.ResetAt)
+	}
+	return nil
+}
+
 func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	body, err := readJSON(w, r)
 	if err != nil {
@@ -228,6 +245,9 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.enforceAccountMutationLimit(w, r, auth.user.Sub); err != nil {
+		return err
+	}
 	if err := s.db.RevokeTokenJti(auth.claims.Jti, auth.user.Sub, int64(auth.claims.Exp)); err != nil {
 		return err
 	}
@@ -259,6 +279,12 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now()
+	ip := clientIP(r)
+	byIP := s.limiter.Hit("change-password-ip:"+ip, s.settings.Get("change_password_rate_limit_per_ip"), s.window(), now)
+	if !byIP.Allowed {
+		return s.rateLimited(w, byIP.ResetAt)
+	}
 	body, err := readJSON(w, r)
 	if err != nil {
 		return err
@@ -272,8 +298,16 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(400, "currentPassword_required")
 	}
 	if !password.Verify(current, auth.user.PasswordHash) {
+		byID := s.limiter.Hit("change-password-id:"+auth.user.Sub, s.settings.Get("change_password_rate_limit_per_identifier"), s.window(), now)
+		if !byID.Allowed {
+			return s.rateLimited(w, byID.ResetAt)
+		}
+		access.Audit(s.db, &auth.user.Sub, "password.change_failed", map[string]any{"reason": "invalid_current_password"}, &ip)
 		return apierr.New(401, "invalid_credentials")
 	}
+	// A correct current password clears earlier failures for this account;
+	// the per-IP bucket still bounds total request volume.
+	s.limiter.Reset("change-password-id:" + auth.user.Sub)
 	next, err := validate.RequirePassword(record, "newPassword", s.settings.Get("password_min_length"))
 	if err != nil {
 		return err
@@ -288,7 +322,6 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	_, _ = s.db.RevokeAllRefreshTokens(auth.user.Sub)
 	// Any password change invalidates outstanding reset links for this user.
 	_, _ = s.db.ConsumeAllAccountTokens(auth.user.Sub, "password_reset")
-	ip := clientIP(r)
 	access.Audit(s.db, &auth.user.Sub, "password.changed", nil, &ip)
 
 	updated, err := s.db.GetUserBySub(auth.user.Sub)
@@ -351,6 +384,9 @@ func (s *Server) revokeSession(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 	auth, err := s.requireAccess(r)
 	if err != nil {
+		return err
+	}
+	if err := s.enforceAccountMutationLimit(w, r, auth.user.Sub); err != nil {
 		return err
 	}
 	body, err := readJSON(w, r)

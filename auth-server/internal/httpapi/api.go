@@ -362,7 +362,10 @@ func (s *Server) mintAccountToken(w http.ResponseWriter, r *http.Request) error 
 		value := int(seconds)
 		ttl = &value
 	}
-	raw, expiresAt := access.IssueAccountToken(s.db, s.settings, user, purpose, ttl, time.Now())
+	raw, expiresAt, err := access.IssueAccountToken(s.db, s.settings, user, purpose, ttl, time.Now())
+	if err != nil {
+		return err
+	}
 	access.Audit(s.db, &user.Sub, "token.issued", map[string]any{"purpose": purpose}, nil)
 	writeJSON(w, 201, map[string]any{"token": raw, "expiresAt": expiresAt, "purpose": purpose})
 	return nil
@@ -501,7 +504,10 @@ func (s *Server) passwordResetRequest(w http.ResponseWriter, r *http.Request) er
 		writeJSON(w, 200, map[string]bool{"found": false})
 		return nil
 	}
-	raw, expiresAt := access.IssueAccountToken(s.db, s.settings, user, "password_reset", nil, now)
+	raw, expiresAt, err := access.IssueAccountToken(s.db, s.settings, user, "password_reset", nil, now)
+	if err != nil {
+		return err
+	}
 	access.Audit(s.db, &user.Sub, "password.reset_requested", map[string]any{"identifier": identifier}, nil)
 	writeJSON(w, 200, map[string]any{"found": true, "token": raw, "expiresAt": expiresAt})
 	return nil

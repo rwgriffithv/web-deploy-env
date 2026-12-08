@@ -3,6 +3,7 @@
 package access
 
 import (
+	"fmt"
 	"regexp"
 	"time"
 
@@ -140,21 +141,23 @@ func IssueAccountToken(
 	purpose string,
 	ttlSeconds *int,
 	now time.Time,
-) (string, int64) {
+) (string, int64, error) {
 	ttl := policy.Get("token_ttl_seconds")
 	if ttlSeconds != nil {
 		ttl = *ttlSeconds
 	}
 	raw := token.GenerateOpaqueToken()
 	expiresAt := now.Unix() + int64(ttl)
-	_ = db.IssueAccountToken(store.NewAccountToken{
+	if err := db.IssueAccountToken(store.NewAccountToken{
 		Jti:       token.NewUUID(),
 		Sub:       user.Sub,
 		Purpose:   purpose,
 		TokenHash: token.HashOpaque(raw),
 		ExpiresAt: expiresAt,
-	})
-	return raw, expiresAt
+	}); err != nil {
+		return "", 0, fmt.Errorf("issue account token: %w", err)
+	}
+	return raw, expiresAt, nil
 }
 
 // ResolveAccountToken validates a presented account token for one exact

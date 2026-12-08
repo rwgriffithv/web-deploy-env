@@ -42,7 +42,6 @@ var extByMime = map[string]string{
 	"image/png":       "png",
 	"image/webp":      "webp",
 	"image/avif":      "avif",
-	"image/gif":       "gif",
 	"image/svg+xml":   "png",
 	"application/pdf": "pdf",
 	"video/mp4":       "mp4",

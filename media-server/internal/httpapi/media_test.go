@@ -17,15 +17,39 @@ var privatePDF = []byte("%PDF-1.5\nprivate document\n%%EOF\n")
 func (e *env) upload(t *testing.T, content []byte, contentType, filename, visibility, allowedKinds string) (*http.Response, []byte) {
 	t.Helper()
 	headers := map[string]string{
-		"Authorization": "Bearer " + apiToken,
-		"Content-Type":  contentType,
-		"X-Filename":    filename,
-		"X-Visibility":  visibility,
+		"Authorization":  "Bearer " + apiToken,
+		"Content-Type":   contentType,
+		"X-Filename-B64": base64.RawURLEncoding.EncodeToString([]byte(filename)),
+		"X-Visibility":   visibility,
 	}
 	if allowedKinds != "" {
 		headers["X-Allowed-Kinds"] = allowedKinds
 	}
 	return e.request(t, http.MethodPost, "/media/api/v1/media", headers, content)
+}
+
+func TestUploadPreservesNonLatinFilename(t *testing.T) {
+	e := newEnv(t)
+	response, payload := e.upload(t, samplePDF, "application/pdf", "测试文档.pdf", "public", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("upload = %d %s", response.StatusCode, payload)
+	}
+	media := decode(t, payload)
+	if media["originalName"] != "测试文档.pdf" {
+		t.Fatalf("originalName = %v", media["originalName"])
+	}
+}
+
+func TestUploadRejectsInvalidFilenameEncoding(t *testing.T) {
+	e := newEnv(t)
+	response, payload := e.request(t, http.MethodPost, "/media/api/v1/media", map[string]string{
+		"Authorization":  "Bearer " + apiToken,
+		"Content-Type":   "application/pdf",
+		"X-Filename-B64": "not valid base64!",
+	}, samplePDF)
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid filename encoding = %d %s", response.StatusCode, payload)
+	}
 }
 
 func TestDocumentLifecycle(t *testing.T) {
@@ -343,7 +367,7 @@ func TestTusUploads(t *testing.T) {
 	}
 }
 
-func TestTusKeepsInfoWhenIngestFails(t *testing.T) {
+func TestTusCleansInfoWhenIngestFails(t *testing.T) {
 	e := newEnv(t)
 	grant := e.createGrant(t)
 	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>`)
@@ -363,8 +387,11 @@ func TestTusKeepsInfoWhenIngestFails(t *testing.T) {
 	if response.StatusCode == http.StatusNoContent {
 		t.Fatalf("svg ingest should fail: %d %s", response.StatusCode, payload)
 	}
-	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id+".info")); err != nil {
-		t.Fatalf("failed ingest must keep the .info file for the expiration sweep: %v", err)
+	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id+".info")); !os.IsNotExist(err) {
+		t.Fatalf("failed ingest must remove the .info file (no retry path exists): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id)); !os.IsNotExist(err) {
+		t.Fatalf("failed ingest must leave no source bytes behind: %v", err)
 	}
 }
 

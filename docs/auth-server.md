@@ -85,6 +85,8 @@ POST /auth/api/v1/revoke          Bearer <accessToken> → denylist this access 
 
 `GET /config` exists so apps can render forms against the service's actual policy instead of duplicating env defaults. `PATCH /me` changes name/username immediately (uniqueness enforced, 409 on clash). Revoking a session kills its refresh path and its access tokens at once: access tokens are family-bound (`fam` claim, required — there is no unbound token format) and validation re-checks that the family is still active.
 
+Authenticated mutations are bounded too: `POST /change-password` has a per-IP request bucket and a per-account bucket that counts **failed current-password proofs** (a correct password clears it, so a legitimate change is not locked out); failures are audited as `password.change_failed`. `PATCH /me` and `POST /revoke` share a lower-priority per-IP/per-account volume bucket. All four limits are runtime settings (`change_password_rate_limit_*`, `account_mutation_rate_limit_*`) and return `429` with `Retry-After`.
+
 - `identifier` is a username (case-insensitive; may be email-shaped). Unknown identifiers and wrong passwords return the same generic `401 invalid_credentials`, and unknown identifiers still pay a scrypt verification against a dummy hash.
 - **Refresh rotation:** every successful refresh consumes the presented token and issues a new one in the same family. Presenting an already-rotated token again returns `401 refresh_reuse_detected` and revokes the entire family — a leaked token kills the session it rode in on.
 - **Revocation** has three granularities, kept separate on purpose: a single access token (its `jti` is denylisted via `POST /auth/api/v1/revoke` self-service or `POST /users/:sub/revoke-token` management — the session's refresh chain survives), one session (family revocation above — kills its refresh path and family-bound access tokens, other sessions unaffected), and the whole user (password reset/change and admin revoke-tokens bump `token_version`, invalidating every access token, which carries the version it was issued under, and revoke all refresh tokens). Deactivating (`isActive: false`) also invalidates immediately — login, refresh, `/me`, and introspection all re-check account state — as does soft-deleting. Note deactivation itself does not bump `token_version` or revoke refresh rows; the live state checks are what stop those tokens.
@@ -188,6 +190,7 @@ Three credentials, each with a different holder and lifetime:
 |---|---|
 | Network | Backend-only: no public route, no host ports; Caddy 404s `/auth/*` |
 | Login | Per-IP **and** per-identifier fixed-window limits; generic errors; dummy scrypt verify for unknown identifiers |
+| Authenticated mutations | Password changes: per-IP request limit plus per-account failed-proof limit and audit. `PATCH /me` / `revoke`: per-IP and per-account volume limits |
 | Tokens | Short-lived access tokens; rotating refresh tokens with family reuse-detection; `token_version` revocation |
 | Passwords | Scrypt (`salt:hash`, 64-byte key), configurable minimum length, per-user salts |
 | Storage | Refresh/account tokens hashed (SHA-256) at rest; expired tokens pruned via the GC endpoint |

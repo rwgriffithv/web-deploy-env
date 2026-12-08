@@ -48,14 +48,18 @@ func newTestEnv(t testing.TB) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
 	values := map[string]string{
-		"AUTH_DATA_DIR":                        filepath.Join(dir, "auth"),
-		"AUTH_DB_PATH":                         filepath.Join(dir, "auth", "db", "auth.db"),
-		"AUTH_API_TOKEN":                       "test-api-token",
-		"AUTH_SIGNING_SECRET":                  "test-signing-secret",
-		"AUTH_LOGIN_RATE_LIMIT_PER_IP":         "1000",
-		"AUTH_LOGIN_RATE_LIMIT_PER_IDENTIFIER": "1000",
-		"AUTH_REFRESH_RATE_LIMIT_PER_IP":       "1000",
-		"AUTH_TOKEN_CONFIRM_RATE_LIMIT_PER_IP": "1000",
+		"AUTH_DATA_DIR":                                   filepath.Join(dir, "auth"),
+		"AUTH_DB_PATH":                                    filepath.Join(dir, "auth", "db", "auth.db"),
+		"AUTH_API_TOKEN":                                  "test-api-token",
+		"AUTH_SIGNING_SECRET":                             "test-signing-secret",
+		"AUTH_LOGIN_RATE_LIMIT_PER_IP":                    "1000",
+		"AUTH_LOGIN_RATE_LIMIT_PER_IDENTIFIER":            "1000",
+		"AUTH_REFRESH_RATE_LIMIT_PER_IP":                  "1000",
+		"AUTH_TOKEN_CONFIRM_RATE_LIMIT_PER_IP":            "1000",
+		"AUTH_CHANGE_PASSWORD_RATE_LIMIT_PER_IP":          "1000",
+		"AUTH_CHANGE_PASSWORD_RATE_LIMIT_PER_IDENTIFIER":  "1000",
+		"AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IP":         "1000",
+		"AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IDENTIFIER": "1000",
 	}
 	cfg, err := config.Load(func(key string) string { return values[key] })
 	if err != nil {
@@ -267,6 +271,95 @@ func TestAdminPasswordResetIsIdempotent(t *testing.T) {
 	}
 	if status, _ := env.do(t, "GET", "/auth/api/v1/me", nil, bearer(access)); status != 401 {
 		t.Fatalf("changed reset must revoke sessions, got %d", status)
+	}
+}
+
+func TestChangePasswordRateLimit(t *testing.T) {
+	env := newTestEnv(t)
+	env.createUser(t, "gina", "password123")
+	_, body := env.login(t, "gina", "password123")
+	access, _ := body["accessToken"].(string)
+	if _, err := env.server.settings.Update(map[string]any{
+		"change_password_rate_limit_per_identifier": float64(2),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wrong := map[string]any{"currentPassword": "wrong-password", "newPassword": "newpassword123"}
+	for attempt := 0; attempt < 2; attempt++ {
+		if status, payload := env.do(t, "POST", "/auth/api/v1/change-password", wrong, bearer(access)); status != 401 {
+			t.Fatalf("wrong password attempt %d = %d %v", attempt, status, payload)
+		}
+	}
+	if status, payload := env.do(t, "POST", "/auth/api/v1/change-password", wrong, bearer(access)); status != 429 {
+		t.Fatalf("exhausted per-account bucket = %d %v", status, payload)
+	}
+
+	// A correct current password is not blocked by the failure bucket, matching
+	// login's per-identifier semantics.
+	status, payload := env.do(t, "POST", "/auth/api/v1/change-password",
+		map[string]any{"currentPassword": "password123", "newPassword": "newpassword123"}, bearer(access))
+	if status != 200 {
+		t.Fatalf("correct password after failures = %d %v", status, payload)
+	}
+
+	status, events := env.do(t, "GET", "/auth/api/v1/events?type=password.change_failed", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("events = %d %v", status, events)
+	}
+	if total, _ := events["total"].(float64); total < 2 {
+		t.Fatalf("failed password proofs must be audited, total = %v", events["total"])
+	}
+}
+
+func TestAccountMutationRateLimit(t *testing.T) {
+	env := newTestEnv(t)
+	env.createUser(t, "hank", "password123")
+	_, body := env.login(t, "hank", "password123")
+	access, _ := body["accessToken"].(string)
+	if _, err := env.server.settings.Update(map[string]any{
+		"account_mutation_rate_limit_per_identifier": float64(2),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	change := map[string]any{"name": "Hank"}
+	for attempt := 0; attempt < 2; attempt++ {
+		if status, payload := env.do(t, "PATCH", "/auth/api/v1/me", change, bearer(access)); status != 200 {
+			t.Fatalf("patch attempt %d = %d %v", attempt, status, payload)
+		}
+	}
+	if status, payload := env.do(t, "PATCH", "/auth/api/v1/me", change, bearer(access)); status != 429 {
+		t.Fatalf("patch over limit = %d %v", status, payload)
+	}
+
+	// The per-account bucket survives a fresh login token.
+	_, body = env.login(t, "hank", "password123")
+	access, _ = body["accessToken"].(string)
+	if status, payload := env.do(t, "PATCH", "/auth/api/v1/me", change, bearer(access)); status != 429 {
+		t.Fatalf("fresh token must share the account bucket = %d %v", status, payload)
+	}
+}
+
+func TestRevokeRateLimit(t *testing.T) {
+	env := newTestEnv(t)
+	env.createUser(t, "ivy", "password123")
+	if _, err := env.server.settings.Update(map[string]any{
+		"account_mutation_rate_limit_per_identifier": float64(1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, body := env.login(t, "ivy", "password123")
+	access, _ := body["accessToken"].(string)
+	if status, payload := env.do(t, "POST", "/auth/api/v1/revoke", nil, bearer(access)); status != 200 {
+		t.Fatalf("first revoke = %d %v", status, payload)
+	}
+
+	_, body = env.login(t, "ivy", "password123")
+	access, _ = body["accessToken"].(string)
+	if status, payload := env.do(t, "POST", "/auth/api/v1/revoke", nil, bearer(access)); status != 429 {
+		t.Fatalf("revoke over limit = %d %v", status, payload)
 	}
 }
 

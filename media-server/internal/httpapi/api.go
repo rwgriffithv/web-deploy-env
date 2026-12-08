@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/base64"
 	"io"
 	"math"
 	"net/http"
@@ -108,10 +109,28 @@ func parseSignFile(file any, cfg config.Config) (string, error) {
 	return value, nil
 }
 
+// uploadFilename decodes the UTF-8 filename from its base64url header form.
+// HTTP header values are byte-oriented; base64url keeps names portable and
+// avoids relying on proxy charset handling.
+func uploadFilename(r *http.Request) (string, error) {
+	encoded := r.Header.Get("X-Filename-B64")
+	if encoded == "" {
+		return "upload", nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", apierr.New(400, "invalid_filename_encoding")
+	}
+	if len(raw) == 0 {
+		return "upload", nil
+	}
+	return string(raw), nil
+}
+
 func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
-	filename := r.Header.Get("X-Filename")
-	if filename == "" {
-		filename = "upload"
+	filename, err := uploadFilename(r)
+	if err != nil {
+		return err
 	}
 	visibility := store.VisibilityPublic
 	if r.Header.Get("X-Visibility") == "private" {

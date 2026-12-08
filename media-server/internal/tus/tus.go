@@ -240,8 +240,12 @@ func (s *Service) onUploadFinish(hook tusdhandler.HookEvent) (tusdhandler.HTTPRe
 		OriginalName: filename,
 		Visibility:   visibility,
 	}); err != nil {
-		// Keep the .info file and completed bytes so the upload can still be
-		// inspected/retried; the expiration sweep removes abandoned uploads.
+		// Ingest removed the source bytes on every path. Remove the metadata
+		// too: there is no inspect/retry path, so retaining only .info would
+		// advertise a retention contract the service does not provide.
+		if removeErr := os.Remove(infoPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			s.logger.Warn("tus failed-ingest cleanup", "id", hook.Upload.ID, "err", removeErr)
+		}
 		s.logger.Warn("tus ingest failed", "id", hook.Upload.ID, "err", err)
 		return tusdhandler.HTTPResponse{}, toTusError(err)
 	}

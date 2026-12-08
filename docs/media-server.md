@@ -27,7 +27,9 @@ The shared media service for every site deployed with `web-deploy-env`. One cont
 
 The management API is only reachable from other containers on the `backend` network. It is deliberately not routed through Caddy.
 
-The internal upload endpoint (`POST /media/api/v1/media`) also accepts an optional `X-Allowed-Kinds` header (comma-separated `image,video,audio,document`). When present, the sniffed media kind is checked before anything is written to storage, so callers can reject e.g. a mislabeled document without leaving an orphan behind.
+The internal upload endpoint (`POST /media/api/v1/media`) takes the original filename in `X-Filename-B64`: the UTF-8 bytes encoded with base64url (RFC 4648 §5, no padding). This keeps non-Latin names intact because HTTP header values are byte-oriented and Fetch/undici rejects raw values above U+00FF. An absent or empty header stores `upload`. Invalid base64 returns `400 invalid_filename_encoding`.
+
+It also accepts an optional `X-Allowed-Kinds` header (comma-separated `image,video,audio,document`). When present, the sniffed media kind is checked before anything is written to storage, so callers can reject e.g. a mislabeled document without leaving an orphan behind.
 
 ## Architecture
 
@@ -110,7 +112,7 @@ HEAD   /media/uploads/:id    offset
 DELETE /media/uploads/:id    abort
 ```
 
-Upload metadata (`Upload-Metadata`): `filename`, `visibility` (`public`/`private`). Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized, hashed, and stored; the upload grant is verified on every request and is **bound to one upload**: it is claimed by the first upload it creates (and reused across that upload's PATCH/HEAD requests), then rejected for any other upload. Abandoned uploads expire after `tus_expiration_hours` (default 24) and are removed by the maintenance GC.
+Upload metadata (`Upload-Metadata`): `filename`, `visibility` (`public`/`private`). Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized, hashed, and stored; the upload grant is verified on every request and is **bound to one upload**: it is claimed by the first upload it creates (and reused across that upload's PATCH/HEAD requests), then rejected for any other upload. A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 24) and are removed by the maintenance GC.
 
 ### Management API (Bearer token, backend network only)
 
@@ -134,7 +136,7 @@ GET /healthz -> { "status": "ok" }
 
 ### Scheduled maintenance
 
-The media service runs GC in the background shortly after boot and then every `gc_interval_hours` (default 24, `0` disables). It hard-deletes soft-deleted assets past `deleted_retention_days`, then reclaims blobs no asset references (with their variants and bytes), plus tus uploads abandoned for `tus_expiration_hours`, stale upload grants, and temp files. No host cron is required; `POST /media/api/v1/maintenance/gc` remains available on the internal API for manual runs.
+The media service runs GC in the background shortly after boot and then every `gc_interval_hours` (default 24, `0` disables). It hard-deletes soft-deleted assets past `deleted_retention_days`, then reclaims blobs no asset references (with their variants and bytes), plus tus uploads abandoned for `tus_expiration_hours`, stale upload grants, and temp files. It also reconciles content-addressed files with no blob row older than `orphan_file_grace_hours` (default 24), which retries unlink failures after a blob row is gone while keeping in-flight uploads safe. The result reports `failedFiles` and `removedOrphanFiles`; failed unlinks are retried on the next run. No host cron is required; `POST /media/api/v1/maintenance/gc` remains available on the internal API for manual runs.
 
 ## Authentication Model
 
@@ -190,7 +192,9 @@ return redirect(url);
 
 Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the app therefore share the app container's bucket, which is why the per-user grant limit in the app remains the meaningful per-user control (see Recommended integration).
 
-Tune with the load test (see Development) and watch `GET /media/api/v1/stats`.
+Tune against a load test representative of your deployment (recommended for
+parent projects) and watch `GET /media/api/v1/stats`. The toolkit does not ship
+a load-test script.
 
 ## Security model
 
@@ -216,4 +220,7 @@ go test -race ./...
 
 The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library at runtime.
 
-On the reference devcontainer this gives ~8k req/s for cheap paths with p99 under 10 ms; hitting `/media/public/<mediaId>/original.png` with 20 concurrent clients shows exactly the configured limit of 2xx/404 responses followed by 429s.
+Before tuning limits, parent projects should run a load test that matches their
+expected concurrency and file sizes. This repository does not ship a load-test
+script; the service's counters and `GET /media/api/v1/stats` are the
+observability inputs.

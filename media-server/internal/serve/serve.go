@@ -18,13 +18,14 @@ type Options struct {
 	ContentType  string
 }
 
+// GIF is intentionally absent: the media service rejects it as a legacy
+// format (see docs/media-server.md, "Security model").
 var contentTypeByExt = map[string]string{
 	".jpg":  "image/jpeg",
 	".jpeg": "image/jpeg",
 	".png":  "image/png",
 	".webp": "image/webp",
 	".avif": "image/avif",
-	".gif":  "image/gif",
 	".pdf":  "application/pdf",
 	".mp4":  "video/mp4",
 	".webm": "video/webm",

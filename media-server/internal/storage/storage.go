@@ -120,6 +120,34 @@ func (s *FileStorage) Remove(path string) error {
 	return os.RemoveAll(path)
 }
 
+// StoredFile is one file under originals/ or derivatives/ with its mtime.
+type StoredFile struct {
+	Path    string
+	ModTime time.Time
+}
+
+// StoredFiles lists content-addressed originals and derivatives. Callers
+// validate the filename-derived hash before using it.
+func (s *FileStorage) StoredFiles() ([]StoredFile, error) {
+	files := []StoredFile{}
+	for _, root := range []string{s.originalsDir, s.derivativesDir} {
+		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				return nil
+			}
+			files = append(files, StoredFile{Path: path, ModTime: info.ModTime()})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
+}
+
 func (s *FileStorage) CreateTempPath(suffix string) string {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {

@@ -36,6 +36,7 @@ var Definitions = []Definition{
 	{Key: "transform_queue", Label: "Queued image transforms", Default: 32, Min: 0, Max: 1024},
 	{Key: "deleted_retention_days", Label: "Soft-deleted retention", Default: 30, Min: 0, Max: 3650, Unit: "days"},
 	{Key: "tus_expiration_hours", Label: "Abandoned upload expiration", Default: 24, Min: 1, Max: 720, Unit: "hours"},
+	{Key: "orphan_file_grace_hours", Label: "Orphan file grace", Default: 24, Min: 1, Max: 720, Unit: "hours"},
 	{Key: "gc_interval_hours", Label: "Maintenance GC interval (0 = off)", Default: 24, Min: 0, Max: 720, Unit: "hours"},
 }
 

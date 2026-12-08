@@ -28,6 +28,10 @@ var Definitions = []Definition{
 	{Key: "login_rate_limit_per_identifier", Label: "Login attempts per username", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "refresh_rate_limit_per_ip", Label: "Refresh attempts per IP", Default: 30, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "token_confirm_rate_limit_per_ip", Label: "Token confirm attempts per IP", Default: 30, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "change_password_rate_limit_per_ip", Label: "Password change attempts per IP", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "change_password_rate_limit_per_identifier", Label: "Password change failures per account", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "account_mutation_rate_limit_per_ip", Label: "Account mutation requests per IP", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "account_mutation_rate_limit_per_identifier", Label: "Account mutation requests per account", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "rate_limit_window_seconds", Label: "Rate limit window", Default: 60, Min: 1, Max: 3600, Unit: "seconds"},
 	{Key: "audit_retention_days", Label: "Audit event retention (0 = keep forever)", Default: 365, Min: 0, Max: 3650, Unit: "days"},
 }
