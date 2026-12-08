@@ -43,6 +43,11 @@ ran the script. `down.sh` reads the same value.
 | Built images | `<IMAGE_REGISTRY>/<deployment>-app:latest`, `<IMAGE_REGISTRY>/<deployment>-media:latest`, `<IMAGE_REGISTRY>/<deployment>-auth:latest` (default `IMAGE_REGISTRY=local`) |
 | Labels | `com.web-deploy-env.{deployment,domain,managed,role}` |
 
+Base images (`web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-dev-base`)
+are shared by every deployment that uses the same `IMAGE_REGISTRY`; they carry no
+deployment identity. `bootstrap.sh` builds them under the registry prefix, and
+`deploy.sh` builds only the deployment-scoped service images on top of them.
+
 `IMAGE_REGISTRY` prefixes both the base images and the final deployment-scoped
 service images. Pushing to a remote registry is a separate step; `deploy.sh`
 builds and runs the images on the host.
