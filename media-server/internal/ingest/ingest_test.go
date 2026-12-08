@@ -53,7 +53,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	return &fixture{
-		service: New(fileStorage, db, cfg, policy, semaphore.New()),
+		service: New(fileStorage, db, cfg, policy, semaphore.New(), storage.NewHashLocks()),
 		db:      db,
 		policy:  policy,
 		dir:     dir,
@@ -171,7 +171,7 @@ func TestDeduplicatesBlobButKeepsVisibilityPerAsset(t *testing.T) {
 	}
 }
 
-func TestSoftDeletedAssetIsNotRevived(t *testing.T) {
+func TestUnreferencedUploadIsNotRevived(t *testing.T) {
 	f := newFixture(t)
 	content := "revive me"
 	first, err := f.service.Ingest(context.Background(), f.write(t, "a.txt", content), Options{
@@ -180,20 +180,30 @@ func TestSoftDeletedAssetIsNotRevived(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.SoftDelete(first.ID); err != nil {
-		t.Fatal(err)
-	}
 	second, err := f.service.Ingest(context.Background(), f.write(t, "b.txt", content), Options{
 		OriginalName: "b.txt", Visibility: store.VisibilityPublic,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.ID == first.ID || second.BlobID != first.BlobID || second.DeletedAt != nil {
-		t.Fatalf("second upload should be a new active asset: %+v / %+v", first, second)
+	if second.ID == first.ID || second.BlobID != first.BlobID {
+		t.Fatalf("second upload should be a new asset sharing the blob: %+v / %+v", first, second)
 	}
-	if old, _ := f.db.GetMedia(first.ID); old == nil || old.DeletedAt == nil {
-		t.Fatalf("old asset should stay soft-deleted: %+v", old)
+	if first.Referenced || second.Referenced {
+		t.Fatal("uploads are unreferenced until an app creates a reference")
+	}
+	old, _ := f.db.GetMedia(first.ID)
+	if old == nil || old.Referenced {
+		t.Fatalf("old asset must remain unreferenced: %+v", old)
+	}
+	// A reference restores an unreferenced asset within retention.
+	if _, _, err := f.db.PutReference(context.Background(), store.NewReference{
+		Namespace: "app", Key: "restored", AssetID: first.ID, Payload: []byte(`{}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if live, _ := f.db.GetReferencedMedia(first.ID); live == nil {
+		t.Fatal("referencing must make the asset live again")
 	}
 }
 

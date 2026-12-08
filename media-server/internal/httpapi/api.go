@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/base64"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ingest"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/maintenance"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/singleflight"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/token"
@@ -211,12 +211,27 @@ func (s *Server) listMedia(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) activeOr404(r *http.Request) (*store.MediaRow, error) {
+func (s *Server) mediaOr404(r *http.Request) (*store.MediaRow, error) {
 	mediaID := r.PathValue("mediaId")
 	if !storage.IsValidHash(mediaID) {
 		return nil, apierr.New(404, "not_found")
 	}
-	media, err := s.db.GetActiveMedia(mediaID)
+	media, err := s.db.GetMedia(mediaID)
+	if err != nil {
+		return nil, err
+	}
+	if media == nil {
+		return nil, apierr.New(404, "not_found")
+	}
+	return media, nil
+}
+
+func (s *Server) referencedOr404(r *http.Request) (*store.MediaRow, error) {
+	mediaID := r.PathValue("mediaId")
+	if !storage.IsValidHash(mediaID) {
+		return nil, apierr.New(404, "not_found")
+	}
+	media, err := s.db.GetReferencedMedia(mediaID)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +242,7 @@ func (s *Server) activeOr404(r *http.Request) (*store.MediaRow, error) {
 }
 
 func (s *Server) getMedia(w http.ResponseWriter, r *http.Request) error {
-	media, err := s.activeOr404(r)
+	media, err := s.mediaOr404(r)
 	if err != nil {
 		return err
 	}
@@ -235,57 +250,34 @@ func (s *Server) getMedia(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) purgeBlobIfOrphaned(blobID, ext string) (bool, error) {
-	variants, err := s.db.ListVariants(blobID)
-	if err != nil {
-		return false, err
-	}
-	removed, err := s.db.DeleteBlobIfOrphaned(blobID)
-	if err != nil || !removed {
-		return false, err
-	}
-	for _, variant := range variants {
-		if path, err := s.storage.VariantPath(blobID, variant.Variant, variant.Format); err == nil {
-			if err := s.storage.Remove(path); err != nil {
-				s.logger.Warn("remove purged variant file", "path", path, "err", err)
-			}
-		}
-	}
-	if path, err := s.storage.OriginalPath(blobID, ext); err == nil {
-		if err := s.storage.Remove(path); err != nil {
-			s.logger.Warn("remove purged original file", "path", path, "err", err)
-		}
-	}
-	return true, nil
-}
-
 func (s *Server) deleteMedia(w http.ResponseWriter, r *http.Request) error {
-	media, err := s.activeOr404(r)
+	media, err := s.mediaOr404(r)
 	if err != nil {
 		return err
 	}
-	if r.URL.Query().Get("purge") != "true" {
-		if _, err := s.db.SoftDelete(media.ID); err != nil {
+	// Normal replacement/deletion goes through references. This endpoint is
+	// admin cleanup for an unreferenced asset (rejected upload, failed ref
+	// write, abuse takedown). A referenced asset is never silently detached.
+	unlock := s.locks.Lock(media.BlobID)
+	result, err := s.db.DeleteUnreferencedAsset(r.Context(), media.ID)
+	unlock()
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrAssetReferenced):
+			return apierr.New(409, "asset_referenced")
+		case errors.Is(err, store.ErrAssetNotFound):
+			return apierr.New(404, "not_found")
+		default:
 			return err
 		}
-		writeJSON(w, http.StatusOK, map[string]bool{"success": true, "purged": false})
-		return nil
 	}
-	// Purge means "remove this reference". The blob and its bytes are removed
-	// only when no other asset still references them.
-	if _, err := s.db.DeleteAsset(media.ID); err != nil {
-		return err
-	}
-	purged, err := s.purgeBlobIfOrphaned(media.BlobID, media.Ext)
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"success": true, "purged": purged})
+	s.wakeDeletions()
+	writeJSON(w, http.StatusOK, map[string]bool{"success": true, "purged": result.BlobPurged})
 	return nil
 }
 
 func (s *Server) signMedia(w http.ResponseWriter, r *http.Request) error {
-	media, err := s.activeOr404(r)
+	media, err := s.referencedOr404(r)
 	if err != nil {
 		return err
 	}
@@ -360,7 +352,7 @@ func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) stats(w http.ResponseWriter, _ *http.Request) error {
+func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
 	usage, err := s.db.UsageBytes()
 	if err != nil {
 		return err
@@ -369,27 +361,52 @@ func (s *Server) stats(w http.ResponseWriter, _ *http.Request) error {
 	if err != nil {
 		return err
 	}
+	referenced, err := s.db.CountReferencedAssets(r.Context())
+	if err != nil {
+		return err
+	}
+	references, err := s.db.CountReferences(r.Context())
+	if err != nil {
+		return err
+	}
+	pending, err := s.db.CountFileDeletions(r.Context())
+	if err != nil {
+		return err
+	}
+	status := maintenance.Status{}
+	if s.runner != nil {
+		status = s.runner.Status()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"uptimeSeconds": int(time.Since(s.started).Seconds() + 0.5),
-		"counters":      s.counters.Snapshot(),
-		"storage":       map[string]int64{"bytes": usage, "media": int64(media), "variants": int64(variantCount)},
-		"settings":      s.settings.All(),
+		"uptimeSeconds":        int(time.Since(s.started).Seconds() + 0.5),
+		"counters":             s.counters.Snapshot(),
+		"storage":              map[string]int64{"bytes": usage, "media": int64(referenced), "assets": int64(media), "variants": int64(variantCount)},
+		"settings":             s.settings.All(),
+		"maintenance":          status,
+		"pendingFileDeletions": pending,
+		"references":           references,
+		"missingFiles":         status.MissingFiles,
 	})
 	return nil
 }
 
-func (s *Server) maintenanceGC(w http.ResponseWriter, _ *http.Request) error {
-	result, err := singleflight.Run(s.flight, func() (maintenance.GcResult, error) {
-		return maintenance.RunGC(maintenance.Deps{
-			DB:                    s.db,
-			Storage:               s.storage,
-			Settings:              s.settings,
-			Flight:                s.flight,
-			CleanUpExpiredUploads: s.tus.CleanUpExpiredUploads,
-		})
-	})
+func (s *Server) maintenanceGC(w http.ResponseWriter, r *http.Request) error {
+	if s.runner == nil {
+		return apierr.New(503, "maintenance_not_started")
+	}
+	result, err := s.runner.Run(r.Context())
 	if err != nil {
-		return err
+		var apiErr *apierr.Error
+		if errors.As(err, &apiErr) && apiErr.Status == 409 {
+			return err
+		}
+		// Partial success: every task ran independently, so report both the
+		// completed work and the joined errors.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"result": result,
+			"errors": []string{err.Error()},
+		})
+		return nil
 	}
 	writeJSON(w, http.StatusOK, result)
 	return nil

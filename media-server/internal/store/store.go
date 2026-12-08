@@ -3,11 +3,15 @@
 package store
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -44,21 +48,25 @@ type BlobRow struct {
 	CreatedAt string    `json:"createdAt"`
 }
 
-// MediaRow is an asset/reference joined with its blob. ID is the app-facing
-// asset id; BlobID is the content hash used for storage and dedupe.
+// MediaRow is an asset joined with its blob. ID is the app-facing asset id;
+// BlobID is the content hash used for storage and dedupe. Referenced mirrors
+// the lifecycle invariant: an asset is live only while at least one reference
+// points at it.
 type MediaRow struct {
-	ID           string     `json:"id"`
-	BlobID       string     `json:"blobId"`
-	OriginalName string     `json:"originalName"`
-	Mime         string     `json:"mime"`
-	Ext          string     `json:"ext"`
-	Size         int64      `json:"size"`
-	Width        *int       `json:"width"`
-	Height       *int       `json:"height"`
-	Kind         MediaKind  `json:"kind"`
-	Visibility   Visibility `json:"visibility"`
-	CreatedAt    string     `json:"createdAt"`
-	DeletedAt    *string    `json:"deletedAt"`
+	ID             string     `json:"id"`
+	BlobID         string     `json:"blobId"`
+	OriginalName   string     `json:"originalName"`
+	Mime           string     `json:"mime"`
+	Ext            string     `json:"ext"`
+	Size           int64      `json:"size"`
+	Width          *int       `json:"width"`
+	Height         *int       `json:"height"`
+	Kind           MediaKind  `json:"kind"`
+	Visibility     Visibility `json:"visibility"`
+	CreatedAt      string     `json:"createdAt"`
+	Referenced     bool       `json:"referenced"`
+	ReferencedAt   *string    `json:"referencedAt"`
+	UnreferencedAt *string    `json:"unreferencedAt"`
 }
 
 type NewBlob struct {
@@ -88,11 +96,48 @@ type VariantRow struct {
 	CreatedAt string
 }
 
+// Reference is an app-owned key pointing at an asset. Payload is opaque to
+// the media service; the consuming app owns its shape.
+type Reference struct {
+	Namespace string          `json:"namespace"`
+	Key       string          `json:"key"`
+	AssetID   string          `json:"assetId"`
+	Payload   json.RawMessage `json:"payload"`
+	CreatedAt string          `json:"createdAt"`
+	UpdatedAt string          `json:"updatedAt"`
+}
+
+type NewReference struct {
+	Namespace string
+	Key       string
+	AssetID   string
+	Payload   []byte
+}
+
 type ListOptions struct {
 	Limit      int
 	Offset     int
 	Kind       MediaKind
 	Visibility Visibility
+}
+
+// DeletionPlanner converts blob metadata into paths relative to the media
+// root. The store records those paths in the deletion outbox inside the same
+// transaction that removes the metadata; the worker resolves them later.
+type DeletionPlanner interface {
+	OriginalRelPath(hash, ext string) (string, error)
+	VariantRelPath(hash, variant, format string) (string, error)
+}
+
+// FileDeletion is one durable unlink intent.
+type FileDeletion struct {
+	Path          string  `json:"path"`
+	BlobID        string  `json:"blobId"`
+	Kind          string  `json:"kind"`
+	CreatedAt     string  `json:"createdAt"`
+	Attempts      int     `json:"attempts"`
+	NextAttemptAt string  `json:"nextAttemptAt"`
+	LastError     *string `json:"lastError,omitempty"`
 }
 
 const schema = `
@@ -112,10 +157,23 @@ CREATE TABLE IF NOT EXISTS assets (
   original_name TEXT NOT NULL,
   visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public','private')),
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  deleted_at TEXT
+  referenced_at TEXT,
+  unreferenced_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_assets_blob ON assets(blob_id);
 CREATE INDEX IF NOT EXISTS idx_assets_created ON assets(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_assets_unreferenced ON assets(unreferenced_at)
+  WHERE referenced_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS asset_refs (
+  namespace TEXT NOT NULL,
+  ref_key TEXT NOT NULL,
+  asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE RESTRICT,
+  payload TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  PRIMARY KEY (namespace, ref_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_asset_refs_asset ON asset_refs(asset_id);
 CREATE TABLE IF NOT EXISTS variants (
   blob_id TEXT NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
   variant TEXT NOT NULL,
@@ -136,17 +194,33 @@ CREATE TABLE IF NOT EXISTS upload_grants (
   upload_id TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 ) STRICT;
+CREATE TABLE IF NOT EXISTS file_deletions (
+  path TEXT PRIMARY KEY,
+  blob_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('original','variant')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  last_error TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_file_deletions_due ON file_deletions(next_attempt_at);
 `
 
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	planner DeletionPlanner
 }
 
 func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+dbPath)
+	dsn := "file:" + dbPath
+	separator := "?"
+	if strings.Contains(dsn, "?") {
+		separator = "&"
+	}
+	db, err := sql.Open("sqlite", dsn+separator+"_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +243,12 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// SetDeletionPlanner wires the file layout used by purge transactions. It is
+// set once at startup, before any request can purge an asset.
+func (s *Store) SetDeletionPlanner(planner DeletionPlanner) {
+	s.planner = planner
+}
+
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) Ping() bool {
@@ -176,8 +256,22 @@ func (s *Store) Ping() bool {
 	return s.db.QueryRow("SELECT 1").Scan(&one) == nil
 }
 
+// withTx runs a write transaction. The connection uses _txlock=immediate, so
+// read-then-write flows take the write lock before the first read.
+func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
 const mediaColumns = `a.id, a.blob_id, a.original_name, b.mime, b.ext, b.size,
-	b.width, b.height, b.kind, a.visibility, a.created_at, a.deleted_at`
+	b.width, b.height, b.kind, a.visibility, a.created_at, a.referenced_at, a.unreferenced_at`
 const mediaFrom = `assets a JOIN blobs b ON b.id = a.blob_id`
 
 type rowScanner interface {
@@ -186,15 +280,16 @@ type rowScanner interface {
 
 func scanMedia(row rowScanner) (*MediaRow, error) {
 	var (
-		media     MediaRow
-		width     sql.NullInt64
-		height    sql.NullInt64
-		deletedAt sql.NullString
+		media          MediaRow
+		width          sql.NullInt64
+		height         sql.NullInt64
+		referencedAt   sql.NullString
+		unreferencedAt sql.NullString
 	)
 	if err := row.Scan(
 		&media.ID, &media.BlobID, &media.OriginalName, &media.Mime, &media.Ext,
 		&media.Size, &width, &height, &media.Kind, &media.Visibility,
-		&media.CreatedAt, &deletedAt,
+		&media.CreatedAt, &referencedAt, &unreferencedAt,
 	); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -209,10 +304,17 @@ func scanMedia(row rowScanner) (*MediaRow, error) {
 		v := int(height.Int64)
 		media.Height = &v
 	}
-	if deletedAt.Valid {
-		v := deletedAt.String
-		media.DeletedAt = &v
+	if referencedAt.Valid {
+		v := referencedAt.String
+		media.ReferencedAt = &v
 	}
+	if unreferencedAt.Valid {
+		v := unreferencedAt.String
+		media.UnreferencedAt = &v
+	}
+	// The lifecycle maintains this invariant: a referenced asset has a NULL
+	// unreferenced_at; an unreferenced asset has a timestamp.
+	media.Referenced = !unreferencedAt.Valid
 	return &media, nil
 }
 
@@ -270,8 +372,9 @@ func (s *Store) GetBlob(id string) (*BlobRow, error) {
 	)
 }
 
-// InsertAsset records one logical reference to a blob. Every upload creates a
-// new asset, even when the bytes already exist.
+// InsertAsset records one logical instance of a blob. Every upload creates a
+// new asset, even when the bytes already exist. New assets are unreferenced
+// until an app creates an asset_refs row.
 func (s *Store) InsertAsset(asset NewAsset) (*MediaRow, error) {
 	_, err := s.db.Exec(
 		`INSERT INTO assets (id, blob_id, original_name, visibility)
@@ -291,20 +394,60 @@ func (s *Store) InsertAsset(asset NewAsset) (*MediaRow, error) {
 	return row, nil
 }
 
+// IngestAsset inserts blob metadata and the asset in one transaction. A
+// failure cannot leave a blob row without its asset.
+func (s *Store) IngestAsset(ctx context.Context, blob NewBlob, asset NewAsset) (*MediaRow, error) {
+	var row *MediaRow
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO blobs (id, mime, ext, size, width, height, kind)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO NOTHING`,
+			blob.ID, blob.Mime, blob.Ext, blob.Size, blob.Width, blob.Height, blob.Kind,
+		)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO assets (id, blob_id, original_name, visibility)
+			 VALUES (?, ?, ?, ?)`,
+			asset.ID, asset.BlobID, asset.OriginalName, asset.Visibility,
+		)
+		if err != nil {
+			return err
+		}
+		row, err = getMediaTx(ctx, tx, asset.ID)
+		return err
+	})
+	return row, err
+}
+
 func (s *Store) GetMedia(id string) (*MediaRow, error) {
 	return scanMedia(
 		s.db.QueryRow(`SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ?`, id),
 	)
 }
 
-func (s *Store) GetActiveMedia(id string) (*MediaRow, error) {
+func getMediaTx(ctx context.Context, tx *sql.Tx, id string) (*MediaRow, error) {
 	return scanMedia(
-		s.db.QueryRow(`SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ? AND a.deleted_at IS NULL`, id),
+		tx.QueryRowContext(ctx, `SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ?`, id),
+	)
+}
+
+// GetReferencedMedia returns an asset only while at least one app reference
+// keeps it live. Reference removal replaces soft-delete as the logical delete.
+func (s *Store) GetReferencedMedia(id string) (*MediaRow, error) {
+	return scanMedia(
+		s.db.QueryRow(`SELECT `+mediaColumns+` FROM `+mediaFrom+`
+		 WHERE a.id = ? AND a.unreferenced_at IS NULL
+		   AND EXISTS (SELECT 1 FROM asset_refs r WHERE r.asset_id = a.id)`, id),
 	)
 }
 
 func (s *Store) ListMedia(options ListOptions) ([]MediaRow, error) {
-	query := `SELECT ` + mediaColumns + ` FROM ` + mediaFrom + ` WHERE a.deleted_at IS NULL`
+	query := `SELECT ` + mediaColumns + ` FROM ` + mediaFrom + `
+		WHERE a.unreferenced_at IS NULL
+		  AND EXISTS (SELECT 1 FROM asset_refs r WHERE r.asset_id = a.id)`
 	args := []any{}
 	if options.Kind != "" {
 		query += " AND b.kind = ?"
@@ -332,41 +475,27 @@ func (s *Store) ListMedia(options ListOptions) ([]MediaRow, error) {
 	return items, rows.Err()
 }
 
-func (s *Store) SoftDelete(id string) (bool, error) {
-	result, err := s.db.Exec(
-		"UPDATE assets SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND deleted_at IS NULL",
-		id,
-	)
+// ListReferencedAssets is the diagnostic set: assets that must have an
+// original file on disk.
+func (s *Store) ListReferencedAssets(ctx context.Context) ([]MediaRow, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+mediaColumns+` FROM `+mediaFrom+`
+		 WHERE a.unreferenced_at IS NULL
+		   AND EXISTS (SELECT 1 FROM asset_refs r WHERE r.asset_id = a.id)
+		 ORDER BY a.id`)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	changed, err := result.RowsAffected()
-	return changed > 0, err
-}
-
-// DeleteAsset hard-deletes one reference. The blob is untouched.
-func (s *Store) DeleteAsset(id string) (bool, error) {
-	result, err := s.db.Exec("DELETE FROM assets WHERE id = ?", id)
-	if err != nil {
-		return false, err
+	defer func() { _ = rows.Close() }()
+	items := []MediaRow{}
+	for rows.Next() {
+		row, err := scanMedia(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, *row)
 	}
-	changed, err := result.RowsAffected()
-	return changed > 0, err
-}
-
-// DeleteBlobIfOrphaned deletes the blob only when no asset references it.
-// Variants cascade. Returns true when the blob row was removed.
-func (s *Store) DeleteBlobIfOrphaned(id string) (bool, error) {
-	result, err := s.db.Exec(
-		`DELETE FROM blobs WHERE id = ?
-		   AND NOT EXISTS (SELECT 1 FROM assets WHERE blob_id = ?)`,
-		id, id,
-	)
-	if err != nil {
-		return false, err
-	}
-	changed, err := result.RowsAffected()
-	return changed > 0, err
+	return items, rows.Err()
 }
 
 func (s *Store) GetVariant(blobID, variant, format string) (*VariantRow, error) {
@@ -379,7 +508,10 @@ func (s *Store) GetVariant(blobID, variant, format string) (*VariantRow, error) 
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	return &row, err
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
 }
 
 func (s *Store) UpsertVariant(row VariantRow) error {
@@ -395,6 +527,26 @@ func (s *Store) UpsertVariant(row VariantRow) error {
 
 func (s *Store) ListVariants(blobID string) ([]VariantRow, error) {
 	rows, err := s.db.Query(
+		"SELECT blob_id, variant, format, width, height, size, created_at FROM variants WHERE blob_id = ?",
+		blobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	items := []VariantRow{}
+	for rows.Next() {
+		var row VariantRow
+		if err := rows.Scan(&row.BlobID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, row)
+	}
+	return items, rows.Err()
+}
+
+func listVariantsTx(ctx context.Context, tx *sql.Tx, blobID string) ([]VariantRow, error) {
+	rows, err := tx.QueryContext(ctx,
 		"SELECT blob_id, variant, format, width, height, size, created_at FROM variants WHERE blob_id = ?",
 		blobID,
 	)
@@ -433,6 +585,17 @@ func (s *Store) CountMedia() (media, variants int, err error) {
 	return media, variants, err
 }
 
+// CountReferencedAssets is the gauge the admin UI calls "media".
+func (s *Store) CountReferencedAssets(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM assets a
+		 WHERE a.unreferenced_at IS NULL
+		   AND EXISTS (SELECT 1 FROM asset_refs r WHERE r.asset_id = a.id)`,
+	).Scan(&count)
+	return count, err
+}
+
 func (s *Store) ClaimUploadGrant(jti, uploadID string) (bool, error) {
 	result, err := s.db.Exec(
 		"INSERT INTO upload_grants (jti, upload_id) VALUES (?, ?) ON CONFLICT(jti) DO NOTHING",
@@ -454,37 +617,15 @@ func (s *Store) GetUploadGrant(jti string) (string, bool, error) {
 	return uploadID, err == nil, err
 }
 
-func (s *Store) ListDeletedMediaOlderThan(days int) ([]MediaRow, error) {
-	rows, err := s.db.Query(
-		`SELECT `+mediaColumns+` FROM `+mediaFrom+`
-		 WHERE a.deleted_at IS NOT NULL
-		   AND a.deleted_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)`,
-		"-"+strconv.Itoa(days)+" days",
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	items := []MediaRow{}
-	for rows.Next() {
-		row, err := scanMedia(rows)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, *row)
-	}
-	return items, rows.Err()
-}
-
 // ListOrphanedBlobsOlderThan returns blobs with no asset rows. The age filter
-// gives an upload a grace period between blob insertion and asset insertion.
-func (s *Store) ListOrphanedBlobsOlderThan(days int) ([]BlobRow, error) {
-	rows, err := s.db.Query(
+// is the shared upload grace period, independent of asset retention.
+func (s *Store) ListOrphanedBlobsOlderThan(ctx context.Context, grace time.Duration) ([]BlobRow, error) {
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT b.id, b.mime, b.ext, b.size, b.width, b.height, b.kind, b.created_at
 		 FROM blobs b
 		 WHERE NOT EXISTS (SELECT 1 FROM assets a WHERE a.blob_id = b.id)
 		   AND b.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)`,
-		"-"+strconv.Itoa(days)+" days",
+		"-"+secondsString(grace),
 	)
 	if err != nil {
 		return nil, err
@@ -501,10 +642,10 @@ func (s *Store) ListOrphanedBlobsOlderThan(days int) ([]BlobRow, error) {
 	return items, rows.Err()
 }
 
-func (s *Store) CleanupUploadGrants(days int) (int64, error) {
+func (s *Store) CleanupUploadGrants(seconds int) (int64, error) {
 	result, err := s.db.Exec(
 		"DELETE FROM upload_grants WHERE created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)",
-		"-"+strconv.Itoa(days)+" days",
+		"-"+strconv.Itoa(seconds)+" seconds",
 	)
 	if err != nil {
 		return 0, err
@@ -526,6 +667,31 @@ func (s *Store) SetSetting(key, value string) error {
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
 		   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
 		key, value,
+	)
+	return err
+}
+
+func secondsString(duration time.Duration) string {
+	return fmt.Sprintf("%d seconds", int64(duration.Seconds()))
+}
+
+// BackdateAssetUnreferenced moves an asset's unreferenced timestamp. It exists
+// so retention tests can simulate elapsed time without sleeping; request
+// handlers never call it.
+func (s *Store) BackdateAssetUnreferenced(ctx context.Context, id string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE assets SET unreferenced_at = ? WHERE id = ?",
+		at.UTC().Format("2006-01-02T15:04:05.000Z"), id,
+	)
+	return err
+}
+
+// BackdateBlobCreated moves a blob's creation timestamp for orphan-grace
+// tests. Request handlers never call it.
+func (s *Store) BackdateBlobCreated(ctx context.Context, id string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE blobs SET created_at = ? WHERE id = ?",
+		at.UTC().Format("2006-01-02T15:04:05.000Z"), id,
 	)
 	return err
 }

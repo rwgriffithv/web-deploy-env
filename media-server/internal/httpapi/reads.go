@@ -75,7 +75,7 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 	if !storage.IsValidHash(mediaID) {
 		return apierr.New(404, "not_found")
 	}
-	media, err := s.db.GetActiveMedia(mediaID)
+	media, err := s.db.GetReferencedMedia(mediaID)
 	if err != nil {
 		return err
 	}

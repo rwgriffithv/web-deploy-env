@@ -34,9 +34,11 @@ var Definitions = []Definition{
 	{Key: "private_url_ttl", Label: "Signed URL lifetime", Default: 600, Min: 60, Max: 3600, Unit: "seconds"},
 	{Key: "transform_concurrency", Label: "Concurrent image transforms", Default: 2, Min: 1, Max: 32},
 	{Key: "transform_queue", Label: "Queued image transforms", Default: 32, Min: 0, Max: 1024},
-	{Key: "deleted_retention_days", Label: "Soft-deleted retention", Default: 30, Min: 0, Max: 3650, Unit: "days"},
+	{Key: "unreferenced_retention_days", Label: "Unreferenced asset retention", Default: 30, Min: 0, Max: 3650, Unit: "days"},
 	{Key: "tus_expiration_hours", Label: "Abandoned upload expiration", Default: 24, Min: 1, Max: 720, Unit: "hours"},
-	{Key: "orphan_file_grace_hours", Label: "Orphan file grace", Default: 24, Min: 1, Max: 720, Unit: "hours"},
+	{Key: "orphan_grace_hours", Label: "Orphan upload grace", Default: 24, Min: 1, Max: 720, Unit: "hours"},
+	{Key: "temp_file_grace_hours", Label: "Temporary file grace", Default: 24, Min: 1, Max: 720, Unit: "hours"},
+	{Key: "upload_grant_grace_hours", Label: "Upload grant grace", Default: 168, Min: 1, Max: 8760, Unit: "hours"},
 	{Key: "gc_interval_hours", Label: "Maintenance GC interval (0 = off)", Default: 24, Min: 0, Max: 720, Unit: "hours"},
 }
 

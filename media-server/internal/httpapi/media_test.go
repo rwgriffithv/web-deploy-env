@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,6 +27,36 @@ func (e *env) upload(t *testing.T, content []byte, contentType, filename, visibi
 		headers["X-Allowed-Kinds"] = allowedKinds
 	}
 	return e.request(t, http.MethodPost, "/media/api/v1/media", headers, content)
+}
+
+func (e *env) putReference(t *testing.T, namespace, key, assetID string, payload any) (*http.Response, []byte) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"assetId": assetID, "payload": payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e.api(t, http.MethodPut, "/media/api/v1/refs/"+namespace+"/"+key, body)
+}
+
+func (e *env) referenceAsset(t *testing.T, assetID string) {
+	t.Helper()
+	e.referenceAs(t, "background", assetID)
+}
+
+func (e *env) referenceAs(t *testing.T, key, assetID string) {
+	t.Helper()
+	response, payload := e.putReference(t, "test", key, assetID, map[string]any{"file": "original.pdf"})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("put reference %s = %d %s", key, response.StatusCode, payload)
+	}
+}
+
+func (e *env) deleteReference(t *testing.T, namespace, key string) {
+	t.Helper()
+	response, payload := e.api(t, http.MethodDelete, "/media/api/v1/refs/"+namespace+"/"+key, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("delete reference = %d %s", response.StatusCode, payload)
+	}
 }
 
 func TestUploadPreservesNonLatinFilename(t *testing.T) {
@@ -65,6 +96,15 @@ func TestDocumentLifecycle(t *testing.T) {
 	}
 
 	originalPath := "/media/public/" + hash + "/original.pdf"
+	if media["referenced"] != false {
+		t.Fatalf("new upload should be unreferenced: %v", media)
+	}
+	if response, _ := e.request(t, http.MethodGet, originalPath, nil, nil); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("unreferenced asset read = %d", response.StatusCode)
+	}
+	// An upload is live only after the app creates a reference.
+	e.referenceAsset(t, hash)
+
 	response, body := e.request(t, http.MethodGet, originalPath, nil, nil)
 	if response.StatusCode != http.StatusOK || string(body) != string(samplePDF) {
 		t.Fatalf("read = %d %q", response.StatusCode, body)
@@ -119,6 +159,17 @@ func TestDocumentLifecycle(t *testing.T) {
 		t.Fatalf("metadata must expose the blob id: %v", metadata["blobId"])
 	}
 
+	// An upload is unreferenced until the app creates a reference; reads and
+	// signing require a live reference.
+	if metadata["referenced"] != true {
+		t.Fatalf("referenced metadata = %v", metadata)
+	}
+	_, payload = e.api(t, http.MethodGet, "/media/api/v1/media?visibility=public", nil)
+	items = decode(t, payload)["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("items after reference = %v", items)
+	}
+
 	// A public asset may still be read through a signed URL.
 	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media/"+hash+"/sign", []byte(`{"file":"original.pdf","ttl":300}`))
 	if response.StatusCode != http.StatusOK {
@@ -130,7 +181,17 @@ func TestDocumentLifecycle(t *testing.T) {
 		t.Fatalf("signed read of public asset = %d %q", response.StatusCode, body)
 	}
 
-	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+hash+"?purge=true", nil)
+	// Admin delete refuses a referenced asset; removing the reference first
+	// makes it an unreferenced cleanup.
+	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+hash, nil)
+	if response.StatusCode != http.StatusConflict || decode(t, payload)["error"] != "asset_referenced" {
+		t.Fatalf("delete referenced = %d %s", response.StatusCode, payload)
+	}
+	if response, _ := e.request(t, http.MethodGet, originalPath, nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("referenced asset must survive delete = %d", response.StatusCode)
+	}
+	e.deleteReference(t, "test", "background")
+	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+hash, nil)
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"purged":true`) {
 		t.Fatalf("purge = %d %s", response.StatusCode, payload)
 	}
@@ -149,6 +210,7 @@ func TestMissingOriginalReturns404(t *testing.T) {
 	media := decode(t, payload)
 	assetID := media["id"].(string)
 	blobID := media["blobId"].(string)
+	e.referenceAsset(t, assetID)
 	original, err := e.server.storage.OriginalPath(blobID, "pdf")
 	if err != nil {
 		t.Fatal(err)
@@ -170,6 +232,7 @@ func TestPrivateMediaAndSigning(t *testing.T) {
 		t.Fatalf("upload = %d %s", response.StatusCode, payload)
 	}
 	hash := decode(t, payload)["id"].(string)
+	e.referenceAsset(t, hash)
 
 	if response, _ := e.request(t, http.MethodGet, "/media/public/"+hash+"/original.pdf", nil, nil); response.StatusCode != http.StatusNotFound {
 		t.Fatalf("public read of private media = %d", response.StatusCode)
@@ -234,6 +297,8 @@ func TestSharedBlobKeepsPerAssetVisibility(t *testing.T) {
 	if publicAsset["blobId"] != privateAsset["blobId"] {
 		t.Fatalf("identical bytes must share a blob: %v / %v", publicAsset["blobId"], privateAsset["blobId"])
 	}
+	e.referenceAs(t, "public", publicID)
+	e.referenceAs(t, "private", privateID)
 
 	if response, _ := e.request(t, http.MethodGet, "/media/public/"+publicID+"/original.pdf", nil, nil); response.StatusCode != http.StatusOK {
 		t.Fatalf("public asset read = %d", response.StatusCode)
@@ -248,9 +313,13 @@ func TestSharedBlobKeepsPerAssetVisibility(t *testing.T) {
 		t.Fatalf("private signed read = %d %q", response.StatusCode, body)
 	}
 
-	response, payload := e.api(t, http.MethodDelete, "/media/api/v1/media/"+publicID+"?purge=true", nil)
+	if response, _ := e.api(t, http.MethodDelete, "/media/api/v1/media/"+publicID, nil); response.StatusCode != http.StatusConflict {
+		t.Fatalf("delete referenced public asset = %d", response.StatusCode)
+	}
+	e.deleteReference(t, "test", "public")
+	response, payload := e.api(t, http.MethodDelete, "/media/api/v1/media/"+publicID, nil)
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"purged":false`) {
-		t.Fatalf("deleting a shared reference must not purge the blob: %d %s", response.StatusCode, payload)
+		t.Fatalf("deleting a shared asset must not purge the blob: %d %s", response.StatusCode, payload)
 	}
 	if response, _ := e.request(t, http.MethodGet, "/media/public/"+publicID+"/original.pdf", nil, nil); response.StatusCode != http.StatusNotFound {
 		t.Fatalf("deleted public asset read = %d", response.StatusCode)
@@ -259,9 +328,10 @@ func TestSharedBlobKeepsPerAssetVisibility(t *testing.T) {
 		t.Fatalf("private asset should still read after the public asset is deleted: %d", response.StatusCode)
 	}
 
-	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+privateID+"?purge=true", nil)
+	e.deleteReference(t, "test", "private")
+	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+privateID, nil)
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"purged":true`) {
-		t.Fatalf("deleting the last reference should purge the blob: %d %s", response.StatusCode, payload)
+		t.Fatalf("deleting the last asset should purge the blob: %d %s", response.StatusCode, payload)
 	}
 	if response, _ := e.request(t, http.MethodGet, signedURL, nil, nil); response.StatusCode != http.StatusNotFound {
 		t.Fatalf("signed read after last asset = %d", response.StatusCode)
@@ -322,16 +392,16 @@ func TestTusUploads(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id+".info")); !os.IsNotExist(err) {
 		t.Fatalf("tus metadata should be cleaned, err = %v", err)
 	}
+	// Ingest succeeded, but under the reference-first model an upload is not
+	// live until the app references it.
+	count, _, err := e.server.db.CountMedia()
+	if err != nil || count != 1 {
+		t.Fatalf("ingested asset count = %d, %v", count, err)
+	}
 	_, payload = e.api(t, http.MethodGet, "/media/api/v1/media", nil)
 	items := decode(t, payload)["items"].([]any)
-	found := false
-	for _, entry := range items {
-		if entry.(map[string]any)["originalName"] == "tus.pdf" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("ingested media missing: %v", items)
+	if len(items) != 0 {
+		t.Fatalf("unreferenced tus upload must not appear in the list: %v", items)
 	}
 
 	// The grant is bound to the first upload it created.
@@ -460,9 +530,14 @@ func TestStatsAndGC(t *testing.T) {
 		t.Fatalf("counters = %v", counters)
 	}
 	storage := body["storage"].(map[string]any)
-	for _, key := range []string{"bytes", "media", "variants"} {
+	for _, key := range []string{"bytes", "media", "assets", "variants"} {
 		if _, ok := storage[key]; !ok {
 			t.Fatalf("storage missing %q: %v", key, storage)
+		}
+	}
+	for _, key := range []string{"maintenance", "pendingFileDeletions", "references", "missingFiles"} {
+		if _, ok := body[key]; !ok {
+			t.Fatalf("stats missing %q: %v", key, body)
 		}
 	}
 
@@ -471,9 +546,18 @@ func TestStatsAndGC(t *testing.T) {
 		t.Fatalf("gc = %d %s", response.StatusCode, payload)
 	}
 	gc := decode(t, payload)
-	for _, key := range []string{"purgedAssets", "purgedBlobs", "removedFiles", "removedGrants", "removedUploads", "removedTmp"} {
+	for _, key := range []string{"purgedAssets", "purgedBlobs", "removedFiles", "removedGrants", "removedUploads", "removedTmp", "missingFiles"} {
 		if _, ok := gc[key]; !ok {
 			t.Fatalf("gc missing %q: %v", key, gc)
 		}
+	}
+
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/stats", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("stats after gc = %d", response.StatusCode)
+	}
+	status := decode(t, payload)["maintenance"].(map[string]any)
+	if status["runs"].(float64) < 1 || status["lastRunAt"] == nil {
+		t.Fatalf("maintenance status = %v", status)
 	}
 }

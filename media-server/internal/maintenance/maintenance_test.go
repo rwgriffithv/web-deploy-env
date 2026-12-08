@@ -16,7 +16,15 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
 )
 
-const hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+const (
+	hash      = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	assetID   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	secondID  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	freshHash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	missingID = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+)
+
+var oldStamp = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func newDeps(t *testing.T) Deps {
 	t.Helper()
@@ -29,12 +37,20 @@ func newDeps(t *testing.T) Deps {
 	if err != nil {
 		t.Fatal(err)
 	}
+	db.SetDeletionPlanner(fileStorage)
 	t.Cleanup(func() { _ = db.Close() })
 	policy, err := settings.New(db, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Deps{DB: db, Storage: fileStorage, Settings: policy, Flight: &singleflight.Flight{}}
+	return Deps{
+		DB:       db,
+		Storage:  fileStorage,
+		Settings: policy,
+		Flight:   &singleflight.Flight{},
+		Locks:    storage.NewHashLocks(),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
 }
 
 func writeStoredFile(t *testing.T, deps Deps, path string, modTime time.Time) {
@@ -46,6 +62,27 @@ func writeStoredFile(t *testing.T, deps Deps, path string, modTime time.Time) {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(path, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func insertBlob(t *testing.T, deps Deps) {
+	t.Helper()
+	if _, err := deps.DB.InsertBlob(store.NewBlob{
+		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func insertAsset(t *testing.T, deps Deps, id string) {
+	t.Helper()
+	if _, err := deps.DB.InsertAsset(store.NewAsset{
+		ID: id, BlobID: hash, OriginalName: "asset.png", Visibility: store.VisibilityPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.DB.BackdateAssetUnreferenced(context.Background(), id, oldStamp); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -64,7 +101,7 @@ func TestReconcilesOrphanFilesAfterGrace(t *testing.T) {
 	writeStoredFile(t, deps, original, old)
 	writeStoredFile(t, deps, variant, old)
 
-	result, err := RunGC(deps)
+	result, err := RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,25 +115,20 @@ func TestReconcilesOrphanFilesAfterGrace(t *testing.T) {
 
 func TestKeepsLiveBlobAndFreshOrphanFiles(t *testing.T) {
 	deps := newDeps(t)
-	if _, err := deps.DB.InsertBlob(store.NewBlob{
-		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	insertBlob(t, deps)
 	live, err := deps.Storage.OriginalPath(hash, "png")
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeStoredFile(t, deps, live, time.Now().Add(-48*time.Hour))
 
-	freshHash := "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 	fresh, err := deps.Storage.OriginalPath(freshHash, "png")
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeStoredFile(t, deps, fresh, time.Now())
 
-	result, err := RunGC(deps)
+	result, err := RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,39 +145,27 @@ func TestKeepsLiveBlobAndFreshOrphanFiles(t *testing.T) {
 
 func TestCountsFailedFileRemoval(t *testing.T) {
 	deps := newDeps(t)
-	if _, err := deps.DB.InsertBlob(store.NewBlob{
-		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
-	}); err != nil {
-		t.Fatal(err)
-	}
 	original, err := deps.Storage.OriginalPath(hash, "png")
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeStoredFile(t, deps, original, time.Now())
-	if _, err := deps.Settings.Update(map[string]any{"deleted_retention_days": float64(0)}); err != nil {
-		t.Fatal(err)
-	}
+	old := time.Now().Add(-48 * time.Hour)
+	writeStoredFile(t, deps, original, old)
 	deps.RemoveFile = func(string) error { return errors.New("permission denied") }
 
-	result, err := RunGC(deps)
+	result, err := RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.PurgedBlobs != 1 || result.FailedFiles != 1 || result.RemovedFiles != 0 {
+	if result.RemovedOrphanFiles != 0 || result.FailedFiles != 1 {
 		t.Fatalf("result = %+v", result)
 	}
 	if !deps.Storage.Exists(original) {
-		t.Fatal("the failed unlink must leave the file for reconciliation")
+		t.Fatal("a failed unlink must leave the file for the next sweep")
 	}
 
-	// A later GC retries and reclaims the leftover once removal succeeds.
 	deps.RemoveFile = nil
-	old := time.Now().Add(-48 * time.Hour)
-	if err := os.Chtimes(original, old, old); err != nil {
-		t.Fatal(err)
-	}
-	result, err = RunGC(deps)
+	result, err = RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,36 +177,17 @@ func TestCountsFailedFileRemoval(t *testing.T) {
 	}
 }
 
-func TestPurgesSoftDeletedAssetAndOrphanBlob(t *testing.T) {
+func TestPurgesUnreferencedAssetAndOrphanBlob(t *testing.T) {
 	deps := newDeps(t)
-	if _, err := deps.DB.InsertBlob(store.NewBlob{
-		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	assetID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	if _, err := deps.DB.InsertAsset(store.NewAsset{
-		ID: assetID, BlobID: hash, OriginalName: "old.png", Visibility: store.VisibilityPublic,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	insertBlob(t, deps)
+	insertAsset(t, deps, assetID)
 	original, err := deps.Storage.OriginalPath(hash, "png")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(original), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.DB.SoftDelete(assetID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.Settings.Update(map[string]any{"deleted_retention_days": float64(0)}); err != nil {
-		t.Fatal(err)
-	}
-	result, err := RunGC(deps)
+	writeStoredFile(t, deps, original, time.Now())
+
+	result, err := RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,43 +201,27 @@ func TestPurgesSoftDeletedAssetAndOrphanBlob(t *testing.T) {
 		t.Fatal("blob should be purged")
 	}
 	if deps.Storage.Exists(original) {
-		t.Fatal("file should be removed")
+		t.Fatal("file should be removed through the outbox")
 	}
 }
 
 func TestKeepsSharedBlobWhenOneAssetExpires(t *testing.T) {
 	deps := newDeps(t)
-	if _, err := deps.DB.InsertBlob(store.NewBlob{
-		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
+	insertBlob(t, deps)
+	insertAsset(t, deps, assetID)
+	insertAsset(t, deps, secondID)
+	if _, _, err := deps.DB.PutReference(context.Background(), store.NewReference{
+		Namespace: "app", Key: "live", AssetID: secondID, Payload: []byte(`{}`),
 	}); err != nil {
 		t.Fatal(err)
-	}
-	first := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	second := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	for id, visibility := range map[string]store.Visibility{first: store.VisibilityPublic, second: store.VisibilityPrivate} {
-		if _, err := deps.DB.InsertAsset(store.NewAsset{
-			ID: id, BlobID: hash, OriginalName: "shared.png", Visibility: visibility,
-		}); err != nil {
-			t.Fatal(err)
-		}
 	}
 	original, err := deps.Storage.OriginalPath(hash, "png")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(original), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.DB.SoftDelete(first); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.Settings.Update(map[string]any{"deleted_retention_days": float64(0)}); err != nil {
-		t.Fatal(err)
-	}
-	result, err := RunGC(deps)
+	writeStoredFile(t, deps, original, time.Now())
+
+	result, err := RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,8 +231,8 @@ func TestKeepsSharedBlobWhenOneAssetExpires(t *testing.T) {
 	if row, _ := deps.DB.GetBlob(hash); row == nil {
 		t.Fatal("shared blob must survive")
 	}
-	if row, _ := deps.DB.GetActiveMedia(second); row == nil {
-		t.Fatal("remaining asset must stay active")
+	if live, _ := deps.DB.GetReferencedMedia(secondID); live == nil {
+		t.Fatal("referenced asset must stay live")
 	}
 	if !deps.Storage.Exists(original) {
 		t.Fatal("shared bytes must survive")
@@ -256,26 +241,17 @@ func TestKeepsSharedBlobWhenOneAssetExpires(t *testing.T) {
 
 func TestReclaimsOrphanedBlob(t *testing.T) {
 	deps := newDeps(t)
-	if _, err := deps.DB.InsertBlob(store.NewBlob{
-		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
-	}); err != nil {
+	insertBlob(t, deps)
+	if err := deps.DB.BackdateBlobCreated(context.Background(), hash, oldStamp); err != nil {
 		t.Fatal(err)
 	}
 	original, err := deps.Storage.OriginalPath(hash, "png")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(original), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(original, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := deps.Settings.Update(map[string]any{"deleted_retention_days": float64(0)}); err != nil {
-		t.Fatal(err)
-	}
+	writeStoredFile(t, deps, original, time.Now())
 
-	result, err := RunGC(deps)
+	result, err := RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,12 +273,37 @@ func TestRunsUploadSweep(t *testing.T) {
 		calls++
 		return 3, nil
 	}
-	result, err := RunGC(deps)
+	result, err := RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 || result.RemovedUploads != 3 {
 		t.Fatalf("calls = %d, result = %+v", calls, result)
+	}
+}
+
+func TestTaskFailureDoesNotStopOthers(t *testing.T) {
+	deps := newDeps(t)
+	deps.CleanUpExpiredUploads = func() (int, error) {
+		return 0, errors.New("tus unavailable")
+	}
+	stale := deps.Storage.CreateTempPath(".upload")
+	if err := os.WriteFile(stale, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	result, err := RunGC(context.Background(), deps)
+	if err == nil {
+		t.Fatal("joined error should be returned")
+	}
+	if result.RemovedTmp != 1 {
+		t.Fatalf("other tasks must still run: %+v", result)
+	}
+	if deps.Storage.Exists(stale) {
+		t.Fatal("temp sweep should have removed the stale file")
 	}
 }
 
@@ -315,11 +316,11 @@ func TestKeepsTusFilesOutOfTempSweep(t *testing.T) {
 	if err := os.WriteFile(tusFile, []byte("in progress"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	old := timeHoursAgo(48)
+	old := time.Now().Add(-48 * time.Hour)
 	if err := os.Chtimes(tusFile, old, old); err != nil {
 		t.Fatal(err)
 	}
-	result, err := RunGC(deps)
+	result, err := RunGC(context.Background(), deps)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,15 +329,116 @@ func TestKeepsTusFilesOutOfTempSweep(t *testing.T) {
 	}
 }
 
-func TestStartStopsWithContext(t *testing.T) {
+func TestDiagnoseMissingFilesDoesNotDeleteMetadata(t *testing.T) {
 	deps := newDeps(t)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	ctx, cancel := context.WithCancel(context.Background())
-	stop := Start(ctx, deps, logger)
-	cancel()
-	stop()
+	insertBlob(t, deps)
+	if _, err := deps.DB.InsertAsset(store.NewAsset{
+		ID: missingID, BlobID: hash, OriginalName: "missing.png", Visibility: store.VisibilityPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := deps.DB.PutReference(context.Background(), store.NewReference{
+		Namespace: "app", Key: "missing", AssetID: missingID, Payload: []byte(`{}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := RunGC(context.Background(), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.MissingFiles != 1 {
+		t.Fatalf("missing = %d, result = %+v", result.MissingFiles, result)
+	}
+	if row, _ := deps.DB.GetReferencedMedia(missingID); row == nil {
+		t.Fatal("diagnostic must never delete metadata")
+	}
 }
 
-func timeHoursAgo(hours int) (result time.Time) {
-	return time.Now().Add(-time.Duration(hours) * time.Hour)
+func TestFileDeletionWorkerCancelsReusedHash(t *testing.T) {
+	deps := newDeps(t)
+	insertBlob(t, deps)
+	insertAsset(t, deps, assetID)
+	// Purge metadata first, leaving an outbox row.
+	if _, err := deps.DB.DeleteUnreferencedAsset(context.Background(), assetID); err != nil {
+		t.Fatal(err)
+	}
+	original, _ := deps.Storage.OriginalPath(hash, "png")
+	writeStoredFile(t, deps, original, time.Now())
+	// A new ingest recreated the same hash before the worker ran.
+	if _, err := deps.DB.IngestAsset(context.Background(), store.NewBlob{
+		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
+	}, store.NewAsset{
+		ID: secondID, BlobID: hash, OriginalName: "reused.png", Visibility: store.VisibilityPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	removed, failed, err := DrainFileDeletions(context.Background(), deps)
+	if err != nil || removed != 0 || failed != 0 {
+		t.Fatalf("drain = %d/%d, %v", removed, failed, err)
+	}
+	if !deps.Storage.Exists(original) {
+		t.Fatal("a re-ingested hash must not be unlinked")
+	}
+	if pending, _ := deps.DB.CountFileDeletions(context.Background()); pending != 0 {
+		t.Fatal("reused-hash outbox row should be cancelled")
+	}
+}
+
+func TestFileDeletionWorkerRetries(t *testing.T) {
+	deps := newDeps(t)
+	insertBlob(t, deps)
+	insertAsset(t, deps, assetID)
+	if _, err := deps.DB.DeleteUnreferencedAsset(context.Background(), assetID); err != nil {
+		t.Fatal(err)
+	}
+	original, _ := deps.Storage.OriginalPath(hash, "png")
+	writeStoredFile(t, deps, original, time.Now())
+	deps.RemoveFile = func(string) error { return errors.New("busy") }
+
+	removed, failed, err := DrainFileDeletions(context.Background(), deps)
+	if err != nil || removed != 0 || failed != 1 {
+		t.Fatalf("drain = %d/%d, %v", removed, failed, err)
+	}
+	if items, _ := deps.DB.ListDueFileDeletions(context.Background(), 10); len(items) != 0 {
+		t.Fatalf("failed item must back off: %v", items)
+	}
+	if pending, _ := deps.DB.CountFileDeletions(context.Background()); pending != 1 {
+		t.Fatal("failed item must remain durable")
+	}
+}
+
+func TestStartDrainsOutboxEvenWhenGCIsDisabled(t *testing.T) {
+	deps := newDeps(t)
+	insertBlob(t, deps)
+	insertAsset(t, deps, assetID)
+	if _, err := deps.DB.DeleteUnreferencedAsset(context.Background(), assetID); err != nil {
+		t.Fatal(err)
+	}
+	original, _ := deps.Storage.OriginalPath(hash, "png")
+	writeStoredFile(t, deps, original, time.Now())
+	if _, err := deps.Settings.Update(map[string]any{"gc_interval_hours": float64(0)}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runner := Start(ctx, deps, deps.Logger)
+	defer func() {
+		cancel()
+		runner.Stop()
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !deps.Storage.Exists(original) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the deletion worker must drain even when gc_interval_hours=0")
+}
+
+func TestStartStopsWithContext(t *testing.T) {
+	deps := newDeps(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	runner := Start(ctx, deps, deps.Logger)
+	cancel()
+	runner.Stop()
 }

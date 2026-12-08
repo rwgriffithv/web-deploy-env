@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -46,6 +47,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	server.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	server.StartMaintenance(context.Background())
 	httpServer := httptest.NewServer(server.Handler())
 	t.Cleanup(func() {
 		httpServer.Close()
@@ -157,6 +159,15 @@ func TestSettingsContract(t *testing.T) {
 	body := decode(t, payload)
 	if len(body["definitions"].([]any)) == 0 {
 		t.Fatal("missing definitions")
+	}
+	definitionKeys := map[string]bool{}
+	for _, entry := range body["definitions"].([]any) {
+		definitionKeys[entry.(map[string]any)["key"].(string)] = true
+	}
+	for _, key := range []string{"unreferenced_retention_days", "orphan_grace_hours", "temp_file_grace_hours", "upload_grant_grace_hours"} {
+		if !definitionKeys[key] {
+			t.Fatalf("missing setting definition %q", key)
+		}
 	}
 	variants := body["variants"].([]any)
 	found := false

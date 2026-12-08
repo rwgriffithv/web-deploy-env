@@ -256,8 +256,9 @@ func (s *Service) onUploadFinish(hook tusdhandler.HookEvent) (tusdhandler.HTTPRe
 }
 
 // CleanUpExpiredUploads removes incomplete uploads older than the configured
-// expiration. The .info file's modification time records creation, matching
-// the TypeScript file store's creation-date sweep.
+// expiration, plus orphan tus binaries that have no `.info` metadata. Both the
+// expiration and the orphan sweep use the same cutoff so an in-flight binary
+// is never mistaken for a leftover.
 func (s *Service) CleanUpExpiredUploads() (int, error) {
 	hours := s.settings.Get("tus_expiration_hours")
 	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
@@ -265,13 +266,15 @@ func (s *Service) CleanUpExpiredUploads() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	removed := 0
+	type expiredUpload struct {
+		infoPath   string
+		binaryPath string
+	}
+	expired := []expiredUpload{}
+	live := map[string]bool{}
+	errs := []error{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".info") {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil || info.ModTime().After(cutoff) {
 			continue
 		}
 		infoPath := filepath.Join(s.cfg.TusDir, entry.Name())
@@ -283,9 +286,53 @@ func (s *Service) CleanUpExpiredUploads() (int, error) {
 				binaryPath = fileInfo.Storage[tusdfilestore.StorageKeyPath]
 			}
 		}
-		_ = os.Remove(binaryPath)
-		_ = os.Remove(infoPath)
+		live[filepath.Clean(binaryPath)] = true
+		info, err := entry.Info()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("stat %s: %w", infoPath, err))
+			continue
+		}
+		if info.ModTime().After(cutoff) {
+			continue
+		}
+		expired = append(expired, expiredUpload{infoPath: infoPath, binaryPath: binaryPath})
+	}
+	removed := 0
+	for _, upload := range expired {
+		failed := false
+		for _, path := range []string{upload.binaryPath, upload.infoPath} {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Errorf("remove %s: %w", path, err))
+				failed = true
+			}
+		}
+		if !failed {
+			removed++
+		}
+	}
+	// A crash can leave a binary without its `.info` file. Remove those too,
+	// but only when they are past the same expiration window.
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasSuffix(entry.Name(), ".info") {
+			continue
+		}
+		path := filepath.Join(s.cfg.TusDir, entry.Name())
+		if live[filepath.Clean(path)] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("stat %s: %w", path, err))
+			continue
+		}
+		if info.ModTime().After(cutoff) {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("remove %s: %w", path, err))
+			continue
+		}
 		removed++
 	}
-	return removed, nil
+	return removed, errors.Join(errs...)
 }

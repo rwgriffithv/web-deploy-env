@@ -66,6 +66,7 @@ type Service struct {
 	cfg      config.Config
 	settings *settings.Store
 	sem      *semaphore.Semaphore
+	locks    *storage.HashLocks
 	proc     variants.Processor
 }
 
@@ -75,6 +76,7 @@ func New(
 	cfg config.Config,
 	policy *settings.Store,
 	sem *semaphore.Semaphore,
+	locks *storage.HashLocks,
 ) *Service {
 	return &Service{
 		storage:  fileStorage,
@@ -82,6 +84,7 @@ func New(
 		cfg:      cfg,
 		settings: policy,
 		sem:      sem,
+		locks:    locks,
 		proc:     variants.NewProcessor(),
 	}
 }
@@ -245,21 +248,32 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 	if err != nil {
 		return nil, err
 	}
+	// The hash lock covers "check bytes -> write file -> commit metadata ->
+	// release". Purge and the deletion worker take the same lock.
+	unlock := s.locks.Lock(hash)
+	defer unlock()
+
 	existingBlob, err := s.db.GetBlob(hash)
 	if err != nil {
 		return nil, err
 	}
 	blobExt := ext
+	blobMime := mime
+	blobWidth, blobHeight := width, height
 	if existingBlob != nil {
 		blobExt = existingBlob.Ext
+		blobMime = existingBlob.Mime
+		blobWidth = existingBlob.Width
+		blobHeight = existingBlob.Height
 	}
 	destination, err := s.storage.OriginalPath(hash, blobExt)
 	if err != nil {
 		return nil, err
 	}
-	// Dedupe is storage-level: identical bytes keep one original and one
-	// variant set. Only the asset/reference row is new per upload.
-	if existingBlob == nil || !s.storage.Exists(destination) {
+	size := int64(0)
+	if existingBlob != nil && s.storage.Exists(destination) {
+		size = existingBlob.Size
+	} else {
 		info, err := os.Stat(workingPath)
 		if err != nil {
 			return nil, err
@@ -267,6 +281,8 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		if err := s.assertQuota(info.Size()); err != nil {
 			return nil, err
 		}
+		// Dedupe is storage-level: identical bytes keep one original and one
+		// variant set. Only the asset row is new per upload.
 		if err := s.storage.PutFromTemp(workingPath, destination); err != nil {
 			return nil, err
 		}
@@ -277,26 +293,22 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		if err != nil {
 			return nil, err
 		}
-		if existingBlob == nil {
-			if _, err := s.db.InsertBlob(store.NewBlob{
-				ID:     hash,
-				Mime:   mime,
-				Ext:    blobExt,
-				Size:   stored.Size(),
-				Width:  width,
-				Height: height,
-				Kind:   kindFor(mime),
-			}); err != nil {
-				return nil, fmt.Errorf("record blob: %w", err)
-			}
-		}
+		size = stored.Size()
 	}
 
 	assetID, err := newAssetID()
 	if err != nil {
 		return nil, err
 	}
-	row, err := s.db.InsertAsset(store.NewAsset{
+	row, err := s.db.IngestAsset(ctx, store.NewBlob{
+		ID:     hash,
+		Mime:   blobMime,
+		Ext:    blobExt,
+		Size:   size,
+		Width:  blobWidth,
+		Height: blobHeight,
+		Kind:   kindFor(blobMime),
+	}, store.NewAsset{
 		ID:           assetID,
 		BlobID:       hash,
 		OriginalName: cleanName(options.OriginalName),

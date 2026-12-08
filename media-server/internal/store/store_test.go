@@ -1,13 +1,27 @@
 package store
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 const testHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 const testAsset = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const secondAsset = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+type testPlanner struct{}
+
+func (testPlanner) OriginalRelPath(hash, ext string) (string, error) {
+	return filepath.Join("originals", hash+"."+ext), nil
+}
+
+func (testPlanner) VariantRelPath(hash, variant, format string) (string, error) {
+	return filepath.Join("derivatives", hash, variant+"."+format), nil
+}
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
@@ -15,6 +29,7 @@ func openTestStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
+	db.SetDeletionPlanner(testPlanner{})
 	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
@@ -38,19 +53,44 @@ func insertAsset(t *testing.T, db *Store, id, visibility string) *MediaRow {
 	return row
 }
 
-func TestInsertReadList(t *testing.T) {
+func reference(t *testing.T, db *Store, namespace, key, assetID string) *Reference {
+	t.Helper()
+	ref, _, err := db.PutReference(context.Background(), NewReference{
+		Namespace: namespace,
+		Key:       key,
+		AssetID:   assetID,
+		Payload:   []byte(`{"label":"test"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref
+}
+
+func TestInsertReadListRequiresReference(t *testing.T) {
 	db := openTestStore(t)
 	row := insertAsset(t, db, testAsset, "public")
 	if row.ID != testAsset || row.BlobID != testHash || row.Width == nil || *row.Width != 10 {
 		t.Fatalf("unexpected row: %+v", row)
 	}
-	active, err := db.GetActiveMedia(testAsset)
-	if err != nil || active == nil || active.OriginalName != "photo.png" {
-		t.Fatalf("active media: %+v, %v", active, err)
+	if row.Referenced {
+		t.Fatal("a new upload starts unreferenced")
+	}
+	if live, _ := db.GetReferencedMedia(testAsset); live != nil {
+		t.Fatal("an unreferenced asset must not be readable")
+	}
+	if items, err := db.ListMedia(ListOptions{Limit: 10, Offset: 0}); err != nil || len(items) != 0 {
+		t.Fatalf("list before reference: %v, %v", items, err)
+	}
+
+	reference(t, db, "app", "home", testAsset)
+	live, err := db.GetReferencedMedia(testAsset)
+	if err != nil || live == nil || !live.Referenced || live.OriginalName != "photo.png" {
+		t.Fatalf("referenced media: %+v, %v", live, err)
 	}
 	items, err := db.ListMedia(ListOptions{Limit: 10, Offset: 0})
 	if err != nil || len(items) != 1 {
-		t.Fatalf("list: %v, %v", items, err)
+		t.Fatalf("list after reference: %v, %v", items, err)
 	}
 	items, err = db.ListMedia(ListOptions{Limit: 10, Offset: 0, Visibility: VisibilityPrivate})
 	if err != nil || len(items) != 0 {
@@ -91,7 +131,7 @@ func TestBlobIsIdempotentAndAssetsAreDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	if public.ID == private.ID || public.BlobID != private.BlobID {
-		t.Fatalf("assets should be distinct references: %+v / %+v", public, private)
+		t.Fatalf("assets should be distinct instances: %+v / %+v", public, private)
 	}
 	if public.Visibility != VisibilityPublic || private.Visibility != VisibilityPrivate {
 		t.Fatalf("visibility changed: %+v / %+v", public, private)
@@ -118,49 +158,253 @@ func TestVariants(t *testing.T) {
 	}
 }
 
-func TestSoftDeleteAndOrphanPurge(t *testing.T) {
-	db := openTestStore(t)
-	insertAsset(t, db, testAsset, "private")
-	changed, err := db.SoftDelete(testAsset)
-	if err != nil || !changed {
-		t.Fatalf("soft delete: %v, %v", changed, err)
-	}
-	if active, _ := db.GetActiveMedia(testAsset); active != nil {
-		t.Fatal("soft-deleted row should not be active")
-	}
-	if blob, _ := db.GetBlob(testHash); blob == nil {
-		t.Fatal("blob must survive a soft-deleted asset")
-	}
-	if removed, err := db.DeleteAsset(testAsset); err != nil || !removed {
-		t.Fatalf("delete asset: %v, %v", removed, err)
-	}
-	if removed, err := db.DeleteBlobIfOrphaned(testHash); err != nil || !removed {
-		t.Fatalf("orphan delete: %v, %v", removed, err)
-	}
-	if row, _ := db.GetBlob(testHash); row != nil {
-		t.Fatal("blob should be purged")
-	}
-}
-
-func TestSharedBlobSurvivesOneAssetDelete(t *testing.T) {
+func TestReferenceReplacementIsAtomicPerAsset(t *testing.T) {
 	db := openTestStore(t)
 	insertAsset(t, db, testAsset, "public")
 	if _, err := db.InsertAsset(NewAsset{
-		ID: secondAsset, BlobID: testHash, OriginalName: "second.png", Visibility: VisibilityPrivate,
+		ID: secondAsset, BlobID: testHash, OriginalName: "second.png", Visibility: VisibilityPublic,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.DeleteAsset(testAsset); err != nil {
+	reference(t, db, "app", "home", testAsset)
+	reference(t, db, "app", "admin", testAsset)
+
+	// Moving "home" must not unreference testAsset because "admin" still uses it.
+	ref, _, err := db.PutReference(context.Background(), NewReference{
+		Namespace: "app", Key: "home", AssetID: secondAsset, Payload: []byte(`{}`),
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if removed, err := db.DeleteBlobIfOrphaned(testHash); err != nil || removed {
-		t.Fatalf("shared blob must survive: %v, %v", removed, err)
+	if ref.AssetID != secondAsset {
+		t.Fatalf("reference was not moved: %+v", ref)
 	}
-	if _, err := db.DeleteAsset(secondAsset); err != nil {
+	first, _ := db.GetMedia(testAsset)
+	if first == nil || !first.Referenced {
+		t.Fatalf("shared asset was unreferenced: %+v", first)
+	}
+	second, _ := db.GetMedia(secondAsset)
+	if second == nil || !second.Referenced {
+		t.Fatalf("new target was not referenced: %+v", second)
+	}
+
+	// Moving the last reference away unreferences the old asset.
+	reference(t, db, "app", "admin", secondAsset)
+	first, _ = db.GetMedia(testAsset)
+	if first == nil || first.Referenced || first.UnreferencedAt == nil {
+		t.Fatalf("old asset should be unreferenced: %+v", first)
+	}
+
+	// Re-adding a reference restores it within retention.
+	reference(t, db, "app", "restored", testAsset)
+	first, _ = db.GetMedia(testAsset)
+	if first == nil || !first.Referenced || first.UnreferencedAt != nil {
+		t.Fatalf("asset should be restored: %+v", first)
+	}
+	if first.ReferencedAt == nil {
+		t.Fatal("referenced_at must record the first reference")
+	}
+}
+
+func TestDeleteReferenceIsIdempotent(t *testing.T) {
+	db := openTestStore(t)
+	insertAsset(t, db, testAsset, "public")
+	reference(t, db, "app", "home", testAsset)
+
+	removed, err := db.DeleteReference(context.Background(), "app", "home")
+	if err != nil || !removed {
+		t.Fatalf("delete reference: %v, %v", removed, err)
+	}
+	if live, _ := db.GetReferencedMedia(testAsset); live != nil {
+		t.Fatal("removing the last reference must hide the asset")
+	}
+	removed, err = db.DeleteReference(context.Background(), "app", "home")
+	if err != nil || removed {
+		t.Fatalf("second delete should be a no-op: %v, %v", removed, err)
+	}
+	if ref, _, err := db.GetReference(context.Background(), "app", "home"); err != nil || ref != nil {
+		t.Fatalf("missing reference: %+v, %v", ref, err)
+	}
+}
+
+func TestDeleteUnreferencedAssetGuardsReferences(t *testing.T) {
+	db := openTestStore(t)
+	insertAsset(t, db, testAsset, "public")
+	reference(t, db, "app", "home", testAsset)
+
+	if _, err := db.DeleteUnreferencedAsset(context.Background(), testAsset); !errors.Is(err, ErrAssetReferenced) {
+		t.Fatalf("referenced delete error = %v", err)
+	}
+	if row, _ := db.GetMedia(testAsset); row == nil {
+		t.Fatal("a referenced asset must not be deleted")
+	}
+
+	if _, err := db.DeleteReference(context.Background(), "app", "home"); err != nil {
 		t.Fatal(err)
 	}
-	if removed, err := db.DeleteBlobIfOrphaned(testHash); err != nil || !removed {
-		t.Fatalf("orphan blob should be removed: %v, %v", removed, err)
+	result, err := db.DeleteUnreferencedAsset(context.Background(), testAsset)
+	if err != nil || !result.AssetRemoved || !result.BlobPurged {
+		t.Fatalf("delete result = %+v, %v", result, err)
+	}
+	if row, _ := db.GetMedia(testAsset); row != nil {
+		t.Fatal("asset should be purged")
+	}
+	if row, _ := db.GetBlob(testHash); row != nil {
+		t.Fatal("orphan blob should be purged")
+	}
+	pending, err := db.CountFileDeletions(context.Background())
+	if err != nil || pending != 1 {
+		t.Fatalf("outbox rows = %d, %v", pending, err)
+	}
+}
+
+func TestDeleteUnreferencedAssetKeepsSharedBlob(t *testing.T) {
+	db := openTestStore(t)
+	insertAsset(t, db, testAsset, "public")
+	if _, err := db.InsertAsset(NewAsset{
+		ID: secondAsset, BlobID: testHash, OriginalName: "second.png", Visibility: VisibilityPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := db.DeleteUnreferencedAsset(context.Background(), testAsset)
+	if err != nil || !result.AssetRemoved || result.BlobPurged {
+		t.Fatalf("delete result = %+v, %v", result, err)
+	}
+	if row, _ := db.GetBlob(testHash); row == nil {
+		t.Fatal("shared blob must survive")
+	}
+	if pending, _ := db.CountFileDeletions(context.Background()); pending != 0 {
+		t.Fatal("shared bytes must not be enqueued for deletion")
+	}
+}
+
+func TestIngestAssetTransactionRollsBackBlob(t *testing.T) {
+	db := openTestStore(t)
+	_, err := db.IngestAsset(context.Background(), NewBlob{
+		ID: testHash, Mime: "image/png", Ext: "png", Size: 1, Kind: KindImage,
+	}, NewAsset{
+		ID: testAsset, BlobID: testHash, OriginalName: "bad.png", Visibility: Visibility("bogus"),
+	})
+	if err == nil {
+		t.Fatal("invalid visibility should fail the asset insert")
+	}
+	if blob, _ := db.GetBlob(testHash); blob != nil {
+		t.Fatal("blob insert must roll back with the asset insert")
+	}
+}
+
+func TestListPurgeableAssetsUsesCorrectWindow(t *testing.T) {
+	db := openTestStore(t)
+	insertAsset(t, db, testAsset, "public")
+	reference(t, db, "app", "home", testAsset)
+	if _, err := db.DeleteReference(context.Background(), "app", "home"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec("UPDATE assets SET unreferenced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?", testAsset); err != nil {
+		t.Fatal(err)
+	}
+	// Previously referenced: still inside 30-day retention.
+	rows, err := db.ListPurgeableAssets(context.Background(), time.Hour, 30*24*time.Hour, 10)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("retained rows = %v, %v", rows, err)
+	}
+	// Retention zero makes it eligible.
+	rows, err = db.ListPurgeableAssets(context.Background(), time.Hour, 0, 10)
+	if err != nil || len(rows) != 1 || rows[0].ID != testAsset {
+		t.Fatalf("purgeable rows = %v, %v", rows, err)
+	}
+
+	orphan := "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	if _, err := db.InsertAsset(NewAsset{
+		ID: orphan, BlobID: testHash, OriginalName: "orphan.png", Visibility: VisibilityPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec("UPDATE assets SET unreferenced_at = '2000-01-01T00:00:00.000Z' WHERE id = ?", orphan); err != nil {
+		t.Fatal(err)
+	}
+	// Never referenced: uses the upload grace, not the 30-day retention.
+	rows, err = db.ListPurgeableAssets(context.Background(), time.Hour, 30*24*time.Hour, 10)
+	if err != nil || len(rows) != 1 || rows[0].ID != orphan {
+		t.Fatalf("orphan grace rows = %v, %v", rows, err)
+	}
+}
+
+func TestFileDeletionOutboxLifecycle(t *testing.T) {
+	db := openTestStore(t)
+	insertAsset(t, db, testAsset, "public")
+	result, err := db.DeleteUnreferencedAsset(context.Background(), testAsset)
+	if err != nil || !result.BlobPurged {
+		t.Fatalf("delete = %+v, %v", result, err)
+	}
+	items, err := db.ListDueFileDeletions(context.Background(), 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("outbox = %v, %v", items, err)
+	}
+	item := items[0]
+	if item.Kind != "original" || item.BlobID != testHash {
+		t.Fatalf("outbox item = %+v", item)
+	}
+	next := time.Now().Add(time.Hour)
+	if err := db.FailFileDeletion(context.Background(), item.Path, "permission denied", next); err != nil {
+		t.Fatal(err)
+	}
+	if due, _ := db.ListDueFileDeletions(context.Background(), 10); len(due) != 0 {
+		t.Fatalf("failed item should wait for backoff: %v", due)
+	}
+	if err := db.CompleteFileDeletion(context.Background(), item.Path); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := db.CountFileDeletions(context.Background()); pending != 0 {
+		t.Fatal("completed row should be removed")
+	}
+}
+
+func TestConcurrentReferenceReplacementConverges(t *testing.T) {
+	db := openTestStore(t)
+	insertAsset(t, db, testAsset, "public")
+	if _, err := db.InsertAsset(NewAsset{
+		ID: secondAsset, BlobID: testHash, OriginalName: "second.png", Visibility: VisibilityPublic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{testAsset, secondAsset}
+	var wg sync.WaitGroup
+	for index := 0; index < 40; index++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			_, _, err := db.PutReference(context.Background(), NewReference{
+				Namespace: "app",
+				Key:       "shared",
+				AssetID:   ids[index%2],
+				Payload:   []byte(`{}`),
+			})
+			if err != nil {
+				t.Errorf("put reference: %v", err)
+			}
+		}(index)
+	}
+	wg.Wait()
+
+	ref, _, err := db.GetReference(context.Background(), "app", "shared")
+	if err != nil || ref == nil {
+		t.Fatalf("final reference = %+v, %v", ref, err)
+	}
+	target, _ := db.GetMedia(ref.AssetID)
+	if target == nil || !target.Referenced {
+		t.Fatalf("final target must be referenced: %+v", target)
+	}
+	otherID := testAsset
+	if ref.AssetID == testAsset {
+		otherID = secondAsset
+	}
+	other, _ := db.GetMedia(otherID)
+	if other == nil {
+		t.Fatal("losing asset must still exist")
+	}
+	if other.Referenced {
+		t.Fatal("losing asset must be unreferenced when no other reference uses it")
 	}
 }
 
@@ -219,20 +463,14 @@ func TestSettingsAndCounters(t *testing.T) {
 	if err != nil || media != 1 || variantCount != 1 {
 		t.Fatalf("counts = %d/%d, %v", media, variantCount, err)
 	}
-}
-
-func TestListDeletedMediaOlderThan(t *testing.T) {
-	db := openTestStore(t)
-	insertAsset(t, db, testAsset, "public")
-	if _, err := db.SoftDelete(testAsset); err != nil {
-		t.Fatal(err)
+	referenced, err := db.CountReferencedAssets(context.Background())
+	if err != nil || referenced != 0 {
+		t.Fatalf("referenced before ref = %d, %v", referenced, err)
 	}
-	rows, err := db.ListDeletedMediaOlderThan(0)
-	if err != nil || len(rows) != 1 || rows[0].ID != testAsset {
-		t.Fatalf("deleted rows = %v, %v", rows, err)
-	}
-	if rows, err := db.ListDeletedMediaOlderThan(30); err != nil || len(rows) != 0 {
-		t.Fatalf("retained rows = %v, %v", rows, err)
+	reference(t, db, "app", "home", testAsset)
+	referenced, err = db.CountReferencedAssets(context.Background())
+	if err != nil || referenced != 1 {
+		t.Fatalf("referenced after ref = %d, %v", referenced, err)
 	}
 }
 
@@ -246,7 +484,7 @@ func TestListOrphanedBlobsOlderThan(t *testing.T) {
 	if _, err := db.db.Exec("UPDATE blobs SET created_at = '2000-01-01T00:00:00.000Z'"); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := db.ListOrphanedBlobsOlderThan(0)
+	rows, err := db.ListOrphanedBlobsOlderThan(context.Background(), 0)
 	if err != nil || len(rows) != 1 || rows[0].ID != testHash {
 		t.Fatalf("orphans = %v, %v", rows, err)
 	}

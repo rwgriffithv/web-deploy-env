@@ -2,6 +2,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -68,14 +70,48 @@ func (s *FileStorage) VariantPath(hash, variant, format string) (string, error) 
 	return filepath.Join(s.derivativesDir, hash[0:2], hash[2:4], hash, variant+"."+format), nil
 }
 
+// OriginalRelPath is the outbox form of OriginalPath: relative to the media
+// root so the records survive a volume mount change.
+func (s *FileStorage) OriginalRelPath(hash, ext string) (string, error) {
+	path, err := s.OriginalPath(hash, ext)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Rel(s.baseDir, path)
+}
+
+// VariantRelPath is the outbox form of VariantPath.
+func (s *FileStorage) VariantRelPath(hash, variant, format string) (string, error) {
+	path, err := s.VariantPath(hash, variant, format)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Rel(s.baseDir, path)
+}
+
+// AbsPath resolves an outbox path and rejects escapes from the media root.
+func (s *FileStorage) AbsPath(relative string) (string, error) {
+	if filepath.IsAbs(relative) {
+		return "", errors.New("deletion path must be relative")
+	}
+	cleaned := filepath.Clean(relative)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", errors.New("deletion path escapes media root")
+	}
+	return filepath.Join(s.baseDir, cleaned), nil
+}
+
 func (s *FileStorage) Exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
 
-// PutFromTemp moves a completed file into place, crossing filesystems only
-// when required.
+// PutFromTemp moves a completed file into place and makes the rename durable
+// before the caller commits metadata.
 func (s *FileStorage) PutFromTemp(tempPath, destPath string) error {
+	if err := syncFile(tempPath); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return err
 	}
@@ -83,10 +119,48 @@ func (s *FileStorage) PutFromTemp(tempPath, destPath string) error {
 		if !errors.Is(err, os.ErrInvalid) && !isCrossDevice(err) {
 			return err
 		}
-		if copyErr := copyFile(tempPath, destPath); copyErr != nil {
+		if copyErr := s.copyAcrossDevices(tempPath, destPath); copyErr != nil {
 			return copyErr
 		}
-		return os.Remove(tempPath)
+		if removeErr := os.Remove(tempPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return removeErr
+		}
+	}
+	// The completion time, not the uploader's write time, is what the
+	// filesystem reconciler treats as "finished".
+	now := time.Now()
+	_ = os.Chtimes(destPath, now, now)
+	return syncDir(filepath.Dir(destPath))
+}
+
+func (s *FileStorage) copyAcrossDevices(source, destination string) error {
+	temp := destination + ".incoming"
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(temp)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(temp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(temp)
+		return err
+	}
+	if err := os.Rename(temp, destination); err != nil {
+		_ = os.Remove(temp)
+		return err
 	}
 	return nil
 }
@@ -99,25 +173,68 @@ func isCrossDevice(err error) bool {
 	return false
 }
 
-func copyFile(source, destination string) error {
-	in, err := os.Open(source)
+func syncFile(path string) error {
+	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	defer func() { _ = file.Close() }()
+	return file.Sync()
 }
 
+func syncDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	return dir.Sync()
+}
+
+// Remove deletes a path if present. A missing path is success.
 func (s *FileStorage) Remove(path string) error {
-	return os.RemoveAll(path)
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// RemoveTree deletes a path and everything below it.
+func (s *FileStorage) RemoveTree(path string) error {
+	err := os.RemoveAll(path)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// RemoveFileAndSync removes one file, fsyncs its parent directory, and prunes
+// empty hash directories. It is the outbox worker's durable unlink.
+func (s *FileStorage) RemoveFileAndSync(path string) error {
+	if err := s.Remove(path); err != nil {
+		return err
+	}
+	parent := filepath.Dir(path)
+	if err := syncDir(parent); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	s.removeEmptyHashDirs(parent)
+	return nil
+}
+
+// removeEmptyHashDirs removes empty aa/bb directories below originals or
+// derivatives, best effort.
+func (s *FileStorage) removeEmptyHashDirs(dir string) {
+	for {
+		if dir == s.originalsDir || dir == s.derivativesDir || dir == s.baseDir || dir == "." {
+			return
+		}
+		if err := os.Remove(dir); err != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
 }
 
 // StoredFile is one file under originals/ or derivatives/ with its mtime.
@@ -126,26 +243,27 @@ type StoredFile struct {
 	ModTime time.Time
 }
 
-// StoredFiles lists content-addressed originals and derivatives. Callers
-// validate the filename-derived hash before using it.
-func (s *FileStorage) StoredFiles() ([]StoredFile, error) {
-	files := []StoredFile{}
+// WalkStoredFiles streams content-addressed originals and derivatives. The
+// callback may remove the current file.
+func (s *FileStorage) WalkStoredFiles(ctx context.Context, visit func(StoredFile) error) error {
 	for _, root := range []string{s.originalsDir, s.derivativesDir} {
 		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if info.IsDir() {
 				return nil
 			}
-			files = append(files, StoredFile{Path: path, ModTime: info.ModTime()})
-			return nil
+			return visit(StoredFile{Path: path, ModTime: info.ModTime()})
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return files, nil
+	return nil
 }
 
 func (s *FileStorage) CreateTempPath(suffix string) string {
@@ -157,13 +275,14 @@ func (s *FileStorage) CreateTempPath(suffix string) string {
 }
 
 // RemoveStaleTempFiles clears interrupted writes, skipping the tus directory.
-func (s *FileStorage) RemoveStaleTempFiles(maxAge time.Duration) (int, error) {
+// It reports both removals and failures so maintenance can surface partial
+// progress.
+func (s *FileStorage) RemoveStaleTempFiles(maxAge time.Duration) (removed int, failed int, err error) {
 	entries, err := os.ReadDir(s.tmpDir)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	cutoff := time.Now().Add(-maxAge)
-	removed := 0
 	for _, entry := range entries {
 		if entry.Name() == "tus" {
 			continue
@@ -173,11 +292,13 @@ func (s *FileStorage) RemoveStaleTempFiles(maxAge time.Duration) (int, error) {
 		if err != nil || info.ModTime().After(cutoff) {
 			continue
 		}
-		if err := os.RemoveAll(fullPath); err == nil {
-			removed++
+		if err := os.RemoveAll(fullPath); err != nil {
+			failed++
+			continue
 		}
+		removed++
 	}
-	return removed, nil
+	return removed, failed, nil
 }
 
 func HashFile(path string) (string, error) {

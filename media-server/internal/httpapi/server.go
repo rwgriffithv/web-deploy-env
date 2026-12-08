@@ -41,11 +41,12 @@ type Server struct {
 	tus      *tus.Service
 	limiter  *ratelimit.Limiter
 	counters *metrics.Counters
+	locks    *storage.HashLocks
 	flight   *singleflight.Flight
+	runner   *maintenance.Runner
 	mux      *http.ServeMux
 	logger   *slog.Logger
 	started  time.Time
-	stopGC   func()
 }
 
 func New(cfg config.Config) (*Server, error) {
@@ -57,6 +58,7 @@ func New(cfg config.Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetDeletionPlanner(fileStorage)
 	policy, err := settings.New(db, map[string]int{
 		"max_upload_mb": int(cfg.MaxUploadBytes / (1024 * 1024)),
 	}, cfg.SettingsSeeds)
@@ -67,7 +69,8 @@ func New(cfg config.Config) (*Server, error) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	counters := &metrics.Counters{}
 	sem := semaphore.New()
-	ingestService := ingest.New(fileStorage, db, cfg, policy, sem)
+	locks := storage.NewHashLocks()
+	ingestService := ingest.New(fileStorage, db, cfg, policy, sem, locks)
 	tusService, err := tus.New(cfg, db, fileStorage, policy, ingestService, counters, logger)
 	if err != nil {
 		_ = db.Close()
@@ -78,11 +81,12 @@ func New(cfg config.Config) (*Server, error) {
 		db:       db,
 		storage:  fileStorage,
 		settings: policy,
-		variants: variants.NewGenerator(fileStorage, db, cfg.MaxPixels, policy, sem, counters),
+		variants: variants.NewGenerator(fileStorage, db, cfg.MaxPixels, policy, sem, counters, locks),
 		ingest:   ingestService,
 		tus:      tusService,
 		limiter:  ratelimit.New(),
 		counters: counters,
+		locks:    locks,
 		flight:   &singleflight.Flight{},
 		mux:      http.NewServeMux(),
 		logger:   logger,
@@ -98,21 +102,29 @@ func (s *Server) SetLogger(logger *slog.Logger) {
 	}
 }
 
-// StartMaintenance runs background GC until the context is cancelled or the
-// returned stop function is called (or Close).
+// StartMaintenance starts the durable deletion worker and the periodic GC
+// loop. The worker runs even when gc_interval_hours=0.
 func (s *Server) StartMaintenance(ctx context.Context) {
-	s.stopGC = maintenance.Start(ctx, maintenance.Deps{
+	s.runner = maintenance.Start(ctx, maintenance.Deps{
 		DB:                    s.db,
 		Storage:               s.storage,
 		Settings:              s.settings,
 		Flight:                s.flight,
+		Locks:                 s.locks,
 		CleanUpExpiredUploads: s.tus.CleanUpExpiredUploads,
+		Logger:                s.logger,
 	}, s.logger)
 }
 
+func (s *Server) wakeDeletions() {
+	if s.runner != nil {
+		s.runner.Wake()
+	}
+}
+
 func (s *Server) Close() error {
-	if s.stopGC != nil {
-		s.stopGC()
+	if s.runner != nil {
+		s.runner.Stop()
 	}
 	return s.db.Close()
 }
@@ -290,6 +302,11 @@ func (s *Server) routes() {
 	})
 	s.route("/media/api/v1/upload-grants", map[string]http.HandlerFunc{
 		http.MethodPost: s.mgmt(s.createUploadGrant),
+	})
+	s.route("/media/api/v1/refs/{namespace}/{key}", map[string]http.HandlerFunc{
+		http.MethodGet:    s.mgmt(s.getReference),
+		http.MethodPut:    s.mgmt(s.putReference),
+		http.MethodDelete: s.mgmt(s.deleteReference),
 	})
 	s.route("/media/api/v1/settings", map[string]http.HandlerFunc{
 		http.MethodGet:   s.mgmt(s.getSettings),

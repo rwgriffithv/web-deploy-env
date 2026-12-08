@@ -32,6 +32,7 @@ type Generator struct {
 	settings  *settings.Store
 	sem       *semaphore.Semaphore
 	counters  *metrics.Counters
+	locks     *storage.HashLocks
 	proc      Processor
 
 	mu       sync.Mutex
@@ -45,6 +46,7 @@ func NewGenerator(
 	policy *settings.Store,
 	sem *semaphore.Semaphore,
 	counters *metrics.Counters,
+	locks *storage.HashLocks,
 ) *Generator {
 	return &Generator{
 		storage:   fileStorage,
@@ -53,6 +55,7 @@ func NewGenerator(
 		settings:  policy,
 		sem:       sem,
 		counters:  counters,
+		locks:     locks,
 		proc:      NewProcessor(),
 		inflight:  map[string]*call{},
 	}
@@ -109,6 +112,24 @@ func (g *Generator) generate(
 	}
 	defer release()
 
+	// Hold the same per-hash lock used by ingest and purge for the whole
+	// read/generate/write/upsert sequence.
+	unlock := g.locks.Lock(media.BlobID)
+	defer unlock()
+
+	blob, err := g.db.GetBlob(media.BlobID)
+	if err != nil {
+		return Result{}, err
+	}
+	if blob == nil {
+		return Result{}, errors.New("media blob no longer exists")
+	}
+	if existing, err := g.db.GetVariant(media.BlobID, variant, string(format)); err != nil {
+		return Result{}, err
+	} else if existing != nil && g.storage.Exists(filePath) {
+		return Result{Row: *existing, Path: filePath}, nil
+	}
+
 	source, err := g.storage.OriginalPath(media.BlobID, media.Ext)
 	if err != nil {
 		return Result{}, err
@@ -132,6 +153,10 @@ func (g *Generator) generate(
 		Height:  generated.Height,
 		Size:    generated.Size,
 	}); err != nil {
+		// The metadata did not commit, so the derivative on disk has no owner.
+		// Remove it now; reconciliation would otherwise keep it forever while
+		// the blob row exists.
+		_ = g.storage.Remove(filePath)
 		return Result{}, err
 	}
 	row, err := g.db.GetVariant(media.BlobID, variant, string(format))
