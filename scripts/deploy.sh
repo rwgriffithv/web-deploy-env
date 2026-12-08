@@ -181,11 +181,11 @@ persist_env_value DEPLOYMENT_NAME "$DEPLOYMENT_NAME"
 command -v docker >/dev/null 2>&1 || fail "Docker not found. Please install Docker."
 docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable."
 
-COMPOSE_CMD="docker compose"
-if ! docker compose version >/dev/null 2>&1; then
+compose_cmd=(docker compose)
+if ! "${compose_cmd[@]}" version >/dev/null 2>&1; then
     fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
 fi
-info "Using: ${COMPOSE_CMD}"
+info "Using: ${compose_cmd[*]}"
 
 ########################################
 # Build
@@ -218,7 +218,7 @@ else
     [[ "$PULL" == true ]] && build_args+=(--pull)
     [[ "$NO_CACHE" == true ]] && build_args+=(--no-cache)
     info "Building images for ${DOMAIN} (deployment: ${DEPLOYMENT_NAME})..."
-    $COMPOSE_CMD "${build_args[@]}"
+    "${compose_cmd[@]}" "${build_args[@]}"
     success "Build complete."
 fi
 
@@ -227,7 +227,7 @@ fi
 ########################################
 
 info "Starting services..."
-$COMPOSE_CMD up -d
+"${compose_cmd[@]}" up -d
 success "Services started."
 
 ########################################
@@ -252,7 +252,7 @@ wait_for_services() {
             elif [[ -n "$health" && "$health" != "healthy" ]]; then
                 pending+=("${name} (health: ${health})")
             fi
-        done < <($COMPOSE_CMD ps --all --format '{{.Name}}|{{.State}}|{{.Health}}' 2>/dev/null)
+        done < <("${compose_cmd[@]}" ps --format '{{.Name}}|{{.State}}|{{.Health}}' 2>/dev/null)
         if (( count > 0 )) && (( ${#pending[@]} == 0 )); then
             return 0
         fi
@@ -271,7 +271,7 @@ if wait_for_services 90; then
     HEALTHY=true
 else
     warn "Some services did not become ready."
-    $COMPOSE_CMD ps
+    "${compose_cmd[@]}" ps
     HEALTHY=false
 fi
 
@@ -285,7 +285,7 @@ if [[ "$HEALTHY" == true ]]; then
     success "Deployment complete."
 else
     warn "Deployment finished but some services are not healthy/running."
-    info "Check logs with: $COMPOSE_CMD logs <service>"
-    info "Check health with: $COMPOSE_CMD ps"
+    info "Check logs with: ${compose_cmd[*]} logs <service>"
+    info "Check health with: ${compose_cmd[*]} ps"
     exit 1
 fi

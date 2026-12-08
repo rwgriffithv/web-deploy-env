@@ -99,15 +99,15 @@ docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable."
 if ! docker compose version >/dev/null 2>&1; then
     fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
 fi
-COMPOSE_CMD="docker compose"
-info "Using: ${COMPOSE_CMD}"
+compose_cmd=(docker compose)
+info "Using: ${compose_cmd[*]}"
 
 ########################################
 # Stop Services
 ########################################
 
 info "Stopping deployment ${DEPLOYMENT_NAME}..."
-$COMPOSE_CMD down
+"${compose_cmd[@]}" down
 success "Services stopped."
 
 ########################################
