@@ -24,6 +24,9 @@ source "${SCRIPT_DIR}/lib/env.sh"
 # shellcheck source=lib/data-dir.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/data-dir.sh"
+# shellcheck source=lib/health.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/health.sh"
 
 # Anchor relative paths (.env, data/, backups/) to the parent project root even
 # when this script is invoked through a symlink or from another directory.
@@ -234,39 +237,8 @@ success "Services started."
 # Health Check
 ########################################
 
-# Services with a healthcheck must reach `healthy`; services without one (for
-# example the third-party cloudflared tunnel) only need to be running. Compose
-# exposes both State and Health through `ps --format`.
-wait_for_services() {
-    local timeout="$1" elapsed=0 count name state health
-    local -a pending=()
-    while (( elapsed < timeout )); do
-        pending=()
-        count=0
-        while IFS='|' read -r name state health; do
-            [[ -z "$name" ]] && continue
-            count=$((count + 1))
-            [[ "$health" == "<no value>" ]] && health=""
-            if [[ "$state" != "running" ]]; then
-                pending+=("${name} (${state:-unknown})")
-            elif [[ -n "$health" && "$health" != "healthy" ]]; then
-                pending+=("${name} (health: ${health})")
-            fi
-        done < <("${compose_cmd[@]}" ps --format '{{.Name}}|{{.State}}|{{.Health}}' 2>/dev/null)
-        if (( count > 0 )) && (( ${#pending[@]} == 0 )); then
-            return 0
-        fi
-        sleep 3
-        elapsed=$((elapsed + 3))
-    done
-    for entry in "${pending[@]}"; do
-        warn "Not ready: ${entry}"
-    done
-    return 1
-}
-
 info "Waiting for services to become healthy (up to 90s)..."
-if wait_for_services 90; then
+if wait_for_services 90 "${compose_cmd[@]}"; then
     success "All services are ready."
     HEALTHY=true
 else
