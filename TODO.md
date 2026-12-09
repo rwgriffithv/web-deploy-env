@@ -2,24 +2,24 @@
 
 > Prune completed items before committing this file.
 
-## Deferred — asymmetric signed access tokens + JWKS
+## Auth-server redesign — asymmetric signing + JWKS
 
-- **Status:** deferred; requires explicit operator direction before design or
-  implementation. Do not add asymmetric signing or JWKS opportunistically.
-- **Scope:** replace or supplement the current HMAC access-token signing with
-  asymmetric keys (Ed25519/RSA) and a JWKS endpoint so resource services can
-  verify access tokens locally without holding the signing secret. Includes key
-  management and rotation, `kid` selection, JWKS publication and caching, token
-  claim compatibility, revocation-delay policy (short TTL vs introspection),
-  verifier libraries, and rollout. It must be thoroughly planned before
-  implementation.
-- **Why deferred:** HMAC + introspection is sufficient for the first-party
-  backend services and gives immediate revocation. Asymmetric verification is a
-  scale/decoupling change, not a prerequisite for the session model.
-- **Capability tokens:** if capability-token verification moves to an edge or
-  CDN verifier that cannot call the auth service per request, include that path
-  in the same JWKS planning. Do not share the HMAC secret with verifiers; a
-  verifier that can verify could also mint.
+- **Status:** planning; owned by `docs/tmp/PLAN-auth-redesign.md` (temporary
+  path; promote to committed architecture docs when approved). Implementation is
+  gated on the full architecture session. Do not add asymmetric signing or JWKS
+  piecemeal before that plan is approved.
+- **Scope:** replace the current HMAC access-token signing with asymmetric keys
+  (Ed25519/RSA) and a JWKS endpoint so resource services and edge verifiers can
+  validate access and capability tokens locally without holding the signing
+  secret. Includes key management and rotation, `kid` selection, JWKS
+  publication and caching, token claim compatibility, revocation-delay policy
+  (short TTL vs introspection/revocation list), verifier libraries, and rollout.
+- **Why now:** the operator directed a full auth-server redesign with JWKS as a
+  first-class requirement. It resolves the HMAC-secret-sharing problem and
+  makes capability-token verification practical for the storage/edge proxy.
+- **Guardrail:** never share the HMAC secret with verifiers; a verifier that can
+  verify could also mint. The redesign removes HMAC for access/capability tokens
+  rather than distributing it.
 
 ## Deferred — media serve default + backup
 
