@@ -29,7 +29,10 @@ wait_for_services() {
         count=0
         # Services with a healthcheck must reach `healthy`; services without one
         # (for example the third-party cloudflared tunnel) only need to be
-        # running. Compose exposes both State and Health through `ps --format`.
+        # running. `--all` is required: without it Compose hides stopped
+        # containers, so a service that crashes immediately would be omitted
+        # and the wait could report success with a dead service. With `--all`,
+        # exited/created containers surface as non-running and fail the wait.
         while IFS='|' read -r name state health; do
             [[ -z "$name" ]] && continue
             count=$((count + 1))
@@ -39,7 +42,7 @@ wait_for_services() {
             elif [[ -n "$health" && "$health" != "healthy" ]]; then
                 pending+=("${name} (health: ${health})")
             fi
-        done < <("$@" ps --format '{{.Name}}|{{.State}}|{{.Health}}')
+        done < <("$@" ps --all --format '{{.Name}}|{{.State}}|{{.Health}}')
         if ((count > 0)) && ((${#pending[@]} == 0)); then
             return 0
         fi
