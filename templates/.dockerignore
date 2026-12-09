@@ -30,6 +30,9 @@ test-results/
 .opencode-state/
 agent-dev-env/
 web-deploy-env/
+# Bootstrap symlink; its target under agent-dev-env/ is excluded above, so it
+# would dangle in the image.
+remote-dev.sh
 
 # IDE
 .vscode/
