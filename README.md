@@ -6,6 +6,16 @@ Rather than duplicating Docker configurations, Caddyfile reverse-proxy rules, an
 
 The result is a consistent, secure, and easily maintainable deployment toolkit that evolves independently of the applications it hosts.
 
+## Used in Practice
+
+This is a general-purpose deployment toolkit, not a component of any single
+application. The reference project
+[web-starter-app](https://github.com/rwgriffithv/web-starter-app) is the demo
+use case and the place where the complete parent-project flows (host setup,
+bootstrap, deployment, and teardown) are validated end to end, including its CI
+workflows. Other repositories consume the same submodule independently; use
+`web-starter-app` for a full example, not as the only supported context.
+
 ---
 
 ## Quick Start
