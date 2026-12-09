@@ -189,14 +189,17 @@ Check health status at any time (these commands require `DEPLOYMENT_NAME` in
 `.env`; run `./deploy.sh` first — see [Deployment identity](docs/deployment-identity.md#direct-compose-commands)):
 
 ```bash
-docker compose ps                    # See overall status
+docker compose ps --all             # See overall status, including stopped containers
 docker inspect --format='{{json .State.Health}}' $(docker compose ps -q app)  # JSON health details
 docker compose logs app                                                      # Review application logs
 ```
 
-The deploy script polls for up to 90 seconds; healthchecked services must be
-`healthy` and services without a healthcheck must be `running`. Anything still
-not ready is reported and causes a non-zero exit.
+The deploy script polls `docker compose ps --all` for up to 90 seconds;
+healthchecked services must be `healthy` and services without a healthcheck must
+be `running`. `--all` includes stopped containers, so a service that exited
+immediately is reported instead of being omitted. Anything still not ready is
+reported and causes a non-zero exit. The detailed contract, including one-shot
+jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
 
 **Security note:** do not add debug/metrics endpoints to the public Caddy site. If external monitoring is required, prefer a separate authenticated endpoint, Cloudflare health checks to a dedicated non-sensitive path, or an internal-only listener.
 

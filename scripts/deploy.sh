@@ -258,6 +258,6 @@ if [[ "$HEALTHY" == true ]]; then
 else
     warn "Deployment finished but some services are not healthy/running."
     info "Check logs with: ${compose_cmd[*]} logs <service>"
-    info "Check health with: ${compose_cmd[*]} ps"
+    info "Check health with: ${compose_cmd[*]} ps --all"
     exit 1
 fi

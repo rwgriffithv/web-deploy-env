@@ -11,6 +11,10 @@
 #                        pending services to stderr on timeout; the caller
 #                        decides whether that is fatal.
 #
+# This is for long-running services. Run one-shot jobs with `--rm` before
+# calling it: a completed job left in the project is a stopped container and
+# correctly fails the wait.
+#
 # The compose command is passed explicitly so callers can keep their own
 # project flags (`-p`, `-f`, `--project-directory`, `--env-file`) in one array.
 

@@ -13,7 +13,7 @@ Direct Compose commands work after `deploy.sh` has written `DEPLOYMENT_NAME` to 
 | 3 | Compose Detection | early | Verifies Docker daemon + requires the `docker compose` v2 plugin |
 | 4 | Build | mid | Runs `docker compose build` (supports `--pull`, `--no-cache`; skipped with `--skip-build`) |
 | 5 | Start Services | mid | Runs `docker compose up -d` |
-| 6 | Health Check | late | Polls for up to 90 seconds; healthchecked services must be `healthy`, others `running`; prints diagnostics on failure |
+| 6 | Health Check | late | Polls `docker compose ps --all` for up to 90 seconds; healthchecked services must be `healthy`, others `running`; a stopped or exited service fails the wait; prints diagnostics on failure |
 | 7 | Summary | end | Prints success or exits non-zero with troubleshooting hints |
 
 ## Options
@@ -45,7 +45,11 @@ Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_I
 Runs `docker compose up -d`. With the provided compose template, `app` waits for `auth` to be healthy; `caddy` waits for `app` to be healthy and for `media` and `auth` to be started; and `tunnel` waits for `caddy` to be healthy. A parent project that copies and edits the compose file can change that order or add/remove services.
 
 ### 6. Health Check
-The script polls `docker compose ps --format` for up to 90 seconds. Services that define a healthcheck must reach `healthy`; services without one (for example the third-party `cloudflared` tunnel) only need to be `running`. Anything still starting, unhealthy, or not running at the timeout is reported and causes a non-zero exit. Internal healthchecks must not be exposed on the public domain.
+The script polls `docker compose ps --all --format` for up to 90 seconds. `--all` is deliberate: without it Compose omits stopped containers, so a service that crashes immediately would disappear from the check and the wait could report success with a dead service. Services that define a healthcheck must reach `healthy`; services without one (for example the third-party `cloudflared` tunnel) only need to be `running`. Anything still starting, unhealthy, or not running (including `created` and `exited`) at the timeout is reported and causes a non-zero exit.
+
+Run one-shot jobs with `docker compose run --rm` before the health wait. A completed job left in the project is a stopped container and will correctly fail the wait; it is not a long-running service. Internal healthchecks must not be exposed on the public domain.
+
+The shared helper is [`scripts/lib/health.sh`](../scripts/lib/health.sh); `deploy.sh` and `agent-dev-env`'s `remote-dev.sh` use it so both stacks apply the same rule.
 
 ### 7. Summary
 - **All services ready** → "Deployment complete."

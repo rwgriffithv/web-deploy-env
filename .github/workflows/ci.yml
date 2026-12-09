@@ -12,6 +12,13 @@ jobs:
       - name: ShellCheck
         uses: ludeeus/action-shellcheck@2.0.0
 
+  health-helper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test health wait helper
+        run: bash scripts/tests/health_test.sh
+
   changes:
     runs-on: ubuntu-latest
     outputs:
