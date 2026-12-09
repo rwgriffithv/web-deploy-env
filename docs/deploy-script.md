@@ -53,7 +53,7 @@ The shared helper is [`scripts/lib/health.sh`](../scripts/lib/health.sh); `deplo
 
 ### 7. Summary
 - **All services ready** → "Deployment complete."
-- **Some services not ready** → "Deployment finished but some services are not healthy/running." with a hint to run `docker compose logs <service>`.
+- **Some services not ready** → "Deployment finished but some services are not healthy/running." The script prints `docker compose ps --all` (including stopped containers) and a hint to check `docker compose logs <service>`.
 
 ## Down
 

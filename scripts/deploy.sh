@@ -243,7 +243,7 @@ if wait_for_services 90 "${compose_cmd[@]}"; then
     HEALTHY=true
 else
     warn "Some services did not become ready."
-    "${compose_cmd[@]}" ps
+    "${compose_cmd[@]}" ps --all
     HEALTHY=false
 fi
 
