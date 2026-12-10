@@ -46,6 +46,10 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `host-guard.sh` | Host-only guard |
 | `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example` |
 | `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`) |
+| `deployment-name.sh` | Deterministic Compose/deployment identity |
+| `health.sh` | Compose health wait (`ps --all`) |
+| `project-root.sh` | Project-root resolution from the invocation path |
+| `data-dir.sh` | Host data-directory validation |
 
 `agent-dev-env/scripts/lib/paths.sh` is the single cross-submodule resolver. It
 checks the requested libraries, so version skew names the missing file instead
@@ -94,7 +98,7 @@ also runs the shared library tests.
 ## Blueprint
 
 - `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down}.sh`
-- `web-deploy-env/scripts/lib/{logging,docker,host-guard,env-init}.sh`
+- `web-deploy-env/scripts/lib/*.sh` (see the library table above)
 - `web-deploy-env/scripts/tests/{env_test,docker_test,health_test}.sh`
 - `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
 - `agent-dev-env/scripts/lib/paths.sh`

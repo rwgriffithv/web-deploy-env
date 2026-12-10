@@ -324,8 +324,8 @@ symlinked; never copy them.
 | 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
 
 > **Important:** These scripts run on the **host machine**, not inside a devcontainer.
-> They install system packages, pull Docker images, build base images, and symlink
-> infrastructure templates — all operations that belong on the host. If you attempt
+> They verify Docker/Compose, pull and build images, and symlink infrastructure
+> templates — all operations that belong on the host. If you attempt
 > to run them inside a devcontainer, they will abort with a clear error message.
 >
 > Container initialization is handled by the project's own build and runtime

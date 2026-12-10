@@ -52,6 +52,8 @@ ASSUME_YES=false
 # Logging
 ########################################
 
+# Operational-tool exception to the shared logger: prefixed lines stay stable
+# for cron and operator logs (scripting-standards.md §8).
 log()   { printf "[restore] %s\n" "$*"; }
 warn()  { printf "[restore] WARNING: %s\n" "$*"; }
 fail()  { printf "[restore] ERROR: %s\n" "$*" >&2; exit 1; }
