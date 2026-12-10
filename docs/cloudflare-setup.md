@@ -72,9 +72,12 @@ generated token is the value for `TUNNEL_TOKEN`.
 Your project's `.env` file needs these variables:
 
 ```text
-DOMAIN=app.yourdomain.com
-TUNNEL_TOKEN=your_cloudflare_tunnel_token_here
+DOMAIN=
+TUNNEL_TOKEN=
 ```
+
+Set `DOMAIN` to the bare hostname you configured in Cloudflare and paste the
+tunnel token into `TUNNEL_TOKEN`. Both stay empty until you set them.
 
 Application-level variables (admin seed credentials, app name, etc.) go in `.env.app`. Each service loads only its own file; the shared `.env` is Compose interpolation input and is not loaded wholesale. See the [Configuration section](../README.md#1-configuration) in the main README. Any variable added to the matching file is available at runtime without touching compose, unless it is a shared value that Compose must forward explicitly. No Cloudflare rule is needed for auth: it has no public route (Caddy 404s `/auth/*`).
 

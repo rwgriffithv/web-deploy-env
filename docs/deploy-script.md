@@ -1,6 +1,8 @@
 # Deploy Script Walkthrough
 
-The `deploy.sh` script orchestrates the multi-stage Docker build and service startup. It is symlinked to the project root by `bootstrap.sh`.
+The `deploy.sh` script orchestrates the multi-stage Docker build and service startup. It is symlinked to the project root by `bootstrap.sh`, which also creates `.env` from `templates/.env.example` when absent. Required values (`DOMAIN`, `TUNNEL_TOKEN`) start empty and must be set before deploy.
+
+Every Compose call uses one pinned array: `-p "$DEPLOYMENT_NAME"`, absolute `-f`, `--project-directory`, and `--env-file`. `-p` is the single project identity; `COMPOSE_PROJECT_NAME` is not exported.
 
 Direct Compose commands work after `deploy.sh` has written `DEPLOYMENT_NAME` to `.env`; see [Deployment identity](deployment-identity.md#direct-compose-commands).
 
@@ -8,7 +10,7 @@ Direct Compose commands work after `deploy.sh` has written `DEPLOYMENT_NAME` to 
 
 | # | Stage | Lines | What It Does |
 |---|-------|-------|--------------|
-| 1 | Env Validation | early | Checks `DOMAIN` and `TUNNEL_TOKEN` are set |
+| 1 | Env Validation | early | Checks `DOMAIN` and `TUNNEL_TOKEN` are set and not known example placeholders |
 | 2 | Deployment Identity | early | Derives `<directory-slug>-<domain-slug>-<hash8>` and writes `DEPLOYMENT_NAME` to `.env` |
 | 3 | Compose Detection | early | Verifies Docker daemon + requires the `docker compose` v2 plugin |
 | 4 | Build | mid | Runs `docker compose build` (supports `--pull`, `--no-cache`; skipped with `--skip-build`) |
@@ -28,7 +30,7 @@ Direct Compose commands work after `deploy.sh` has written `DEPLOYMENT_NAME` to 
 ## Stage Details
 
 ### 1. Env Validation
-Required variables: `DOMAIN`, `TUNNEL_TOKEN`. If either is missing, the script exits with a warning listing which variables are unset. Define them in `.env` at the project root.
+Required variables: `DOMAIN`, `TUNNEL_TOKEN`. If either is missing or still a known example placeholder, the script exits with a warning listing which variables are unusable. They live in `.env` at the project root, which `bootstrap.sh` creates from the example on first run; they are empty until set.
 
 > Environment files are split by ownership: Compose reads `.env` for interpolation, and each service loads only its own file (`.env.app`, `.env.media`, or `.env.auth`; see `env_file` in `docker-compose.yml`). Shared values that more than one service needs are forwarded explicitly under `environment:`. Application-level vars belong in `.env.app` and need no compose changes; service signing secrets live in their own files. See the Configuration section of the README.
 

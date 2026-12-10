@@ -79,7 +79,9 @@ git submodule update --init --recursive
 ## 2. Configure the Environment
 
 `.env*` is gitignored, so a new checkout starts without it. Copy the primary's
-files, then adjust the values that must differ.
+files, then adjust the values that must differ. (If you run bootstrap first, it
+creates missing env files from the examples with required values blank; the copy
+procedure below remains the way to inherit the primary's settings.)
 
 ```bash
 cp ../my-app/.env ../my-app/.env.app ../my-app/.env.media ../my-app/.env.auth .
@@ -94,9 +96,11 @@ sed -i '/^DEPLOYMENT_NAME=/d' .env
 Edit `.env`:
 
 ```env
-DOMAIN=dup.example.com
+DOMAIN=<the second public hostname>
 TUNNEL_TOKEN=<the second tunnel token>
 ```
+
+Use real values: `deploy.sh` rejects the documented example domains and tokens.
 
 Edit the service files only if the two deployments need different behavior. The
 variable names and defaults live in the `.env*.example` templates; see

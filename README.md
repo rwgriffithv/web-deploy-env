@@ -25,7 +25,8 @@ From the project root, with this repository present as `web-deploy-env/`:
 ```bash
 ./web-deploy-env/scripts/setup-host.sh
 ./web-deploy-env/scripts/bootstrap.sh
-# set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
+# bootstrap created .env, .env.app, .env.media, and .env.auth from the examples.
+# Set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
 ./deploy.sh
 ```
 
@@ -103,7 +104,7 @@ Every service — auth, media, and the parent app alike — initializes its data
 
 | Tier | Owner | What happens |
 |---|---|---|
-| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
+| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.media`, and `.env.auth` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
 | **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by the app at startup from `.env.app` credentials when auth has no accounts yet. Apps may add dev-only tooling outside the deployment lifecycle. |
 
@@ -242,13 +243,13 @@ Configuration is split across four files, all created by `bootstrap.sh` (mode 60
 
 The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.media.example`](templates/.env.media.example), and [`templates/.env.auth.example`](templates/.env.auth.example). This README describes ownership and precedence, not a second copy of that list.
 
-**Convention:** required values are uncommented; optional values are commented out with their default noted; generated secrets are created by `bootstrap.sh` when missing. The same convention applies to the parent project's `.env.example`.
+**Convention:** required values are uncommented and empty; optional values are commented out with their default noted; generated secrets are created by `bootstrap.sh` when missing. The same convention applies to the parent project's `.env.example`.
 
-Required deployment values:
+Required deployment values (empty until set in `.env`):
 
 ```text
-DOMAIN=yourdomain.com
-TUNNEL_TOKEN=your_cloudflare_tunnel_token
+DOMAIN=
+TUNNEL_TOKEN=
 ```
 
 Application variables (admin credentials, etc.) belong in `.env.app`; the parent project's `.env.example` documents them.
@@ -279,13 +280,26 @@ Run these two scripts in order **on the host machine** (not inside a devcontaine
 ./web-deploy-env/scripts/bootstrap.sh
 ```
 
-Both scripts are idempotent — running them multiple times is safe.
+Both scripts are idempotent — running them multiple times is safe. On first run
+`bootstrap.sh` creates `.env`, `.env.app`, `.env.media`, and `.env.auth` from the
+matching `templates/.env*.example` files, with required values left empty and
+generated secrets filled in. Existing env files are never overwritten, blanked,
+merged, or migrated; `--force` may replace project-owned templates and rebuild
+images, but never touches an env file. Edit the real files in the project root,
+not the examples.
+
+Upgrading from an older bootstrap: earlier versions created empty `.env*` files
+with `touch`. Copy-on-create intentionally does not fill an existing file, so a
+legacy empty file stays empty and deploy fails on missing required values. Move
+it aside and rerun `bootstrap.sh` to create it from the example (or add the
+template keys by hand); non-empty files are never changed.
 
 Templates are symlinked by default, so submodule updates propagate. Run
 `bootstrap.sh --copy` to replace the toolkit symlinks with copies of
 `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and `Caddyfile` in the
 project. A copy is project-owned: a later `--copy` or `--symlink` run does not
-overwrite it without `--force`.
+overwrite it without `--force`. Lifecycle scripts and shared skills are always
+symlinked; never copy them.
 
 #### `setup-host.sh`
 
@@ -293,7 +307,7 @@ overwrite it without `--force`.
 |------|--------|
 | 1 | **OS check** — Requires Debian or Ubuntu |
 | 2 | **Verify Docker** — Checks `docker` is installed; exits if missing |
-| 3 | **Cache images** — Pre-pulls `caddy:2.11.9-alpine` and `cloudflare/cloudflared:2026.12.0` for faster deploys |
+| 3 | **Cache images** — Pre-pulls the literal images declared in `templates/docker-compose.yml` (currently Caddy and cloudflared) for faster deploys |
 
 #### `bootstrap.sh`
 
@@ -304,9 +318,10 @@ overwrite it without `--force`.
 | 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (separate from the Node app image; skips if already exists, unless `--force`) |
 | 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media builder and parent devcontainers, never deployed) |
 | 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR` exist and are owned by UID/GID 1000 |
-| 6 | **Generate secrets** — Creates any missing shared or service signing secret in the file that owns it (idempotent) |
-| 7 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root |
-| 8 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
+| 6 | **Create env files** — Copies `templates/.env*.example` to `.env`, `.env.app`, `.env.media`, and `.env.auth` when absent, blanks required values, sets mode 600, and never rewrites an existing file |
+| 7 | **Generate secrets** — Creates any missing shared or service signing secret in the file that owns it (idempotent) |
+| 8 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root |
+| 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
 
 > **Important:** These scripts run on the **host machine**, not inside a devcontainer.
 > They install system packages, pull Docker images, build base images, and symlink
@@ -410,17 +425,15 @@ This non-destructive update refreshes your infrastructure symlinks while leaving
 
 ### Image Version Policy
 
-Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific version tags in `templates/docker-compose.yml`. They do not auto-update. To update them:
+Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific version tags in `templates/docker-compose.yml`. They do not auto-update, and `setup-host.sh` derives its pre-cache list from that file. To update them:
 
 1. Check the latest stable tags on Docker Hub.
-2. Update the tag in `templates/docker-compose.yml`.
-3. Update the matching `pull_image` entries in `scripts/setup-host.sh` so the pre-cache step stays aligned.
-4. Update the version table and any version references in this README/docs.
-5. Run `./deploy.sh` to pull and deploy the new versions.
+2. Update the tag in `templates/docker-compose.yml` — the pre-cache step follows automatically.
+3. Update the version table and any version references in this README/docs.
+4. Run `./deploy.sh` to pull and deploy the new versions.
 
 **Template change checklist** — whenever `templates/` changes, keep these in sync:
 
-- `templates/docker-compose.yml` ↔ `scripts/setup-host.sh` (image tags pre-cached)
 - `templates/Caddyfile` ↔ this README's **Caddy Configuration** table (CSP, security headers)
 - `templates/Dockerfile.ts` / `templates/.dockerignore` ↔ deployment architecture docs
 - `media-server/` changes ↔ `docs/media-server.md` and the media env vars in `templates/.env.example`
@@ -455,6 +468,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 
 * **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across app, media, auth, and Caddy).
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
+* **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes, library layering, Compose identity, env initialization, and copy-vs-symlink.
 * **`docs/deployment-identity.md`**: Deployment name derivation, `.env` persistence, namespacing, assumptions, and direct Compose commands.
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/media-server.md`**: Media service API, storage layout, uploads, and private-media access.

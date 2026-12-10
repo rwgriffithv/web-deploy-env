@@ -112,5 +112,5 @@ The `web-deploy-env` submodule acts as a toolkit for your project:
 To keep environments synchronized:
 
 * **New Dependency?** Add it to `package.json` / `package-lock.json`; the template Dockerfile installs it. If the build itself must change, run `bootstrap.sh --copy` to make the Dockerfile project-owned, or point `APP_DEV_BASE_IMAGE`/`APP_PROD_BASE_IMAGE` at a different registry-relative base image.
-* **Configuration Update?** Update your local `.env` file with new credentials or domain settings, then rerun `./web-deploy-env/scripts/bootstrap.sh`.
+* **Configuration Update?** Edit your local `.env` (and the per-service files) with new credentials or domain settings. `bootstrap.sh` never overwrites or merges env files; rerun it only to refresh templates or generate a missing secret.
 * **Upgrade Infrastructure?** Update the `web-deploy-env` submodule. Rerunning `bootstrap.sh` refreshes symlinked templates and scripts to the latest standard defined in the submodule. Copied templates (`--copy`) are project-owned and are not overwritten without `--force`.

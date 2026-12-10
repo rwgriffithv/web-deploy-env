@@ -33,6 +33,28 @@ replaces the line idempotently. Persisting it is what lets `docker compose`
 commands run from any host shell — an export would only affect the shell that
 ran the script. `down.sh` reads the same value.
 
+## Pinned invocation
+
+Every Compose call in `deploy.sh` and `down.sh` is built as one array:
+
+```bash
+compose_cmd=(
+  docker compose
+  -p "$DEPLOYMENT_NAME"
+  -f "$PROJECT_DIR/docker-compose.yml"
+  --project-directory "$PROJECT_DIR"
+  --env-file "$PROJECT_DIR/.env"
+)
+```
+
+`-p` is the single project identity and has higher precedence than
+`COMPOSE_PROJECT_NAME`; the scripts do not export the latter. Absolute paths
+keep the target stable from any working directory: Compose resolves a relative
+`--env-file` against the current directory. Teardown (`down.sh`) omits
+`--env-file` only when `.env` is absent, so a lost env file does not block
+teardown when `DEPLOYMENT_NAME` is exported. The template's `name:` plus the
+stored `.env` keep direct `docker compose` commands pointed at the same project.
+
 ## What is namespaced
 
 | Scope | Name |
