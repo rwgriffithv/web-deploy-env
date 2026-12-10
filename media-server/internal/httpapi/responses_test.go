@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"sort"
@@ -215,6 +216,41 @@ func decodeObjectRaw(t testing.TB, raw json.RawMessage) map[string]json.RawMessa
 		t.Fatalf("decode object: %v (%s)", err, raw)
 	}
 	return object
+}
+
+func TestWriteJSONEncodesBeforeWritingStatus(t *testing.T) {
+	t.Run("marshal failure becomes a 500 error body", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		writeJSON(recorder, 200, map[string]any{"bad": make(chan int)})
+		if recorder.Code != 500 {
+			t.Fatalf("status = %d, want 500", recorder.Code)
+		}
+		if body := recorder.Body.String(); body != `{"error":"internal_error"}` {
+			t.Fatalf("body = %q", body)
+		}
+	})
+
+	t.Run("successful payload keeps the requested status", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		writeJSON(recorder, 201, successResponse{Success: true})
+		if recorder.Code != 201 {
+			t.Fatalf("status = %d, want 201", recorder.Code)
+		}
+		if body := recorder.Body.String(); body != `{"success":true}` {
+			t.Fatalf("body = %q", body)
+		}
+	})
+
+	t.Run("nil payload writes the status with no body", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		writeJSON(recorder, 204, nil)
+		if recorder.Code != 204 {
+			t.Fatalf("status = %d, want 204", recorder.Code)
+		}
+		if recorder.Body.Len() != 0 {
+			t.Fatalf("body = %q, want empty", recorder.Body.String())
+		}
+	})
 }
 
 // TestWriteJSONRejectsMapLiterals rejects new response map literals at the

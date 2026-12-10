@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -201,8 +202,42 @@ func TestSettingsAndStatsResponseStructs(t *testing.T) {
 	})
 }
 
-// TestWriteJSONRejectsMapLiterals is the mechanical guard against the debt
-// returning: a handler must pass a named response type, not a map literal.
+func TestWriteJSONEncodesBeforeWritingStatus(t *testing.T) {
+	t.Run("marshal failure becomes a 500 error body", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		writeJSON(recorder, 200, map[string]any{"bad": make(chan int)})
+		if recorder.Code != 500 {
+			t.Fatalf("status = %d, want 500", recorder.Code)
+		}
+		if body := recorder.Body.String(); body != `{"error":"internal_error"}` {
+			t.Fatalf("body = %q", body)
+		}
+	})
+
+	t.Run("successful payload keeps the requested status", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		writeJSON(recorder, 201, successResponse{Success: true})
+		if recorder.Code != 201 {
+			t.Fatalf("status = %d, want 201", recorder.Code)
+		}
+		if body := recorder.Body.String(); body != `{"success":true}` {
+			t.Fatalf("body = %q", body)
+		}
+	})
+
+	t.Run("nil payload writes the status with no body", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		writeJSON(recorder, 204, nil)
+		if recorder.Code != 204 {
+			t.Fatalf("status = %d, want 204", recorder.Code)
+		}
+		if recorder.Body.Len() != 0 {
+			t.Fatalf("body = %q, want empty", recorder.Body.String())
+		}
+	})
+}
+
+// TestWriteJSONRejectsMapLiterals is the mechanical guard against the debt// returning: a handler must pass a named response type, not a map literal.
 // Indirect maps (assigned to a local first) are covered by the contract tests
 // and review; see docs/api-response-contracts.md.
 func TestWriteJSONRejectsMapLiterals(t *testing.T) {

@@ -127,14 +127,18 @@ func (s *Server) requireAPIToken(r *http.Request) error {
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
 	if payload == nil {
+		w.WriteHeader(status)
 		return
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
+		// Do not commit the intended status when the body cannot be encoded.
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal_error"}`))
 		return
 	}
+	w.WriteHeader(status)
 	_, _ = w.Write(encoded)
 }
 
