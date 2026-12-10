@@ -140,13 +140,13 @@ if ! DEPLOYMENT_NAME="$(deployment_name "$(basename "$PWD")" "$DOMAIN")"; then
 fi
 export DEPLOYMENT_NAME
 
-media_signing_secret="${MEDIA_SIGNING_SECRET:-}"
+# The media/auth containers read these service-only values from their own
+# env_file. Compose does not forward a shell export, so checking it here would
+# suppress the warning while leaving the service disabled.
+media_signing_secret="$(env_value .env.media MEDIA_SIGNING_SECRET || true)"
 if [[ -z "${media_signing_secret//[[:space:]]/}" ]]; then
-    media_signing_secret="$(env_value .env.media MEDIA_SIGNING_SECRET || true)"
-fi
-if [[ -z "${media_signing_secret//[[:space:]]/}" ]]; then
-    warn "MEDIA_SIGNING_SECRET is not set; media uploads and private media stay disabled.
-Run ./web-deploy-env/scripts/bootstrap.sh to generate it in .env.media."
+    warn "MEDIA_SIGNING_SECRET is not set in .env.media; media uploads and private media stay disabled.
+Run ./web-deploy-env/scripts/bootstrap.sh to generate it in .env.media. A shell export is not forwarded to the service."
 fi
 
 if [[ -z "${MEDIA_API_TOKEN:-}" || -z "${MEDIA_API_TOKEN//[[:space:]]/}" ]]; then
@@ -154,13 +154,10 @@ if [[ -z "${MEDIA_API_TOKEN:-}" || -z "${MEDIA_API_TOKEN//[[:space:]]/}" ]]; the
 Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
 fi
 
-auth_signing_secret="${AUTH_SIGNING_SECRET:-}"
+auth_signing_secret="$(env_value .env.auth AUTH_SIGNING_SECRET || true)"
 if [[ -z "${auth_signing_secret//[[:space:]]/}" ]]; then
-    auth_signing_secret="$(env_value .env.auth AUTH_SIGNING_SECRET || true)"
-fi
-if [[ -z "${auth_signing_secret//[[:space:]]/}" ]]; then
-    warn "AUTH_SIGNING_SECRET is not set; login and token issuance stay disabled.
-Run ./web-deploy-env/scripts/bootstrap.sh to generate it in .env.auth."
+    warn "AUTH_SIGNING_SECRET is not set in .env.auth; login and token issuance stay disabled.
+Run ./web-deploy-env/scripts/bootstrap.sh to generate it in .env.auth. A shell export is not forwarded to the service."
 fi
 
 if [[ -z "${AUTH_API_TOKEN:-}" || -z "${AUTH_API_TOKEN//[[:space:]]/}" ]]; then
