@@ -32,8 +32,8 @@ RUN npm ci --ignore-scripts
 COPY . .
 RUN npm run build
 # Optional one-shot initialization command (same release, different entrypoint).
-# Apps without a build:seed script get an empty dist/ and simply do not use the
-# seed service in docker-compose.yml.
+# Apps without a build:seed script get an empty dist/ and must remove the seed
+# service from docker-compose.yml; deploy.sh runs it whenever it is present.
 RUN npm run build:seed --if-present && mkdir -p dist
 
 FROM ${IMAGE_REGISTRY}/${APP_PROD_BASE_IMAGE} AS prod

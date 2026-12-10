@@ -94,8 +94,12 @@ services:
       start_period: 15s
 
   # One-shot first-account initialization (profile: seed). deploy.sh starts
-  # auth first, runs this to completion, then starts the rest of the stack.
+  # auth first, runs this to completion, then starts the new app release; a
+  # previously running release keeps serving until then.
   # It is the only service that receives the ADMIN_* password from .env.app.
+  # The starter app defines build:seed. Remove this service if your app has no
+  # seed entrypoint: deploy.sh runs any service named `seed` whenever it is
+  # present, and an image without dist/scripts/seed.js would fail the deploy.
   seed:
     profiles: ["seed"]
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-app:latest"

@@ -14,7 +14,7 @@ Direct Compose commands work after `deploy.sh` has written `DEPLOYMENT_NAME` to 
 | 2 | Deployment Identity | early | Derives `<directory-slug>-<domain-slug>-<hash8>` and writes `DEPLOYMENT_NAME` to `.env` |
 | 3 | Compose Detection | early | Verifies Docker daemon + requires the `docker compose` v2 plugin |
 | 4 | Build | mid | Runs `docker compose build` (supports `--pull`, `--no-cache`; skipped with `--skip-build`) |
-| 5 | Auth + Seed | mid | When the model has a `seed` service: starts `auth` with `up -d --wait --wait-timeout 120`, then runs `docker compose --profile seed run --rm seed`. A seed failure stops the deploy before the app starts |
+| 5 | Auth + Seed | mid | When the model has a `seed` service: starts `auth` with `up -d --wait --wait-timeout 120`, then runs `docker compose --profile seed run --rm seed`. A seed failure stops the new app release; a previously running release keeps serving |
 | 6 | Start Services | mid | Runs `docker compose up -d` for the long-running services |
 | 7 | Health Check | late | Polls `docker compose ps --all` for up to 90 seconds; healthchecked services must be `healthy`, others `running`; a stopped or exited service fails the wait; prints diagnostics on failure |
 | 8 | Summary | end | Prints success or exits non-zero with troubleshooting hints |
@@ -23,7 +23,7 @@ Direct Compose commands work after `deploy.sh` has written `DEPLOYMENT_NAME` to 
 
 | Flag | Effect |
 |------|--------|
-| `--skip-build` | Skip Docker build, restart existing images |
+| `--skip-build` | Skip Docker build, restart existing images. When the `seed` service is present, the image must already contain `dist/scripts/seed.js`; rebuild without this flag after adding the seed entrypoint |
 | `--pull` | Pull newer base images before build |
 | `--no-cache` | Build without Docker cache |
 | `-h`, `--help` | Show usage and exit |
@@ -42,10 +42,12 @@ Required variables: `DOMAIN`, `TUNNEL_TOKEN`. If either is missing or still a kn
 Requires the Docker Compose v2 plugin (`docker compose`). The standalone Python `docker-compose` v1 tool is not supported. If the plugin is missing, the script exits with an install prompt.
 
 ### 4. Build
-Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_INLINE_CACHE=1` arg embeds cache metadata into the image for faster subsequent builds. Pass `--skip-build` to reuse existing images (useful after config changes or crashes). Use `--pull` after base-image/security updates.
+Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_INLINE_CACHE=1` arg embeds cache metadata into the image for faster subsequent builds. Pass `--skip-build` to reuse existing images (useful after config changes or crashes), but only after an image built with the current `seed` entrypoint exists; an older image has no `dist/scripts/seed.js` and the seed stage will fail. Use `--pull` after base-image/security updates.
 
 ### 5. Auth + Seed
-When `docker compose --profile seed config --services` includes `seed`, `deploy.sh` starts only `auth` and waits for its healthcheck, then runs the one-shot seed service with `run --rm`. The seed uses the app image and the same reconciliation code as the app to create or enforce the env-configured account and its app-owned role. It exits before the app starts; a non-zero exit stops the deploy (fail closed). Projects that removed the `seed` service skip this stage and keep the old `up -d` flow.
+When `docker compose --profile seed config --services` includes `seed`, `deploy.sh` starts only `auth` and waits for its healthcheck, then runs the one-shot seed service with `run --rm`. The seed uses the app image and the same reconciliation code as the app to create or enforce the env-configured account and its app-owned role. It exits before the new app release starts; a non-zero exit stops the deploy (fail closed) and leaves any previously running release serving. Projects that removed the `seed` service skip this stage and keep the old `up -d` flow.
+
+The template ships the `seed` service because the starter app defines `build:seed`. A downstream app without a seed entrypoint must remove the service from `docker-compose.yml`; the Dockerfile's `build:seed --if-present` still produces an empty `dist/`, but `deploy.sh` runs the service whenever it is present, so leaving it in place fails the deploy at `node dist/scripts/seed.js`.
 
 ### 6. Start Services
 Runs `docker compose up -d`. With the provided compose template, `app` waits for `auth` to be healthy; `caddy` waits for `app` to be healthy and for `media` and `auth` to be started; and `tunnel` waits for `caddy` to be healthy. A parent project that copies and edits the compose file can change that order or add/remove services. Direct `docker compose up` bypasses the seed stage, so use `deploy.sh` for a production start.

@@ -250,7 +250,7 @@ if [[ "$SEED_SERVICE" == true ]]; then
 
     info "Initializing the configured account..."
     if ! "${compose_cmd[@]}" --profile seed run --rm seed; then
-        fail "Account initialization failed; the app was not started. Inspect the seed output above, fix .env.app or auth state, then rerun ./deploy.sh."
+        fail "Account initialization failed; the new app release was not started. A previously running release, if any, is still serving. Inspect the seed output above, fix .env.app or auth state, then rerun ./deploy.sh."
     fi
 fi
 

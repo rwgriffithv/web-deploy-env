@@ -68,7 +68,7 @@ Five long-running Docker services plus a one-shot seed job, connected over two i
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, signed private reads |
 | **auth** | Build from `templates/Dockerfile.go` with context `auth-server/` (Go) | backend only | Identity: accounts, password login, access/refresh tokens, revocation (apps own roles) |
-| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-account initialization; run by `deploy.sh` after auth health and before the app |
+| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-account initialization; run by `deploy.sh` after auth health and before the app is (re)started |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
 
@@ -107,9 +107,9 @@ Every service — auth, media, and the parent app alike — initializes its data
 |---|---|---|
 | **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.media`, and `.env.auth` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
-| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by a one-shot seed job from `.env.app` credentials. `deploy.sh` runs it after auth health and before the app starts; direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by a one-shot seed job from `.env.app` credentials. `deploy.sh` runs it after auth health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
 
-The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the service's public API and validation, not direct database writes. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
+The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
 
 ### Caddy's Role — Security Gateway, Not TLS Terminator
 
@@ -351,7 +351,7 @@ Before deploying, verify these items:
 4. **Cloudflare tunnel** is created and pointing to `caddy:80` (HTTP)
 5. **DNS** resolves the domain to Cloudflare (nameservers or proxied DNS)
 6. **Backup** of existing data has been created (`./backup.sh`)
-7. **First-admin values** (`ADMIN_USERNAME`/`ADMIN_PASSWORD`) are set in `.env.app`; `deploy.sh` runs the one-shot seed job before starting the app
+7. **First-admin values** (`ADMIN_USERNAME`/`ADMIN_PASSWORD`) are set in `.env.app`; `deploy.sh` runs the one-shot seed job before the app is (re)started
 
 ---
 
