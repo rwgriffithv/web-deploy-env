@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+#
+# scripts/lib/env-init.sh
+#
+# Env-file write helpers. Source this file; it defines functions only and has
+# no side effects. Callers keep their own `set -euo pipefail`.
+#
+# Requires: env.sh (env_value) and logging.sh (info, fail).
+#
+#   random_hex
+#   persist_env_value <file> <key> <value>
+#   ensure_env_secret <file> <key>
+#   init_env_file_from_example <example> <target>
+#
+# Values are single-line. Callers pass machine-generated values (hex secrets,
+# slugs) or values already valid for `.env` syntax. Values needing spaces, `#`,
+# or `$` are quoted by the caller per env-standards.md.
+#
+# Required assignments in examples ship empty; `init_env_file_from_example`
+# still blanks any active value defensively so a legacy placeholder cannot be
+# copied into the real file.
+
+random_hex() {
+    local value
+    if command -v openssl >/dev/null 2>&1; then
+        value="$(openssl rand -hex 32)"
+    else
+        value="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+    fi
+    if [[ ! "$value" =~ ^[0-9a-f]{64}$ ]]; then
+        printf 'Unable to generate a 32-byte hex value.\n' >&2
+        return 1
+    fi
+    printf '%s' "$value"
+}
+
+# Replace an existing assignment, otherwise the first commented assignment for
+# the key, otherwise append. The file is created with mode 600 when absent.
+# `export KEY=` is preserved.
+persist_env_value() {
+    local file="${1:?persist_env_value: file required}"
+    local key="${2:?persist_env_value: key required}"
+    local value="${3:?persist_env_value: value required}"
+    local escaped tmp
+
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] ||
+        fail "Invalid env key '${key}'."
+    [[ "$value" != *$'\n'* ]] ||
+        fail "${key} must be a single-line value."
+
+    if [[ -e "$file" || -L "$file" ]]; then
+        [[ -f "$file" ]] || fail "${file} exists but is not a regular file."
+    else
+        # Create and populate the file in one atomic move. Creating an empty
+        # file first and writing later could leave an empty env file behind,
+        # which copy-on-create would then refuse to populate.
+        tmp="$(mktemp "${file}.XXXXXX")" || fail "Could not create ${file}."
+        chmod 600 "$tmp" || {
+            rm -f "$tmp"
+            fail "Could not set mode 600 on ${file}."
+        }
+        printf '%s=%s\n' "$key" "$value" >"$tmp" || {
+            rm -f "$tmp"
+            fail "Could not write ${key} to ${file}."
+        }
+        mv -f "$tmp" "$file" || {
+            rm -f "$tmp"
+            fail "Could not create ${file}."
+        }
+        chmod 600 "$file" || fail "Could not set mode 600 on ${file}."
+        return 0
+    fi
+
+    # Escape sed replacement metacharacters so any single-line value is safe.
+    escaped="$(printf '%s' "$value" | sed -e 's/[\\&|]/\\&/g')"
+    if grep -qE "^[[:space:]]*(export )?${key}=" "$file"; then
+        sed -i -E "s|^([[:space:]]*(export )?${key})=.*$|\1=${escaped}|" "$file" ||
+            fail "Could not update ${key} in ${file}."
+    elif grep -qE "^[[:space:]]*#[[:space:]]*${key}=" "$file"; then
+        # Fill the first commented assignment in place, preserving the file's
+        # organization. Use ENVIRON so awk does not interpret escapes.
+        tmp="$(mktemp "${file}.XXXXXX")" || fail "Could not create a temporary file for ${file}."
+        if ! KEYVAL="$value" awk -v key="$key" '
+            !done && $0 ~ "^[[:space:]]*#[[:space:]]*" key "=" {
+                print key "=" ENVIRON["KEYVAL"]
+                done = 1
+                next
+            }
+            { print }
+        ' "$file" >"$tmp"; then
+            rm -f "$tmp"
+            fail "Could not update ${key} in ${file}."
+        fi
+        chmod 600 "$tmp" || {
+            rm -f "$tmp"
+            fail "Could not set mode 600 on a temporary file for ${file}."
+        }
+        mv -f "$tmp" "$file" || {
+            rm -f "$tmp"
+            fail "Could not replace ${file}."
+        }
+    else
+        # A hand-edited file may not end with a newline. Without this guard the
+        # first appended key would be glued to the previous line and corrupt it.
+        if [[ -s "$file" && -n "$(tail -c 1 "$file")" ]]; then
+            printf '\n' >>"$file" || fail "Could not append to ${file}."
+        fi
+        printf '%s=%s\n' "$key" "$value" >>"$file" ||
+            fail "Could not append ${key} to ${file}."
+    fi
+    chmod 600 "$file" || fail "Could not set mode 600 on ${file}."
+}
+
+# Generate a secret only when the key is missing or empty. A non-empty value is
+# never overwritten. A commented assignment is filled in place; otherwise the
+# key is appended.
+ensure_env_secret() {
+    local file="${1:?ensure_env_secret: file required}"
+    local key="${2:?ensure_env_secret: key required}"
+    local value secret
+
+    value="$(env_value "$file" "$key" || true)"
+    if [[ -n "$value" ]]; then
+        return 0
+    fi
+    secret="$(random_hex)" || fail "Could not generate ${key} in ${file}."
+    persist_env_value "$file" "$key" "$secret"
+    info "Generated ${key} in $(basename -- "$file")."
+}
+
+# Create the real env file from its example when the target is absent. Every
+# active (uncommented) assignment is required and ships empty in the example, so
+# its value is empty in the real file; any active value is blanked defensively.
+# Full-line comments and commented examples are preserved. An existing target is
+# only re-moded to 600; its bytes are never changed.
+init_env_file_from_example() {
+    local example="${1:?init_env_file_from_example: example required}"
+    local target="${2:?init_env_file_from_example: target required}"
+    local tmp
+
+    [[ -f "$example" ]] || fail "Missing env example: ${example}."
+
+    if [[ -e "$target" ]]; then
+        [[ -f "$target" ]] || fail "${target} exists but is not a regular file."
+        chmod 600 "$target" || fail "Could not set mode 600 on ${target}."
+        info "Using existing ${target}."
+        return 0
+    fi
+
+    tmp="$(mktemp "${target}.XXXXXX")" || fail "Could not create a temporary file for ${target}."
+    if ! sed -E 's/^([[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*)=.*$/\1=/' "$example" >"$tmp"; then
+        rm -f "$tmp"
+        fail "Could not read ${example}."
+    fi
+    chmod 600 "$tmp" || {
+        rm -f "$tmp"
+        fail "Could not set mode 600 on a temporary file for ${target}."
+    }
+    mv -f "$tmp" "$target" || {
+        rm -f "$tmp"
+        fail "Could not create ${target} from ${example}."
+    }
+    info "Created ${target} from $(basename -- "$example")."
+}

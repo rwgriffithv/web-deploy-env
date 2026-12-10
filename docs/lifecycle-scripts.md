@@ -1,0 +1,116 @@
+# Lifecycle Scripts
+
+- **Date:** 2026-12-10
+- **Status:** Implemented
+- **Rules:** `agent-dev-env/rules/scripting-standards.md` (§8, §12–§17),
+  `agent-dev-env/rules/env-standards.md` (§1, §4, §7).
+
+## Context
+
+The toolkit lifecycle scripts shared a pipeline
+(`setup-host.sh → bootstrap.sh → deploy.sh`, orchestrated by the parent
+`setup.sh`) but had drifted: copy-pasted logging, repeated Docker checks,
+inconsistent Compose identity, two different env-file initialization schemes,
+and ad-hoc cross-submodule library discovery. The deployment behavior was
+correct; the maintenance contract was implicit.
+
+This record captures the design that made the contract explicit. It is the
+durable companion to `docs/tmp/PLAN-lifecycle-script-standardization.md`; the
+rules remain the source of truth for the constraints.
+
+## Design Decisions
+
+### Script shapes
+
+Four shapes replace the old "everything is an idempotent stage" assumption:
+
+| Shape | Contract | Examples |
+|---|---|---|
+| Stage script | One lifecycle stage; convergent | `setup-host.sh`, `bootstrap.sh`, `deploy.sh`, `down.sh` |
+| Operational tool | Repeatable but not convergent; own safety guards | `backup.sh`, `restore.sh` |
+| Stack facade | Optional multi-command stack | `agent-dev-env/scripts/remote-dev.sh` |
+| Orchestrator | Ordered delegation only | parent `setup.sh` |
+
+Backup/restore keep their semantics and prefixed cron loggers. The orchestrator
+keeps a minimal local logger because it runs before submodules are available.
+
+### Shared libraries
+
+Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
+`set -euo pipefail` and pass their own paths and command arrays.
+
+| Library | Responsibility |
+|---|---|
+| `logging.sh` | `info`, `success`, `warn`, `fail`, `section`; `warn`/`fail` to stderr |
+| `docker.sh` | Docker/Compose/image preflight; `compose_literal_images` |
+| `host-guard.sh` | Host-only guard |
+| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example` |
+| `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`) |
+
+`agent-dev-env/scripts/lib/paths.sh` is the single cross-submodule resolver. It
+checks the requested libraries, so version skew names the missing file instead
+of failing on an unrelated import.
+
+### Compose identity
+
+Every Compose caller builds one pinned array:
+`-p <project>` (the single identity), absolute `-f`, `--project-directory`, and
+`--env-file` when it exists. `COMPOSE_PROJECT_NAME` is not exported. Teardown
+omits `--env-file` only when the file is lost, keeping the project pinned so
+`down.sh` works with an exported `DEPLOYMENT_NAME` and `remote-dev.sh down` works
+with an exported `REMOTE_DEV_PROJECT_NAME`.
+
+### Env initialization
+
+`bootstrap.sh` and `remote-dev.sh init` create a real env file from its example
+only when absent. Active assignments in the example are required and ship
+empty; any active value is blanked defensively in the new file, while comments
+and commented examples are preserved. Generated secrets fill an empty/commented
+assignment in place and never overwrite a non-empty value. Existing files are
+never overwritten, merged, migrated, or repaired; `--force` never touches them.
+Files are written atomically with mode `600`. `.env.app` is intentionally
+co-owned: the toolkit seeds the template, and the operator appends the parent
+app's keys from its `.env.example`.
+
+`remote-dev.sh config`, `down`, `status`, `logs`, and `shell` use inert
+placeholders so the Compose model validates and teardown stays reachable after
+`init` or a cleared secret; `up` still rejects empty required values.
+
+### Copy vs. symlink
+
+`--copy` applies only to declarative artifacts (Dockerfile, Compose file,
+Caddyfile, `.dockerignore`, devcontainer templates). Lifecycle scripts and
+shared skills are always symlinked; copying them would fork security-sensitive
+logic. Env files are created from examples, not copied as artifacts.
+
+### Contract enforcement
+
+The parent registry stays flat (`path|label`). `./setup.sh --check` verifies
+that every selected toolkit has executable `scripts/setup-host.sh` and
+`scripts/bootstrap.sh`; Step 2 fails on a missing/non-executable stage instead
+of skipping it. Each submodule's CI asserts the same paths; `web-deploy-env` CI
+also runs the shared library tests.
+
+## Blueprint
+
+- `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down}.sh`
+- `web-deploy-env/scripts/lib/{logging,docker,host-guard,env-init}.sh`
+- `web-deploy-env/scripts/tests/{env_test,docker_test,health_test}.sh`
+- `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
+- `agent-dev-env/scripts/lib/paths.sh`
+- `setup.sh` (`--check`, stage contract)
+- `web-deploy-env/templates/.env*.example`,
+  `agent-dev-env/remote-dev/.env.remote-dev.example`
+
+## Compliance
+
+- [x] Shared libraries are function-only; callers keep strict mode.
+- [x] `-p` plus absolute `-f`/`--project-directory` and a conditional
+  `--env-file` pin Compose; teardown works with a lost env file when the project
+  name is exported.
+- [x] Env files are copy-on-create, mode 600, never merged or migrated.
+- [x] Generated secrets are idempotent and never overwrite a non-empty value.
+- [x] Lifecycle scripts are always symlinked; `--copy` is declarative-only.
+- [x] Parent `setup.sh --check` is read-only and reports every failure.
+- [x] ShellCheck (plain and `-x`) and `bash -n` pass; library tests pass.
+- [x] Backup/restore semantics are unchanged.

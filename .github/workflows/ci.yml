@@ -9,15 +9,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify stage script contract
+        run: |
+          test -x scripts/setup-host.sh
+          test -x scripts/bootstrap.sh
       - name: ShellCheck
         uses: ludeeus/action-shellcheck@2.0.0
 
-  health-helper:
+  library-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Test health wait helper
         run: bash scripts/tests/health_test.sh
+      - name: Test env helpers
+        run: bash scripts/tests/env_test.sh
+      - name: Test Compose image extraction
+        run: bash scripts/tests/docker_test.sh
 
   changes:
     runs-on: ubuntu-latest
