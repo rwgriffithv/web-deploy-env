@@ -257,7 +257,7 @@ DOMAIN=
 TUNNEL_TOKEN=
 ```
 
-Application variables (admin credentials, etc.) belong in `.env.app`; the parent project's `.env.example` documents them.
+Application variables (including the first-admin credentials read by the seed job) belong in `.env.app`; the toolkit template seeds the admin keys, and the parent project's `.env.example` documents its remaining application keys.
 
 `bootstrap.sh` generates any missing shared or service signing secret and writes it to the file that owns it. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, private-media model, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, token model, revocation, app integration).
 
