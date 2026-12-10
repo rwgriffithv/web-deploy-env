@@ -465,20 +465,20 @@ func TestUploadGrants(t *testing.T) {
 
 func TestSettingsAndCounters(t *testing.T) {
 	db := openTestStore(t)
-	if db.GetSetting("missing") != nil {
-		t.Fatal("missing setting should be nil")
+	if value, err := db.GetSetting("missing"); err != nil || value != nil {
+		t.Fatalf("missing setting = %v, %v", value, err)
 	}
 	if err := db.SetSetting("rate_limit_public", "100"); err != nil {
 		t.Fatal(err)
 	}
-	if value := db.GetSetting("rate_limit_public"); value == nil || *value != "100" {
-		t.Fatalf("setting = %v", value)
+	if value, err := db.GetSetting("rate_limit_public"); err != nil || value == nil || *value != "100" {
+		t.Fatalf("setting = %v, %v", value, err)
 	}
 	if err := db.SetSetting("rate_limit_public", "200"); err != nil {
 		t.Fatal(err)
 	}
-	if value := db.GetSetting("rate_limit_public"); value == nil || *value != "200" {
-		t.Fatalf("setting overwrite = %v", value)
+	if value, err := db.GetSetting("rate_limit_public"); err != nil || value == nil || *value != "200" {
+		t.Fatalf("setting overwrite = %v, %v", value, err)
 	}
 	insertAsset(t, db, testAsset, "public")
 	if err := db.UpsertVariant(VariantRow{BlobID: testHash, Variant: "sm", Format: "jpg", Width: 1, Height: 1, Size: 7}); err != nil {

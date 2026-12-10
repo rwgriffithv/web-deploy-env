@@ -96,7 +96,7 @@ func (f *FFmpeg) Extract(ctx context.Context, request Request) (Result, error) {
 	width, height, err := f.imageSize(runCtx, request.OutputPath)
 	if err != nil {
 		_ = os.Remove(request.OutputPath)
-		return Result{}, fmt.Errorf("%w: %s", ErrDecode, err)
+		return Result{}, fmt.Errorf("%w: %w", ErrDecode, err)
 	}
 	info, err := os.Stat(request.OutputPath)
 	if err != nil || info.Size() == 0 {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -291,7 +292,7 @@ func scanMedia(row rowScanner) (*MediaRow, error) {
 		&media.Size, &width, &height, &media.Kind, &media.Visibility,
 		&media.CreatedAt, &referencedAt, &unreferencedAt,
 	); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
@@ -328,7 +329,7 @@ func scanBlob(row rowScanner) (*BlobRow, error) {
 		&blob.ID, &blob.Mime, &blob.Ext, &blob.Size, &width, &height,
 		&blob.Kind, &blob.CreatedAt,
 	); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
@@ -531,7 +532,7 @@ func (s *Store) GetVariant(blobID, variant, format string) (*VariantRow, error) 
 		 FROM variants WHERE blob_id = ? AND variant = ? AND format = ?`,
 		blobID, variant, format,
 	).Scan(&row.BlobID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -637,7 +638,7 @@ func (s *Store) ClaimUploadGrant(jti, uploadID string) (bool, error) {
 func (s *Store) GetUploadGrant(jti string) (string, bool, error) {
 	var uploadID string
 	err := s.db.QueryRow("SELECT upload_id FROM upload_grants WHERE jti = ?", jti).Scan(&uploadID)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	return uploadID, err == nil, err
@@ -679,12 +680,16 @@ func (s *Store) CleanupUploadGrants(seconds int) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (s *Store) GetSetting(key string) *string {
+func (s *Store) GetSetting(key string) (*string, error) {
 	var value string
-	if err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value); err != nil {
-		return nil
+	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	return &value
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
 }
 
 func (s *Store) SetSetting(key, value string) error {

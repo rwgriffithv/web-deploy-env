@@ -24,18 +24,10 @@ import (
 
 const maxPaginateOffset = 1<<53 - 1
 
-func clamp(value, min, maxValue int) int {
-	if value < min {
-		return min
-	}
-	if value > maxValue {
-		return maxValue
-	}
-	return value
-}
-
 // intQuery mirrors the TypeScript helper: absent, non-numeric, NaN, and
-// infinite values fall back; fractions floor; results are clamped.
+// infinite values fall back; fractions floor; results are clamped. Clamp in
+// float space before converting: int() on an out-of-range float is
+// implementation-defined and can wrap to a negative value.
 func intQuery(raw string, fallback, min, maxValue int) int {
 	if raw == "" {
 		return fallback
@@ -44,7 +36,14 @@ func intQuery(raw string, fallback, min, maxValue int) int {
 	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
 		return fallback
 	}
-	return clamp(int(math.Floor(parsed)), min, maxValue)
+	floored := math.Floor(parsed)
+	if floored < float64(min) {
+		return min
+	}
+	if floored > float64(maxValue) {
+		return maxValue
+	}
+	return int(floored)
 }
 
 func toFloat(value any) (float64, bool) {
@@ -68,7 +67,14 @@ func parseTTL(value any, fallback int) int {
 	if !ok || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed <= 0 {
 		return fallback
 	}
-	return clamp(int(math.Floor(parsed)), 60, 3600)
+	parsed = math.Floor(parsed)
+	if parsed < 60 {
+		return 60
+	}
+	if parsed > 3600 {
+		return 3600
+	}
+	return int(parsed)
 }
 
 func asRecord(body any) map[string]any {

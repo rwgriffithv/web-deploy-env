@@ -59,11 +59,17 @@ type Store struct {
 
 // New seeds absent rows from raw env values, then loads the stored values.
 // caps holds deployment-enforced upper bounds (e.g. max_upload_mb from
-// MEDIA_MAX_UPLOAD_MB); a stored row is never rewritten by the environment.
+// MEDIA_MAX_UPLOAD_MB). Caps apply to both seeds and loaded rows, but the
+// stored row itself is never rewritten: the effective value is bounded in
+// memory so lowering an environment cap takes effect without a migration.
 func New(db *store.Store, caps map[string]int, seeds map[string]string) (*Store, error) {
 	s := &Store{db: db, caps: caps, values: map[string]int{}}
 	for _, def := range Definitions {
-		if db.GetSetting(def.Key) != nil {
+		existing, err := db.GetSetting(def.Key)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
 			continue
 		}
 		parsed := def.Default
@@ -72,20 +78,24 @@ func New(db *store.Store, caps map[string]int, seeds map[string]string) (*Store,
 				parsed = n
 			}
 		}
-		if err := db.SetSetting(def.Key, strconv.Itoa(clamp(def, parsed))); err != nil {
+		if err := db.SetSetting(def.Key, strconv.Itoa(s.clamp(def, parsed))); err != nil {
 			return nil, err
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, def := range Definitions {
+		raw, err := db.GetSetting(def.Key)
+		if err != nil {
+			return nil, err
+		}
 		value := def.Default
-		if raw := db.GetSetting(def.Key); raw != nil {
+		if raw != nil {
 			if n, err := strconv.Atoi(*raw); err == nil {
 				value = n
 			}
 		}
-		s.values[def.Key] = clamp(def, value)
+		s.values[def.Key] = s.clamp(def, value)
 	}
 	return s, nil
 }
@@ -123,20 +133,22 @@ func (s *Store) Definitions() []Definition {
 
 func (s *Store) effectiveMax(key string) int {
 	def := byKey[key]
-	if cap, ok := s.caps[key]; ok && cap < def.Max {
-		return cap
+	if limit, ok := s.caps[key]; ok && limit < def.Max {
+		return limit
 	}
 	return def.Max
 }
 
-// clamp bounds a stored value to the definition's own range. Runtime caps
-// are enforced on writes only; an existing stored value is never rewritten.
-func clamp(def Definition, value int) int {
+// clamp bounds a value to the definition's range and the deployment cap.
+// The stored row is left untouched; only the effective in-memory value is
+// reduced.
+func (s *Store) clamp(def Definition, value int) int {
+	maxValue := s.effectiveMax(def.Key)
 	if value < def.Min {
 		return def.Min
 	}
-	if value > def.Max {
-		return def.Max
+	if value > maxValue {
+		return maxValue
 	}
 	return value
 }

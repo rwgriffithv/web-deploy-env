@@ -47,7 +47,10 @@ func DrainFileDeletions(ctx context.Context, deps Deps) (removed int, failed int
 		if blob != nil {
 			// The hash was re-ingested after the metadata purge; the active
 			// file belongs to the new blob row, so cancel the unlink.
-			_ = deps.DB.CompleteFileDeletion(ctx, item.Path)
+			if completeErr := deps.DB.CompleteFileDeletion(ctx, item.Path); completeErr != nil {
+				failed++
+				errs = append(errs, completeErr)
+			}
 			unlock()
 			continue
 		}

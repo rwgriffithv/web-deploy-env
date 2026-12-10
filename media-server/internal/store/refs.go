@@ -17,7 +17,7 @@ func scanReference(row rowScanner) (*Reference, error) {
 	var ref Reference
 	var payload string
 	if err := row.Scan(&ref.Namespace, &ref.Key, &ref.AssetID, &payload, &ref.CreatedAt, &ref.UpdatedAt); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err

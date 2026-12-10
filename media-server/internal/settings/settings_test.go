@@ -88,6 +88,40 @@ func TestRuntimeCaps(t *testing.T) {
 	}
 }
 
+func TestStoredValueAboveRuntimeCapIsClamped(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	// Simulate a row written while the deployment cap was higher.
+	if err := db.SetSetting("max_upload_mb", "500"); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := New(db, map[string]int{"max_upload_mb": 150}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := policy.Get("max_upload_mb"); got != 150 {
+		t.Fatalf("effective max_upload_mb = %d, want 150", got)
+	}
+	stored, err := db.GetSetting("max_upload_mb")
+	if err != nil || stored == nil || *stored != "500" {
+		t.Fatalf("stored row = %v, %v", stored, err)
+	}
+}
+
+func TestSeedAboveRuntimeCapIsClamped(t *testing.T) {
+	policy, db := newSettings(t, map[string]int{"max_upload_mb": 150}, map[string]string{"max_upload_mb": "500"})
+	if got := policy.Get("max_upload_mb"); got != 150 {
+		t.Fatalf("seeded max_upload_mb = %d, want 150", got)
+	}
+	stored, err := db.GetSetting("max_upload_mb")
+	if err != nil || stored == nil || *stored != "150" {
+		t.Fatalf("seed stored value = %v, %v", stored, err)
+	}
+}
+
 func TestSeedsOnlyFirstBoot(t *testing.T) {
 	policy, db := newSettings(t, nil, map[string]string{"private_url_ttl": "120"})
 	if policy.Get("private_url_ttl") != 120 {

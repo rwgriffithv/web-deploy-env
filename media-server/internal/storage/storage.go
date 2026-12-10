@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -127,7 +128,9 @@ func (s *FileStorage) PutFromTemp(tempPath, destPath string) error {
 		}
 	}
 	// The completion time, not the uploader's write time, is what the
-	// filesystem reconciler treats as "finished".
+	// filesystem reconciler treats as "finished". Best effort: the bytes are
+	// already in place and the mtime is already recent, so a timestamp failure
+	// must not reject an otherwise durable upload.
 	now := time.Now()
 	_ = os.Chtimes(destPath, now, now)
 	return syncDir(filepath.Dir(destPath))
@@ -166,11 +169,7 @@ func (s *FileStorage) copyAcrossDevices(source, destination string) error {
 }
 
 func isCrossDevice(err error) bool {
-	var linkErr *os.LinkError
-	if errors.As(err, &linkErr) {
-		return linkErr.Err.Error() == "invalid cross-device link"
-	}
-	return false
+	return errors.Is(err, syscall.EXDEV)
 }
 
 func syncFile(path string) error {
