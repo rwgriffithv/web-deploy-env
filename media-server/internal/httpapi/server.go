@@ -155,7 +155,7 @@ func (s *Server) withRateLimit(w http.ResponseWriter, r *http.Request) {
 			retry = 1
 		}
 		header.Set("Retry-After", strconv.Itoa(retry))
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "rate_limited"})
 		return
 	}
 	s.mux.ServeHTTP(w, r)
@@ -204,10 +204,10 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 // notFound mirrors Fastify's default 404 body, including for method
 // mismatches on known paths.
 func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusNotFound, map[string]any{
-		"message":    fmt.Sprintf("Route %s:%s not found", r.Method, r.URL.RequestURI()),
-		"error":      "Not Found",
-		"statusCode": http.StatusNotFound,
+	writeJSON(w, http.StatusNotFound, notFoundResponse{
+		Message:    fmt.Sprintf("Route %s:%s not found", r.Method, r.URL.RequestURI()),
+		Error:      "Not Found",
+		StatusCode: http.StatusNotFound,
 	})
 }
 
@@ -217,16 +217,16 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		if apiErr.Status == http.StatusServiceUnavailable {
 			s.counters.Overloaded().Add(1)
 		}
-		writeJSON(w, apiErr.Status, map[string]string{"error": apiErr.Message})
+		writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Message})
 		return
 	}
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "payload_too_large"})
+		writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "payload_too_large"})
 		return
 	}
 	s.logger.Error("request failed", "err", err, "method", r.Method, "url", r.URL.Path)
-	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
+	writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
 }
 
 // route registers one path and dispatches by method; HEAD falls back to GET
@@ -302,9 +302,9 @@ func (s *Server) routes() {
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
 	if !s.db.Ping(r.Context()) {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
+		writeJSON(w, http.StatusServiceUnavailable, healthResponse{Status: "error"})
 		return nil
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, healthResponse{Status: "ok"})
 	return nil
 }
