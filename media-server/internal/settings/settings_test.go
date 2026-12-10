@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 
@@ -14,7 +15,7 @@ func newSettings(t *testing.T, caps map[string]int, seeds map[string]string) (*S
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	policy, err := New(db, caps, seeds)
+	policy, err := New(context.Background(), db, caps, seeds)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +34,7 @@ func TestSeedsEveryDefinition(t *testing.T) {
 
 func TestUpdateValidatesAndPersists(t *testing.T) {
 	policy, db := newSettings(t, nil, nil)
-	updated, err := policy.Update(map[string]any{"rate_limit_public": float64(99)})
+	updated, err := policy.Update(context.Background(), map[string]any{"rate_limit_public": float64(99)})
 	if err != nil || updated["rate_limit_public"] != 99 {
 		t.Fatalf("update: %v, %v", updated, err)
 	}
@@ -45,14 +46,14 @@ func TestUpdateValidatesAndPersists(t *testing.T) {
 		{"not_a_setting": float64(1)},
 		{},
 	} {
-		if _, err := policy.Update(patch); err == nil {
+		if _, err := policy.Update(context.Background(), patch); err == nil {
 			t.Fatalf("expected rejection for %v", patch)
 		}
 	}
 	if policy.Get("rate_limit_public") != 99 {
 		t.Fatal("rejected update changed the value")
 	}
-	reloaded, err := New(db, nil, nil)
+	reloaded, err := New(context.Background(), db, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,11 +64,11 @@ func TestUpdateValidatesAndPersists(t *testing.T) {
 
 func TestUpdateRoundsLikeTypeScript(t *testing.T) {
 	policy, _ := newSettings(t, nil, nil)
-	updated, err := policy.Update(map[string]any{"rate_limit_public": 99.7})
+	updated, err := policy.Update(context.Background(), map[string]any{"rate_limit_public": 99.7})
 	if err != nil || updated["rate_limit_public"] != 100 {
 		t.Fatalf("fractional update: %v, %v", updated, err)
 	}
-	updated, err = policy.Update(map[string]any{"rate_limit_public": "120"})
+	updated, err = policy.Update(context.Background(), map[string]any{"rate_limit_public": "120"})
 	if err != nil || updated["rate_limit_public"] != 120 {
 		t.Fatalf("string update: %v, %v", updated, err)
 	}
@@ -80,10 +81,10 @@ func TestRuntimeCaps(t *testing.T) {
 			t.Fatalf("max_upload_mb max = %d, want 150", def.Max)
 		}
 	}
-	if _, err := policy.Update(map[string]any{"max_upload_mb": float64(151)}); err == nil {
+	if _, err := policy.Update(context.Background(), map[string]any{"max_upload_mb": float64(151)}); err == nil {
 		t.Fatal("expected cap rejection")
 	}
-	if updated, err := policy.Update(map[string]any{"max_upload_mb": float64(150)}); err != nil || updated["max_upload_mb"] != 150 {
+	if updated, err := policy.Update(context.Background(), map[string]any{"max_upload_mb": float64(150)}); err != nil || updated["max_upload_mb"] != 150 {
 		t.Fatalf("cap update: %v, %v", updated, err)
 	}
 }
@@ -95,17 +96,17 @@ func TestStoredValueAboveRuntimeCapIsClamped(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	// Simulate a row written while the deployment cap was higher.
-	if err := db.SetSetting("max_upload_mb", "500"); err != nil {
+	if err := db.SetSetting(context.Background(), "max_upload_mb", "500"); err != nil {
 		t.Fatal(err)
 	}
-	policy, err := New(db, map[string]int{"max_upload_mb": 150}, nil)
+	policy, err := New(context.Background(), db, map[string]int{"max_upload_mb": 150}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := policy.Get("max_upload_mb"); got != 150 {
 		t.Fatalf("effective max_upload_mb = %d, want 150", got)
 	}
-	stored, err := db.GetSetting("max_upload_mb")
+	stored, err := db.GetSetting(context.Background(), "max_upload_mb")
 	if err != nil || stored == nil || *stored != "500" {
 		t.Fatalf("stored row = %v, %v", stored, err)
 	}
@@ -116,7 +117,7 @@ func TestSeedAboveRuntimeCapIsClamped(t *testing.T) {
 	if got := policy.Get("max_upload_mb"); got != 150 {
 		t.Fatalf("seeded max_upload_mb = %d, want 150", got)
 	}
-	stored, err := db.GetSetting("max_upload_mb")
+	stored, err := db.GetSetting(context.Background(), "max_upload_mb")
 	if err != nil || stored == nil || *stored != "150" {
 		t.Fatalf("seed stored value = %v, %v", stored, err)
 	}
@@ -127,7 +128,7 @@ func TestSeedsOnlyFirstBoot(t *testing.T) {
 	if policy.Get("private_url_ttl") != 120 {
 		t.Fatalf("seeded ttl = %d", policy.Get("private_url_ttl"))
 	}
-	policy2, err := New(db, nil, map[string]string{"private_url_ttl": "300"})
+	policy2, err := New(context.Background(), db, nil, map[string]string{"private_url_ttl": "300"})
 	if err != nil {
 		t.Fatal(err)
 	}

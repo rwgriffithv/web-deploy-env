@@ -81,7 +81,7 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 	if !storage.IsValidHash(mediaID) {
 		return apierr.New(404, "not_found")
 	}
-	media, err := s.db.GetReferencedMedia(mediaID)
+	media, err := s.db.GetReferencedMedia(r.Context(), mediaID)
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 		if media.Kind != store.KindVideo {
 			return apierr.New(404, "not_found")
 		}
-		row, err := s.db.GetVariant(media.BlobID, poster.VariantName, poster.Format)
+		row, err := s.db.GetVariant(r.Context(), media.BlobID, poster.VariantName, poster.Format)
 		if err != nil {
 			return err
 		}

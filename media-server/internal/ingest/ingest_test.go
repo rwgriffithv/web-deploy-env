@@ -63,7 +63,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	policy, err := settings.New(db, nil, nil)
+	policy, err := settings.New(context.Background(), db, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestUnreferencedUploadIsNotRevived(t *testing.T) {
 	if first.Referenced || second.Referenced {
 		t.Fatal("uploads are unreferenced until an app creates a reference")
 	}
-	old, _ := f.db.GetMedia(first.ID)
+	old, _ := f.db.GetMedia(context.Background(), first.ID)
 	if old == nil || old.Referenced {
 		t.Fatalf("old asset must remain unreferenced: %+v", old)
 	}
@@ -239,14 +239,14 @@ func TestUnreferencedUploadIsNotRevived(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if live, _ := f.db.GetReferencedMedia(first.ID); live == nil {
+	if live, _ := f.db.GetReferencedMedia(context.Background(), first.ID); live == nil {
 		t.Fatal("referencing must make the asset live again")
 	}
 }
 
 func TestQuota(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.db.InsertBlob(store.NewBlob{
+	if _, err := f.db.InsertBlob(context.Background(), store.NewBlob{
 		ID: "d" + repeat("0", 63), Mime: "application/pdf",
 		Ext: "pdf", Size: 21 * 1024 * 1024 * 1024, Kind: store.KindDocument,
 	}); err != nil {
@@ -276,7 +276,7 @@ func TestVideoIngestGeneratesPoster(t *testing.T) {
 	if f.extractor.calls != 1 {
 		t.Fatalf("extractor calls = %d, want 1", f.extractor.calls)
 	}
-	variant, err := f.db.GetVariant(row.BlobID, poster.VariantName, poster.Format)
+	variant, err := f.db.GetVariant(context.Background(), row.BlobID, poster.VariantName, poster.Format)
 	if err != nil || variant == nil {
 		t.Fatalf("poster variant = %+v, %v", variant, err)
 	}
@@ -319,7 +319,7 @@ func TestDuplicateVideoReusesPoster(t *testing.T) {
 	if f.extractor.calls != 1 {
 		t.Fatalf("identical bytes must not be decoded twice, calls = %d", f.extractor.calls)
 	}
-	variants, err := f.db.ListVariants(first.BlobID)
+	variants, err := f.db.ListVariants(context.Background(), first.BlobID)
 	if err != nil || len(variants) != 1 {
 		t.Fatalf("variants = %+v, %v", variants, err)
 	}
@@ -350,7 +350,7 @@ func TestVideoPosterFailureRejectsUpload(t *testing.T) {
 			if !errors.As(err, &apiErr) || apiErr.Status != testCase.status {
 				t.Fatalf("error = %v, want status %d", err, testCase.status)
 			}
-			if blob, _ := f.db.GetBlob(hash); blob != nil {
+			if blob, _ := f.db.GetBlob(context.Background(), hash); blob != nil {
 				t.Fatal("a rejected video must not store blob metadata")
 			}
 			original, _ := f.storage.OriginalPath(hash, "mp4")
@@ -376,7 +376,7 @@ func TestAudioIngestDoesNotGeneratePoster(t *testing.T) {
 	if f.extractor.calls != 0 {
 		t.Fatalf("audio must not be decoded, calls = %d", f.extractor.calls)
 	}
-	if variants, err := f.db.ListVariants(row.BlobID); err != nil || len(variants) != 0 {
+	if variants, err := f.db.ListVariants(context.Background(), row.BlobID); err != nil || len(variants) != 0 {
 		t.Fatalf("audio variants = %+v, %v", variants, err)
 	}
 }

@@ -4,6 +4,7 @@
 package tus
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -104,7 +105,7 @@ func (s *Service) authorize(r *http.Request) error {
 	}
 	uploadID := strings.TrimPrefix(r.URL.Path, basePath+"/")
 	if uploadID != "" && uploadID != r.URL.Path {
-		bound, found, err := s.db.GetUploadGrant(grant.Jti)
+		bound, found, err := s.db.GetUploadGrant(r.Context(), grant.Jti)
 		if err != nil {
 			return err
 		}
@@ -186,8 +187,12 @@ func (s *Service) onUploadCreate(hook tusdhandler.HookEvent) (tusdhandler.HTTPRe
 		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, toTusError(err)
 	}
 	maxGB := s.settings.Get("max_total_gb")
+	// tusd's hook event does not carry the originating request context, so
+	// these two bookkeeping calls use a background context. They are the only
+	// store calls outside request/worker scope.
+	hookCtx := context.Background()
 	if maxGB > 0 {
-		usage, err := s.db.UsageBytes()
+		usage, err := s.db.UsageBytes(hookCtx)
 		if err != nil {
 			return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, err
 		}
@@ -202,7 +207,7 @@ func (s *Service) onUploadCreate(hook tusdhandler.HookEvent) (tusdhandler.HTTPRe
 	if err != nil {
 		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, err
 	}
-	claimed, err := s.db.ClaimUploadGrant(grant.Jti, id)
+	claimed, err := s.db.ClaimUploadGrant(hookCtx, grant.Jti, id)
 	if err != nil {
 		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, err
 	}

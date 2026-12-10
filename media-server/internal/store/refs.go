@@ -52,7 +52,7 @@ func (s *Store) GetReference(ctx context.Context, namespace, key string) (*Refer
 	if err != nil || ref == nil {
 		return ref, nil, err
 	}
-	asset, err := s.GetReferencedMedia(ref.AssetID)
+	asset, err := s.GetReferencedMedia(ctx, ref.AssetID)
 	if err != nil {
 		return nil, nil, err
 	}

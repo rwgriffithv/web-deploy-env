@@ -3,6 +3,7 @@
 package settings
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"sync"
@@ -63,10 +64,10 @@ type Store struct {
 // MEDIA_MAX_UPLOAD_MB). Caps apply to both seeds and loaded rows, but the
 // stored row itself is never rewritten: the effective value is bounded in
 // memory so lowering an environment cap takes effect without a migration.
-func New(db *store.Store, caps map[string]int, seeds map[string]string) (*Store, error) {
+func New(ctx context.Context, db *store.Store, caps map[string]int, seeds map[string]string) (*Store, error) {
 	s := &Store{db: db, caps: caps, values: map[string]int{}}
 	for _, def := range definitions {
-		existing, err := db.GetSetting(def.Key)
+		existing, err := db.GetSetting(ctx, def.Key)
 		if err != nil {
 			return nil, err
 		}
@@ -79,14 +80,14 @@ func New(db *store.Store, caps map[string]int, seeds map[string]string) (*Store,
 				parsed = n
 			}
 		}
-		if err := db.SetSetting(def.Key, strconv.Itoa(s.clamp(def, parsed))); err != nil {
+		if err := db.SetSetting(ctx, def.Key, strconv.Itoa(s.clamp(def, parsed))); err != nil {
 			return nil, err
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, def := range definitions {
-		raw, err := db.GetSetting(def.Key)
+		raw, err := db.GetSetting(ctx, def.Key)
 		if err != nil {
 			return nil, err
 		}
@@ -169,7 +170,7 @@ func toNumber(value any) (float64, bool) {
 	}
 }
 
-func (s *Store) Update(patch map[string]any) (map[string]int, error) {
+func (s *Store) Update(ctx context.Context, patch map[string]any) (map[string]int, error) {
 	type update struct {
 		key   string
 		value int
@@ -196,7 +197,7 @@ func (s *Store) Update(patch map[string]any) (map[string]int, error) {
 	for _, item := range updates {
 		values[item.key] = strconv.Itoa(item.value)
 	}
-	if err := s.db.SetSettings(values); err != nil {
+	if err := s.db.SetSettings(ctx, values); err != nil {
 		return nil, err
 	}
 	for _, item := range updates {

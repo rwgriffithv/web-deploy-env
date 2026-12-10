@@ -23,7 +23,7 @@ func ReconcileFiles(ctx context.Context, deps Deps) (removed int, failed int, er
 		}
 		unlock := deps.Locks.Lock(hash)
 		defer unlock()
-		blob, lookupErr := deps.DB.GetBlob(hash)
+		blob, lookupErr := deps.DB.GetBlob(ctx, hash)
 		if lookupErr != nil {
 			failed++
 			return lookupErr

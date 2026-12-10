@@ -198,7 +198,7 @@ func (s *Server) listMedia(w http.ResponseWriter, r *http.Request) error {
 	case store.VisibilityPublic, store.VisibilityPrivate:
 		visibility = store.Visibility(query.Get("visibility"))
 	}
-	items, err := s.db.ListMedia(store.ListOptions{Limit: limit, Offset: offset, Kind: kind, Visibility: visibility})
+	items, err := s.db.ListMedia(r.Context(), store.ListOptions{Limit: limit, Offset: offset, Kind: kind, Visibility: visibility})
 	if err != nil {
 		return err
 	}
@@ -211,7 +211,7 @@ func (s *Server) mediaOr404(r *http.Request) (*store.MediaRow, error) {
 	if !storage.IsValidHash(mediaID) {
 		return nil, apierr.New(404, "not_found")
 	}
-	media, err := s.db.GetMedia(mediaID)
+	media, err := s.db.GetMedia(r.Context(), mediaID)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +226,7 @@ func (s *Server) referencedOr404(r *http.Request) (*store.MediaRow, error) {
 	if !storage.IsValidHash(mediaID) {
 		return nil, apierr.New(404, "not_found")
 	}
-	media, err := s.db.GetReferencedMedia(mediaID)
+	media, err := s.db.GetReferencedMedia(r.Context(), mediaID)
 	if err != nil {
 		return nil, err
 	}
@@ -342,7 +342,7 @@ func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	updated, err := s.settings.Update(asRecord(body))
+	updated, err := s.settings.Update(r.Context(), asRecord(body))
 	if err != nil {
 		return err
 	}
@@ -351,11 +351,11 @@ func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
-	usage, err := s.db.UsageBytes()
+	usage, err := s.db.UsageBytes(r.Context())
 	if err != nil {
 		return err
 	}
-	media, variantCount, err := s.db.CountMedia()
+	media, variantCount, err := s.db.CountMedia(r.Context())
 	if err != nil {
 		return err
 	}

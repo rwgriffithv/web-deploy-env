@@ -66,7 +66,7 @@ func (g *Generator) Get(ctx context.Context, media *store.MediaRow, variant stri
 	if err != nil {
 		return Result{}, err
 	}
-	existing, err := g.db.GetVariant(media.BlobID, variant, string(format))
+	existing, err := g.db.GetVariant(ctx, media.BlobID, variant, string(format))
 	if err != nil {
 		return Result{}, err
 	}
@@ -117,14 +117,14 @@ func (g *Generator) generate(
 	unlock := g.locks.Lock(media.BlobID)
 	defer unlock()
 
-	blob, err := g.db.GetBlob(media.BlobID)
+	blob, err := g.db.GetBlob(ctx, media.BlobID)
 	if err != nil {
 		return Result{}, err
 	}
 	if blob == nil {
 		return Result{}, errors.New("media blob no longer exists")
 	}
-	if existing, err := g.db.GetVariant(media.BlobID, variant, string(format)); err != nil {
+	if existing, err := g.db.GetVariant(ctx, media.BlobID, variant, string(format)); err != nil {
 		return Result{}, err
 	} else if existing != nil && g.storage.Exists(filePath) {
 		return Result{Row: *existing, Path: filePath}, nil
@@ -145,7 +145,7 @@ func (g *Generator) generate(
 		return Result{}, err
 	}
 	g.counters.Transforms().Add(1)
-	if err := g.db.UpsertVariant(store.VariantRow{
+	if err := g.db.UpsertVariant(ctx, store.VariantRow{
 		BlobID:  media.BlobID,
 		Variant: variant,
 		Format:  string(format),
@@ -159,7 +159,7 @@ func (g *Generator) generate(
 		_ = g.storage.Remove(filePath)
 		return Result{}, err
 	}
-	row, err := g.db.GetVariant(media.BlobID, variant, string(format))
+	row, err := g.db.GetVariant(ctx, media.BlobID, variant, string(format))
 	if err != nil {
 		return Result{}, err
 	}

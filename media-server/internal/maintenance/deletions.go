@@ -37,7 +37,7 @@ func DrainFileDeletions(ctx context.Context, deps Deps) (removed int, failed int
 	errs := []error{}
 	for _, item := range items {
 		unlock := deps.Locks.Lock(item.BlobID)
-		blob, lookupErr := deps.DB.GetBlob(item.BlobID)
+		blob, lookupErr := deps.DB.GetBlob(ctx, item.BlobID)
 		if lookupErr != nil {
 			unlock()
 			failed++

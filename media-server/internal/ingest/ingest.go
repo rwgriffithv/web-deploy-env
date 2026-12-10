@@ -185,12 +185,12 @@ func detectMime(filePath string) (mime, ext string, ok bool) {
 	return "", "", false
 }
 
-func (s *Service) assertQuota(incomingBytes int64) error {
+func (s *Service) assertQuota(ctx context.Context, incomingBytes int64) error {
 	maxGB := s.settings.Get("max_total_gb")
 	if maxGB == 0 {
 		return nil
 	}
-	usage, err := s.db.UsageBytes()
+	usage, err := s.db.UsageBytes(ctx)
 	if err != nil {
 		return err
 	}
@@ -327,7 +327,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		if err != nil {
 			return nil, err
 		}
-		existing, err := s.db.GetVariant(hash, poster.VariantName, poster.Format)
+		existing, err := s.db.GetVariant(ctx, hash, poster.VariantName, poster.Format)
 		if err != nil {
 			return nil, err
 		}
@@ -351,7 +351,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 	unlock := s.locks.Lock(hash)
 	defer unlock()
 
-	existingBlob, err := s.db.GetBlob(hash)
+	existingBlob, err := s.db.GetBlob(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +376,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertQuota(info.Size()); err != nil {
+		if err := s.assertQuota(ctx, info.Size()); err != nil {
 			return nil, err
 		}
 		// Dedupe is storage-level: identical bytes keep one original and one
@@ -402,7 +402,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		if err != nil {
 			return nil, err
 		}
-		existing, err := s.db.GetVariant(hash, poster.VariantName, poster.Format)
+		existing, err := s.db.GetVariant(ctx, hash, poster.VariantName, poster.Format)
 		if err != nil {
 			return nil, err
 		}

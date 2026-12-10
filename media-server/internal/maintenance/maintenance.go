@@ -146,9 +146,9 @@ func ReclaimOrphanBlobs(ctx context.Context, deps Deps) (int, error) {
 }
 
 // SweepGrants removes stale upload grants after the configured grace.
-func SweepGrants(deps Deps) (int64, error) {
+func SweepGrants(ctx context.Context, deps Deps) (int64, error) {
 	seconds := int(hours(deps.Settings.Get("upload_grant_grace_hours")).Seconds())
-	return deps.DB.CleanupUploadGrants(seconds)
+	return deps.DB.CleanupUploadGrants(ctx, seconds)
 }
 
 // SweepTemp removes abandoned non-tus temporary files.
@@ -194,7 +194,7 @@ func RunGC(ctx context.Context, deps Deps) (GcResult, error) {
 		errs = append(errs, err)
 	}
 
-	grantCount, err := SweepGrants(deps)
+	grantCount, err := SweepGrants(ctx, deps)
 	result.RemovedGrants += grantCount
 	if err != nil {
 		errs = append(errs, err)

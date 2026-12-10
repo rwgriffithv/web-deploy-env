@@ -59,7 +59,9 @@ func New(cfg config.Config) (*Server, error) {
 		return nil, err
 	}
 	db.SetDeletionPlanner(fileStorage)
-	policy, err := settings.New(db, map[string]int{
+	// Server construction runs before request scope exists; the store calls are
+	// local SQLite initialization, so a background context is the boundary.
+	policy, err := settings.New(context.Background(), db, map[string]int{
 		"max_upload_mb": int(cfg.MaxUploadBytes / (1024 * 1024)),
 	}, cfg.SettingsSeeds)
 	if err != nil {
@@ -324,8 +326,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/", s.notFound)
 }
 
-func (s *Server) health(w http.ResponseWriter, _ *http.Request) error {
-	if !s.db.Ping() {
+func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
+	if !s.db.Ping(r.Context()) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
 		return nil
 	}

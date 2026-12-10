@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -410,7 +411,7 @@ func TestTusUploads(t *testing.T) {
 	}
 	// Ingest succeeded, but under the reference-first model an upload is not
 	// live until the app references it.
-	count, _, err := e.server.db.CountMedia()
+	count, _, err := e.server.db.CountMedia(context.Background())
 	if err != nil || count != 1 {
 		t.Fatalf("ingested asset count = %d, %v", count, err)
 	}

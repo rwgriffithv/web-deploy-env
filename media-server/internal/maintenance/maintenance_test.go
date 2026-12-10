@@ -39,7 +39,7 @@ func newDeps(t *testing.T) Deps {
 	}
 	db.SetDeletionPlanner(fileStorage)
 	t.Cleanup(func() { _ = db.Close() })
-	policy, err := settings.New(db, nil, nil)
+	policy, err := settings.New(context.Background(), db, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func writeStoredFile(t *testing.T, deps Deps, path string, modTime time.Time) {
 
 func insertBlob(t *testing.T, deps Deps) {
 	t.Helper()
-	if _, err := deps.DB.InsertBlob(store.NewBlob{
+	if _, err := deps.DB.InsertBlob(context.Background(), store.NewBlob{
 		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
 	}); err != nil {
 		t.Fatal(err)
@@ -77,7 +77,7 @@ func insertBlob(t *testing.T, deps Deps) {
 
 func insertAsset(t *testing.T, deps Deps, id string) {
 	t.Helper()
-	if _, err := deps.DB.InsertAsset(store.NewAsset{
+	if _, err := deps.DB.InsertAsset(context.Background(), store.NewAsset{
 		ID: id, BlobID: hash, OriginalName: "asset.png", Visibility: store.VisibilityPublic,
 	}); err != nil {
 		t.Fatal(err)
@@ -194,10 +194,10 @@ func TestPurgesUnreferencedAssetAndOrphanBlob(t *testing.T) {
 	if result.PurgedAssets != 1 || result.PurgedBlobs != 1 || result.RemovedFiles != 1 {
 		t.Fatalf("result = %+v", result)
 	}
-	if row, _ := deps.DB.GetMedia(assetID); row != nil {
+	if row, _ := deps.DB.GetMedia(context.Background(), assetID); row != nil {
 		t.Fatal("asset should be purged")
 	}
-	if row, _ := deps.DB.GetBlob(hash); row != nil {
+	if row, _ := deps.DB.GetBlob(context.Background(), hash); row != nil {
 		t.Fatal("blob should be purged")
 	}
 	if deps.Storage.Exists(original) {
@@ -228,10 +228,10 @@ func TestKeepsSharedBlobWhenOneAssetExpires(t *testing.T) {
 	if result.PurgedAssets != 1 || result.PurgedBlobs != 0 || result.RemovedFiles != 0 {
 		t.Fatalf("result = %+v", result)
 	}
-	if row, _ := deps.DB.GetBlob(hash); row == nil {
+	if row, _ := deps.DB.GetBlob(context.Background(), hash); row == nil {
 		t.Fatal("shared blob must survive")
 	}
-	if live, _ := deps.DB.GetReferencedMedia(secondID); live == nil {
+	if live, _ := deps.DB.GetReferencedMedia(context.Background(), secondID); live == nil {
 		t.Fatal("referenced asset must stay live")
 	}
 	if !deps.Storage.Exists(original) {
@@ -258,7 +258,7 @@ func TestReclaimsOrphanedBlob(t *testing.T) {
 	if result.PurgedAssets != 0 || result.PurgedBlobs != 1 || result.RemovedFiles != 1 {
 		t.Fatalf("result = %+v", result)
 	}
-	if row, _ := deps.DB.GetBlob(hash); row != nil {
+	if row, _ := deps.DB.GetBlob(context.Background(), hash); row != nil {
 		t.Fatal("orphaned blob should be purged")
 	}
 	if deps.Storage.Exists(original) {
@@ -332,7 +332,7 @@ func TestKeepsTusFilesOutOfTempSweep(t *testing.T) {
 func TestDiagnoseMissingFilesDoesNotDeleteMetadata(t *testing.T) {
 	deps := newDeps(t)
 	insertBlob(t, deps)
-	if _, err := deps.DB.InsertAsset(store.NewAsset{
+	if _, err := deps.DB.InsertAsset(context.Background(), store.NewAsset{
 		ID: missingID, BlobID: hash, OriginalName: "missing.png", Visibility: store.VisibilityPublic,
 	}); err != nil {
 		t.Fatal(err)
@@ -349,7 +349,7 @@ func TestDiagnoseMissingFilesDoesNotDeleteMetadata(t *testing.T) {
 	if result.MissingFiles != 1 {
 		t.Fatalf("missing = %d, result = %+v", result.MissingFiles, result)
 	}
-	if row, _ := deps.DB.GetReferencedMedia(missingID); row == nil {
+	if row, _ := deps.DB.GetReferencedMedia(context.Background(), missingID); row == nil {
 		t.Fatal("diagnostic must never delete metadata")
 	}
 }
@@ -416,7 +416,7 @@ func TestStartDrainsOutboxEvenWhenGCIsDisabled(t *testing.T) {
 	}
 	original, _ := deps.Storage.OriginalPath(hash, "png")
 	writeStoredFile(t, deps, original, time.Now())
-	if _, err := deps.Settings.Update(map[string]any{"gc_interval_hours": float64(0)}); err != nil {
+	if _, err := deps.Settings.Update(context.Background(), map[string]any{"gc_interval_hours": float64(0)}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

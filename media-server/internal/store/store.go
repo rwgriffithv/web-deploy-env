@@ -252,9 +252,9 @@ func (s *Store) SetDeletionPlanner(planner DeletionPlanner) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) Ping() bool {
+func (s *Store) Ping(ctx context.Context) bool {
 	var one int
-	return s.db.QueryRow("SELECT 1").Scan(&one) == nil
+	return s.db.QueryRowContext(ctx, "SELECT 1").Scan(&one) == nil
 }
 
 // withTx runs a write transaction. The connection uses _txlock=immediate, so
@@ -347,8 +347,8 @@ func scanBlob(row rowScanner) (*BlobRow, error) {
 
 // InsertBlob records immutable content metadata. Identical bytes are
 // idempotent: an existing blob row is returned unchanged.
-func (s *Store) InsertBlob(blob NewBlob) (*BlobRow, error) {
-	_, err := s.db.Exec(
+func (s *Store) InsertBlob(ctx context.Context, blob NewBlob) (*BlobRow, error) {
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO blobs (id, mime, ext, size, width, height, kind)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO NOTHING`,
@@ -357,7 +357,7 @@ func (s *Store) InsertBlob(blob NewBlob) (*BlobRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	row, err := s.GetBlob(blob.ID)
+	row, err := s.GetBlob(ctx, blob.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -367,17 +367,17 @@ func (s *Store) InsertBlob(blob NewBlob) (*BlobRow, error) {
 	return row, nil
 }
 
-func (s *Store) GetBlob(id string) (*BlobRow, error) {
+func (s *Store) GetBlob(ctx context.Context, id string) (*BlobRow, error) {
 	return scanBlob(
-		s.db.QueryRow(`SELECT id, mime, ext, size, width, height, kind, created_at FROM blobs WHERE id = ?`, id),
+		s.db.QueryRowContext(ctx, `SELECT id, mime, ext, size, width, height, kind, created_at FROM blobs WHERE id = ?`, id),
 	)
 }
 
 // InsertAsset records one logical instance of a blob. Every upload creates a
 // new asset, even when the bytes already exist. New assets are unreferenced
 // until an app creates an asset_refs row.
-func (s *Store) InsertAsset(asset NewAsset) (*MediaRow, error) {
-	_, err := s.db.Exec(
+func (s *Store) InsertAsset(ctx context.Context, asset NewAsset) (*MediaRow, error) {
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO assets (id, blob_id, original_name, visibility)
 		 VALUES (?, ?, ?, ?)`,
 		asset.ID, asset.BlobID, asset.OriginalName, asset.Visibility,
@@ -385,7 +385,7 @@ func (s *Store) InsertAsset(asset NewAsset) (*MediaRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	row, err := s.GetMedia(asset.ID)
+	row, err := s.GetMedia(ctx, asset.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -449,9 +449,9 @@ func (s *Store) IngestAssetWithVariant(
 	return row, err
 }
 
-func (s *Store) GetMedia(id string) (*MediaRow, error) {
+func (s *Store) GetMedia(ctx context.Context, id string) (*MediaRow, error) {
 	return scanMedia(
-		s.db.QueryRow(`SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ?`, id),
+		s.db.QueryRowContext(ctx, `SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ?`, id),
 	)
 }
 
@@ -463,15 +463,15 @@ func getMediaTx(ctx context.Context, tx *sql.Tx, id string) (*MediaRow, error) {
 
 // GetReferencedMedia returns an asset only while at least one app reference
 // keeps it live. Reference removal replaces soft-delete as the logical delete.
-func (s *Store) GetReferencedMedia(id string) (*MediaRow, error) {
+func (s *Store) GetReferencedMedia(ctx context.Context, id string) (*MediaRow, error) {
 	return scanMedia(
-		s.db.QueryRow(`SELECT `+mediaColumns+` FROM `+mediaFrom+`
+		s.db.QueryRowContext(ctx, `SELECT `+mediaColumns+` FROM `+mediaFrom+`
 		 WHERE a.id = ? AND a.unreferenced_at IS NULL
 		   AND EXISTS (SELECT 1 FROM asset_refs r WHERE r.asset_id = a.id)`, id),
 	)
 }
 
-func (s *Store) ListMedia(options ListOptions) ([]MediaRow, error) {
+func (s *Store) ListMedia(ctx context.Context, options ListOptions) ([]MediaRow, error) {
 	query := `SELECT ` + mediaColumns + ` FROM ` + mediaFrom + `
 		WHERE a.unreferenced_at IS NULL
 		  AND EXISTS (SELECT 1 FROM asset_refs r WHERE r.asset_id = a.id)`
@@ -486,7 +486,7 @@ func (s *Store) ListMedia(options ListOptions) ([]MediaRow, error) {
 	}
 	query += " ORDER BY a.created_at DESC, a.id DESC LIMIT ? OFFSET ?"
 	args = append(args, options.Limit, options.Offset)
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -525,9 +525,9 @@ func (s *Store) ListReferencedAssets(ctx context.Context) ([]MediaRow, error) {
 	return items, rows.Err()
 }
 
-func (s *Store) GetVariant(blobID, variant, format string) (*VariantRow, error) {
+func (s *Store) GetVariant(ctx context.Context, blobID, variant, format string) (*VariantRow, error) {
 	var row VariantRow
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT blob_id, variant, format, width, height, size, created_at
 		 FROM variants WHERE blob_id = ? AND variant = ? AND format = ?`,
 		blobID, variant, format,
@@ -541,8 +541,8 @@ func (s *Store) GetVariant(blobID, variant, format string) (*VariantRow, error) 
 	return &row, nil
 }
 
-func (s *Store) UpsertVariant(row VariantRow) error {
-	_, err := s.db.Exec(
+func (s *Store) UpsertVariant(ctx context.Context, row VariantRow) error {
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO variants (blob_id, variant, format, width, height, size)
 		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(blob_id, variant, format) DO UPDATE SET
@@ -552,8 +552,8 @@ func (s *Store) UpsertVariant(row VariantRow) error {
 	return err
 }
 
-func (s *Store) ListVariants(blobID string) ([]VariantRow, error) {
-	rows, err := s.db.Query(
+func (s *Store) ListVariants(ctx context.Context, blobID string) ([]VariantRow, error) {
+	rows, err := s.db.QueryContext(ctx,
 		"SELECT blob_id, variant, format, width, height, size, created_at FROM variants WHERE blob_id = ?",
 		blobID,
 	)
@@ -592,23 +592,23 @@ func listVariantsTx(ctx context.Context, tx *sql.Tx, blobID string) ([]VariantRo
 	return items, rows.Err()
 }
 
-func (s *Store) UsageBytes() (int64, error) {
+func (s *Store) UsageBytes(ctx context.Context) (int64, error) {
 	var total int64
-	if err := s.db.QueryRow("SELECT COALESCE(SUM(size), 0) FROM blobs").Scan(&total); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(size), 0) FROM blobs").Scan(&total); err != nil {
 		return 0, err
 	}
 	var variants int64
-	if err := s.db.QueryRow("SELECT COALESCE(SUM(size), 0) FROM variants").Scan(&variants); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(size), 0) FROM variants").Scan(&variants); err != nil {
 		return 0, err
 	}
 	return total + variants, nil
 }
 
-func (s *Store) CountMedia() (media, variants int, err error) {
-	if err = s.db.QueryRow("SELECT COUNT(*) FROM assets").Scan(&media); err != nil {
+func (s *Store) CountMedia(ctx context.Context) (media, variants int, err error) {
+	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM assets").Scan(&media); err != nil {
 		return 0, 0, err
 	}
-	err = s.db.QueryRow("SELECT COUNT(*) FROM variants").Scan(&variants)
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM variants").Scan(&variants)
 	return media, variants, err
 }
 
@@ -623,8 +623,8 @@ func (s *Store) CountReferencedAssets(ctx context.Context) (int, error) {
 	return count, err
 }
 
-func (s *Store) ClaimUploadGrant(jti, uploadID string) (bool, error) {
-	result, err := s.db.Exec(
+func (s *Store) ClaimUploadGrant(ctx context.Context, jti, uploadID string) (bool, error) {
+	result, err := s.db.ExecContext(ctx,
 		"INSERT INTO upload_grants (jti, upload_id) VALUES (?, ?) ON CONFLICT(jti) DO NOTHING",
 		jti, uploadID,
 	)
@@ -635,9 +635,9 @@ func (s *Store) ClaimUploadGrant(jti, uploadID string) (bool, error) {
 	return changed > 0, err
 }
 
-func (s *Store) GetUploadGrant(jti string) (string, bool, error) {
+func (s *Store) GetUploadGrant(ctx context.Context, jti string) (string, bool, error) {
 	var uploadID string
-	err := s.db.QueryRow("SELECT upload_id FROM upload_grants WHERE jti = ?", jti).Scan(&uploadID)
+	err := s.db.QueryRowContext(ctx, "SELECT upload_id FROM upload_grants WHERE jti = ?", jti).Scan(&uploadID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -669,8 +669,8 @@ func (s *Store) ListOrphanedBlobsOlderThan(ctx context.Context, grace time.Durat
 	return items, rows.Err()
 }
 
-func (s *Store) CleanupUploadGrants(seconds int) (int64, error) {
-	result, err := s.db.Exec(
+func (s *Store) CleanupUploadGrants(ctx context.Context, seconds int) (int64, error) {
+	result, err := s.db.ExecContext(ctx,
 		"DELETE FROM upload_grants WHERE created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)",
 		"-"+strconv.Itoa(seconds)+" seconds",
 	)
@@ -680,9 +680,9 @@ func (s *Store) CleanupUploadGrants(seconds int) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (s *Store) GetSetting(key string) (*string, error) {
+func (s *Store) GetSetting(ctx context.Context, key string) (*string, error) {
 	var value string
-	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -692,8 +692,8 @@ func (s *Store) GetSetting(key string) (*string, error) {
 	return &value, nil
 }
 
-func (s *Store) SetSetting(key, value string) error {
-	_, err := s.db.Exec(
+func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO settings (key, value) VALUES (?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
 		   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
@@ -704,7 +704,7 @@ func (s *Store) SetSetting(key, value string) error {
 
 // SetSettings writes several settings in one transaction so a mid-loop
 // failure cannot leave a partially applied policy.
-func (s *Store) SetSettings(values map[string]string) error {
+func (s *Store) SetSettings(ctx context.Context, values map[string]string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
