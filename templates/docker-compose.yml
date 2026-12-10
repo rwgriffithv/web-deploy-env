@@ -151,6 +151,10 @@ services:
     env_file:
       - .env.media
     environment:
+      # MEDIA_MAX_UPLOAD_MB is intentionally not forwarded here: the media
+      # service reads its own value from .env.media. The same name in .env is
+      # the Caddy edge cap. The two settings are independent and the lower
+      # effective limit applies.
       - MEDIA_PORT=${MEDIA_PORT:-8081}
       - MEDIA_DATA_DIR=/app/data/media
       - MEDIA_DB_PATH=/app/data/media/db/media.db

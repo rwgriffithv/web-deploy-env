@@ -244,6 +244,10 @@ Configuration is split across four files, all created by `bootstrap.sh` (mode 60
 
 The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.media.example`](templates/.env.media.example), and [`templates/.env.auth.example`](templates/.env.auth.example). This README describes ownership and precedence, not a second copy of that list.
 
+The shared configuration model and format-selection rules are in [`agent-dev-env/rules/configuration-standards.md`](../agent-dev-env/rules/configuration-standards.md). It explains when a value belongs in an env file, Compose, service code, or the database settings store.
+
+`MEDIA_MAX_UPLOAD_MB` is intentionally present in two files with two scopes: `.env` is the Caddy edge cap, and `.env.media` is the media service cap. They are independent; the lower effective limit applies.
+
 **Convention:** required values are uncommented and empty; optional values are commented out with their default noted; generated secrets are created by `bootstrap.sh` when missing. The same convention applies to the parent project's `.env.example`.
 
 Required deployment values (empty until set in `.env`):

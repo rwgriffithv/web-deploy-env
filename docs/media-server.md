@@ -72,7 +72,12 @@ The authoritative variable names, defaults, and comments are [`templates/.env.me
 
 The service reads only `.env.media` plus the shared values Compose forwards explicitly. Runtime limits are stored in SQLite and can be changed by an admin at any time (Admin → Media in the web app, or `PATCH /media/api/v1/settings`). Environment values only seed the defaults on first boot; after that the database is authoritative.
 
-`MEDIA_MAX_UPLOAD_MB` and the `max_upload_mb` setting are deliberately separate mechanisms: Caddy enforces the edge cap on proxied request bodies, while the media service enforces its own configured cap for tus and the internal API. The effective limit is the more restrictive of the two. Changing the environment value does not rewrite a value already stored in the database; the settings API reports the effective maximum.
+`MEDIA_MAX_UPLOAD_MB` appears in two files with two scopes:
+
+- `.env` holds the **Caddy edge cap** for `/media/uploads*`. Compose forwards it to Caddy only.
+- `.env.media` holds the **media service cap** and seeds the `max_upload_mb` setting. The media service enforces it for tus and the internal API.
+
+The two settings are independent; the effective limit is the more restrictive of the two. Changing the `.env.media` value does not rewrite a value already stored in the database; the settings API reports the effective maximum. Change an initialized deployment through the settings API or the admin Media page, not the env file.
 
 Two body limits apply inside the media service: JSON and form bodies are capped at 1 MiB, while file bytes stream through the upload routes and are bounded by the upload cap (`MEDIA_MAX_UPLOAD_MB` / `max_upload_mb`) and the Caddy edge cap. File bytes must go through the streamed/tus routes, never a JSON body.
 

@@ -64,6 +64,8 @@ The authoritative variable names, defaults, and comments are [`templates/.env.au
 
 Only the signing secret and listen/storage settings are deployment environment (`.env.auth` / `.env`), changed by restart. Everything else — token TTLs, password minimum, rate limits, audit retention — is a **runtime setting** in the `settings` table, exactly like the media server: the env values only **seed first boot**, after which the database is authoritative and env changes do nothing. Read/write them via the management settings API (`GET`/`PATCH /auth/api/v1/settings`, service token) or an admin UI built on it; changes apply immediately to new tokens/limits (already-issued tokens keep their baked-in lifetimes).
 
+The shared configuration layering and format-selection rules are in [`agent-dev-env/rules/configuration-standards.md`](../../agent-dev-env/rules/configuration-standards.md).
+
 `AUTH_DATA_DIR` and `AUTH_DB_PATH` are independent settings (the DB path does not derive from the data dir) — set both together outside compose. Already-issued tokens keep the TTL they were minted with.
 
 ## API

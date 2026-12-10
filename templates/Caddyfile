@@ -42,6 +42,9 @@ http://{$DOMAIN} {
 	}
 
 	# Resumable uploads (authorized by short-lived upload grants).
+	# MEDIA_MAX_UPLOAD_MB here is the Caddy edge cap from .env. The media
+	# service has its own MEDIA_MAX_UPLOAD_MB in .env.media; the lower effective
+	# limit applies.
 	handle /media/uploads* {
 		request_body {
 			max_size {$MEDIA_MAX_UPLOAD_MB:100}MB
