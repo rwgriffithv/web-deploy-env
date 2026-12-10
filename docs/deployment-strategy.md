@@ -20,13 +20,13 @@ Deployment (runtime only):
 2. **`project-repo` (build stage `build`)**: Inherits from `web-deploy-ts-base`. Installs project dependencies, runs the app build, and optionally compiles the one-shot seed command. Does **not** include agent/dev tooling.
 3. **`project-repo` (prod stage)**: Copies only the build artifacts from the `build` stage into a fresh `web-deploy-ts-base` layer for the smallest possible production image and framework for extensibility. If the app defines `build:seed`, the compiled `dist/` one-shot command is copied too; apps without one get an empty directory and must remove the `seed` service from the Compose template, because `deploy.sh` runs it whenever it is present.
 4. **`web-deploy-go-base`**: The Go backend service runtime: Debian slim + CA certificates + UID 1000 `developer`, with **no Node.js and no Go toolchain**. Built by bootstrap from `Dockerfile.go-base`.
-5. **Go service image**: A `golang` builder stage compiles each service binary. The auth service is static and runs on `web-deploy-go-base` (`templates/Dockerfile.go`); the media service is built with cgo against libvips and carries `libvips42` plus `ffmpeg` in its runtime image (`media-server/Dockerfile`).
+5. **Go service image**: A `golang` builder stage compiles each service binary. The auth service is static and runs on `web-deploy-go-base` (`templates/Dockerfile.go-service`); the media service is built with cgo against libvips and carries `libvips42` plus `ffmpeg` in its runtime image (`media-server/Dockerfile`).
 
 Development (never deployed):
 
 6. **`web-deploy-dev-base`**: Inherits `web-deploy-ts-base` and adds the Go toolchain plus native build and test dependencies (C compiler, `pkg-config`, libvips headers, ffmpeg). Built by bootstrap from `Dockerfile.dev-base` with a fixed registry-relative name. It installs `/etc/profile.d/go.sh` so login shells keep the Go paths after Debian `/etc/profile` resets `PATH`. The media service uses it as its cgo builder, and parent-project development containers build on it; it is never a runtime base.
 
-Docker images are single-parent, so the development base cannot inherit both runtime bases. It inherits the app base and layers the Go toolchain on top; the Go runtime base stays minimal and toolchain-free. The Go toolchain therefore lives in exactly one place - the development base - while both runtime bases remain deployment-only. The auth service's `Dockerfile.go` also has a `golang` *builder* stage that compiles the binary; it is discarded and never part of a runtime base.
+Docker images are single-parent, so the development base cannot inherit both runtime bases. It inherits the app base and layers the Go toolchain on top; the Go runtime base stays minimal and toolchain-free. The Go toolchain therefore lives in exactly one place - the development base - while both runtime bases remain deployment-only. The auth service's `Dockerfile.go-service` also has a `golang` *builder* stage that compiles the binary; it is discarded and never part of a runtime base.
 
 > **Optional override:** Set `APP_DEV_BASE_IMAGE` in `.env` to use a custom build base for including extra dependencies at build time. Set `APP_PROD_BASE_IMAGE` in `.env` to use a custom production image instead of the image provided by this toolkit.
 
@@ -44,7 +44,7 @@ The authoritative list of variable names, defaults, and comments is the `.env.ex
 | Template | Configuration method |
 |---|---|
 | `Dockerfile.ts` | Docker `ARG` defaults for the registry prefix and the app build/prod base names |
-| `Dockerfile.go` | Docker `ARG` defaults for the registry prefix, builder image, and main package |
+| `Dockerfile.go-service` | Docker `ARG` defaults for the registry prefix, builder image, and main package |
 | `.dockerignore` | Static exclusion list |
 | `docker-compose.yml` | Build args from `.env`, per-service `env_file`, explicit shared `environment:` values, and volume/port interpolation |
 | `Caddyfile` | Caddy native `{$VAR:default}` for the domain, ports, and upload cap |

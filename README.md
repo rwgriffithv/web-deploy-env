@@ -67,7 +67,7 @@ Five long-running Docker services plus a one-shot seed job, connected over two i
 | **caddy** | `caddy:2.11.9-alpine` | frontend + backend | Security gateway — reverse proxy, security headers, network isolation |
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, signed private reads |
-| **auth** | Build from `templates/Dockerfile.go` with context `auth-server/` (Go) | backend only | Identity: accounts, password login, access/refresh tokens, revocation (apps own roles) |
+| **auth** | Build from `templates/Dockerfile.go-service` with context `auth-server/` (Go) | backend only | Identity: accounts, password login, access/refresh tokens, revocation (apps own roles) |
 | **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-account initialization; run by `deploy.sh` after auth health and before the app is (re)started |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
@@ -212,7 +212,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | Component | Purpose |
 | --- | --- |
 | **Configuration** | Setup the host with dependencies and bootstrap project configs. |
-| **Templates** | Standardized `Caddyfile`, `docker-compose.yml`, `Dockerfile.ts` (app), `Dockerfile.go` (Go services), and `.dockerignore`. |
+| **Templates** | Standardized `Caddyfile`, `docker-compose.yml`, `Dockerfile.ts` (app), `Dockerfile.go-service` (Go services), and `.dockerignore`. |
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, signed private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, access/refresh tokens, revocation, sessions, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Deployment** | Multi-stage build and container orchestration logic. |

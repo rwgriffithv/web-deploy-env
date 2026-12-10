@@ -7,7 +7,7 @@
 #
 #   docker build -t local/auth-server:dev \
 #     --build-arg IMAGE_REGISTRY=local \
-#     -f web-deploy-env/templates/Dockerfile.go web-deploy-env/auth-server
+#     -f web-deploy-env/templates/Dockerfile.go-service web-deploy-env/auth-server
 #
 # Runtime is web-deploy-go-base (Debian slim + CA certs + UID 1000 developer),
 # built by bootstrap.sh from Dockerfile.go-base. It is separate from the Node

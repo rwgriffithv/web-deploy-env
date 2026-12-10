@@ -180,7 +180,7 @@ services:
   auth:
     build:
       context: ./web-deploy-env/auth-server
-      dockerfile: ../templates/Dockerfile.go
+      dockerfile: ../templates/Dockerfile.go-service
       args:
         - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-auth:latest"

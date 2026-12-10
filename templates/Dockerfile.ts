@@ -18,7 +18,7 @@
 # Next.js standalone output and runs as the non-root developer user.
 #
 # APP_DEV_BASE_IMAGE and APP_PROD_BASE_IMAGE are registry-relative names;
-# IMAGE_REGISTRY is the single registry prefix (matching Dockerfile.go).
+# IMAGE_REGISTRY is the single registry prefix (matching Dockerfile.go-service).
 ARG IMAGE_REGISTRY=local
 ARG APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest
 ARG APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest
