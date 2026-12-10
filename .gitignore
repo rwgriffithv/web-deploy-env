@@ -31,10 +31,8 @@ Thumbs.db
 # =========================
 # Protects API keys if you ever use Claude/OpenAI alongside Ollama
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*
+!.env.*.example
 
 # =========================
 # Logs
