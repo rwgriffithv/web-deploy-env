@@ -65,6 +65,10 @@ type settingsUpdateResponse struct {
 	Settings map[string]int `json:"settings"`
 }
 
+// storageStats keeps the historical wire names even though they read inverted:
+// Media is the count of referenced assets (the admin UI's "media" gauge) and
+// Assets is the total asset-row count. The names are part of the published
+// contract, so they are documented rather than renamed.
 type storageStats struct {
 	Bytes    int64 `json:"bytes"`
 	Media    int64 `json:"media"`

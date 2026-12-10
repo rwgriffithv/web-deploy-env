@@ -142,7 +142,7 @@ Generic purposes (the app owns the effect):
 ```
 POST /auth/api/v1/users/:sub/tokens   (service token) {purpose, ttlSeconds?} → {token, expiresAt, purpose}
 GET  /auth/api/v1/users/:sub/tokens   (service token) ?purpose=&limit=&offset=
-                                     → {items: [{jti, purpose, expiresAt, consumedAt, createdAt}], limit, offset}
+                                     → {items: [{jti, purpose, expiresAt, consumedAt, createdAt}], total, limit, offset}
 POST /auth/api/v1/tokens/confirm      (service token) {token, purpose} → {sub, username, purpose}
 ```
 

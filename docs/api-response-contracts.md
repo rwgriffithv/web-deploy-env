@@ -4,7 +4,9 @@
 - **Status:** Active.
 - **Scope:** `auth-server/internal/httpapi` and `media-server/internal/httpapi`.
 - **Consumers:** `src/lib/auth-client.ts` and `src/lib/media-client.ts` (runtime
-  guards), plus any backend caller of the management APIs.
+  guards that validate the fields the app consumes), plus any backend caller of
+  the management APIs. Clients are expected to follow this contract; the guards
+  are not a full-schema assertion.
 
 ## Context
 
@@ -32,7 +34,9 @@ rule, number type, nesting, or status code changed.
    `writeJSON` call whose payload is a direct map composite literal.
 4. **`writeJSON` encodes before the header.** A marshal failure now returns
    `500 {"error":"internal_error"}` instead of an empty response with the
-   intended status.
+   intended status. That fallback body is the one deliberate exception to
+   "every response is a named struct": it is a hand-written literal because the
+   encoder itself has failed, and it still matches `errorResponse`.
 5. **This record.** The durable description lives here; `go-standards.md`
    points at it.
 
@@ -106,7 +110,9 @@ guard; do not add a silent map literal.
 - Number types are preserved exactly (`int` vs `int64`); `json.Number` is not
   introduced into responses.
 - Paginated lists are initialized slices, so an empty page is `[]`, not `null`.
-- Domain types are embedded, never re-declared.
+- Domain types are reused as fields, never re-declared with copied JSON tags.
+- `storageStats` keeps its historical names despite reading inverted: `media`
+  is the referenced-asset count and `assets` is the total asset-row count.
 
 ## Compliance
 
@@ -121,11 +127,11 @@ Each service's `internal/httpapi/responses_test.go` contains:
 exercise the real handlers and store. When changing a response:
 
 1. Update the struct in `responses.go`.
-2. Update the matching consumer guard in the web app if the contract really
-   changed.
+2. Update any web-app code that depends on the changed fields; the runtime
+   guards only cover the fields the app consumes.
 3. Update the unit and HTTP contract tests together.
-4. Run `gofmt -l .`, `go vet ./...`, and `go test -race ./...` from the
-   service module.
+4. Run `gofmt -l .`, `go vet ./...`, `staticcheck ./...`, and
+   `go test -race ./...` from the service module.
 
 The contract is the JSON, not the Go type names. Key sets, omission behavior,
 number representation, and status codes are the review surface.

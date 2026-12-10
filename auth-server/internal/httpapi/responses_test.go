@@ -243,7 +243,8 @@ func TestWriteJSONEncodesBeforeWritingStatus(t *testing.T) {
 	})
 }
 
-// TestWriteJSONRejectsMapLiterals is the mechanical guard against the debt// returning: a handler must pass a named response type, not a map literal.
+// TestWriteJSONRejectsMapLiterals is the mechanical guard against regressing to
+// map literals: a handler must pass a named response type, not a map literal.
 // Indirect maps (assigned to a local first) are covered by the contract tests
 // and review; see docs/api-response-contracts.md.
 func TestWriteJSONRejectsMapLiterals(t *testing.T) {
