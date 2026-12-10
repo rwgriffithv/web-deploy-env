@@ -43,7 +43,7 @@ Caddy
 ```
 
 - `media` joins only the `backend` network (no internet access).
-- One process: Go (`net/http`) + libvips via govips (cgo) + ffmpeg/ffprobe for video posters + SQLite. No Redis, no worker.
+- One process: Go (`net/http`) + libvips via govips (cgo) + ffmpeg/ffprobe for video posters + SQLite. No Redis; file deletion runs in an in-process background worker.
 - Runs as the `developer` user (UID 1000), like the other containers.
 
 ## Storage layout
