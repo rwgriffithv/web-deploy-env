@@ -58,6 +58,7 @@ func TestIntQuery(t *testing.T) {
 		{name: "above maximum clamps", raw: "201", fallback: 50, min: 1, max: 200, want: 200},
 		{name: "huge positive clamps before conversion", raw: "1e300", fallback: 50, min: 1, max: 200, want: 200},
 		{name: "huge negative clamps before conversion", raw: "-1e300", fallback: 50, min: 1, max: 200, want: 1},
+		{name: "pagination offset clamps portably", raw: "9223372036854775807", fallback: 0, min: 0, max: maxPaginateOffset, want: maxPaginateOffset},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

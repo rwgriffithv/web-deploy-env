@@ -15,7 +15,10 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/validate"
 )
 
-const maxPaginateOffset = 1<<53 - 1
+// maxPaginateOffset matches the TS helper's 2^53 bound in spirit but stays
+// portable: on a 32-bit build an untyped 1<<53 converted to int would not
+// compile. A 2^31-1 offset is far beyond any real table.
+const maxPaginateOffset = math.MaxInt32
 
 func asInteger(value any) (int64, bool) {
 	number, ok := value.(float64)

@@ -22,7 +22,10 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
-const maxPaginateOffset = 1<<53 - 1
+// maxPaginateOffset matches the TS helper's 2^53 bound in spirit but stays
+// portable: on a 32-bit build an untyped 1<<53 converted to int would not
+// compile. A 2^31-1 offset is far beyond any real table.
+const maxPaginateOffset = math.MaxInt32
 
 // intQuery mirrors the TypeScript helper: absent, non-numeric, NaN, and
 // infinite values fall back; fractions floor; results are clamped. Clamp in
