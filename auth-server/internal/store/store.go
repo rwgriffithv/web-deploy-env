@@ -5,6 +5,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -190,7 +191,7 @@ func scanUser(row rowScanner) (*UserRecord, error) {
 		&u.Sub, &u.Username, &banned, &banReason, &u.Name, &u.PasswordHash,
 		&isActive, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt, &deletedAt,
 	); err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
@@ -331,13 +332,82 @@ func (s *Store) UpdateProfile(sub string, patch ProfilePatch) (*UserRecord, erro
 	return s.GetUserBySub(sub)
 }
 
-func (s *Store) SetPassword(sub, passwordHash string) error {
-	_, err := s.db.Exec(
+// SetPasswordAndRevoke changes the password and invalidates every existing
+// session in one transaction. A password change that commits without revoking
+// refresh tokens would leave stolen sessions usable, so callers must not split
+// these writes.
+func (s *Store) SetPasswordAndRevoke(sub, passwordHash string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := setPasswordAndRevoke(tx, sub, passwordHash); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetPasswordWithResetToken consumes one password-reset token and changes the
+// password in a single transaction. It returns false when the token was already
+// consumed (a concurrent confirmation won), leaving the password unchanged.
+func (s *Store) SetPasswordWithResetToken(sub, jti, passwordHash string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.Exec(
+		`UPDATE account_tokens SET consumed_at = `+updatedAt+`
+		 WHERE jti = ? AND sub = ? AND purpose = 'password_reset' AND consumed_at IS NULL`,
+		jti, sub,
+	)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if changed != 1 {
+		return false, nil
+	}
+	if err := setPasswordAndRevoke(tx, sub, passwordHash); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// setPasswordAndRevoke performs the writes shared by every password change:
+// update the hash, bump the token version, revoke refresh tokens, and consume
+// outstanding reset links.
+func setPasswordAndRevoke(tx *sql.Tx, sub, passwordHash string) error {
+	if _, err := tx.Exec(
 		`UPDATE users SET password_hash = ?, token_version = token_version + 1,
 		   updated_at = `+updatedAt+` WHERE sub = ?`,
 		passwordHash, sub,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE refresh_tokens SET revoked_at = `+updatedAt+`
+		 WHERE sub = ? AND revoked_at IS NULL`,
+		sub,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE account_tokens SET consumed_at = `+updatedAt+`
+		 WHERE sub = ? AND purpose = 'password_reset' AND consumed_at IS NULL`,
+		sub,
+	); err != nil {
+		return err
+	}
+	return nil
 }
 
 // BumpTokenVersion invalidates every outstanding access token for the user.
@@ -419,12 +489,16 @@ func (s *Store) CountUsers() (total, active int, err error) {
 	return total, active, err
 }
 
-func (s *Store) GetSetting(key string) *string {
+func (s *Store) GetSetting(key string) (*string, error) {
 	var value string
-	if err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value); err != nil {
-		return nil
+	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	return &value
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
 }
 
 func (s *Store) SetSetting(key, value string) error {

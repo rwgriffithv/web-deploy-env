@@ -83,14 +83,21 @@ func main() {
 	logger.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = httpServer.Shutdown(shutdownCtx)
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		logger.Error("shutdown failed", "err", err)
+	}
 }
 
 // healthcheck probes the local /healthz endpoint and returns a process exit
 // code for Docker's HEALTHCHECK.
 func healthcheck(port int) int {
-	client := &http.Client{Timeout: 5 * time.Second}
-	response, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", port))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/healthz", port), nil)
+	if err != nil {
+		return 1
+	}
+	response, err := (&http.Client{}).Do(request)
 	if err != nil {
 		return 1
 	}

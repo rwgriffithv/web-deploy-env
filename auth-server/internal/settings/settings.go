@@ -3,6 +3,7 @@
 package settings
 
 import (
+	"math"
 	"strconv"
 	"sync"
 
@@ -54,7 +55,11 @@ type Store struct {
 // values. A row that already exists is never rewritten.
 func New(db *store.Store, seeds map[string]string) (*Store, error) {
 	for _, def := range Definitions {
-		if db.GetSetting(def.Key) != nil {
+		existing, err := db.GetSetting(def.Key)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
 			continue
 		}
 		raw, ok := seeds[def.Key]
@@ -70,7 +75,10 @@ func New(db *store.Store, seeds map[string]string) (*Store, error) {
 	}
 	s := &Store{db: db, values: map[string]int{}}
 	for _, def := range Definitions {
-		raw := db.GetSetting(def.Key)
+		raw, err := db.GetSetting(def.Key)
+		if err != nil {
+			return nil, err
+		}
 		value := def.Default
 		if raw != nil {
 			if n, err := strconv.Atoi(*raw); err == nil {
@@ -118,10 +126,10 @@ func (s *Store) Update(patch map[string]any) (map[string]int, error) {
 			return nil, apierr.New(400, "unknown_setting: "+key)
 		}
 		number, ok := toFloat(raw)
-		if !ok || number < float64(def.Min) || number > float64(def.Max) {
+		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < float64(def.Min) || number > float64(def.Max) {
 			return nil, apierr.New(400, "invalid_setting: "+key+" ("+strconv.Itoa(def.Min)+"-"+strconv.Itoa(def.Max)+")")
 		}
-		value := int(round(number))
+		value := int(math.Round(number))
 		updates = append(updates, update{key: key, value: value})
 	}
 	if len(updates) == 0 {
@@ -157,13 +165,6 @@ func toFloat(value any) (float64, bool) {
 	default:
 		return 0, false
 	}
-}
-
-func round(value float64) int64 {
-	if value < 0 {
-		return int64(value - 0.5)
-	}
-	return int64(value + 0.5)
 }
 
 func clamp(def Definition, value int) int {

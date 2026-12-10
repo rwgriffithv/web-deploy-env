@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strconv"
 )
 
@@ -103,7 +104,7 @@ func (s *Store) GetRefreshByHash(tokenHash string) (*RefreshTokenRow, error) {
 		&row.Jti, &row.Sub, &row.FamilyID, &row.TokenHash, &row.TokenVersion, &row.ExpiresAt,
 		&replaced, &revoked, &row.CreatedAt,
 	)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -235,7 +236,7 @@ func (s *Store) HasActiveRefreshFamily(sub, familyID string, now int64) (bool, e
 		 WHERE sub = ? AND family_id = ? AND revoked_at IS NULL AND expires_at > ? LIMIT 1`,
 		sub, familyID, now,
 	).Scan(&one)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	return err == nil, err
@@ -260,9 +261,19 @@ func (s *Store) RevokeTokenJti(jti, sub string, expiresAt int64) error {
 	return err
 }
 
-func (s *Store) IsTokenRevoked(jti string) bool {
+// IsTokenRevoked reports whether the jti is on the denylist. A store failure
+// is returned rather than collapsed into "not revoked", so an outage cannot
+// silently re-enable a revoked token.
+func (s *Store) IsTokenRevoked(jti string) (bool, error) {
 	var one int
-	return s.db.QueryRow("SELECT 1 FROM revoked_tokens WHERE jti = ?", jti).Scan(&one) == nil
+	err := s.db.QueryRow("SELECT 1 FROM revoked_tokens WHERE jti = ?", jti).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) PruneRevokedTokens(now int64) (int64, error) {
@@ -309,7 +320,7 @@ func (s *Store) GetAccountTokenByHash(tokenHash string) (*AccountTokenRow, error
 		 FROM account_tokens WHERE token_hash = ?`,
 		tokenHash,
 	).Scan(&row.Jti, &row.Sub, &purpose, &row.TokenHash, &row.ExpiresAt, &consumed, &row.CreatedAt)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -371,18 +382,6 @@ func (s *Store) ConsumeAccountToken(jti string) (bool, error) {
 	}
 	changed, err := result.RowsAffected()
 	return changed > 0, err
-}
-
-func (s *Store) ConsumeAllAccountTokens(sub, purpose string) (int64, error) {
-	result, err := s.db.Exec(
-		`UPDATE account_tokens SET consumed_at = `+updatedAt+`
-		 WHERE sub = ? AND purpose = ? AND consumed_at IS NULL`,
-		sub, purpose,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
 }
 
 func (s *Store) PruneExpiredAccountTokens(now int64) (int64, error) {

@@ -93,36 +93,47 @@ func NewFamilyID() string {
 
 // ResolveAccessUser resolves an access token to its live user record:
 // signature and expiry, then existence, deletion, activation, ban, the
-// revocation counter, the jti denylist, and the session family. It returns
-// nil for every ordinary failure so callers answer with one generic error.
+// revocation counter, the jti denylist, and the session family. Ordinary
+// failures return (nil, nil, nil) so callers answer with one generic error;
+// store failures are returned so an outage is not reported as a bad token.
 func ResolveAccessUser(
 	cfg config.Config,
 	db *store.Store,
 	raw string,
 	now time.Time,
-) (*token.Claims, *store.UserRecord) {
+) (*token.Claims, *store.UserRecord, error) {
 	if cfg.SigningSecret == "" || raw == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	claims, ok := token.VerifyAccessToken(cfg.SigningSecret, raw, now)
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	user, err := db.GetUserBySub(claims.Sub)
-	if err != nil || user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now.Unix()) {
-		return nil, nil
+	if err != nil {
+		return nil, nil, fmt.Errorf("look up access user: %w", err)
+	}
+	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now.Unix()) {
+		return nil, nil, nil
 	}
 	if int(claims.TV) != user.TokenVersion {
-		return nil, nil
+		return nil, nil, nil
 	}
-	if db.IsTokenRevoked(claims.Jti) {
-		return nil, nil
+	revoked, err := db.IsTokenRevoked(claims.Jti)
+	if err != nil {
+		return nil, nil, fmt.Errorf("check access token revocation: %w", err)
+	}
+	if revoked {
+		return nil, nil, nil
 	}
 	active, err := db.HasActiveRefreshFamily(user.Sub, claims.Fam, now.Unix())
-	if err != nil || !active {
-		return nil, nil
+	if err != nil {
+		return nil, nil, fmt.Errorf("check refresh family: %w", err)
 	}
-	return claims, user
+	if !active {
+		return nil, nil, nil
+	}
+	return claims, user, nil
 }
 
 // Audit records an event. Best effort: auditing must never fail the

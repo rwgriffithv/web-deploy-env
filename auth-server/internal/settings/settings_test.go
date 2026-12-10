@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -73,6 +74,20 @@ func TestUpdateValidation(t *testing.T) {
 	}
 	if updated["login_rate_limit_per_ip"] != 42 || updated["audit_retention_days"] != 0 {
 		t.Fatalf("unexpected update: %v", updated)
+	}
+	if _, err := policy.Update(map[string]any{"login_rate_limit_per_ip": float64(42)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policy.Update(map[string]any{"login_rate_limit_per_ip": 42.6}); err != nil {
+		t.Fatal(err)
+	}
+	if policy.Get("login_rate_limit_per_ip") != 43 {
+		t.Fatalf("fractional update = %d, want 43", policy.Get("login_rate_limit_per_ip"))
+	}
+	for _, bad := range []any{math.NaN(), math.Inf(1), math.Inf(-1), 1e300, -1e300} {
+		if _, err := policy.Update(map[string]any{"login_rate_limit_per_ip": bad}); err == nil {
+			t.Fatalf("expected rejection for %v", bad)
+		}
 	}
 	if _, err := policy.Update(map[string]any{"nope": float64(1)}); err == nil {
 		t.Fatal("unknown key must fail")

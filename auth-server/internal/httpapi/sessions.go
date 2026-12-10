@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -34,7 +35,10 @@ func (s *Server) requireAccess(r *http.Request) (*accessClaims, error) {
 	if s.cfg.SigningSecret == "" {
 		return nil, apierr.New(503, "signing_secret_not_configured")
 	}
-	claims, user := access.ResolveAccessUser(s.cfg, s.db, access.BearerToken(r.Header.Get("Authorization")), time.Now())
+	claims, user, err := access.ResolveAccessUser(s.cfg, s.db, access.BearerToken(r.Header.Get("Authorization")), time.Now())
+	if err != nil {
+		return nil, err
+	}
 	if claims == nil || user == nil {
 		return nil, apierr.New(401, "invalid_access_token")
 	}
@@ -165,7 +169,9 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) error {
 	if row.RevokedAt != nil {
 		// A rotated-away token presented again means it leaked: kill the family.
 		if row.ReplacedByJti != nil {
-			_, _ = s.db.RevokeRefreshFamily(row.FamilyID)
+			if _, err := s.db.RevokeRefreshFamily(row.FamilyID); err != nil {
+				return fmt.Errorf("revoke reused refresh family: %w", err)
+			}
 			ip := clientIP(r)
 			access.Audit(s.db, &row.Sub, "session.reuse_detected", map[string]any{"familyId": row.FamilyID}, &ip)
 			return apierr.New(401, "refresh_reuse_detected")
@@ -193,7 +199,9 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) error {
 	if !rotated {
 		// Lost a race with a concurrent rotation: indistinguishable from
 		// reuse, so fail closed and kill the family.
-		_, _ = s.db.RevokeRefreshFamily(row.FamilyID)
+		if _, err := s.db.RevokeRefreshFamily(row.FamilyID); err != nil {
+			return fmt.Errorf("revoke racing refresh family: %w", err)
+		}
 		ip := clientIP(r)
 		access.Audit(s.db, &row.Sub, "session.reuse_detected", map[string]any{"familyId": row.FamilyID}, &ip)
 		return apierr.New(401, "refresh_reuse_detected")
@@ -222,6 +230,8 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if row != nil {
+			// Best effort: logout must clear the browser session even if the
+			// server-side revocation fails; the refresh token still expires.
 			_, _ = s.db.RevokeRefreshFamily(row.FamilyID)
 			ip := clientIP(r)
 			access.Audit(s.db, &row.Sub, "session.revoked", map[string]any{"familyId": row.FamilyID}, &ip)
@@ -265,7 +275,9 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 			if row != nil && row.Sub == auth.user.Sub {
-				_, _ = s.db.RevokeRefreshFamily(row.FamilyID)
+				if _, err := s.db.RevokeRefreshFamily(row.FamilyID); err != nil {
+					return fmt.Errorf("revoke refresh family: %w", err)
+				}
 				access.Audit(s.db, &auth.user.Sub, "session.revoked", map[string]any{"familyId": row.FamilyID}, &ip)
 			}
 		}
@@ -316,12 +328,10 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.db.SetPassword(auth.user.Sub, newHash); err != nil {
+	// Any password change invalidates outstanding reset links for this user.
+	if err := s.db.SetPasswordAndRevoke(auth.user.Sub, newHash); err != nil {
 		return err
 	}
-	_, _ = s.db.RevokeAllRefreshTokens(auth.user.Sub)
-	// Any password change invalidates outstanding reset links for this user.
-	_, _ = s.db.ConsumeAllAccountTokens(auth.user.Sub, "password_reset")
 	access.Audit(s.db, &auth.user.Sub, "password.changed", nil, &ip)
 
 	updated, err := s.db.GetUserBySub(auth.user.Sub)
@@ -470,22 +480,19 @@ func (s *Server) passwordResetConfirm(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	consumed, err := s.db.ConsumeAccountToken(jti)
+	newHash, err := password.Hash(newPassword)
+	if err != nil {
+		return err
+	}
+	// The token is consumed in the same transaction as the password update, so
+	// a store failure cannot burn a still-valid reset link.
+	consumed, err := s.db.SetPasswordWithResetToken(user.Sub, jti, newHash)
 	if err != nil {
 		return err
 	}
 	if !consumed {
 		return apierr.New(401, "invalid_token")
 	}
-	newHash, err := password.Hash(newPassword)
-	if err != nil {
-		return err
-	}
-	if err := s.db.SetPassword(user.Sub, newHash); err != nil {
-		return err
-	}
-	_, _ = s.db.RevokeAllRefreshTokens(user.Sub)
-	_, _ = s.db.ConsumeAllAccountTokens(user.Sub, "password_reset")
 	ip := clientIP(r)
 	access.Audit(s.db, &user.Sub, "password.reset_completed", nil, &ip)
 	writeJSON(w, 200, map[string]bool{"success": true})

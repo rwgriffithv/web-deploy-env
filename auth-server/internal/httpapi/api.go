@@ -22,6 +22,11 @@ func asInteger(value any) (int64, bool) {
 	if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number != math.Trunc(number) {
 		return 0, false
 	}
+	// The largest float64 below 2^63 converts safely; 2^63 itself and anything
+	// larger overflow int64, so reject them before converting.
+	if number < math.MinInt64 || number >= math.MaxInt64 {
+		return 0, false
+	}
 	return int64(number), true
 }
 
@@ -432,11 +437,9 @@ func (s *Server) adminResetPassword(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	if err := s.db.SetPassword(user.Sub, hash); err != nil {
+	if err := s.db.SetPasswordAndRevoke(user.Sub, hash); err != nil {
 		return err
 	}
-	_, _ = s.db.RevokeAllRefreshTokens(user.Sub)
-	_, _ = s.db.ConsumeAllAccountTokens(user.Sub, "password_reset")
 	access.Audit(s.db, &user.Sub, "password.reset", nil, nil)
 	writeJSON(w, 200, map[string]any{"success": true, "changed": true})
 	return nil
@@ -450,7 +453,9 @@ func (s *Server) revokeTokens(w http.ResponseWriter, r *http.Request) error {
 	if err := s.db.BumpTokenVersion(user.Sub); err != nil {
 		return err
 	}
-	_, _ = s.db.RevokeAllRefreshTokens(user.Sub)
+	if _, err := s.db.RevokeAllRefreshTokens(user.Sub); err != nil {
+		return err
+	}
 	access.Audit(s.db, &user.Sub, "tokens.revoked", nil, nil)
 	writeJSON(w, 200, map[string]bool{"success": true})
 	return nil
@@ -553,7 +558,10 @@ func (s *Server) introspect(w http.ResponseWriter, r *http.Request) error {
 			raw = value
 		}
 	}
-	claims, user := access.ResolveAccessUser(s.cfg, s.db, raw, time.Now())
+	claims, user, err := access.ResolveAccessUser(s.cfg, s.db, raw, time.Now())
+	if err != nil {
+		return err
+	}
 	if claims == nil || user == nil {
 		writeJSON(w, 200, map[string]bool{"active": false})
 		return nil
