@@ -32,13 +32,13 @@ type counters struct {
 	rateLimited   atomic.Int64
 }
 
-func (c *counters) snapshot() map[string]int64 {
-	return map[string]int64{
-		"requests":      c.requests.Load(),
-		"logins":        c.logins.Load(),
-		"loginFailures": c.loginFailures.Load(),
-		"refreshes":     c.refreshes.Load(),
-		"rateLimited":   c.rateLimited.Load(),
+func (c *counters) snapshot() authCounterSnapshot {
+	return authCounterSnapshot{
+		Requests:      c.requests.Load(),
+		Logins:        c.logins.Load(),
+		LoginFailures: c.loginFailures.Load(),
+		Refreshes:     c.refreshes.Load(),
+		RateLimited:   c.rateLimited.Load(),
 	}
 }
 
@@ -144,11 +144,11 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		if apiErr.Status == 429 {
 			s.metrics.rateLimited.Add(1)
 		}
-		writeJSON(w, apiErr.Status, map[string]string{"error": apiErr.Message})
+		writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Message})
 		return
 	}
 	s.logger.Error("request failed", "err", err, "method", r.Method, "url", r.URL.Path)
-	writeJSON(w, 500, map[string]string{"error": "internal_error"})
+	writeJSON(w, 500, errorResponse{Error: "internal_error"})
 }
 
 func (s *Server) rateLimited(w http.ResponseWriter, resetAt time.Time) error {
@@ -246,9 +246,9 @@ func (s *Server) routes() {
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
 	if !s.db.Ping(r.Context()) {
-		writeJSON(w, 503, map[string]string{"status": "error"})
+		writeJSON(w, 503, healthResponse{Status: "error"})
 		return nil
 	}
-	writeJSON(w, 200, map[string]string{"status": "ok"})
+	writeJSON(w, 200, healthResponse{Status: "ok"})
 	return nil
 }

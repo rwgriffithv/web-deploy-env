@@ -1024,6 +1024,19 @@ func TestContractAuthTokenAndEventEnvelopes(t *testing.T) {
 		"id", "sub", "type", "metadata", "ip", "createdAt")
 	assertKind(t, "listEvents.items[0].id", event["id"], "number")
 	assertKind(t, "listEvents.items[0].type", event["type"], "string")
+
+	// Empty lists must be [] rather than null at the HTTP boundary.
+	emptySub := env.createUser(t, "contract-empty-tokens", "password123")
+	status, emptyTokens := env.doRaw(t, "GET", "/auth/api/v1/users/"+emptySub+"/tokens", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("empty token list = %d %v", status, emptyTokens)
+	}
+	assertKind(t, "emptyTokens.items", emptyTokens["items"], "array")
+	status, emptyEvents := env.doRaw(t, "GET", "/auth/api/v1/events?type=never.happened", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("empty event list = %d %v", status, emptyEvents)
+	}
+	assertKind(t, "emptyEvents.items", emptyEvents["items"], "array")
 }
 
 // TestContractAuthSettingsStatsAndReset pins settings, stats, GC,
