@@ -4,10 +4,11 @@
 
 ## Auth-server redesign — asymmetric signing + JWKS
 
-- **Status:** planning; owned by `docs/tmp/PLAN-auth-redesign.md` (temporary
-  path; promote to committed architecture docs when approved). Implementation is
-  gated on the full architecture session. Do not add asymmetric signing or JWKS
-  piecemeal before that plan is approved.
+- **Status:** planning; owned by the parent project's
+  `docs/tmp/PLAN-auth-redesign.md` (temporary path; promote to committed
+  architecture docs when approved). Implementation is gated on the full
+  architecture session. Do not add asymmetric signing or JWKS piecemeal before
+  that plan is approved.
 - **Scope:** replace the current HMAC access-token signing with asymmetric keys
   (Ed25519/RSA) and a JWKS endpoint so resource services and edge verifiers can
   validate access and capability tokens locally without holding the signing
