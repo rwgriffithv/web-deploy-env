@@ -20,7 +20,7 @@ type Definition struct {
 	Unit    string `json:"unit,omitempty"`
 }
 
-var Definitions = []Definition{
+var definitions = []Definition{
 	{Key: "rate_limit_public", Label: "Public read requests per IP", Default: 240, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "rate_limit_private", Label: "Private read requests per IP", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "rate_limit_upload", Label: "Upload requests per IP", Default: 20, Min: 1, Max: 100000, Unit: "req/window"},
@@ -42,13 +42,14 @@ var Definitions = []Definition{
 	{Key: "gc_interval_hours", Label: "Maintenance GC interval (0 = off)", Default: 24, Min: 0, Max: 720, Unit: "hours"},
 }
 
-var byKey = func() map[string]Definition {
-	index := make(map[string]Definition, len(Definitions))
-	for _, def := range Definitions {
-		index[def.Key] = def
+func definition(key string) (Definition, bool) {
+	for _, def := range definitions {
+		if def.Key == key {
+			return def, true
+		}
 	}
-	return index
-}()
+	return Definition{}, false
+}
 
 type Store struct {
 	mu     sync.RWMutex
@@ -64,7 +65,7 @@ type Store struct {
 // memory so lowering an environment cap takes effect without a migration.
 func New(db *store.Store, caps map[string]int, seeds map[string]string) (*Store, error) {
 	s := &Store{db: db, caps: caps, values: map[string]int{}}
-	for _, def := range Definitions {
+	for _, def := range definitions {
 		existing, err := db.GetSetting(def.Key)
 		if err != nil {
 			return nil, err
@@ -84,7 +85,7 @@ func New(db *store.Store, caps map[string]int, seeds map[string]string) (*Store,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, def := range Definitions {
+	for _, def := range definitions {
 		raw, err := db.GetSetting(def.Key)
 		if err != nil {
 			return nil, err
@@ -122,18 +123,17 @@ func (s *Store) All() map[string]int {
 
 // Definitions reports each definition with its effective (capped) maximum.
 func (s *Store) Definitions() []Definition {
-	out := make([]Definition, 0, len(Definitions))
-	for _, def := range Definitions {
+	out := make([]Definition, 0, len(definitions))
+	for _, def := range definitions {
 		capped := def
-		capped.Max = s.effectiveMax(def.Key)
+		capped.Max = s.effectiveMax(def)
 		out = append(out, capped)
 	}
 	return out
 }
 
-func (s *Store) effectiveMax(key string) int {
-	def := byKey[key]
-	if limit, ok := s.caps[key]; ok && limit < def.Max {
+func (s *Store) effectiveMax(def Definition) int {
+	if limit, ok := s.caps[def.Key]; ok && limit < def.Max {
 		return limit
 	}
 	return def.Max
@@ -143,7 +143,7 @@ func (s *Store) effectiveMax(key string) int {
 // The stored row is left untouched; only the effective in-memory value is
 // reduced.
 func (s *Store) clamp(def Definition, value int) int {
-	maxValue := s.effectiveMax(def.Key)
+	maxValue := s.effectiveMax(def)
 	if value < def.Min {
 		return def.Min
 	}
@@ -176,12 +176,12 @@ func (s *Store) Update(patch map[string]any) (map[string]int, error) {
 	}
 	updates := []update{}
 	for key, raw := range patch {
-		def, ok := byKey[key]
+		def, ok := definition(key)
 		if !ok {
 			return nil, apierr.New(400, "unknown_setting: "+key)
 		}
 		number, ok := toNumber(raw)
-		maxValue := s.effectiveMax(key)
+		maxValue := s.effectiveMax(def)
 		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < float64(def.Min) || number > float64(maxValue) {
 			return nil, apierr.New(400, "invalid_setting: "+key+" ("+strconv.Itoa(def.Min)+"-"+strconv.Itoa(maxValue)+")")
 		}

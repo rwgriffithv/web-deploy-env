@@ -23,8 +23,8 @@ func newSettings(t *testing.T, caps map[string]int, seeds map[string]string) (*S
 
 func TestSeedsEveryDefinition(t *testing.T) {
 	policy, _ := newSettings(t, nil, nil)
-	if len(policy.All()) != len(Definitions) {
-		t.Fatalf("settings = %d, definitions = %d", len(policy.All()), len(Definitions))
+	if len(policy.All()) != len(definitions) {
+		t.Fatalf("settings = %d, definitions = %d", len(policy.All()), len(definitions))
 	}
 	if policy.Get("max_total_gb") != 20 {
 		t.Fatalf("max_total_gb = %d", policy.Get("max_total_gb"))

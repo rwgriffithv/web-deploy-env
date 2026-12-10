@@ -20,7 +20,7 @@ type Definition struct {
 	Unit    string `json:"unit,omitempty"`
 }
 
-var Definitions = []Definition{
+var definitions = []Definition{
 	{Key: "access_ttl_seconds", Label: "Access token lifetime", Default: 28800, Min: 60, Max: 604800, Unit: "seconds"},
 	{Key: "refresh_ttl_seconds", Label: "Refresh token lifetime", Default: 2592000, Min: 3600, Max: 7776000, Unit: "seconds"},
 	{Key: "token_ttl_seconds", Label: "Default account-token lifetime", Default: 3600, Min: 60, Max: 3600, Unit: "seconds"},
@@ -37,13 +37,14 @@ var Definitions = []Definition{
 	{Key: "audit_retention_days", Label: "Audit event retention (0 = keep forever)", Default: 365, Min: 0, Max: 3650, Unit: "days"},
 }
 
-var byKey = func() map[string]Definition {
-	index := make(map[string]Definition, len(Definitions))
-	for _, def := range Definitions {
-		index[def.Key] = def
+func definition(key string) (Definition, bool) {
+	for _, def := range definitions {
+		if def.Key == key {
+			return def, true
+		}
 	}
-	return index
-}()
+	return Definition{}, false
+}
 
 type Store struct {
 	mu     sync.RWMutex
@@ -54,7 +55,7 @@ type Store struct {
 // New seeds absent rows from `seeds` (raw env values) and loads the stored
 // values. A row that already exists is never rewritten.
 func New(db *store.Store, seeds map[string]string) (*Store, error) {
-	for _, def := range Definitions {
+	for _, def := range definitions {
 		existing, err := db.GetSetting(def.Key)
 		if err != nil {
 			return nil, err
@@ -74,7 +75,7 @@ func New(db *store.Store, seeds map[string]string) (*Store, error) {
 		}
 	}
 	s := &Store{db: db, values: map[string]int{}}
-	for _, def := range Definitions {
+	for _, def := range definitions {
 		raw, err := db.GetSetting(def.Key)
 		if err != nil {
 			return nil, err
@@ -111,7 +112,7 @@ func (s *Store) All() map[string]int {
 }
 
 func (s *Store) Definitions() []Definition {
-	return append([]Definition(nil), Definitions...)
+	return append([]Definition(nil), definitions...)
 }
 
 func (s *Store) Update(patch map[string]any) (map[string]int, error) {
@@ -121,7 +122,7 @@ func (s *Store) Update(patch map[string]any) (map[string]int, error) {
 	}
 	updates := []update{}
 	for key, raw := range patch {
-		def, ok := byKey[key]
+		def, ok := definition(key)
 		if !ok {
 			return nil, apierr.New(400, "unknown_setting: "+key)
 		}
