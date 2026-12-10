@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/config"
@@ -581,4 +584,548 @@ func TestPasswordResetFlow(t *testing.T) {
 	if status, _ := env.login(t, "hank", "reset-password-9"); status != 200 {
 		t.Fatal("new password must work")
 	}
+}
+
+// --- Response-contract characterization -------------------------------------
+//
+// These tests freeze the wire contract of every auth response envelope. They
+// are written against the current implementation and must stay green through
+// the typed-response refactor. They assert key presence, JSON kinds, and the
+// presence/absence branches, not map iteration order.
+
+// doRaw returns the decoded top-level object with raw values so a test can
+// observe key presence, omission, and JSON kinds without map[string]any
+// coercing every number to float64.
+func (e *testEnv) doRaw(
+	t testing.TB,
+	method, path string,
+	body any,
+	headers map[string]string,
+) (int, map[string]json.RawMessage) {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequest(method, e.http.URL+path, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]json.RawMessage
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatalf("%s %s: decode body: %v (%s)", method, path, err, raw)
+		}
+	}
+	return resp.StatusCode, parsed
+}
+
+func rawKind(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "empty"
+	}
+	switch trimmed[0] {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "boolean"
+	case 'n':
+		return "null"
+	default:
+		return "number"
+	}
+}
+
+func assertKeys(t testing.TB, label string, object map[string]json.RawMessage, want ...string) {
+	t.Helper()
+	got := make([]string, 0, len(object))
+	for key := range object {
+		got = append(got, key)
+	}
+	sort.Strings(got)
+	expected := append([]string(nil), want...)
+	sort.Strings(expected)
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("%s keys = [%s], want [%s]", label, strings.Join(got, " "), strings.Join(expected, " "))
+	}
+}
+
+func assertKind(t testing.TB, label string, raw json.RawMessage, want string) {
+	t.Helper()
+	if got := rawKind(raw); got != want {
+		t.Fatalf("%s kind = %s, want %s (%s)", label, got, want, raw)
+	}
+}
+
+func assertBoolean(t testing.TB, label string, raw json.RawMessage, want bool) {
+	t.Helper()
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatalf("%s: decode boolean: %v", label, err)
+	}
+	if value != want {
+		t.Fatalf("%s = %v, want %v", label, value, want)
+	}
+}
+
+func jsonString(t testing.TB, raw json.RawMessage) string {
+	t.Helper()
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatalf("decode string: %v", err)
+	}
+	return value
+}
+
+func rawObject(t testing.TB, label string, raw json.RawMessage) map[string]json.RawMessage {
+	t.Helper()
+	assertKind(t, label, raw, "object")
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		t.Fatalf("%s: decode object: %v", label, err)
+	}
+	return object
+}
+
+func firstArrayObject(t testing.TB, label string, raw json.RawMessage) map[string]json.RawMessage {
+	t.Helper()
+	assertKind(t, label, raw, "array")
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		t.Fatalf("%s: decode array: %v", label, err)
+	}
+	if len(items) == 0 {
+		t.Fatalf("%s: array is empty", label)
+	}
+	return rawObject(t, label+"[0]", items[0])
+}
+
+func assertNumberFields(t testing.TB, label string, object map[string]json.RawMessage) {
+	t.Helper()
+	for key, value := range object {
+		assertKind(t, label+"."+key, value, "number")
+	}
+}
+
+func assertHasKeys(t testing.TB, label string, object map[string]json.RawMessage, want ...string) {
+	t.Helper()
+	for _, key := range want {
+		if _, ok := object[key]; !ok {
+			t.Fatalf("%s missing key %q (have %v)", label, key, object)
+		}
+	}
+}
+
+func assertOnlyKeys(t testing.TB, label string, object map[string]json.RawMessage, allowed ...string) {
+	t.Helper()
+	set := make(map[string]struct{}, len(allowed))
+	for _, key := range allowed {
+		set[key] = struct{}{}
+	}
+	for key := range object {
+		if _, ok := set[key]; !ok {
+			t.Fatalf("%s has unexpected key %q", label, key)
+		}
+	}
+}
+
+var identityUserKeys = []string{
+	"sub", "username", "bannedUntil", "banReason", "name",
+	"isActive", "createdAt", "updatedAt", "deletedAt",
+}
+
+func assertIdentityUserObject(t testing.TB, label string, object map[string]json.RawMessage) {
+	t.Helper()
+	assertKeys(t, label, object, identityUserKeys...)
+	assertKind(t, label+".sub", object["sub"], "string")
+	assertKind(t, label+".username", object["username"], "string")
+	assertKind(t, label+".name", object["name"], "string")
+	assertKind(t, label+".isActive", object["isActive"], "boolean")
+}
+
+func assertIdentityUser(t testing.TB, label string, raw json.RawMessage) {
+	t.Helper()
+	assertIdentityUserObject(t, label, rawObject(t, label, raw))
+}
+
+func assertTokenPairObject(t testing.TB, label string, object map[string]json.RawMessage) {
+	t.Helper()
+	assertKeys(t, label, object,
+		"accessToken", "accessExpiresAt", "refreshToken", "refreshExpiresAt", "user")
+	assertKind(t, label+".accessToken", object["accessToken"], "string")
+	assertKind(t, label+".accessExpiresAt", object["accessExpiresAt"], "number")
+	assertKind(t, label+".refreshToken", object["refreshToken"], "string")
+	assertKind(t, label+".refreshExpiresAt", object["refreshExpiresAt"], "number")
+	assertIdentityUser(t, label+".user", object["user"])
+}
+
+func assertSuccessResponse(t testing.TB, label string, raw json.RawMessage) {
+	t.Helper()
+	object := rawObject(t, label, raw)
+	assertKeys(t, label, object, "success")
+	assertBoolean(t, label+".success", object["success"], true)
+}
+
+// TestContractAuthCoreEnvelopes pins health, error, login, me, config,
+// sessions, and logout.
+func TestContractAuthCoreEnvelopes(t *testing.T) {
+	env := newTestEnv(t)
+
+	status, health := env.doRaw(t, "GET", "/healthz", nil, nil)
+	if status != 200 {
+		t.Fatalf("health status = %d", status)
+	}
+	assertKeys(t, "health", health, "status")
+	assertKind(t, "health.status", health["status"], "string")
+
+	status, failure := env.doRaw(t, "GET", "/auth/api/v1/users", nil, nil)
+	if status != 401 {
+		t.Fatalf("unauthorized status = %d", status)
+	}
+	assertKeys(t, "error", failure, "error")
+	assertKind(t, "error.error", failure["error"], "string")
+
+	sub := env.createUser(t, "contract-core", "password123")
+
+	status, login := env.doRaw(t, "POST", "/auth/api/v1/login",
+		map[string]any{"identifier": "contract-core", "password": "password123"}, nil)
+	if status != 200 {
+		t.Fatalf("login = %d %v", status, login)
+	}
+	assertTokenPairObject(t, "login", login)
+	access := jsonString(t, login["accessToken"])
+	refresh := jsonString(t, login["refreshToken"])
+
+	status, me := env.doRaw(t, "GET", "/auth/api/v1/me", nil, bearer(access))
+	if status != 200 {
+		t.Fatalf("me = %d %v", status, me)
+	}
+	assertKeys(t, "me", me, "user", "expiresAt")
+	assertIdentityUser(t, "me.user", me["user"])
+	assertKind(t, "me.expiresAt", me["expiresAt"], "number")
+	if got := jsonString(t, rawObject(t, "me.user", me["user"])["sub"]); got != sub {
+		t.Fatalf("me.user.sub = %q, want %q", got, sub)
+	}
+
+	status, cfg := env.doRaw(t, "GET", "/auth/api/v1/config", nil, nil)
+	if status != 200 {
+		t.Fatalf("config = %d %v", status, cfg)
+	}
+	assertKeys(t, "config", cfg,
+		"passwordMinLength", "accessTtlSeconds", "refreshTtlSeconds", "tokenTtlSeconds")
+	assertNumberFields(t, "config", cfg)
+
+	status, sessions := env.doRaw(t, "GET", "/auth/api/v1/sessions", nil, bearer(access))
+	if status != 200 {
+		t.Fatalf("sessions = %d %v", status, sessions)
+	}
+	assertKeys(t, "sessions", sessions, "items")
+	session := firstArrayObject(t, "sessions.items", sessions["items"])
+	assertKeys(t, "sessions.items[0]", session,
+		"familyId", "jti", "createdAt", "expiresAt", "tokenVersion")
+	assertKind(t, "sessions.items[0].expiresAt", session["expiresAt"], "number")
+	assertKind(t, "sessions.items[0].tokenVersion", session["tokenVersion"], "number")
+
+	status, logout := env.doRaw(t, "POST", "/auth/api/v1/logout",
+		map[string]any{"refreshToken": refresh}, nil)
+	if status != 200 {
+		t.Fatalf("logout = %d %v", status, logout)
+	}
+	assertSuccessResponse(t, "logout", mustRaw(t, logout))
+}
+
+func mustRaw(t testing.TB, object map[string]json.RawMessage) json.RawMessage {
+	t.Helper()
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+// TestContractAuthUserEnvelopes pins user management, both delete branches,
+// password reset branches, ban/unban, and restore.
+func TestContractAuthUserEnvelopes(t *testing.T) {
+	env := newTestEnv(t)
+
+	status, created := env.doRaw(t, "POST", "/auth/api/v1/users",
+		map[string]any{"username": "contract-user", "name": "Contract", "password": "password123"},
+		serviceHeaders())
+	if status != 201 {
+		t.Fatalf("createUser = %d %v", status, created)
+	}
+	assertIdentityUser(t, "createUser", mustRaw(t, created))
+	sub := jsonString(t, created["sub"])
+
+	status, fetched := env.doRaw(t, "GET", "/auth/api/v1/users/"+sub, nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("getUser = %d %v", status, fetched)
+	}
+	assertIdentityUser(t, "getUser", mustRaw(t, fetched))
+
+	status, patched := env.doRaw(t, "PATCH", "/auth/api/v1/users/"+sub,
+		map[string]any{"name": "Renamed"}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("patchUser = %d %v", status, patched)
+	}
+	assertIdentityUser(t, "patchUser", mustRaw(t, patched))
+
+	status, list := env.doRaw(t, "GET", "/auth/api/v1/users", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("listUsers = %d %v", status, list)
+	}
+	assertKeys(t, "listUsers", list, "items", "total", "limit", "offset")
+	assertKind(t, "listUsers.items", list["items"], "array")
+	for _, key := range []string{"total", "limit", "offset"} {
+		assertKind(t, "listUsers."+key, list[key], "number")
+	}
+	assertIdentityUserObject(t, "listUsers.items[0]",
+		firstArrayObject(t, "listUsers.items", list["items"]))
+
+	status, banned := env.doRaw(t, "POST", "/auth/api/v1/users/"+sub+"/ban",
+		map[string]any{"durationSeconds": 3600}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("banUser = %d %v", status, banned)
+	}
+	assertIdentityUser(t, "banUser", mustRaw(t, banned))
+	assertKind(t, "banUser.bannedUntil", banned["bannedUntil"], "number")
+
+	status, unbanned := env.doRaw(t, "POST", "/auth/api/v1/users/"+sub+"/unban", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("unbanUser = %d %v", status, unbanned)
+	}
+	assertIdentityUser(t, "unbanUser", mustRaw(t, unbanned))
+	assertKind(t, "unbanUser.bannedUntil", unbanned["bannedUntil"], "null")
+
+	status, deleted := env.doRaw(t, "DELETE", "/auth/api/v1/users/"+sub, nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("deleteUser = %d %v", status, deleted)
+	}
+	assertSuccessResponse(t, "deleteUser", mustRaw(t, deleted))
+
+	status, restored := env.doRaw(t, "POST", "/auth/api/v1/users/"+sub+"/restore", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("restoreUser = %d %v", status, restored)
+	}
+	assertIdentityUser(t, "restoreUser", mustRaw(t, restored))
+
+	if status, _ := env.doRaw(t, "DELETE", "/auth/api/v1/users/"+sub, nil, serviceHeaders()); status != 200 {
+		t.Fatalf("second delete = %d", status)
+	}
+	status, purged := env.doRaw(t, "DELETE", "/auth/api/v1/users/"+sub+"?purge=true", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("purgeUser = %d %v", status, purged)
+	}
+	assertKeys(t, "purgeUser", purged, "success", "purged")
+	assertBoolean(t, "purgeUser.success", purged["success"], true)
+	assertBoolean(t, "purgeUser.purged", purged["purged"], true)
+
+	resetSub := env.createUser(t, "contract-reset", "password123")
+	status, unchanged := env.doRaw(t, "POST", "/auth/api/v1/users/"+resetSub+"/password",
+		map[string]any{"password": "password123"}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("matching password reset = %d %v", status, unchanged)
+	}
+	assertKeys(t, "passwordReset.matching", unchanged, "success", "changed")
+	assertBoolean(t, "passwordReset.matching.success", unchanged["success"], true)
+	assertBoolean(t, "passwordReset.matching.changed", unchanged["changed"], false)
+
+	status, changed := env.doRaw(t, "POST", "/auth/api/v1/users/"+resetSub+"/password",
+		map[string]any{"password": "contract-new-password"}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("changed password reset = %d %v", status, changed)
+	}
+	assertKeys(t, "passwordReset.changed", changed, "success", "changed")
+	assertBoolean(t, "passwordReset.changed.changed", changed["changed"], true)
+
+	status, revoked := env.doRaw(t, "POST", "/auth/api/v1/users/"+resetSub+"/revoke-tokens", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("revokeTokens = %d %v", status, revoked)
+	}
+	assertSuccessResponse(t, "revokeTokens", mustRaw(t, revoked))
+}
+
+// TestContractAuthTokenAndEventEnvelopes pins account-token issuance,
+// listing, confirmation, and the audit-event list.
+func TestContractAuthTokenAndEventEnvelopes(t *testing.T) {
+	env := newTestEnv(t)
+	sub := env.createUser(t, "contract-tokens", "password123")
+
+	status, minted := env.doRaw(t, "POST", "/auth/api/v1/users/"+sub+"/tokens",
+		map[string]any{"purpose": "verify", "ttlSeconds": 600}, serviceHeaders())
+	if status != 201 {
+		t.Fatalf("mint = %d %v", status, minted)
+	}
+	assertKeys(t, "mintAccountToken", minted, "token", "expiresAt", "purpose")
+	assertKind(t, "mintAccountToken.token", minted["token"], "string")
+	assertKind(t, "mintAccountToken.expiresAt", minted["expiresAt"], "number")
+	assertKind(t, "mintAccountToken.purpose", minted["purpose"], "string")
+	rawToken := jsonString(t, minted["token"])
+
+	status, listed := env.doRaw(t, "GET", "/auth/api/v1/users/"+sub+"/tokens", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("listAccountTokens = %d %v", status, listed)
+	}
+	assertKeys(t, "listAccountTokens", listed, "items", "total", "limit", "offset")
+	assertKind(t, "listAccountTokens.items", listed["items"], "array")
+	for _, key := range []string{"total", "limit", "offset"} {
+		assertKind(t, "listAccountTokens."+key, listed[key], "number")
+	}
+	summary := firstArrayObject(t, "listAccountTokens.items", listed["items"])
+	assertKeys(t, "listAccountTokens.items[0]", summary,
+		"jti", "purpose", "expiresAt", "consumedAt", "createdAt")
+	assertKind(t, "listAccountTokens.items[0].expiresAt", summary["expiresAt"], "number")
+
+	status, confirmed := env.doRaw(t, "POST", "/auth/api/v1/tokens/confirm",
+		map[string]any{"token": rawToken, "purpose": "verify"}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("confirmAccountToken = %d %v", status, confirmed)
+	}
+	assertKeys(t, "confirmAccountToken", confirmed, "sub", "username", "purpose")
+	for _, key := range []string{"sub", "username", "purpose"} {
+		assertKind(t, "confirmAccountToken."+key, confirmed[key], "string")
+	}
+
+	status, events := env.doRaw(t, "GET", "/auth/api/v1/events", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("listEvents = %d %v", status, events)
+	}
+	assertKeys(t, "listEvents", events, "items", "total", "limit", "offset")
+	assertKind(t, "listEvents.items", events["items"], "array")
+	for _, key := range []string{"total", "limit", "offset"} {
+		assertKind(t, "listEvents."+key, events[key], "number")
+	}
+	event := firstArrayObject(t, "listEvents.items", events["items"])
+	assertKeys(t, "listEvents.items[0]", event,
+		"id", "sub", "type", "metadata", "ip", "createdAt")
+	assertKind(t, "listEvents.items[0].id", event["id"], "number")
+	assertKind(t, "listEvents.items[0].type", event["type"], "string")
+}
+
+// TestContractAuthSettingsStatsAndReset pins settings, stats, GC,
+// introspection branches, and password-reset-request branches.
+func TestContractAuthSettingsStatsAndReset(t *testing.T) {
+	env := newTestEnv(t)
+	env.createUser(t, "contract-settings", "password123")
+	// A second user keeps the password-reset request path meaningful after the
+	// first user changes its own password elsewhere.
+	_, login := env.doRaw(t, "POST", "/auth/api/v1/login",
+		map[string]any{"identifier": "contract-settings", "password": "password123"}, nil)
+	access := jsonString(t, login["accessToken"])
+
+	status, settingsBody := env.doRaw(t, "GET", "/auth/api/v1/settings", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("getSettings = %d %v", status, settingsBody)
+	}
+	assertKeys(t, "getSettings", settingsBody, "settings", "definitions")
+	settingsObject := rawObject(t, "getSettings.settings", settingsBody["settings"])
+	if len(settingsObject) == 0 {
+		t.Fatal("getSettings.settings is empty")
+	}
+	assertNumberFields(t, "getSettings.settings", settingsObject)
+	assertKind(t, "getSettings.definitions", settingsBody["definitions"], "array")
+	definition := firstArrayObject(t, "getSettings.definitions", settingsBody["definitions"])
+	assertHasKeys(t, "getSettings.definitions[0]", definition, "key", "label", "default", "min", "max")
+	assertOnlyKeys(t, "getSettings.definitions[0]", definition,
+		"key", "label", "default", "min", "max", "unit")
+	assertKind(t, "getSettings.definitions[0].key", definition["key"], "string")
+	for _, key := range []string{"default", "min", "max"} {
+		assertKind(t, "getSettings.definitions[0]."+key, definition[key], "number")
+	}
+
+	status, patchedSettings := env.doRaw(t, "PATCH", "/auth/api/v1/settings",
+		map[string]any{"access_ttl_seconds": 120}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("patchSettings = %d %v", status, patchedSettings)
+	}
+	assertKeys(t, "patchSettings", patchedSettings, "settings")
+	assertNumberFields(t, "patchSettings.settings",
+		rawObject(t, "patchSettings.settings", patchedSettings["settings"]))
+
+	status, active := env.doRaw(t, "POST", "/auth/api/v1/introspect",
+		map[string]any{"accessToken": access}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("introspect active = %d %v", status, active)
+	}
+	assertKeys(t, "introspect.active", active, "active", "sub", "username", "name", "expiresAt")
+	assertBoolean(t, "introspect.active.active", active["active"], true)
+	for _, key := range []string{"sub", "username", "name"} {
+		assertKind(t, "introspect.active."+key, active[key], "string")
+	}
+	assertKind(t, "introspect.active.expiresAt", active["expiresAt"], "number")
+
+	status, inactive := env.doRaw(t, "POST", "/auth/api/v1/introspect",
+		map[string]any{"accessToken": "bogus"}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("introspect inactive = %d %v", status, inactive)
+	}
+	assertKeys(t, "introspect.inactive", inactive, "active")
+	assertBoolean(t, "introspect.inactive.active", inactive["active"], false)
+
+	status, stats := env.doRaw(t, "GET", "/auth/api/v1/stats", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("stats = %d %v", status, stats)
+	}
+	assertKeys(t, "stats", stats,
+		"uptimeSeconds", "counters", "users", "refreshTokens", "settings")
+	assertKind(t, "stats.uptimeSeconds", stats["uptimeSeconds"], "number")
+	assertKeys(t, "stats.counters", rawObject(t, "stats.counters", stats["counters"]),
+		"requests", "logins", "loginFailures", "refreshes", "rateLimited")
+	assertNumberFields(t, "stats.counters", rawObject(t, "stats.counters", stats["counters"]))
+	for _, pair := range []string{"users", "refreshTokens"} {
+		object := rawObject(t, "stats."+pair, stats[pair])
+		assertKeys(t, "stats."+pair, object, "total", "active")
+		assertNumberFields(t, "stats."+pair, object)
+	}
+	assertNumberFields(t, "stats.settings", rawObject(t, "stats.settings", stats["settings"]))
+
+	status, gc := env.doRaw(t, "POST", "/auth/api/v1/maintenance/gc", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("maintenanceGC = %d %v", status, gc)
+	}
+	assertKeys(t, "maintenanceGC", gc,
+		"pruned", "accountTokensPruned", "eventsPruned", "revokedTokensPruned")
+	assertNumberFields(t, "maintenanceGC", gc)
+
+	status, notFound := env.doRaw(t, "POST", "/auth/api/v1/password-reset/request",
+		map[string]any{"identifier": "no-such-user"}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("passwordResetRequest.notFound = %d %v", status, notFound)
+	}
+	assertKeys(t, "passwordResetRequest.notFound", notFound, "found")
+	assertBoolean(t, "passwordResetRequest.notFound.found", notFound["found"], false)
+
+	status, found := env.doRaw(t, "POST", "/auth/api/v1/password-reset/request",
+		map[string]any{"identifier": "contract-settings"}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("passwordResetRequest.found = %d %v", status, found)
+	}
+	assertKeys(t, "passwordResetRequest.found", found, "found", "token", "expiresAt")
+	assertBoolean(t, "passwordResetRequest.found.found", found["found"], true)
+	assertKind(t, "passwordResetRequest.found.token", found["token"], "string")
+	assertKind(t, "passwordResetRequest.found.expiresAt", found["expiresAt"], "number")
 }
