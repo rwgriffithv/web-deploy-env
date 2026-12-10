@@ -24,6 +24,12 @@ func TestStoreHonorsCanceledContext(t *testing.T) {
 	if db.Ping(ctx) {
 		t.Fatal("Ping with a canceled context succeeded")
 	}
+	if err := db.SetSettings(ctx, map[string]string{"rate_limit_public": "10"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SetSettings error = %v, want context.Canceled", err)
+	}
+	if value, err := db.GetSetting(context.Background(), "rate_limit_public"); err != nil || value != nil {
+		t.Fatalf("canceled SetSettings wrote a row: value=%v err=%v", value, err)
+	}
 }
 
 type testPlanner struct{}

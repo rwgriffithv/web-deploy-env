@@ -705,13 +705,13 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 // SetSettings writes several settings in one transaction so a mid-loop
 // failure cannot leave a partially applied policy.
 func (s *Store) SetSettings(ctx context.Context, values map[string]string) error {
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	for key, value := range values {
-		if _, err := tx.Exec(
+		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO settings (key, value) VALUES (?, ?)
 			 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
 			   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
