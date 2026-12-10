@@ -178,7 +178,7 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, media)
+	s.writeJSON(w, http.StatusOK, media)
 	return nil
 }
 
@@ -200,7 +200,7 @@ func (s *Server) listMedia(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, mediaListResponse{Items: items, Limit: limit, Offset: offset})
+	s.writeJSON(w, http.StatusOK, mediaListResponse{Items: items, Limit: limit, Offset: offset})
 	return nil
 }
 
@@ -239,7 +239,7 @@ func (s *Server) getMedia(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, media)
+	s.writeJSON(w, http.StatusOK, media)
 	return nil
 }
 
@@ -265,7 +265,7 @@ func (s *Server) deleteMedia(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	s.wakeDeletions()
-	writeJSON(w, http.StatusOK, deleteMediaResponse{Success: true, Purged: result.BlobPurged})
+	s.writeJSON(w, http.StatusOK, deleteMediaResponse{Success: true, Purged: result.BlobPurged})
 	return nil
 }
 
@@ -289,7 +289,7 @@ func (s *Server) signMedia(w http.ResponseWriter, r *http.Request) error {
 	exp := time.Now().Unix() + int64(ttl)
 	urlPath := "/media/private/" + media.ID + "/" + file
 	sig := token.SignURLPath(s.cfg.SigningSecret, urlPath, exp)
-	writeJSON(w, http.StatusOK, signMediaResponse{
+	s.writeJSON(w, http.StatusOK, signMediaResponse{
 		URL: urlPath + "?exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig,
 		Exp: exp,
 		TTL: ttl,
@@ -315,7 +315,7 @@ func (s *Server) createUploadGrant(w http.ResponseWriter, r *http.Request) error
 	}
 	ttl := parseTTL(request.TTL.Any(), 900)
 	value := token.CreateUploadGrant(s.cfg.SigningSecret, maxBytes, time.Duration(ttl)*time.Second, time.Now())
-	writeJSON(w, http.StatusOK, uploadGrantResponse{
+	s.writeJSON(w, http.StatusOK, uploadGrantResponse{
 		Token:     value,
 		MaxBytes:  maxBytes,
 		Exp:       time.Now().Unix() + int64(ttl),
@@ -325,7 +325,7 @@ func (s *Server) createUploadGrant(w http.ResponseWriter, r *http.Request) error
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) error {
-	writeJSON(w, http.StatusOK, mediaSettingsResponse{
+	s.writeJSON(w, http.StatusOK, mediaSettingsResponse{
 		Settings:    s.settings.All(),
 		Definitions: s.settings.Definitions(),
 		Variants:    s.cfg.Variants,
@@ -342,7 +342,7 @@ func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, settingsUpdateResponse{Settings: updated})
+	s.writeJSON(w, http.StatusOK, settingsUpdateResponse{Settings: updated})
 	return nil
 }
 
@@ -371,7 +371,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
 	if s.runner != nil {
 		status = s.runner.Status()
 	}
-	writeJSON(w, http.StatusOK, mediaStatsResponse{
+	s.writeJSON(w, http.StatusOK, mediaStatsResponse{
 		UptimeSeconds: int(time.Since(s.started).Seconds() + 0.5),
 		Counters:      s.counters.Snapshot(),
 		Storage: storageStats{
@@ -401,12 +401,12 @@ func (s *Server) maintenanceGC(w http.ResponseWriter, r *http.Request) error {
 		}
 		// Partial success: every task ran independently, so report both the
 		// completed work and the joined errors.
-		writeJSON(w, http.StatusOK, gcPartialResponse{
+		s.writeJSON(w, http.StatusOK, gcPartialResponse{
 			Result: result,
 			Errors: []string{err.Error()},
 		})
 		return nil
 	}
-	writeJSON(w, http.StatusOK, result)
+	s.writeJSON(w, http.StatusOK, result)
 	return nil
 }

@@ -103,7 +103,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "user.created", map[string]any{"username": user.Username}, nil)
-	writeJSON(w, 201, user.IdentityUser)
+	s.writeJSON(w, 201, user.IdentityUser)
 	return nil
 }
 
@@ -129,7 +129,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, identityListResponse{
+	s.writeJSON(w, 200, identityListResponse{
 		Items: items, Total: total, Limit: options.Limit, Offset: options.Offset,
 	})
 	return nil
@@ -140,7 +140,7 @@ func (s *Server) getUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, user.IdentityUser)
+	s.writeJSON(w, 200, user.IdentityUser)
 	return nil
 }
 
@@ -210,7 +210,7 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request) error {
 		fields = append(fields, "isActive")
 	}
 	access.Audit(r.Context(), s.db, &updated.Sub, "user.updated", map[string]any{"fields": fields}, nil)
-	writeJSON(w, 200, updated.IdentityUser)
+	s.writeJSON(w, 200, updated.IdentityUser)
 	return nil
 }
 
@@ -234,7 +234,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) error {
 			return apierr.New(404, "not_found")
 		}
 		access.Audit(r.Context(), s.db, nil, "user.purged", map[string]any{"purgedSub": user.Sub, "username": user.Username}, nil)
-		writeJSON(w, 200, deleteUserResponse{Success: true, Purged: true})
+		s.writeJSON(w, 200, deleteUserResponse{Success: true, Purged: true})
 		return nil
 	}
 	user, err := s.getExistingOr404(r)
@@ -248,7 +248,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "user.deleted", nil, nil)
-	writeJSON(w, 200, successResponse{Success: true})
+	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
 }
 
@@ -271,7 +271,7 @@ func (s *Server) restoreUser(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "not_found")
 	}
 	access.Audit(r.Context(), s.db, &restored.Sub, "user.restored", nil, nil)
-	writeJSON(w, 200, restored.IdentityUser)
+	s.writeJSON(w, 200, restored.IdentityUser)
 	return nil
 }
 
@@ -306,7 +306,7 @@ func (s *Server) banUser(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "not_found")
 	}
 	access.Audit(r.Context(), s.db, &banned.Sub, "user.banned", map[string]any{"bannedUntil": bannedUntil, "reason": reason}, nil)
-	writeJSON(w, 200, banned.IdentityUser)
+	s.writeJSON(w, 200, banned.IdentityUser)
 	return nil
 }
 
@@ -326,7 +326,7 @@ func (s *Server) unbanUser(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "not_found")
 	}
 	access.Audit(r.Context(), s.db, &unbanned.Sub, "user.unbanned", nil, nil)
-	writeJSON(w, 200, unbanned.IdentityUser)
+	s.writeJSON(w, 200, unbanned.IdentityUser)
 	return nil
 }
 
@@ -357,7 +357,7 @@ func (s *Server) mintAccountToken(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "token.issued", map[string]any{"purpose": purpose}, nil)
-	writeJSON(w, 201, issuedAccountTokenResponse{Token: raw, ExpiresAt: expiresAt, Purpose: purpose})
+	s.writeJSON(w, 201, issuedAccountTokenResponse{Token: raw, ExpiresAt: expiresAt, Purpose: purpose})
 	return nil
 }
 
@@ -381,7 +381,7 @@ func (s *Server) listAccountTokens(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, accountTokenListResponse{
+	s.writeJSON(w, 200, accountTokenListResponse{
 		Items: items, Total: total, Limit: limit, Offset: offset,
 	})
 	return nil
@@ -399,7 +399,7 @@ func (s *Server) adminResetPassword(w http.ResponseWriter, r *http.Request) erro
 	// A matching password is not a new password: return before the policy so
 	// a raised minimum length never rejects an unchanged password.
 	if request.Password.Valid() && request.Password.Value() != "" && len(request.Password.Value()) <= 1024 && password.Verify(request.Password.Value(), user.PasswordHash) {
-		writeJSON(w, 200, successChangedResponse{Success: true, Changed: false})
+		s.writeJSON(w, 200, successChangedResponse{Success: true, Changed: false})
 		return nil
 	}
 	raw, err := validate.Password(request.Password, "password", s.settings.Get("password_min_length"))
@@ -414,7 +414,7 @@ func (s *Server) adminResetPassword(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "password.reset", nil, nil)
-	writeJSON(w, 200, successChangedResponse{Success: true, Changed: true})
+	s.writeJSON(w, 200, successChangedResponse{Success: true, Changed: true})
 	return nil
 }
 
@@ -430,7 +430,7 @@ func (s *Server) revokeTokens(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "tokens.revoked", nil, nil)
-	writeJSON(w, 200, successResponse{Success: true})
+	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
 }
 
@@ -457,7 +457,7 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "token.revoked", map[string]any{"jti": jti}, nil)
-	writeJSON(w, 200, successResponse{Success: true})
+	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
 }
 
@@ -481,7 +481,7 @@ func (s *Server) passwordResetRequest(w http.ResponseWriter, r *http.Request) er
 		return err
 	}
 	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now.Unix()) {
-		writeJSON(w, 200, passwordResetRequestResponse{Found: false})
+		s.writeJSON(w, 200, passwordResetRequestResponse{Found: false})
 		return nil
 	}
 	raw, expiresAt, err := access.IssueAccountToken(r.Context(), s.db, s.settings, user, "password_reset", nil, now)
@@ -491,7 +491,7 @@ func (s *Server) passwordResetRequest(w http.ResponseWriter, r *http.Request) er
 	// The sub identifies the account; do not duplicate the submitted
 	// identifier in the audit metadata.
 	access.Audit(r.Context(), s.db, &user.Sub, "password.reset_requested", nil, nil)
-	writeJSON(w, 200, passwordResetRequestResponse{
+	s.writeJSON(w, 200, passwordResetRequestResponse{
 		Found: true, Token: &raw, ExpiresAt: &expiresAt,
 	})
 	return nil
@@ -511,7 +511,7 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, auditEventListResponse{
+	s.writeJSON(w, 200, auditEventListResponse{
 		Items: items, Total: total, Limit: limit, Offset: offset,
 	})
 	return nil
@@ -531,11 +531,11 @@ func (s *Server) introspect(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if claims == nil || user == nil {
-		writeJSON(w, 200, introspectResponse{Active: false})
+		s.writeJSON(w, 200, introspectResponse{Active: false})
 		return nil
 	}
 	expiresAt := int64(claims.Exp)
-	writeJSON(w, 200, introspectResponse{
+	s.writeJSON(w, 200, introspectResponse{
 		Active:    true,
 		Sub:       &user.Sub,
 		Username:  &user.Username,
@@ -546,7 +546,7 @@ func (s *Server) introspect(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) error {
-	writeJSON(w, 200, authSettingsResponse{
+	s.writeJSON(w, 200, authSettingsResponse{
 		Settings: s.settings.All(), Definitions: s.settings.Definitions(),
 	})
 	return nil
@@ -566,7 +566,7 @@ func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	access.Audit(r.Context(), s.db, nil, "settings.updated", map[string]any{"keys": keys}, nil)
-	writeJSON(w, 200, settingsUpdateResponse{Settings: updated})
+	s.writeJSON(w, 200, settingsUpdateResponse{Settings: updated})
 	return nil
 }
 
@@ -580,7 +580,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, authStatsResponse{
+	s.writeJSON(w, 200, authStatsResponse{
 		UptimeSeconds: int(now.Sub(s.started).Seconds() + 0.5),
 		Counters:      s.metrics.snapshot(),
 		Users:         countPair{Total: totalUsers, Active: activeUsers},
@@ -611,7 +611,7 @@ func (s *Server) maintenanceGC(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, authMaintenanceGCResponse{
+	s.writeJSON(w, 200, authMaintenanceGCResponse{
 		Pruned:              pruned,
 		AccountTokensPruned: accountTokens,
 		EventsPruned:        events,
@@ -654,7 +654,7 @@ func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) err
 		return apierr.New(401, "invalid_token")
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "token.consumed", map[string]any{"purpose": purpose}, &ip)
-	writeJSON(w, 200, confirmedAccountTokenResponse{
+	s.writeJSON(w, 200, confirmedAccountTokenResponse{
 		Sub: user.Sub, Username: user.Username, Purpose: purpose,
 	})
 	return nil
@@ -669,7 +669,7 @@ func (s *Server) adminListSessions(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, sessionListResponse{Items: items})
+	s.writeJSON(w, 200, sessionListResponse{Items: items})
 	return nil
 }
 
@@ -687,6 +687,6 @@ func (s *Server) adminRevokeSession(w http.ResponseWriter, r *http.Request) erro
 		return apierr.New(404, "session_not_found")
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "session.revoked", map[string]any{"familyId": familyID}, nil)
-	writeJSON(w, 200, successResponse{Success: true})
+	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
 }

@@ -88,7 +88,7 @@ func (s *Server) putReference(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return referenceStoreError(err)
 	}
-	writeJSON(w, http.StatusOK, referenceResponse{Ref: ref, Asset: asset})
+	s.writeJSON(w, http.StatusOK, referenceResponse{Ref: ref, Asset: asset})
 	return nil
 }
 
@@ -104,7 +104,7 @@ func (s *Server) getReference(w http.ResponseWriter, r *http.Request) error {
 	if ref == nil {
 		return apierr.New(404, "reference_not_found")
 	}
-	writeJSON(w, http.StatusOK, referenceResponse{Ref: ref, Asset: asset})
+	s.writeJSON(w, http.StatusOK, referenceResponse{Ref: ref, Asset: asset})
 	return nil
 }
 
@@ -116,6 +116,6 @@ func (s *Server) deleteReference(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.db.DeleteReference(r.Context(), namespace, key); err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, successResponse{Success: true})
+	s.writeJSON(w, http.StatusOK, successResponse{Success: true})
 	return nil
 }

@@ -125,7 +125,7 @@ func (s *Server) requireAPIToken(r *http.Request) error {
 	return nil
 }
 
-func writeJSON(w http.ResponseWriter, status int, payload any) {
+func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if payload == nil {
 		w.WriteHeader(status)
@@ -134,6 +134,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		// Do not commit the intended status when the body cannot be encoded.
+		s.logger.Error("encode response failed", "err", err, "status", status)
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"error":"internal_error"}`))
 		return
@@ -148,11 +149,11 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		if apiErr.Status == 429 {
 			s.metrics.rateLimited.Add(1)
 		}
-		writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Message})
+		s.writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Message})
 		return
 	}
 	s.logger.Error("request failed", "err", err, "method", r.Method, "url", r.URL.Path)
-	writeJSON(w, 500, errorResponse{Error: "internal_error"})
+	s.writeJSON(w, 500, errorResponse{Error: "internal_error"})
 }
 
 func (s *Server) rateLimited(w http.ResponseWriter, resetAt time.Time) error {
@@ -250,9 +251,9 @@ func (s *Server) routes() {
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
 	if !s.db.Ping(r.Context()) {
-		writeJSON(w, 503, healthResponse{Status: "error"})
+		s.writeJSON(w, 503, healthResponse{Status: "error"})
 		return nil
 	}
-	writeJSON(w, 200, healthResponse{Status: "ok"})
+	s.writeJSON(w, 200, healthResponse{Status: "ok"})
 	return nil
 }

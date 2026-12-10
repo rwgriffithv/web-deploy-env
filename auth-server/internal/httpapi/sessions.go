@@ -124,7 +124,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	if user.IsBanned(now.Unix()) {
 		s.metrics.loginFailures.Add(1)
 		access.Audit(r.Context(), s.db, &user.Sub, "login.failed", map[string]any{"reason": "account_banned"}, &ip)
-		writeJSON(w, 403, bannedLoginResponse{Error: "account_banned", BannedUntil: user.BannedUntil})
+		s.writeJSON(w, 403, bannedLoginResponse{Error: "account_banned", BannedUntil: user.BannedUntil})
 		return nil
 	}
 	s.metrics.logins.Add(1)
@@ -133,7 +133,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, pair)
+	s.writeJSON(w, 200, pair)
 	return nil
 }
 
@@ -201,7 +201,7 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(401, "refresh_reuse_detected")
 	}
 	s.metrics.refreshes.Add(1)
-	writeJSON(w, 200, issued.Pair)
+	s.writeJSON(w, 200, issued.Pair)
 	return nil
 }
 
@@ -227,7 +227,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
 			access.Audit(r.Context(), s.db, &row.Sub, "session.revoked", map[string]any{"familyId": row.FamilyID}, &ip)
 		}
 	}
-	writeJSON(w, 200, successResponse{Success: true})
+	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
 }
 
@@ -236,7 +236,7 @@ func (s *Server) getMe(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, meResponse{User: auth.user.IdentityUser, ExpiresAt: int64(auth.claims.Exp)})
+	s.writeJSON(w, 200, meResponse{User: auth.user.IdentityUser, ExpiresAt: int64(auth.claims.Exp)})
 	return nil
 }
 
@@ -271,7 +271,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 			access.Audit(r.Context(), s.db, &auth.user.Sub, "session.revoked", map[string]any{"familyId": row.FamilyID}, &ip)
 		}
 	}
-	writeJSON(w, 200, successResponse{Success: true})
+	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
 }
 
@@ -330,12 +330,12 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, pair)
+	s.writeJSON(w, 200, pair)
 	return nil
 }
 
 func (s *Server) getConfig(w http.ResponseWriter, _ *http.Request) error {
-	writeJSON(w, 200, authConfigResponse{
+	s.writeJSON(w, 200, authConfigResponse{
 		PasswordMinLength: s.settings.Get("password_min_length"),
 		AccessTTLSeconds:  s.settings.Get("access_ttl_seconds"),
 		RefreshTTLSeconds: s.settings.Get("refresh_ttl_seconds"),
@@ -353,7 +353,7 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, 200, sessionListResponse{Items: items})
+	s.writeJSON(w, 200, sessionListResponse{Items: items})
 	return nil
 }
 
@@ -372,7 +372,7 @@ func (s *Server) revokeSession(w http.ResponseWriter, r *http.Request) error {
 	}
 	ip := clientIP(r)
 	access.Audit(r.Context(), s.db, &auth.user.Sub, "session.revoked", map[string]any{"familyId": familyID}, &ip)
-	writeJSON(w, 200, successResponse{Success: true})
+	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
 }
 
@@ -431,7 +431,7 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 	if updated == nil {
 		return apierr.New(401, "invalid_access_token")
 	}
-	writeJSON(w, 200, updated.IdentityUser)
+	s.writeJSON(w, 200, updated.IdentityUser)
 	return nil
 }
 
@@ -472,6 +472,6 @@ func (s *Server) passwordResetConfirm(w http.ResponseWriter, r *http.Request) er
 	}
 	ip := clientIP(r)
 	access.Audit(r.Context(), s.db, &user.Sub, "password.reset_completed", nil, &ip)
-	writeJSON(w, 200, successResponse{Success: true})
+	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
 }

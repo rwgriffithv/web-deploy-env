@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"log/slog"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -203,20 +204,25 @@ func TestSettingsAndStatsResponseStructs(t *testing.T) {
 }
 
 func TestWriteJSONEncodesBeforeWritingStatus(t *testing.T) {
+	var logs strings.Builder
+	server := &Server{logger: slog.New(slog.NewTextHandler(&logs, nil))}
 	t.Run("marshal failure becomes a 500 error body", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
-		writeJSON(recorder, 200, map[string]any{"bad": make(chan int)})
+		server.writeJSON(recorder, 200, map[string]any{"bad": make(chan int)})
 		if recorder.Code != 500 {
 			t.Fatalf("status = %d, want 500", recorder.Code)
 		}
 		if body := recorder.Body.String(); body != `{"error":"internal_error"}` {
 			t.Fatalf("body = %q", body)
 		}
+		if !strings.Contains(logs.String(), "encode response failed") {
+			t.Fatalf("marshal failure was not logged: %q", logs.String())
+		}
 	})
 
 	t.Run("successful payload keeps the requested status", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
-		writeJSON(recorder, 201, successResponse{Success: true})
+		server.writeJSON(recorder, 201, successResponse{Success: true})
 		if recorder.Code != 201 {
 			t.Fatalf("status = %d, want 201", recorder.Code)
 		}
@@ -227,7 +233,7 @@ func TestWriteJSONEncodesBeforeWritingStatus(t *testing.T) {
 
 	t.Run("nil payload writes the status with no body", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
-		writeJSON(recorder, 204, nil)
+		server.writeJSON(recorder, 204, nil)
 		if recorder.Code != 204 {
 			t.Fatalf("status = %d, want 204", recorder.Code)
 		}
