@@ -257,7 +257,7 @@ DOMAIN=
 TUNNEL_TOKEN=
 ```
 
-Application variables (including the first-admin credentials read by the seed job) belong in `.env.app`; the toolkit template seeds the admin keys, and the parent project's `.env.example` documents its remaining application keys.
+Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Prefix a key with `BLANK_` to keep the un-prefixed key out of the long-running app while leaving it available to the one-shot seed job; the app entrypoint removes both names before the app starts.
 
 `bootstrap.sh` generates any missing shared or service signing secret and writes it to the file that owns it. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, private-media model, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, token model, revocation, app integration).
 
@@ -355,7 +355,7 @@ Before deploying, verify these items:
 4. **Cloudflare tunnel** is created and pointing to `caddy:80` (HTTP)
 5. **DNS** resolves the domain to Cloudflare (nameservers or proxied DNS)
 6. **Backup** of existing data has been created (`./backup.sh`)
-7. **First-admin values** (`ADMIN_USERNAME`/`ADMIN_PASSWORD`) are set in `.env.app`; `deploy.sh` runs the one-shot seed job before the app is (re)started
+7. **App-specific seed credentials** are set in `.env.app`; `deploy.sh` runs the one-shot seed job before the app is (re)started
 
 ---
 

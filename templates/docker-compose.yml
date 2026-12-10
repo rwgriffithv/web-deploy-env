@@ -61,12 +61,20 @@ services:
       # into every container. The app calls both services, so it needs both.
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
-      # The one-shot seed job (below) owns these credentials. Blank the values
-      # loaded from .env.app so the long-running app never sees the admin
-      # password; the app only needs AUTH_API_TOKEN for its own admin UI.
-      - ADMIN_USERNAME=
-      - ADMIN_PASSWORD=
-      - ADMIN_NAME=
+    # Generic seed-credential separation: every key in .env.app prefixed with
+    # BLANK_ is removed (with its marker) before the app command starts. This
+    # keeps seed-only credentials out of the long-running process without the
+    # toolkit knowing any application-specific key names.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        for key in $$(env | sed -n 's/^BLANK_\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+          unset "$$key" "BLANK_$$key"
+        done
+        exec "$$@"
+      - sh
+    command: ["node", "server.js"]
     networks:
       - backend
     # deploy.sh runs the seed job after auth is healthy and before the new app
@@ -96,14 +104,16 @@ services:
   # One-shot first-account initialization (profile: seed). deploy.sh starts
   # auth first, runs this to completion, then starts the new app release; a
   # previously running release keeps serving until then.
-  # It is the only service that receives the ADMIN_* password from .env.app.
+  # It loads the same .env.app as the app and deliberately bypasses the app
+  # entrypoint, so seed-only credentials remain available to this job only.
   # The starter app defines build:seed. Remove this service if your app has no
   # seed entrypoint: deploy.sh runs any service named `seed` whenever it is
   # present, and an image without dist/scripts/seed.js would fail the deploy.
   seed:
     profiles: ["seed"]
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-app:latest"
-    command: ["node", "dist/scripts/seed.js"]
+    entrypoint: ["node"]
+    command: ["dist/scripts/seed.js"]
     restart: "no"
     logging: *default-logging
     labels:

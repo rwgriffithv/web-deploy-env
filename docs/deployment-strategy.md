@@ -35,7 +35,7 @@ Docker images are single-parent, so the development base cannot inherit both run
 We use Docker `ARG` defaults for build-time configuration and runtime environment variables for configuration:
 
 * **Build-time** — the Dockerfile templates declare registry-relative `ARG` defaults, so a build works without any `.env` values. `IMAGE_REGISTRY` is the single prefix for every base and final image; the per-image names and their defaults live in the Dockerfile templates and `templates/.env.example`.
-* **Runtime** — each service loads only its own `.env.<service>` file. The shared `.env` is Compose interpolation input and is never injected wholesale; Compose forwards the few shared values a service needs (such as a service token) explicitly under `environment:`. A service therefore never receives another service's secrets or the tunnel token.
+* **Runtime** — each service loads only its own `.env.<service>` file. The shared `.env` is Compose interpolation input and is never injected wholesale; Compose forwards the few shared values a service needs (such as a service token) explicitly under `environment:`. A service therefore never receives another service's secrets or the tunnel token. Keys in `.env.app` prefixed with `BLANK_` are removed from the long-running app by the generic entrypoint, while the one-shot seed job still receives the un-prefixed values.
 * **Container internals** — container-internal paths and service ports are fixed in `docker-compose.yml`; host paths and optional overrides are interpolated from `.env`.
 * **Caddy** — reads the small set of runtime values it needs through its native `{$VAR:default}` syntax.
 
@@ -49,7 +49,7 @@ The authoritative list of variable names, defaults, and comments is the `.env.ex
 | `docker-compose.yml` | Build args from `.env`, per-service `env_file`, explicit shared `environment:` values, and volume/port interpolation |
 | `Caddyfile` | Caddy native `{$VAR:default}` for the domain, ports, and upload cap |
 
-> **Why `env_file` for service config:** application-level configuration (admin credentials, app name, service tuning) varies per project. Listing each variable individually in `docker-compose.yml` would require editing the template every time a project adds one; with a per-service `env_file`, adding it to the right file is enough. Shared values that more than one service needs are the exception: they live once in `.env` and are forwarded explicitly. Container-internal paths stay explicit because they must always resolve inside the mounted volumes.
+> **Why `env_file` for service config:** application-level configuration (app credentials, app name, service tuning) varies per project. Listing each variable individually in `docker-compose.yml` would require editing the template every time a project adds one; with a per-service `env_file`, adding it to the right file is enough. Shared values that more than one service needs are the exception: they live once in `.env` and are forwarded explicitly. Container-internal paths stay explicit because they must always resolve inside the mounted volumes.
 
 ### Deployment Identity
 

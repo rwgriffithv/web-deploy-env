@@ -75,9 +75,10 @@ and commented examples are preserved. Generated secrets fill an empty/commented
 assignment in place and never overwrite a non-empty value. Existing files are
 never overwritten, merged, migrated, or repaired; `--force` never touches them.
 Files are written atomically with mode `600`. `.env.app` is intentionally
-co-owned: the toolkit seeds the template, including the first-admin keys the
-seed job reads, and the operator appends the parent app's remaining keys from
-its `.env.example`.
+co-owned: the toolkit seeds the generic template, and the operator or the
+parent project's bootstrap step appends the parent app's keys from its
+`.env.example`. The parent bootstrap may add missing keys only; it never
+overwrites an existing value or removes a key.
 
 `remote-dev.sh validate`, `down`, `status`, `logs`, and `shell` use inert
 placeholders so the Compose model validates and teardown stays reachable after

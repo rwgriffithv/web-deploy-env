@@ -165,11 +165,6 @@ if [[ -z "${AUTH_API_TOKEN:-}" || -z "${AUTH_API_TOKEN//[[:space:]]/}" ]]; then
 Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
 fi
 
-admin_password="$(env_value .env.app ADMIN_PASSWORD || true)"
-if [[ -z "${admin_password//[[:space:]]/}" ]]; then
-    warn "ADMIN_PASSWORD is not set in .env.app; the one-shot seed will skip account creation. A fresh install will have no admin account until you set it and rerun ./deploy.sh. Existing auth accounts are left untouched."
-fi
-
 # Persist the derived name so `docker compose` in any host shell targets this
 # deployment. deploy.sh is the only writer; repeated runs replace the same
 # value idempotently. The shared helper creates .env if the values came only
