@@ -51,9 +51,11 @@ var defaultVariants = []VariantConfig{
 
 var variantName = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
-// reservedVariantNames must never appear in MEDIA_VARIANTS: the media service
-// serves these files from its own fixed namespace.
-var reservedVariantNames = map[string]bool{"poster": true}
+// isReservedVariantName reports names the media service serves from its own
+// fixed namespace and that must never appear in MEDIA_VARIANTS.
+func isReservedVariantName(name string) bool {
+	return name == "poster"
+}
 
 func stringEnv(getenv func(string) string, name, fallback string) string {
 	if raw := strings.TrimSpace(getenv(name)); raw != "" {
@@ -119,7 +121,7 @@ func parseVariants(getenv func(string) string) ([]VariantConfig, error) {
 			return nil, fmt.Errorf("invalid MEDIA_VARIANTS entry: %s", entry)
 		}
 		name := strings.TrimSpace(parts[0])
-		if reservedVariantNames[name] {
+		if isReservedVariantName(name) {
 			return nil, fmt.Errorf("MEDIA_VARIANTS name %q is reserved for video posters", name)
 		}
 		width, err := strconv.Atoi(strings.TrimSpace(parts[1]))

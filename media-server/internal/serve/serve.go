@@ -18,28 +18,45 @@ type Options struct {
 	ContentType  string
 }
 
-// GIF is intentionally absent: the media service rejects it as a legacy
-// format (see docs/media-server.md, "Security model").
-var contentTypeByExt = map[string]string{
-	".jpg":  "image/jpeg",
-	".jpeg": "image/jpeg",
-	".png":  "image/png",
-	".webp": "image/webp",
-	".avif": "image/avif",
-	".pdf":  "application/pdf",
-	".mp4":  "video/mp4",
-	".webm": "video/webm",
-	".mov":  "video/quicktime",
-	".mp3":  "audio/mpeg",
-	".ogg":  "audio/ogg",
-	".wav":  "audio/wav",
-	".weba": "audio/webm",
-	".txt":  "text/plain; charset=utf-8",
+// contentTypeForExt maps stored extensions to their serving type. GIF is
+// intentionally absent: the media service rejects it as a legacy format (see
+// docs/media-server.md, "Security model").
+func contentTypeForExt(ext string) string {
+	switch ext {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	case ".avif":
+		return "image/avif"
+	case ".pdf":
+		return "application/pdf"
+	case ".mp4":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".ogg":
+		return "audio/ogg"
+	case ".wav":
+		return "audio/wav"
+	case ".weba":
+		return "audio/webm"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	default:
+		return ""
+	}
 }
 
 func contentType(path string) string {
 	ext := strings.ToLower(filepath.Ext(path))
-	if value, ok := contentTypeByExt[ext]; ok {
+	if value := contentTypeForExt(ext); value != "" {
 		return value
 	}
 	if value := mime.TypeByExtension(ext); value != "" {

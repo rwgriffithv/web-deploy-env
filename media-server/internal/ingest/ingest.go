@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/gabriel-vasile/mimetype"
@@ -24,37 +25,55 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
-var defaultAllowedMime = map[string]bool{
-	"image/jpeg":      true,
-	"image/png":       true,
-	"image/webp":      true,
-	"image/avif":      true,
-	"application/pdf": true,
-	"video/mp4":       true,
-	"video/webm":      true,
-	"video/quicktime": true,
-	"audio/mpeg":      true,
-	"audio/ogg":       true,
-	"audio/wav":       true,
-	"audio/webm":      true,
-	"text/plain":      true,
+func defaultAllowedMime(mime string) bool {
+	switch mime {
+	case "image/jpeg", "image/png", "image/webp", "image/avif",
+		"application/pdf",
+		"video/mp4", "video/webm", "video/quicktime",
+		"audio/mpeg", "audio/ogg", "audio/wav", "audio/webm",
+		"text/plain":
+		return true
+	default:
+		return false
+	}
 }
 
-var extByMime = map[string]string{
-	"image/jpeg":      "jpg",
-	"image/png":       "png",
-	"image/webp":      "webp",
-	"image/avif":      "avif",
-	"image/svg+xml":   "png",
-	"application/pdf": "pdf",
-	"video/mp4":       "mp4",
-	"video/webm":      "webm",
-	"video/quicktime": "mov",
-	"audio/mpeg":      "mp3",
-	"audio/ogg":       "ogg",
-	"audio/wav":       "wav",
-	"audio/webm":      "weba",
-	"text/plain":      "txt",
+// extensionForMime returns the storage extension for a validated MIME type.
+// SVG maps to png because it is never accepted or served; the mapping exists
+// only for the deliberate rejection path.
+func extensionForMime(mime string) string {
+	switch mime {
+	case "image/jpeg":
+		return "jpg"
+	case "image/png":
+		return "png"
+	case "image/webp":
+		return "webp"
+	case "image/avif":
+		return "avif"
+	case "image/svg+xml":
+		return "png"
+	case "application/pdf":
+		return "pdf"
+	case "video/mp4":
+		return "mp4"
+	case "video/webm":
+		return "webm"
+	case "video/quicktime":
+		return "mov"
+	case "audio/mpeg":
+		return "mp3"
+	case "audio/ogg":
+		return "ogg"
+	case "audio/wav":
+		return "wav"
+	case "audio/webm":
+		return "weba"
+	case "text/plain":
+		return "txt"
+	default:
+		return ""
+	}
 }
 
 type Options struct {
@@ -244,14 +263,11 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 	}
 	var width, height *int
 
-	allowed := defaultAllowedMime
+	allowed := defaultAllowedMime(mime)
 	if len(s.cfg.AllowedMime) > 0 {
-		allowed = make(map[string]bool, len(s.cfg.AllowedMime))
-		for _, entry := range s.cfg.AllowedMime {
-			allowed[entry] = true
-		}
+		allowed = slices.Contains(s.cfg.AllowedMime, mime)
 	}
-	if !allowed[mime] {
+	if !allowed {
 		return nil, apierr.New(415, "unsupported_media_type: "+mime)
 	}
 	kind := kindFor(mime)
@@ -273,7 +289,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		// Deliberate: SVG can carry script, so it is never accepted or served.
 		return nil, apierr.New(415, "unsupported_media_type: image/svg+xml")
 	case s.cfg.StripMetadata && variants.CanSanitize(mime):
-		out := s.storage.CreateTempPath("." + extByMime[mime])
+		out := s.storage.CreateTempPath("." + extensionForMime(mime))
 		result, err := s.withTransformSlot(ctx, func() (variants.SanitizeResult, error) {
 			return s.proc.Sanitize(workingPath, out, mime, s.cfg.MaxPixels)
 		})
@@ -290,7 +306,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		if err != nil {
 			return nil, err
 		}
-		if mapped, found := extByMime[mime]; found {
+		if mapped := extensionForMime(mime); mapped != "" {
 			ext = mapped
 		}
 		width, height = &result.Width, &result.Height
