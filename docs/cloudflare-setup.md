@@ -79,7 +79,7 @@ TUNNEL_TOKEN=
 Set `DOMAIN` to the bare hostname you configured in Cloudflare and paste the
 tunnel token into `TUNNEL_TOKEN`. Both stay empty until you set them.
 
-Application-level variables (app name, tuning, etc.) go in `.env.app`; first-admin and other seed-only credentials go in `.env.seed`. The app service loads only `.env.app`; the one-shot seed job loads both. Each service loads only its own file; the shared `.env` is Compose interpolation input and is not loaded wholesale. See the [Configuration section](../README.md#1-configuration) in the main README. Any variable added to the matching file is available at runtime without touching compose, unless it is a shared value that Compose must forward explicitly. No Cloudflare rule is needed for auth: it has no public route (Caddy 404s `/auth/*`).
+Application-level variables (app name, tuning, etc.) go in `.env.app`; first-admin and other seed-only credentials go in `.env.seed`. The app service loads only `.env.app`; the one-shot seed job loads both. Each long-running service loads only its own file; the shared `.env` is Compose interpolation input and is not loaded wholesale. See the [Configuration section](../README.md#1-configuration) in the main README. Any variable added to the matching file is available at runtime without touching compose, unless it is a shared value that Compose must forward explicitly. No Cloudflare rule is needed for auth: it has no public route (Caddy 404s `/auth/*`).
 
 ## 4. Deploy
 
