@@ -1,6 +1,6 @@
 # Deploy Script Walkthrough
 
-The `deploy.sh` script orchestrates the multi-stage Docker build and service startup. It is symlinked to the project root by `bootstrap.sh`, which also creates `.env` from `templates/.env.example` when absent. Required values (`DOMAIN`, `TUNNEL_TOKEN`) start empty and must be set before deploy.
+The `deploy.sh` script orchestrates the multi-stage Docker build, one-shot account initialization, and service startup. It is symlinked to the project root by `bootstrap.sh`, which also creates `.env` from `templates/.env.example` when absent. Required values (`DOMAIN`, `TUNNEL_TOKEN`) start empty and must be set before deploy.
 
 Every Compose call uses one pinned array: `-p "$DEPLOYMENT_NAME"`, absolute `-f`, `--project-directory`, and `--env-file`. `-p` is the single project identity; `COMPOSE_PROJECT_NAME` is not exported.
 
@@ -14,9 +14,10 @@ Direct Compose commands work after `deploy.sh` has written `DEPLOYMENT_NAME` to 
 | 2 | Deployment Identity | early | Derives `<directory-slug>-<domain-slug>-<hash8>` and writes `DEPLOYMENT_NAME` to `.env` |
 | 3 | Compose Detection | early | Verifies Docker daemon + requires the `docker compose` v2 plugin |
 | 4 | Build | mid | Runs `docker compose build` (supports `--pull`, `--no-cache`; skipped with `--skip-build`) |
-| 5 | Start Services | mid | Runs `docker compose up -d` |
-| 6 | Health Check | late | Polls `docker compose ps --all` for up to 90 seconds; healthchecked services must be `healthy`, others `running`; a stopped or exited service fails the wait; prints diagnostics on failure |
-| 7 | Summary | end | Prints success or exits non-zero with troubleshooting hints |
+| 5 | Auth + Seed | mid | When the model has a `seed` service: starts `auth` with `up -d --wait --wait-timeout 120`, then runs `docker compose --profile seed run --rm seed`. A seed failure stops the deploy before the app starts |
+| 6 | Start Services | mid | Runs `docker compose up -d` for the long-running services |
+| 7 | Health Check | late | Polls `docker compose ps --all` for up to 90 seconds; healthchecked services must be `healthy`, others `running`; a stopped or exited service fails the wait; prints diagnostics on failure |
+| 8 | Summary | end | Prints success or exits non-zero with troubleshooting hints |
 
 ## Options
 
@@ -43,17 +44,20 @@ Requires the Docker Compose v2 plugin (`docker compose`). The standalone Python 
 ### 4. Build
 Runs `docker compose build --build-arg BUILDKIT_INLINE_CACHE=1`. The `BUILDKIT_INLINE_CACHE=1` arg embeds cache metadata into the image for faster subsequent builds. Pass `--skip-build` to reuse existing images (useful after config changes or crashes). Use `--pull` after base-image/security updates.
 
-### 5. Start Services
-Runs `docker compose up -d`. With the provided compose template, `app` waits for `auth` to be healthy; `caddy` waits for `app` to be healthy and for `media` and `auth` to be started; and `tunnel` waits for `caddy` to be healthy. A parent project that copies and edits the compose file can change that order or add/remove services.
+### 5. Auth + Seed
+When `docker compose --profile seed config --services` includes `seed`, `deploy.sh` starts only `auth` and waits for its healthcheck, then runs the one-shot seed service with `run --rm`. The seed uses the app image and the same reconciliation code as the app to create or enforce the env-configured account and its app-owned role. It exits before the app starts; a non-zero exit stops the deploy (fail closed). Projects that removed the `seed` service skip this stage and keep the old `up -d` flow.
 
-### 6. Health Check
+### 6. Start Services
+Runs `docker compose up -d`. With the provided compose template, `app` waits for `auth` to be healthy; `caddy` waits for `app` to be healthy and for `media` and `auth` to be started; and `tunnel` waits for `caddy` to be healthy. A parent project that copies and edits the compose file can change that order or add/remove services. Direct `docker compose up` bypasses the seed stage, so use `deploy.sh` for a production start.
+
+### 7. Health Check
 The script polls `docker compose ps --all --format` for up to 90 seconds. `--all` is deliberate: without it Compose omits stopped containers, so a service that crashes immediately would disappear from the check and the wait could report success with a dead service. Services that define a healthcheck must reach `healthy`; services without one (for example the third-party `cloudflared` tunnel) only need to be `running`. Anything still starting, unhealthy, or not running (including `created` and `exited`) at the timeout is reported and causes a non-zero exit.
 
 Run one-shot jobs with `docker compose run --rm` before the health wait. A completed job left in the project is a stopped container and will correctly fail the wait; it is not a long-running service. Internal healthchecks must not be exposed on the public domain.
 
 The shared helper is [`scripts/lib/health.sh`](../scripts/lib/health.sh); `deploy.sh` and `agent-dev-env`'s `remote-dev.sh` use it so both stacks apply the same rule.
 
-### 7. Summary
+### 8. Summary
 - **All services ready** → "Deployment complete."
 - **Some services not ready** → "Deployment finished but some services are not healthy/running." The script prints `docker compose ps --all` (including stopped containers) and a hint to check `docker compose logs <service>`.
 
@@ -70,7 +74,7 @@ The shared helper is [`scripts/lib/health.sh`](../scripts/lib/health.sh); `deplo
 | Code | Meaning |
 |------|---------|
 | 0 | All services ready (healthchecks passing; services without a healthcheck running) |
-| 1 | Unknown argument, missing env vars, Docker/daemon unavailable, Compose v2 plugin missing, missing data directories, or services not ready after the health-check timeout |
+| 1 | Unknown argument, missing env vars, Docker/daemon unavailable, Compose v2 plugin missing, missing data directories, a failed seed job, or services not ready after the health-check timeout |
 
 ## Common Failure Modes
 

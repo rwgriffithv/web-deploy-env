@@ -16,7 +16,7 @@ The shared identity service for every site deployed with `web-deploy-env`. One c
    ./deploy.sh
    ```
 
-   Create the first account(s) once the deployment is up, via the management API from a container on the backend network (the auth port is not published on the host), or with operator seed tooling that writes the auth database directly before first deploy.
+   `deploy.sh` starts auth first, runs the app image's one-shot `seed` service, then starts the rest of the stack. The seed creates or reconciles only the env-configured account through the management API; it never writes the auth database directly. Create additional accounts via the management API from a container on the backend network (the auth port is not published on the host).
 
 3. From the web app (server-side), validate a login:
 
@@ -178,7 +178,7 @@ Three credentials, each with a different holder and lifetime:
 4. **Validate on every request that matters.** Call `/me` (or introspect) when resolving the current user; a bumped `token_version` then logs the user out everywhere immediately.
 5. **Refresh server-side.** Rotate via the refresh endpoint from server actions/route handlers and rewrite both cookies. Refresh cookies should be httpOnly, secure, and short-scoped (`SameSite=Lax` or `Strict`).
 6. **Username 401/403/429 explicitly.** `invalid_credentials` is generic by design — show it verbatim. `account_disabled` only follows a correct password. `429` carries `Retry-After`.
-7. **Bootstrap the first admin at app startup (or as operator tooling).** The starter app does this in `src/instrumentation.ts`: when the auth service has no accounts, it creates the env-configured first admin via the management API and assigns its app role — identical in dev and production, no seeding step in setup/deploy. Apps that prefer manual control can instead create the account via the management API (or operator seed tooling) and grant the app role themselves. Either way: credentials come from env (never baked-in defaults in production), and creation only happens when no account exists yet. The starter also enforces the env admin on every boot: it ensures the role and calls the admin password reset with the env value. That reset is idempotent — a matching password changes nothing and revokes no sessions, a mismatch resets it (revoking that account's sessions); other existing accounts are never modified.
+7. **Bootstrap the first admin with a one-shot seed job.** The app image ships a small `seed` command (the starter app compiles `src/lib/initial-admin.ts` to `dist/scripts/seed.js`). `deploy.sh` starts auth, waits for health, runs `docker compose --profile seed run --rm seed`, then starts the app. The job uses the management API to create the env-configured admin when auth has no accounts, enforce its password, and assign the app-owned role; it refuses to unban or restore a deliberately banned or soft-deleted account and never touches other accounts. Credentials come from the owning env file (never baked-in production defaults), and the long-running app does not receive the admin password. Local development may keep a dev-only startup fallback that runs the same reconciliation function; production uses the explicit job. Direct `docker compose up` bypasses the job, so deploy through `deploy.sh` (or run the `seed` service yourself).
 8. **Offer a sessions screen.** List the signed-in user's sessions (`GET /sessions`) and let them revoke any of them (`DELETE /sessions/:familyId`); use management revoke-tokens for the nuclear option.
 9. **Forgot password:** your form calls `password-reset/request` server-side, you deliver the returned token through your chosen channel (in-app inbox, email, support-assisted) as a link built from your configured origin, and the reset page posts it to `password-reset/confirm`. Show the same message whether or not `found` is true. Completing a reset ends every existing session.
 10. **Treat audit metadata as sensitive.** Events contain identifiers and IPs (never passwords or tokens); restrict `GET /events` to your operators and prune with the GC endpoint's retention setting.
@@ -200,7 +200,7 @@ Rate limiting keys on the client IP resolved as documented in [client-ip.md](cli
 
 ## Security model
 
-- **No anonymous account creation:** accounts are made only through the service-token management API (or operator seed tooling), never by a public sign-up endpoint in this framework.
+- **No anonymous account creation:** accounts are made only through the service-token management API (including the one-shot seed job), never by a public sign-up endpoint in this framework or by tooling that writes the database directly.
 - **No role data:** the auth DB cannot answer "is this user an admin here?" — that is unrepresentable by design, so a profile leak carries no privilege information.
 - **Enumeration resistance:** one generic login error, case-insensitive username uniqueness enforced at the index level, and no password hashes in any response.
 - **Revocation is real:** unlike a purely stateless JWT, every validation path re-checks account state and `token_version` in the database.

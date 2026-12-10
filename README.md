@@ -27,7 +27,7 @@ From the project root, with this repository present as `web-deploy-env/`:
 ./web-deploy-env/scripts/bootstrap.sh
 # bootstrap created .env, .env.app, .env.media, and .env.auth from the examples.
 # Set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
-./deploy.sh
+./deploy.sh   # starts auth, runs the one-shot seed job, then starts the stack
 ```
 
 See [Installing into a Project](#installing-into-a-project) for configuration,
@@ -41,7 +41,7 @@ deployments on one host.
 
 ### Service Architecture
 
-Five Docker services connected over two isolated networks:
+Five long-running Docker services plus a one-shot seed job, connected over two isolated networks:
 
 ```
                     Cloudflare Edge
@@ -68,6 +68,7 @@ Five Docker services connected over two isolated networks:
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, signed private reads |
 | **auth** | Build from `templates/Dockerfile.go` with context `auth-server/` (Go) | backend only | Identity: accounts, password login, access/refresh tokens, revocation (apps own roles) |
+| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-account initialization; run by `deploy.sh` after auth health and before the app |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
 
@@ -92,7 +93,7 @@ Every service in the compose template runs with:
 
 - `no-new-privileges` and `cap_drop: ALL` (`caddy` keeps only `NET_BIND_SERVICE` to bind :80)
 - no published host ports (tunnel-only ingress)
-- `app`, `media`, `auth`, `caddy`, and `tunnel` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/config` + `/data` for Caddy, plus `/app/.next/cache` and `/app/.next/server/route-cache` for the app)
+- `app`, `media`, `auth`, `seed`, `caddy`, and `tunnel` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/config` + `/data` for Caddy, plus `/app/.next/cache` and `/app/.next/server/route-cache` for the app)
 
 Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data/app}` (app), `${HOST_MEDIA_DATA_DIR:-./data/media}` (media service), and `${HOST_AUTH_DATA_DIR:-./data/auth}` (auth service), owned by UID/GID 1000, with directories created mode `0770` and files `0660`. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run. **Each service mounts only its own directory** (`/app/data/app`, `/app/data/media`, `/app/data/auth` respectively) — there is no shared data volume: the app cannot see media/auth files, and neither service container can see the app's or each other's data. Services reach each other over the backend network only.
 
@@ -106,9 +107,9 @@ Every service — auth, media, and the parent app alike — initializes its data
 |---|---|---|
 | **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.media`, and `.env.auth` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
-| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by the app at startup from `.env.app` credentials when auth has no accounts yet. Apps may add dev-only tooling outside the deployment lifecycle. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by a one-shot seed job from `.env.app` credentials. `deploy.sh` runs it after auth health and before the app starts; direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
 
-The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the app bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers.
+The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the service's public API and validation, not direct database writes. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
 
 ### Caddy's Role — Security Gateway, Not TLS Terminator
 
@@ -200,7 +201,7 @@ healthchecked services must be `healthy` and services without a healthcheck must
 be `running`. `--all` includes stopped containers, so a service that exited
 immediately is reported instead of being omitted. Anything still not ready is
 reported and causes a non-zero exit. The detailed contract, including one-shot
-jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
+jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 
 **Security note:** do not add debug/metrics endpoints to the public Caddy site. If external monitoring is required, prefer a separate authenticated endpoint, Cloudflare health checks to a dedicated non-sensitive path, or an internal-only listener.
 
@@ -237,7 +238,7 @@ Configuration is split across four files, all created by `bootstrap.sh` (mode 60
 | File | Loaded by | Ownership |
 |---|---|---|
 | `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values, host paths, and shared service tokens |
-| `.env.app` | `app` only | App runtime and application configuration |
+| `.env.app` | `app` and the one-shot `seed` job | App runtime and application configuration |
 | `.env.media` | `media` only | Media runtime, signing, and tuning |
 | `.env.auth` | `auth` only | Auth runtime, signing, and tuning |
 
@@ -350,6 +351,7 @@ Before deploying, verify these items:
 4. **Cloudflare tunnel** is created and pointing to `caddy:80` (HTTP)
 5. **DNS** resolves the domain to Cloudflare (nameservers or proxied DNS)
 6. **Backup** of existing data has been created (`./backup.sh`)
+7. **First-admin values** (`ADMIN_USERNAME`/`ADMIN_PASSWORD`) are set in `.env.app`; `deploy.sh` runs the one-shot seed job before starting the app
 
 ---
 
@@ -446,7 +448,7 @@ Run `shellcheck` on `scripts/` (CI enforces this) and `./deploy.sh` on a host be
 
 The toolkit exposes standard commands to the project root:
 
-* **Deploy:** `./deploy.sh` (Builds the app and starts the containers)
+* **Deploy:** `./deploy.sh` (Builds the app, runs the one-shot seed job, and starts the containers)
 * **Down:** `./down.sh` (Stops the containers)
 * **Backup:** `./backup.sh` (Snapshots the app, media, and auth data directories to `./backups/`)
 * **Restore:** `./restore.sh` (Restores the newest backup, or a given file, into the configured data directories; see [docs/backup-restore.md](docs/backup-restore.md))

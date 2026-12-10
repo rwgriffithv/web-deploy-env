@@ -233,6 +233,27 @@ fi
 # Deploy
 ########################################
 
+# The template provides an optional one-shot seed service. Keep deploy.sh
+# compatible with projects that removed it: only take the auth-first path when
+# the service exists in the composed model.
+seed_services="$("${compose_cmd[@]}" --profile seed config --services)"
+SEED_SERVICE=false
+if grep -qx seed <<<"$seed_services"; then
+    SEED_SERVICE=true
+fi
+
+if [[ "$SEED_SERVICE" == true ]]; then
+    info "Starting auth and waiting for it to become healthy..."
+    if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 120 auth; then
+        fail "Auth did not become healthy; the seed job was not run."
+    fi
+
+    info "Initializing the configured account..."
+    if ! "${compose_cmd[@]}" --profile seed run --rm seed; then
+        fail "Account initialization failed; the app was not started. Inspect the seed output above, fix .env.app or auth state, then rerun ./deploy.sh."
+    fi
+fi
+
 info "Starting services..."
 "${compose_cmd[@]}" up -d
 success "Services started."

@@ -61,10 +61,16 @@ services:
       # into every container. The app calls both services, so it needs both.
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
+      # The one-shot seed job (below) owns these credentials. Blank the values
+      # loaded from .env.app so the long-running app never sees the admin
+      # password; the app only needs AUTH_API_TOKEN for its own admin UI.
+      - ADMIN_USERNAME=
+      - ADMIN_PASSWORD=
+      - ADMIN_NAME=
     networks:
       - backend
-    # First-admin seeding happens at app startup (src/instrumentation.ts),
-    # so auth must be accepting requests before the app boots.
+    # deploy.sh runs the seed job after auth is healthy and before the app
+    # starts, so the app can boot with only its runtime configuration.
     depends_on:
       auth:
         condition: service_healthy
@@ -86,6 +92,41 @@ services:
       timeout: 10s
       retries: 3
       start_period: 15s
+
+  # One-shot first-account initialization (profile: seed). deploy.sh starts
+  # auth first, runs this to completion, then starts the rest of the stack.
+  # It is the only service that receives the ADMIN_* password from .env.app.
+  seed:
+    profiles: ["seed"]
+    image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-app:latest"
+    command: ["node", "dist/scripts/seed.js"]
+    restart: "no"
+    logging: *default-logging
+    labels:
+      <<: *deployment-labels
+      com.web-deploy-env.role: "seed"
+    volumes:
+      # The seed also writes the app-owned admin role, so it needs the same
+      # app data mount as the long-running service. It never opens auth data.
+      - ${HOST_APP_DATA_DIR:-./data/app}:/app/data/app
+    env_file:
+      - .env.app
+    environment:
+      - DATABASE_URL=file:/app/data/app/sqlite/prod.db
+      - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
+      - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
+    networks:
+      - backend
+    depends_on:
+      auth:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
 
   # The Media File Server
   media:

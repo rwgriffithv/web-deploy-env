@@ -17,8 +17,8 @@ Deployment and development images are separate lineages. Nothing built for devel
 Deployment (runtime only):
 
 1. **`web-deploy-ts-base`**: The TypeScript/Node app runtime (OS, Node.js, UID 1000 `developer`). Built by bootstrap from `Dockerfile.ts-base`.
-2. **`project-repo` (build stage `build`)**: Inherits from `web-deploy-ts-base`. Installs project dependencies and runs the build. Does **not** include agent/dev tooling.
-3. **`project-repo` (prod stage)**: Copies only the build artifacts from the `build` stage into a fresh `web-deploy-ts-base` layer for the smallest possible production image and framework for extensibility.
+2. **`project-repo` (build stage `build`)**: Inherits from `web-deploy-ts-base`. Installs project dependencies, runs the app build, and optionally compiles the one-shot seed command. Does **not** include agent/dev tooling.
+3. **`project-repo` (prod stage)**: Copies only the build artifacts from the `build` stage into a fresh `web-deploy-ts-base` layer for the smallest possible production image and framework for extensibility. If the app defines `build:seed`, the compiled `dist/` one-shot command is copied too; apps without one get an empty directory.
 4. **`web-deploy-go-base`**: The Go backend service runtime: Debian slim + CA certificates + UID 1000 `developer`, with **no Node.js and no Go toolchain**. Built by bootstrap from `Dockerfile.go-base`.
 5. **Go service image**: A `golang` builder stage compiles each service binary. The auth service is static and runs on `web-deploy-go-base` (`templates/Dockerfile.go`); the media service is built with cgo against libvips and carries `libvips42` plus `ffmpeg` in its runtime image (`media-server/Dockerfile`).
 
