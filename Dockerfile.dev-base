@@ -27,6 +27,27 @@ COPY --from=go-toolchain /usr/local/go /usr/local/go
 ENV GOPATH=/home/developer/go
 ENV PATH=/usr/local/go/bin:/home/developer/go/bin:$PATH
 RUN mkdir -p "$GOPATH/bin" && chown -R developer:developer "$GOPATH"
+# Debian's /etc/profile resets PATH for login shells, dropping the Go paths
+# above. Restore them after that reset so tmux/VS Code login shells and the
+# processes they launch see the same toolchain as non-login processes.
+RUN printf '%s\n' \
+        '# Restore the Go toolchain after /etc/profile resets PATH.' \
+        'if [ -x /usr/local/go/bin/go ]; then' \
+        '    case ":$PATH:" in' \
+        '        *:/usr/local/go/bin:*) ;;' \
+        '        *) PATH="/usr/local/go/bin:$PATH" ;;' \
+        '    esac' \
+        'fi' \
+        'if [ -d /home/developer/go/bin ]; then' \
+        '    case ":$PATH:" in' \
+        '        *:/home/developer/go/bin:*) ;;' \
+        '        *) PATH="/home/developer/go/bin:$PATH" ;;' \
+        '    esac' \
+        'fi' \
+        'export PATH' \
+        > /etc/profile.d/go.sh \
+    && chmod 0644 /etc/profile.d/go.sh \
+    && bash -lc 'go version && command -v gofmt'
 
 WORKDIR /app
 USER developer

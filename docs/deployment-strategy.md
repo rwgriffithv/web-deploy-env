@@ -24,7 +24,7 @@ Deployment (runtime only):
 
 Development (never deployed):
 
-6. **`web-deploy-dev-base`**: Inherits `web-deploy-ts-base` and adds the Go toolchain plus native build and test dependencies (C compiler, `pkg-config`, libvips headers, ffmpeg). Built by bootstrap from `Dockerfile.dev-base` with a fixed registry-relative name. The media service uses it as its cgo builder, and parent-project development containers build on it; it is never a runtime base.
+6. **`web-deploy-dev-base`**: Inherits `web-deploy-ts-base` and adds the Go toolchain plus native build and test dependencies (C compiler, `pkg-config`, libvips headers, ffmpeg). Built by bootstrap from `Dockerfile.dev-base` with a fixed registry-relative name. It installs `/etc/profile.d/go.sh` so login shells keep the Go paths after Debian `/etc/profile` resets `PATH`. The media service uses it as its cgo builder, and parent-project development containers build on it; it is never a runtime base.
 
 Docker images are single-parent, so the development base cannot inherit both runtime bases. It inherits the app base and layers the Go toolchain on top; the Go runtime base stays minimal and toolchain-free. The Go toolchain therefore lives in exactly one place - the development base - while both runtime bases remain deployment-only. The auth service's `Dockerfile.go` also has a `golang` *builder* stage that compiles the binary; it is discarded and never part of a runtime base.
 
