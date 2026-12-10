@@ -9,7 +9,7 @@
 # Docker images are single-parent, so this inherits the TS/Node base and layers
 # the Go toolchain plus the native build dependencies on top. The Go service
 # runtime image stays toolchain-free.
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG IMAGE_REGISTRY=local
 FROM golang:${GO_VERSION}-bookworm AS go-toolchain
 

@@ -54,7 +54,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache-dependency-path: media-server/go.sum
       # govips is CGO and needs libvips headers; ffmpeg drives the video
       # poster extraction tests. The runtime libraries come from the service
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache-dependency-path: auth-server/go.sum
       - run: go vet ./...
       - run: go test -race ./...
