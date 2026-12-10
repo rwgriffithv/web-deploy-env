@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -16,6 +17,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ingest"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/maintenance"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/token"
@@ -57,6 +59,9 @@ func toFloat(value any) (float64, bool) {
 		return float64(v), true
 	case int64:
 		return float64(v), true
+	case json.Number:
+		parsed, err := strconv.ParseFloat(v.String(), 64)
+		return parsed, err == nil
 	case string:
 		parsed, err := strconv.ParseFloat(v, 64)
 		return parsed, err == nil
@@ -80,13 +85,6 @@ func parseTTL(value any, fallback int) int {
 	return int(parsed)
 }
 
-func asRecord(body any) map[string]any {
-	if record, ok := body.(map[string]any); ok {
-		return record
-	}
-	return map[string]any{}
-}
-
 func parseAllowedKinds(value string) []store.MediaKind {
 	if strings.TrimSpace(value) == "" {
 		return nil
@@ -104,11 +102,11 @@ func parseAllowedKinds(value string) []store.MediaKind {
 	return kinds
 }
 
-func parseSignFile(file any, cfg config.Config, kind store.MediaKind) (string, error) {
-	value, ok := file.(string)
-	if !ok {
+func parseSignFile(file field[string], cfg config.Config, kind store.MediaKind) (string, error) {
+	if !file.Valid() {
 		return "", apierr.New(400, "file_required")
 	}
+	value := file.Value()
 	if originalPattern.MatchString(value) {
 		return value, nil
 	}
@@ -279,16 +277,15 @@ func (s *Server) signMedia(w http.ResponseWriter, r *http.Request) error {
 	if s.cfg.SigningSecret == "" {
 		return apierr.New(503, "signing_secret_not_configured")
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[signMediaRequest](w, r, nil)
 	if err != nil {
 		return err
 	}
-	record := asRecord(body)
-	file, err := parseSignFile(record["file"], s.cfg, media.Kind)
+	file, err := parseSignFile(request.File, s.cfg, media.Kind)
 	if err != nil {
 		return err
 	}
-	ttl := parseTTL(record["ttl"], s.settings.Get("private_url_ttl"))
+	ttl := parseTTL(request.TTL.Any(), s.settings.Get("private_url_ttl"))
 	exp := time.Now().Unix() + int64(ttl)
 	urlPath := "/media/private/" + media.ID + "/" + file
 	sig := token.SignURLPath(s.cfg.SigningSecret, urlPath, exp)
@@ -304,20 +301,19 @@ func (s *Server) createUploadGrant(w http.ResponseWriter, r *http.Request) error
 	if s.cfg.SigningSecret == "" {
 		return apierr.New(503, "signing_secret_not_configured")
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[createUploadGrantRequest](w, r, nil)
 	if err != nil {
 		return err
 	}
-	record := asRecord(body)
 	maxAllowed := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
 	maxBytes := maxAllowed
-	if parsed, ok := toFloat(record["maxBytes"]); ok && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed != 0 {
+	if parsed, ok := toFloat(request.MaxBytes.Any()); ok && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed != 0 {
 		// Clamp in float space before converting: int() on an out-of-range
 		// float is implementation-defined and can wrap to a negative value.
 		parsed = math.Min(math.Max(parsed, 1), float64(maxAllowed))
 		maxBytes = int64(parsed)
 	}
-	ttl := parseTTL(record["ttl"], 900)
+	ttl := parseTTL(request.TTL.Any(), 900)
 	value := token.CreateUploadGrant(s.cfg.SigningSecret, maxBytes, time.Duration(ttl)*time.Second, time.Now())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":     value,
@@ -338,11 +334,11 @@ func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) error {
 }
 
 func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) error {
-	body, err := readJSON(w, r)
+	patch, err := decodeObject[settings.Patch](w, r, nil)
 	if err != nil {
 		return err
 	}
-	updated, err := s.settings.Update(r.Context(), asRecord(body))
+	updated, err := s.settings.Update(r.Context(), patch)
 	if err != nil {
 		return err
 	}

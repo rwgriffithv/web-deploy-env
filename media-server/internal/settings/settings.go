@@ -3,7 +3,9 @@
 package settings
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"math"
 	"strconv"
 	"sync"
@@ -154,23 +156,27 @@ func (s *Store) clamp(def Definition, value int) int {
 	return value
 }
 
-func toNumber(value any) (float64, bool) {
-	switch v := value.(type) {
-	case float64:
-		return v, true
-	case int:
-		return float64(v), true
-	case int64:
-		return float64(v), true
-	case string:
-		parsed, err := strconv.ParseFloat(v, 64)
-		return parsed, err == nil
-	default:
+// Patch is a dynamic settings update: setting names mapped to their raw JSON
+// values. Update validates every key against the definition table, so a struct
+// cannot model this payload.
+type Patch map[string]json.RawMessage
+
+// toNumber accepts JSON numbers and numeric strings, mirroring the
+// TypeScript Number coercion the service has always allowed.
+func toNumber(raw json.RawMessage) (float64, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return 0, false
 	}
+	var number json.Number
+	if err := json.Unmarshal(trimmed, &number); err != nil {
+		return 0, false
+	}
+	parsed, err := strconv.ParseFloat(number.String(), 64)
+	return parsed, err == nil
 }
 
-func (s *Store) Update(ctx context.Context, patch map[string]any) (map[string]int, error) {
+func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error) {
 	type update struct {
 		key   string
 		value int

@@ -2,11 +2,16 @@ package settings
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
 )
+
+func raw(value string) json.RawMessage {
+	return json.RawMessage(value)
+}
 
 func newSettings(t *testing.T, caps map[string]int, seeds map[string]string) (*Store, *store.Store) {
 	t.Helper()
@@ -34,16 +39,16 @@ func TestSeedsEveryDefinition(t *testing.T) {
 
 func TestUpdateValidatesAndPersists(t *testing.T) {
 	policy, db := newSettings(t, nil, nil)
-	updated, err := policy.Update(context.Background(), map[string]any{"rate_limit_public": float64(99)})
+	updated, err := policy.Update(context.Background(), Patch{"rate_limit_public": raw("99")})
 	if err != nil || updated["rate_limit_public"] != 99 {
 		t.Fatalf("update: %v, %v", updated, err)
 	}
 	if policy.Get("rate_limit_public") != 99 {
 		t.Fatal("value not applied")
 	}
-	for _, patch := range []map[string]any{
-		{"rate_limit_public": float64(0)},
-		{"not_a_setting": float64(1)},
+	for _, patch := range []Patch{
+		{"rate_limit_public": raw("0")},
+		{"not_a_setting": raw("1")},
 		{},
 	} {
 		if _, err := policy.Update(context.Background(), patch); err == nil {
@@ -64,11 +69,11 @@ func TestUpdateValidatesAndPersists(t *testing.T) {
 
 func TestUpdateRoundsLikeTypeScript(t *testing.T) {
 	policy, _ := newSettings(t, nil, nil)
-	updated, err := policy.Update(context.Background(), map[string]any{"rate_limit_public": 99.7})
+	updated, err := policy.Update(context.Background(), Patch{"rate_limit_public": raw("99.7")})
 	if err != nil || updated["rate_limit_public"] != 100 {
 		t.Fatalf("fractional update: %v, %v", updated, err)
 	}
-	updated, err = policy.Update(context.Background(), map[string]any{"rate_limit_public": "120"})
+	updated, err = policy.Update(context.Background(), Patch{"rate_limit_public": raw(`"120"`)})
 	if err != nil || updated["rate_limit_public"] != 120 {
 		t.Fatalf("string update: %v, %v", updated, err)
 	}
@@ -81,10 +86,10 @@ func TestRuntimeCaps(t *testing.T) {
 			t.Fatalf("max_upload_mb max = %d, want 150", def.Max)
 		}
 	}
-	if _, err := policy.Update(context.Background(), map[string]any{"max_upload_mb": float64(151)}); err == nil {
+	if _, err := policy.Update(context.Background(), Patch{"max_upload_mb": raw("151")}); err == nil {
 		t.Fatal("expected cap rejection")
 	}
-	if updated, err := policy.Update(context.Background(), map[string]any{"max_upload_mb": float64(150)}); err != nil || updated["max_upload_mb"] != 150 {
+	if updated, err := policy.Update(context.Background(), Patch{"max_upload_mb": raw("150")}); err != nil || updated["max_upload_mb"] != 150 {
 		t.Fatalf("cap update: %v, %v", updated, err)
 	}
 }

@@ -67,19 +67,15 @@ func (s *Server) putReference(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[putReferenceRequest](w, r, apierr.New(400, "invalid_reference_body"))
 	if err != nil {
 		return err
 	}
-	record, ok := body.(map[string]any)
-	if !ok {
-		return apierr.New(400, "invalid_reference_body")
-	}
-	assetID, ok := record["assetId"].(string)
-	if !ok || !storage.IsValidHash(assetID) {
+	assetID := request.AssetID.Value()
+	if !request.AssetID.Valid() || !storage.IsValidHash(assetID) {
 		return apierr.New(400, "invalid_asset_id")
 	}
-	payload, err := parseReferencePayload(record["payload"])
+	payload, err := parseReferencePayload(request.Payload.Any())
 	if err != nil {
 		return err
 	}

@@ -12,7 +12,6 @@ import (
 	"math"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
@@ -228,31 +227,6 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	s.logger.Error("request failed", "err", err, "method", r.Method, "url", r.URL.Path)
 	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
-}
-
-// readJSON decodes a JSON body within the 1 MiB service limit. A missing body
-// is nil; other content types are ignored like Fastify's content-type dispatch.
-func readJSON(w http.ResponseWriter, r *http.Request) (any, error) {
-	if r.Body == nil {
-		return nil, nil
-	}
-	contentType := r.Header.Get("Content-Type")
-	if contentType != "" && !strings.HasPrefix(contentType, "application/json") {
-		return nil, nil
-	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, config.JSONBodyLimit))
-	var body any
-	if err := decoder.Decode(&body); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, nil
-		}
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return nil, apierr.New(413, "payload_too_large")
-		}
-		return nil, apierr.New(400, "invalid_json_body")
-	}
-	return body, nil
 }
 
 // route registers one path and dispatches by method; HEAD falls back to GET

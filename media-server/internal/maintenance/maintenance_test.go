@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -416,7 +417,7 @@ func TestStartDrainsOutboxEvenWhenGCIsDisabled(t *testing.T) {
 	}
 	original, _ := deps.Storage.OriginalPath(hash, "png")
 	writeStoredFile(t, deps, original, time.Now())
-	if _, err := deps.Settings.Update(context.Background(), map[string]any{"gc_interval_hours": float64(0)}); err != nil {
+	if _, err := deps.Settings.Update(context.Background(), settings.Patch{"gc_interval_hours": json.RawMessage("0")}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
