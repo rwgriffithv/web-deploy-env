@@ -69,8 +69,8 @@ services:
       - ADMIN_NAME=
     networks:
       - backend
-    # deploy.sh runs the seed job after auth is healthy and before the app
-    # starts, so the app can boot with only its runtime configuration.
+    # deploy.sh runs the seed job after auth is healthy and before the new app
+    # release starts, so the app can boot with only its runtime configuration.
     depends_on:
       auth:
         condition: service_healthy
