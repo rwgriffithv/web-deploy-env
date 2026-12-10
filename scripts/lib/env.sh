@@ -11,6 +11,9 @@
 #                        that assignment is unset or empty. (A later empty
 #                        assignment clears an earlier value, matching load_env's
 #                        "empty is unset" rule.)
+#   env_has_key <file> <key>
+#                        Return success when KEY has any assignment, including
+#                        an empty one.
 #
 # Values already present in the shell (exported or not) win; .env only fills
 # variables that are unset. This matches the precedence in env-standards.md §6
@@ -93,4 +96,14 @@ env_value() {
     value="${value%"${value##*[![:space:]]}"}"
     [[ -n "$value" ]] || return 1
     printf '%s' "$value"
+}
+
+env_has_key() {
+    local file="${1:?}" key="${2:?}" line
+    [[ -f "$file" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        parse_env_line "$line" || continue
+        [[ "$ENV_KEY" == "$key" ]] && return 0
+    done < "$file"
+    return 1
 }

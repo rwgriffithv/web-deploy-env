@@ -192,6 +192,65 @@ while IFS= read -r example_file; do
     done <"$example_file"
 done < <(find "$templates_dir" -maxdepth 1 -name '.env*.example' -print)
 
+# append_missing_env_keys adds only absent active keys, preserves existing
+# values/comments/order, uses the shared parser, and stays idempotent.
+append_example="${tmp_dir}/append-example.env"
+cat >"$append_example" <<'ENV'
+# Example
+REQUIRED=
+export EXPORTED=
+# OPTIONAL=default
+ENV
+append_target="${tmp_dir}/append-target.env"
+cat >"$append_target" <<'ENV'
+# Existing
+KEEP=value
+REQUIRED=already
+ENV
+append_missing_env_keys "$append_example" "$append_target"
+grep -qx 'REQUIRED=already' "$append_target" ||
+    fail_test "append_missing_env_keys should preserve an existing value"
+grep -qx 'EXPORTED=' "$append_target" ||
+    fail_test "append_missing_env_keys should add an export-style active key without the export prefix"
+[[ "$(grep -c '^REQUIRED=' "$append_target")" == "1" ]] ||
+    fail_test "append_missing_env_keys should not duplicate an existing key"
+[[ "$(grep -c '^OPTIONAL=' "$append_target")" == "0" ]] ||
+    fail_test "append_missing_env_keys should ignore commented optional keys"
+grep -qx 'KEEP=value' "$append_target" ||
+    fail_test "append_missing_env_keys should preserve unrelated values"
+assert_mode_600 "$append_target"
+
+# A second run is a byte-for-byte no-op.
+append_before="$(sha256sum "$append_target" | cut -d' ' -f1)"
+append_missing_env_keys "$append_example" "$append_target"
+append_after="$(sha256sum "$append_target" | cut -d' ' -f1)"
+assert_eq "$append_before" "$append_after" "append_missing_env_keys idempotency"
+
+# A target without a final newline is extended safely.
+no_newline_append="${tmp_dir}/append-no-newline.env"
+printf 'KEEP=value' >"$no_newline_append"
+append_missing_env_keys "$append_example" "$no_newline_append"
+grep -qx 'KEEP=value' "$no_newline_append" ||
+    fail_test "append_missing_env_keys should preserve a last line without a final newline"
+grep -qx 'REQUIRED=' "$no_newline_append" ||
+    fail_test "append_missing_env_keys should append after a line without a final newline"
+
+# env_has_key sees an empty assignment but not a commented one or a missing key.
+has_key_file="${tmp_dir}/has-key.env"
+printf 'EMPTY=\n# COMMENTED=value\n' >"$has_key_file"
+env_has_key "$has_key_file" EMPTY || fail_test "env_has_key should see an empty assignment"
+if env_has_key "$has_key_file" COMMENTED; then
+    fail_test "env_has_key should ignore a commented assignment"
+fi
+if env_has_key "$has_key_file" MISSING; then
+    fail_test "env_has_key should reject a missing key"
+fi
+
+# A missing target is a failure.
+if (append_missing_env_keys "$append_example" "${tmp_dir}/missing-target.env") 2>/dev/null; then
+    fail_test "append_missing_env_keys should fail when the target is missing"
+fi
+
 # A missing example is a failure.
 if (init_env_file_from_example "${tmp_dir}/missing.env" "${tmp_dir}/never.env") 2>/dev/null; then
     fail_test "init should fail when the example is missing"

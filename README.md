@@ -25,7 +25,7 @@ From the project root, with this repository present as `web-deploy-env/`:
 ```bash
 ./web-deploy-env/scripts/setup-host.sh
 ./web-deploy-env/scripts/bootstrap.sh
-# bootstrap created .env, .env.app, .env.media, and .env.auth from the examples.
+# bootstrap created .env, .env.app, .env.seed, .env.media, and .env.auth from the examples.
 # Set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
 ./deploy.sh   # starts auth, runs the one-shot seed job, then starts the stack
 ```
@@ -105,9 +105,9 @@ Every service — auth, media, and the parent app alike — initializes its data
 
 | Tier | Owner | What happens |
 |---|---|---|
-| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.media`, and `.env.auth` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
+| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.seed`, `.env.media`, and `.env.auth` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
-| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by a one-shot seed job from `.env.app` credentials. `deploy.sh` runs it after auth health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by a one-shot seed job from `.env.seed` credentials. `deploy.sh` runs it after auth health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
 
 The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
 
@@ -135,7 +135,7 @@ parent-project/
 │   └── auth/               # HOST_AUTH_DATA_DIR: auth volume (./data/auth:/app/data/auth)
 │       └── db/             # Auth accounts SQLite database
 ├── backups/                # Backup snapshots (outside Docker volume)
-├── .env                    # Compose interpolation + service env files (.env.app, .env.media, .env.auth)
+├── .env                    # Compose interpolation + service env files (.env.app, .env.seed, .env.media, .env.auth)
 ├── docker-compose.yml      # Synced from submodule (symlink or --copy)
 ├── Caddyfile               # Synced from submodule (symlink or --copy)
 ├── deploy.sh               # Symlinked utility
@@ -233,16 +233,17 @@ git submodule update --init --recursive
 
 ### 1. Configuration
 
-Configuration is split across four files, all created by `bootstrap.sh` (mode 600):
+Configuration is split across five files, all created by `bootstrap.sh` (mode 600):
 
 | File | Loaded by | Ownership |
 |---|---|---|
 | `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values, host paths, and shared service tokens |
-| `.env.app` | `app` and the one-shot `seed` job | App runtime and application configuration |
+| `.env.app` | `app` only | App runtime and application configuration |
+| `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
 | `.env.media` | `media` only | Media runtime, signing, and tuning |
 | `.env.auth` | `auth` only | Auth runtime, signing, and tuning |
 
-The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.media.example`](templates/.env.media.example), and [`templates/.env.auth.example`](templates/.env.auth.example). This README describes ownership and precedence, not a second copy of that list.
+The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), and [`templates/.env.auth.example`](templates/.env.auth.example). This README describes ownership and precedence, not a second copy of that list.
 
 The shared configuration model and format-selection rules are in [`agent-dev-env/rules/config-standards.md`](../agent-dev-env/rules/config-standards.md). It explains when a value belongs in an env file, Compose, service code, or the database settings store.
 
@@ -257,13 +258,13 @@ DOMAIN=
 TUNNEL_TOKEN=
 ```
 
-Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Prefix a key with `BLANK_` to keep the un-prefixed key out of the long-running app while leaving it available to the one-shot seed job; the app entrypoint removes both names before the app starts.
+Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
 `bootstrap.sh` generates any missing shared or service signing secret and writes it to the file that owns it. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, private-media model, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, token model, revocation, app integration).
 
 Application variables can be added to the owning service file and reach the container through `env_file` without touching `docker-compose.yml`.
 
-> **How it works:** each service loads only its own env file. The shared `.env` is Compose interpolation input and is never injected wholesale; Compose forwards the few shared values a service actually needs (such as a service token) explicitly under `environment:`. A service therefore never receives another service's private secrets or the tunnel token; shared service tokens go only to the services that need them. Container-internal paths, service ports, and host paths are owned by `docker-compose.yml` and the example files, not repeated here. Docker Compose gives `environment:` precedence over `env_file`.
+> **How it works:** each service loads only its own env file. The one-shot seed job loads `.env.app` plus `.env.seed`; the app service never loads `.env.seed`. The shared `.env` is Compose interpolation input and is never injected wholesale; Compose forwards the few shared values a service actually needs (such as a service token) explicitly under `environment:`. A service therefore never receives another service's private secrets or the tunnel token; shared service tokens go only to the services that need them. Container-internal paths, service ports, and host paths are owned by `docker-compose.yml` and the example files, not repeated here. Docker Compose gives `environment:` precedence over `env_file`.
 
 `bootstrap.sh` sets ownership and permissions on the configured host data directories and refuses a data path that is the filesystem root, `$HOME` or one of its ancestors, the project root or one of its ancestors, or a project-local path outside `data/`. Paths outside the project root are allowed, for example a mounted volume; subdirectories of `$HOME` are allowed. The guard is deliberately small and scoped to the host user (these scripts do not run as root); see `agent-dev-env/rules/scripting-standards.md`.
 
@@ -286,12 +287,12 @@ Run these two scripts in order **on the host machine** (not inside a devcontaine
 ```
 
 Both scripts are idempotent — running them multiple times is safe. On first run
-`bootstrap.sh` creates `.env`, `.env.app`, `.env.media`, and `.env.auth` from the
-matching `templates/.env*.example` files, with required values left empty and
-generated secrets filled in. Existing env files are never overwritten, blanked,
-merged, or migrated; `--force` may replace project-owned templates and rebuild
-images, but never touches an env file. Edit the real files in the project root,
-not the examples.
+`bootstrap.sh` creates `.env`, `.env.app`, `.env.seed`, `.env.media`, and
+`.env.auth` from the matching `templates/.env*.example` files, with required
+values left empty and generated secrets filled in. Existing env files are never
+overwritten, blanked, merged, or migrated; `--force` may replace project-owned
+templates and rebuild images, but never touches an env file. Edit the real files
+in the project root, not the examples.
 
 Upgrading from an older bootstrap: earlier versions created empty `.env*` files
 with `touch`. Copy-on-create intentionally does not fill an existing file, so a
@@ -323,7 +324,7 @@ symlinked; never copy them.
 | 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (separate from the Node app image; skips if already exists, unless `--force`) |
 | 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media builder and parent devcontainers, never deployed) |
 | 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR` exist and are owned by UID/GID 1000 |
-| 6 | **Create env files** — Copies `templates/.env*.example` to `.env`, `.env.app`, `.env.media`, and `.env.auth` when absent, blanks required values, sets mode 600, and never rewrites an existing file |
+| 6 | **Create env files** — Copies `templates/.env*.example` to `.env`, `.env.app`, `.env.seed`, `.env.media`, and `.env.auth` when absent, blanks required values, sets mode 600, and never rewrites an existing file |
 | 7 | **Generate secrets** — Creates any missing shared or service signing secret in the file that owns it (idempotent) |
 | 8 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root |
 | 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
@@ -355,7 +356,7 @@ Before deploying, verify these items:
 4. **Cloudflare tunnel** is created and pointing to `caddy:80` (HTTP)
 5. **DNS** resolves the domain to Cloudflare (nameservers or proxied DNS)
 6. **Backup** of existing data has been created (`./backup.sh`)
-7. **App-specific seed credentials** are set in `.env.app`; `deploy.sh` runs the one-shot seed job before the app is (re)started
+7. **App-specific seed credentials** are set in `.env.seed`; `deploy.sh` runs the one-shot seed job before the app is (re)started
 
 ---
 

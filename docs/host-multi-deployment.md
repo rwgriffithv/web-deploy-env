@@ -27,8 +27,8 @@ cd ../my-app-dup
 git submodule update --init --recursive
 
 # 2. Copy and edit the env files
-cp ../my-app/.env ../my-app/.env.app ../my-app/.env.media ../my-app/.env.auth .
-chmod 600 .env .env.app .env.media .env.auth
+cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth .
+chmod 600 .env .env.app .env.seed .env.media .env.auth
 sed -i '/^DEPLOYMENT_NAME=/d' .env
 ${EDITOR:-vi} .env    # set DOMAIN and TUNNEL_TOKEN
 
@@ -84,8 +84,8 @@ creates missing env files from the examples with required values blank; the copy
 procedure below remains the way to inherit the primary's settings.)
 
 ```bash
-cp ../my-app/.env ../my-app/.env.app ../my-app/.env.media ../my-app/.env.auth .
-chmod 600 .env .env.app .env.media .env.auth
+cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth .
+chmod 600 .env .env.app .env.seed .env.media .env.auth
 sed -i '/^DEPLOYMENT_NAME=/d' .env
 ```
 

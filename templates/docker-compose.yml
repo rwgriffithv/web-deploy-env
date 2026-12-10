@@ -50,6 +50,8 @@ services:
       # service's directory is mounted — never media/auth data.
       - ${HOST_APP_DATA_DIR:-./data/app}:/app/data/app
     env_file:
+      # App runtime only. Seed-only credentials live in .env.seed, which only
+      # the one-shot seed job loads.
       - .env.app
     environment:
       # Infrastructure paths — fixed inside the container
@@ -61,20 +63,6 @@ services:
       # into every container. The app calls both services, so it needs both.
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
-    # Generic seed-credential separation: every key in .env.app prefixed with
-    # BLANK_ is removed (with its marker) before the app command starts. This
-    # keeps seed-only credentials out of the long-running process without the
-    # toolkit knowing any application-specific key names.
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        for key in $$(env | sed -n 's/^BLANK_\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
-          unset "$$key" "BLANK_$$key"
-        done
-        exec "$$@"
-      - sh
-    command: ["node", "server.js"]
     networks:
       - backend
     # deploy.sh runs the seed job after auth is healthy and before the new app
@@ -104,16 +92,15 @@ services:
   # One-shot first-account initialization (profile: seed). deploy.sh starts
   # auth first, runs this to completion, then starts the new app release; a
   # previously running release keeps serving until then.
-  # It loads the same .env.app as the app and deliberately bypasses the app
-  # entrypoint, so seed-only credentials remain available to this job only.
+  # It loads the app runtime file plus .env.seed, so seed-only credentials
+  # remain available to this job only. The app service never loads .env.seed.
   # The starter app defines build:seed. Remove this service if your app has no
   # seed entrypoint: deploy.sh runs any service named `seed` whenever it is
   # present, and an image without dist/scripts/seed.js would fail the deploy.
   seed:
     profiles: ["seed"]
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-app:latest"
-    entrypoint: ["node"]
-    command: ["dist/scripts/seed.js"]
+    command: ["node", "dist/scripts/seed.js"]
     restart: "no"
     logging: *default-logging
     labels:
@@ -125,6 +112,7 @@ services:
       - ${HOST_APP_DATA_DIR:-./data/app}:/app/data/app
     env_file:
       - .env.app
+      - .env.seed
     environment:
       - DATABASE_URL=file:/app/data/app/sqlite/prod.db
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}

@@ -187,6 +187,7 @@ fi
 
 ENV_FILE="${PROJECT_DIR}/.env"
 APP_ENV_FILE="${PROJECT_DIR}/.env.app"
+SEED_ENV_FILE="${PROJECT_DIR}/.env.seed"
 MEDIA_ENV_FILE="${PROJECT_DIR}/.env.media"
 AUTH_ENV_FILE="${PROJECT_DIR}/.env.auth"
 
@@ -194,6 +195,7 @@ AUTH_ENV_FILE="${PROJECT_DIR}/.env.auth"
 # Existing files are never overwritten, blanked, or merged.
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.example" "$ENV_FILE"
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.app.example" "$APP_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.seed.example" "$SEED_ENV_FILE"
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.media.example" "$MEDIA_ENV_FILE"
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.auth.example" "$AUTH_ENV_FILE"
 

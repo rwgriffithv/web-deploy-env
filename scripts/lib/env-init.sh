@@ -11,6 +11,7 @@
 #   persist_env_value <file> <key> <value>
 #   ensure_env_secret <file> <key>
 #   init_env_file_from_example <example> <target>
+#   append_missing_env_keys <example> <target>
 #
 # Values are single-line. Callers pass machine-generated values (hex secrets,
 # slugs) or values already valid for `.env` syntax. Values needing spaces, `#`,
@@ -161,4 +162,65 @@ init_env_file_from_example() {
         fail "Could not create ${target} from ${example}."
     }
     info "Created ${target} from $(basename -- "$example")."
+}
+
+# Add active keys from an example that the target does not define. Existing
+# values, comments, and order are preserved; added keys are empty. The target
+# must already exist (toolkit bootstrap creates it). Atomic and idempotent.
+# Reads keys with env.sh's parser so `export` and whitespace forms agree with
+# every other consumer.
+append_missing_env_keys() {
+    local example="${1:?append_missing_env_keys: example required}"
+    local target="${2:?append_missing_env_keys: target required}"
+    local line key added=0 present=" " tmp
+
+    [[ -f "$example" ]] || fail "Missing env example: ${example}."
+    [[ -e "$target" ]] || fail "Missing ${target}; run the toolkit bootstrap first."
+    [[ -f "$target" ]] || fail "${target} exists but is not a regular file."
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        parse_env_line "$line" || continue
+        present+="${ENV_KEY} "
+    done <"$target"
+
+    tmp="$(mktemp "${target}.XXXXXX")" || fail "Could not create a temporary file for ${target}."
+    if ! cp -- "$target" "$tmp"; then
+        rm -f "$tmp"
+        fail "Could not read ${target}."
+    fi
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        parse_env_line "$line" || continue
+        key="$ENV_KEY"
+        [[ -n "$key" ]] || continue
+        [[ "$present" == *" ${key} "* ]] && continue
+        if [[ -s "$tmp" && -n "$(tail -c 1 "$tmp")" ]]; then
+            printf '\n' >>"$tmp" || {
+                rm -f "$tmp"
+                fail "Could not append to ${target}."
+            }
+        fi
+        printf '%s=\n' "$key" >>"$tmp" || {
+            rm -f "$tmp"
+            fail "Could not append ${key} to ${target}."
+        }
+        present+="${key} "
+        added=$((added + 1))
+    done <"$example"
+
+    if ((added > 0)); then
+        chmod 600 "$tmp" || {
+            rm -f "$tmp"
+            fail "Could not set mode 600 on ${target}."
+        }
+        mv -f "$tmp" "$target" || {
+            rm -f "$tmp"
+            fail "Could not replace ${target}."
+        }
+        info "Added ${added} missing key(s) to $(basename -- "$target")."
+    else
+        rm -f "$tmp"
+        chmod 600 "$target" || fail "Could not set mode 600 on ${target}."
+        info "No missing keys in $(basename -- "$target")."
+    fi
 }

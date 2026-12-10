@@ -46,8 +46,8 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `logging.sh` | `info`, `success`, `warn`, `fail`, `section`; `warn`/`fail` to stderr |
 | `docker.sh` | Docker/Compose/image preflight; `compose_literal_images` |
 | `host-guard.sh` | Host-only guard |
-| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example` |
-| `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`) |
+| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example`, `append_missing_env_keys` |
+| `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`) |
 | `deployment-name.sh` | Deterministic Compose/deployment identity |
 | `health.sh` | Compose health wait (`ps --all`) |
 | `project-root.sh` | Project-root resolution from the invocation path |
@@ -74,11 +74,13 @@ empty; any active value is blanked defensively in the new file, while comments
 and commented examples are preserved. Generated secrets fill an empty/commented
 assignment in place and never overwrite a non-empty value. Existing files are
 never overwritten, merged, migrated, or repaired; `--force` never touches them.
-Files are written atomically with mode `600`. `.env.app` is intentionally
-co-owned: the toolkit seeds the generic template, and the operator or the
-parent project's bootstrap step appends the parent app's keys from its
-`.env.example`. The parent bootstrap may add missing keys only; it never
-overwrites an existing value or removes a key.
+Files are written atomically with mode `600`. `.env.app` and `.env.seed` are
+intentionally co-owned: the toolkit seeds the generic templates, and the
+operator or the parent project's bootstrap step appends the parent's keys from
+its matching examples (`.env.example` and `.env.seed.example`). The parent
+bootstrap may add missing keys only; it never overwrites an existing value or
+removes a key. The app service loads only `.env.app`; the seed job loads
+`.env.app` then `.env.seed`.
 
 `remote-dev.sh validate`, `down`, `status`, `logs`, and `shell` use inert
 placeholders so the Compose model validates and teardown stays reachable after
