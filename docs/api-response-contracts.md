@@ -1,0 +1,131 @@
+# API Response Contracts
+
+- **Date:** 2026-12-10
+- **Status:** Active.
+- **Scope:** `auth-server/internal/httpapi` and `media-server/internal/httpapi`.
+- **Consumers:** `src/lib/auth-client.ts` and `src/lib/media-client.ts` (runtime
+  guards), plus any backend caller of the management APIs.
+
+## Context
+
+The Go services expose fixed-shape JSON envelopes. The request bodies were
+already typed; the responses were ad hoc `map[string]any` / `map[string]bool`
+literals repeated at each call site. A key rename or an accidental `omitempty`
+would compile and silently change the API the web app validates at runtime.
+
+Every fixed-shape response is now a named transport struct in the service's
+`internal/httpapi/responses.go`, and the current wire shape is pinned by
+characterization tests. This was a shape-preserving refactor: no key, omission
+rule, number type, nesting, or status code changed.
+
+## Design decisions
+
+1. **Envelope-only DTOs.** Response structs live in the transport package and
+   reuse the existing JSON-tagged domain types for leaf records (`store.*`,
+   `settings.Definition`, `config.VariantConfig`, `maintenance.*`,
+   `metrics.CounterSnapshot`, `access.TokenPair`). There is no second parallel
+   model and no duplication of JSON tags.
+2. **`settings` stays a map.** Settings values are data keyed by name, so they
+   are the documented response-map exception. Closed counter sets became
+   structs (`authCounterSnapshot`, `metrics.CounterSnapshot`).
+3. **AST regression guard.** `responses_test.go` in each service rejects a
+   `writeJSON` call whose payload is a direct map composite literal.
+4. **`writeJSON` encodes before the header.** A marshal failure now returns
+   `500 {"error":"internal_error"}` instead of an empty response with the
+   intended status.
+5. **This record.** The durable description lives here; `go-standards.md`
+   points at it.
+
+## Blueprint
+
+### Auth server
+
+| Handler / route | Envelope type |
+|---|---|
+| `GET /healthz` | `healthResponse` |
+| all API errors | `errorResponse` |
+| `login` banned account | `bannedLoginResponse` |
+| `createUser`, `getUser`, `patchUser`, `restoreUser`, `banUser`, `unbanUser` | `store.IdentityUser` |
+| `listUsers` | `identityListResponse` |
+| `deleteUser` (soft) | `successResponse` |
+| `deleteUser?purge=true` | `deleteUserResponse` |
+| `adminResetPassword` | `successChangedResponse` |
+| `revokeTokens`, `revokeToken`, `logout`, `revoke`, `revokeSession`, `adminRevokeSession`, `passwordResetConfirm` | `successResponse` |
+| `login`, `refresh`, `changePassword` | `access.TokenPair` |
+| `getMe` | `meResponse` |
+| `getConfig` | `authConfigResponse` |
+| `listSessions`, `adminListSessions` | `sessionListResponse` |
+| `mintAccountToken` | `issuedAccountTokenResponse` |
+| `confirmAccountToken` | `confirmedAccountTokenResponse` |
+| `listAccountTokens` | `accountTokenListResponse` |
+| `passwordResetRequest` | `passwordResetRequestResponse` |
+| `listEvents` | `auditEventListResponse` |
+| `introspect` | `introspectResponse` |
+| `getSettings` | `authSettingsResponse` |
+| `patchSettings` | `settingsUpdateResponse` |
+| `stats` | `authStatsResponse` (`countPair`, `authCounterSnapshot`) |
+| `maintenanceGC` | `authMaintenanceGCResponse` |
+
+### Media server
+
+| Handler / route | Envelope type |
+|---|---|
+| `GET /healthz` | `healthResponse` |
+| API errors, 413, 429 | `errorResponse` |
+| unknown route / method | `notFoundResponse` |
+| `uploadMedia`, `getMedia` | `store.MediaRow` |
+| `listMedia` | `mediaListResponse` |
+| `deleteMedia` | `deleteMediaResponse` |
+| `signMedia` | `signMediaResponse` |
+| `createUploadGrant` | `uploadGrantResponse` |
+| `putReference`, `getReference` | `referenceResponse` |
+| `deleteReference` | `successResponse` |
+| `getSettings` | `mediaSettingsResponse` |
+| `patchSettings` | `settingsUpdateResponse` |
+| `stats` | `mediaStatsResponse` (`storageStats`, `metrics.CounterSnapshot`, `maintenance.Status`) |
+| `maintenanceGC` (success) | `maintenance.GcResult` |
+| `maintenanceGC` (partial) | `gcPartialResponse` |
+
+### Allowed dynamic maps
+
+Only data keyed by a caller-defined name stays a map:
+
+- settings values (`settings` in the settings/stats envelopes);
+- audit-event `metadata` and reference `payload` (opaque, stored as JSON).
+
+Metric counters and every other fixed key set are structs. A new open
+dictionary needs an argued exception and an explicit allowlist in the AST
+guard; do not add a silent map literal.
+
+### Rules the types encode
+
+- Every field has an explicit `json:"..."` tag.
+- Always-emitted booleans, counts, and strings never use `omitempty`.
+- Optional branches use pointers (`*string`, `*int64`) with `omitempty`, so an
+  empty-but-present value still marshals (`"name":""`).
+- Number types are preserved exactly (`int` vs `int64`); `json.Number` is not
+  introduced into responses.
+- Paginated lists are initialized slices, so an empty page is `[]`, not `null`.
+- Domain types are embedded, never re-declared.
+
+## Compliance
+
+Each service's `internal/httpapi/responses_test.go` contains:
+
+- unit marshal tests for every envelope (key sets, JSON kinds, branch shapes,
+  empty arrays, pointer-empty-string);
+- `TestWriteJSONRejectsMapLiterals`, the AST guard;
+- `TestWriteJSONEncodesBeforeWritingStatus`, the marshal-failure path.
+
+`internal/httpapi/server_test.go` adds HTTP-level characterization tests that
+exercise the real handlers and store. When changing a response:
+
+1. Update the struct in `responses.go`.
+2. Update the matching consumer guard in the web app if the contract really
+   changed.
+3. Update the unit and HTTP contract tests together.
+4. Run `gofmt -l .`, `go vet ./...`, and `go test -race ./...` from the
+   service module.
+
+The contract is the JSON, not the Go type names. Key sets, omission behavior,
+number representation, and status codes are the review surface.

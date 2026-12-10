@@ -186,6 +186,11 @@ POST   /media/api/v1/maintenance/gc        run all maintenance tasks; partial fa
 GET /healthz -> { "status": "ok" }
 ```
 
+Every fixed-shape response envelope is a named Go type in
+`media-server/internal/httpapi/responses.go`, pinned by contract tests. See
+[`api-response-contracts.md`](api-response-contracts.md) for the inventory,
+the `settings` map exception, and how to change a response safely.
+
 ### Scheduled maintenance
 
 GC runs every `gc_interval_hours` (default 24, `0` disables the periodic loop) after a short boot delay, with jitter. The durable file-deletion worker always runs, even when periodic GC is disabled, because normal reference operations enqueue unlink intents.

@@ -156,6 +156,11 @@ POST /auth/api/v1/tokens/confirm      (service token) {token, purpose} → {sub,
 GET /healthz -> { "status": "ok" }   (503 { "status": "error" } if the database ping fails)
 ```
 
+Every fixed-shape response envelope is a named Go type in
+`auth-server/internal/httpapi/responses.go`, pinned by contract tests. See
+[`api-response-contracts.md`](api-response-contracts.md) for the inventory,
+the `settings` map exception, and how to change a response safely.
+
 ## Authentication model
 
 Three credentials, each with a different holder and lifetime:
