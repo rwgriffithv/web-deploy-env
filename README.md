@@ -476,6 +476,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes, library layering, Compose identity, env initialization, and copy-vs-symlink.
 * **`docs/deployment-identity.md`**: Deployment name derivation, `.env` persistence, namespacing, assumptions, and direct Compose commands.
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
+* **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.
 * **`docs/media-server.md`**: Media service API, storage layout, uploads, and private-media access.
 * **`docs/auth-server.md`**: Auth service API, token model, revocation, identity-vs-roles boundary, and app integration.
 * **`docs/cloudflare-setup.md`**: Step-by-step Cloudflare configuration guide.
