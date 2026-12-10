@@ -486,7 +486,9 @@ func (s *Server) passwordResetRequest(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	access.Audit(r.Context(), s.db, &user.Sub, "password.reset_requested", map[string]any{"identifier": identifier}, nil)
+	// The sub identifies the account; do not duplicate the submitted
+	// identifier in the audit metadata.
+	access.Audit(r.Context(), s.db, &user.Sub, "password.reset_requested", nil, nil)
 	writeJSON(w, 200, map[string]any{"found": true, "token": raw, "expiresAt": expiresAt})
 	return nil
 }

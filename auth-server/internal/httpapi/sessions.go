@@ -109,19 +109,21 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 			return s.rateLimited(w, byID.ResetAt)
 		}
 		s.metrics.loginFailures.Add(1)
-		access.Audit(r.Context(), s.db, subOrNil(user), "login.failed", map[string]any{"identifier": identifier}, &ip)
+		// Never store the submitted identifier: a mistyped password can arrive
+		// in that field. The sub identifies the account when it is known.
+		access.Audit(r.Context(), s.db, subOrNil(user), "login.failed", nil, &ip)
 		return apierr.New(401, "invalid_credentials")
 	}
 	// A proven password clears earlier failures for this identifier.
 	s.limiter.Reset("login-id:" + strings.ToLower(identifier))
 	if user.DeletedAt != nil || !user.IsActive {
 		s.metrics.loginFailures.Add(1)
-		access.Audit(r.Context(), s.db, &user.Sub, "login.failed", map[string]any{"identifier": identifier, "reason": "account_disabled"}, &ip)
+		access.Audit(r.Context(), s.db, &user.Sub, "login.failed", map[string]any{"reason": "account_disabled"}, &ip)
 		return apierr.New(403, "account_disabled")
 	}
 	if user.IsBanned(now.Unix()) {
 		s.metrics.loginFailures.Add(1)
-		access.Audit(r.Context(), s.db, &user.Sub, "login.failed", map[string]any{"identifier": identifier, "reason": "account_banned"}, &ip)
+		access.Audit(r.Context(), s.db, &user.Sub, "login.failed", map[string]any{"reason": "account_banned"}, &ip)
 		writeJSON(w, 403, map[string]any{"error": "account_banned", "bannedUntil": user.BannedUntil})
 		return nil
 	}

@@ -187,6 +187,48 @@ func TestLoginMeAndErrors(t *testing.T) {
 	}
 }
 
+func TestFailedLoginAuditDoesNotStoreIdentifier(t *testing.T) {
+	env := newTestEnv(t)
+	sub := env.createUser(t, "alice", "password123")
+
+	const mistyped = "mistyped-password-value"
+	if status, _ := env.login(t, "alice", mistyped); status != 401 {
+		t.Fatalf("known-user failure = %d", status)
+	}
+	if status, _ := env.login(t, mistyped, "password123"); status != 401 {
+		t.Fatalf("unknown-user failure = %d", status)
+	}
+
+	status, body := env.do(t, "GET", "/auth/api/v1/events?type=login.failed&limit=10", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("events = %d %v", status, body)
+	}
+	items, ok := body["items"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("events = %v", body)
+	}
+	known := false
+	for _, raw := range items {
+		event, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("event = %v", raw)
+		}
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(encoded, []byte(mistyped)) {
+			t.Fatalf("failed-login audit must not store the submitted identifier: %s", encoded)
+		}
+		if event["sub"] == sub {
+			known = true
+		}
+	}
+	if !known {
+		t.Fatal("known-account failure must be attributable by sub")
+	}
+}
+
 func TestRefreshRotationAndReuseDetection(t *testing.T) {
 	env := newTestEnv(t)
 	env.createUser(t, "bob", "password123")
@@ -510,6 +552,19 @@ func TestPasswordResetFlow(t *testing.T) {
 		t.Fatalf("request = %d %v", status, requested)
 	}
 	raw, _ := requested["token"].(string)
+
+	status, events := env.do(t, "GET", "/auth/api/v1/events?type=password.reset_requested&limit=1", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("reset audit events = %d %v", status, events)
+	}
+	resetItems, ok := events["items"].([]any)
+	if !ok || len(resetItems) != 1 {
+		t.Fatalf("reset audit events = %v", events)
+	}
+	resetEvent, ok := resetItems[0].(map[string]any)
+	if !ok || resetEvent["metadata"] != nil {
+		t.Fatalf("reset audit must rely on sub, not the submitted identifier: %v", resetEvent)
+	}
 
 	status, _ = env.do(t, "POST", "/auth/api/v1/password-reset/confirm",
 		map[string]any{"token": raw, "newPassword": "reset-password-9"}, nil)
