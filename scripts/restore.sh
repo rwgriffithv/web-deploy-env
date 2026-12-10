@@ -158,15 +158,18 @@ check_empty() {
 
 # Apply the same small, user-scoped data-dir rule before copying or chmodding.
 validate_or_fail() {
-    local name="$1" value="$2" resolved
-    if ! resolved="$(validate_data_dir "$value" "$PROJECT_DIR" "$name")"; then
-        fail "Refusing to use ${name}='${value}' as a data directory."
-    fi
-    printf '%s' "$resolved"
+    local name="$1" value="$2"
+    validate_data_dir "$value" "$PROJECT_DIR" "$name"
 }
-HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"
-HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"
-HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"
+if ! HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"; then
+    fail "Refusing to use HOST_APP_DATA_DIR as a data directory."
+fi
+if ! HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"; then
+    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
+fi
+if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"; then
+    fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
+fi
 check_empty "$HOST_APP_DATA_DIR" "HOST_APP_DATA_DIR"
 check_empty "$HOST_MEDIA_DATA_DIR" "HOST_MEDIA_DATA_DIR"
 check_empty "$HOST_AUTH_DATA_DIR" "HOST_AUTH_DATA_DIR"

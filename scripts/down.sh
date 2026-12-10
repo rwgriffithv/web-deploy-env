@@ -10,7 +10,10 @@ set -euo pipefail
 # Resolve the real script directory so the committed helper is found when this
 # script is invoked through the root symlink created by bootstrap.sh.
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# Committed helper; CI runs plain shellcheck without -x.
+# Committed helpers; CI runs plain shellcheck without -x.
+# shellcheck source=lib/logging.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/logging.sh"
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/project-root.sh"
@@ -20,6 +23,12 @@ source "${SCRIPT_DIR}/lib/env.sh"
 # shellcheck source=lib/deployment-name.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/deployment-name.sh"
+# shellcheck source=lib/docker.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/docker.sh"
+# shellcheck source=lib/host-guard.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/host-guard.sh"
 
 # Anchor relative paths (.env, data/, backups/) to the parent project root even
 # when this script is invoked through a symlink or from another directory.
@@ -30,21 +39,6 @@ trap 'popd >/dev/null 2>&1 || true' EXIT
 # Load .env without overriding values already set in the shell (deploy.sh
 # writes DEPLOYMENT_NAME there).
 load_env .env
-
-########################################
-# Logging
-########################################
-
-GREEN="\033[0;32m"
-YELLOW="\033[1;33m"
-BLUE="\033[0;34m"
-RED="\033[0;31m"
-NC="\033[0m"
-
-info()    { echo -e "${BLUE}==>${NC} $*"; }
-success() { echo -e "${GREEN}*${NC} $*"; }
-warn()    { echo -e "${YELLOW}*${NC} $*"; }
-fail()    { echo -e "${RED}*${NC} $*" >&2; exit 1; }
 
 usage() {
     cat <<EOF
@@ -67,6 +61,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 ########################################
+# Host guard
+########################################
+
+require_host "Teardown"
+
+########################################
 # Deployment Identity
 ########################################
 
@@ -80,26 +80,30 @@ if [[ -z "${DEPLOYMENT_NAME:-}" ]]; then
         || fail "Unable to derive DEPLOYMENT_NAME (sha256sum is required)."
 fi
 export DEPLOYMENT_NAME
-export COMPOSE_PROJECT_NAME="$DEPLOYMENT_NAME"
 
 ########################################
-# Devcontainer guard
+# Compose Command
 ########################################
 
-if [[ -n "${REMOTE_CONTAINERS:-}" ]] || [[ -n "${CODESPACES:-}" ]]; then
-    fail "Devcontainer environment detected. Must run on host."
+COMPOSE_FILE="${PROJECT_DIR}/docker-compose.yml"
+ENV_FILE="${PROJECT_DIR}/.env"
+[[ -f "$COMPOSE_FILE" ]] || fail "Missing ${COMPOSE_FILE}. Run ./web-deploy-env/scripts/bootstrap.sh first."
+
+require_docker
+require_compose
+
+# Teardown must still work when the env file was lost but DEPLOYMENT_NAME is
+# exported. The project, file, and directory remain pinned; only the env file
+# is conditional.
+compose_cmd=(
+    docker compose
+    -p "$DEPLOYMENT_NAME"
+    -f "$COMPOSE_FILE"
+    --project-directory "$PROJECT_DIR"
+)
+if [[ -f "$ENV_FILE" ]]; then
+    compose_cmd+=(--env-file "$ENV_FILE")
 fi
-
-########################################
-# Compose Command Detection
-########################################
-
-command -v docker >/dev/null 2>&1 || fail "Docker not found. Please install Docker."
-docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable."
-if ! docker compose version >/dev/null 2>&1; then
-    fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
-fi
-compose_cmd=(docker compose)
 info "Using: ${compose_cmd[*]}"
 
 ########################################

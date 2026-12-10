@@ -13,19 +13,21 @@ set -euo pipefail
 changed=false
 
 ########################################
-# Logging
+# Pathing and shared libraries
 ########################################
 
-GREEN="\033[0;32m"
-YELLOW="\033[1;33m"
-RED="\033[0;31m"
-BLUE="\033[0;34m"
-NC="\033[0m"
-
-info()    { echo -e "${BLUE}==>${NC} $*"; }
-success() { echo -e "${GREEN}*${NC} $*"; }
-warn()    { echo -e "${YELLOW}*${NC} $*"; }
-fail()    { echo -e "${RED}*${NC} $*" >&2; exit 1; }
+SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+# Committed helpers; CI runs plain shellcheck without -x.
+# shellcheck source=lib/logging.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/logging.sh"
+# shellcheck source=lib/docker.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/docker.sh"
+# shellcheck source=lib/host-guard.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/host-guard.sh"
 
 ########################################
 # Parse Arguments
@@ -56,12 +58,10 @@ EOF
 done
 
 ########################################
-# Devcontainer guard
+# Host guard
 ########################################
 
-if [[ -n "${REMOTE_CONTAINERS:-}" ]] || [[ -n "${CODESPACES:-}" ]]; then
-    fail "Devcontainer environment detected. Host setup must run on host."
-fi
+require_host "Host setup"
 
 ########################################
 # Detect OS
@@ -77,11 +77,10 @@ source /etc/os-release
 # Docker
 ########################################
 
-command -v docker >/dev/null 2>&1 || fail "Docker not found. Please install Docker."
-docker info >/dev/null 2>&1 || fail "Docker is installed but the daemon is not reachable. Ensure Docker is running and your user has access."
+require_docker
 success "Docker installed and daemon reachable."
 
-docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
+require_compose
 success "Docker Compose v2 plugin available."
 
 ########################################
@@ -91,8 +90,7 @@ success "Docker Compose v2 plugin available."
 pull_image() {
     local image="$1"
 
-    # If not forcing, check if image exists
-    if [ "$FORCE_OVERWRITE" = false ] && docker image inspect "$image" >/dev/null 2>&1; then
+    if [[ "$FORCE_OVERWRITE" == false ]] && docker image inspect "$image" >/dev/null 2>&1; then
         success "Image $image already cached."
     else
         info "Pulling $image..."
@@ -101,16 +99,24 @@ pull_image() {
     fi
 }
 
+# The Compose template is the single source of truth for pinned infrastructure
+# images. Interpolated references are built or resolved by bootstrap/deploy.
+compose_file="${SUBMODULE_DIR}/templates/docker-compose.yml"
+[[ -f "$compose_file" ]] || fail "Missing Compose template: ${compose_file}."
+mapfile -t images < <(compose_literal_images "$compose_file")
+((${#images[@]} > 0)) || fail "No literal images found in ${compose_file}."
+
 info "Caching deployment infrastructure images (Force: ${FORCE_OVERWRITE})..."
-pull_image "caddy:2.11.9-alpine"
-pull_image "cloudflare/cloudflared:2026.12.0"
+for image in "${images[@]}"; do
+    pull_image "$image"
+done
 
 ########################################
 # Final Summary
 ########################################
 
 echo -e "\n----------------------------------------"
-if [ "$changed" = true ] || [ "$FORCE_OVERWRITE" = true ]; then
+if [[ "$changed" == true ]] || [[ "$FORCE_OVERWRITE" == true ]]; then
     success "Host setup completed."
 else
     success "Host already configured."

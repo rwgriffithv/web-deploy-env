@@ -11,7 +11,10 @@ set -euo pipefail
 # Resolve the real script directory so the committed helper is found when this
 # script is invoked through the root symlink created by bootstrap.sh.
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# Committed helper; CI runs plain shellcheck without -x.
+# Committed helpers; CI runs plain shellcheck without -x.
+# shellcheck source=lib/logging.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/logging.sh"
 # shellcheck source=lib/deployment-name.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/deployment-name.sh"
@@ -21,12 +24,21 @@ source "${SCRIPT_DIR}/lib/project-root.sh"
 # shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/env.sh"
+# shellcheck source=lib/env-init.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/env-init.sh"
 # shellcheck source=lib/data-dir.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/data-dir.sh"
 # shellcheck source=lib/health.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/health.sh"
+# shellcheck source=lib/docker.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/docker.sh"
+# shellcheck source=lib/host-guard.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/host-guard.sh"
 
 # Anchor relative paths (.env, data/, backups/) to the parent project root even
 # when this script is invoked through a symlink or from another directory.
@@ -36,21 +48,6 @@ trap 'popd >/dev/null 2>&1 || true' EXIT
 
 # Load .env without overriding values already set in the shell.
 load_env .env
-
-########################################
-# Logging
-########################################
-
-GREEN="\033[0;32m"
-YELLOW="\033[1;33m"
-BLUE="\033[0;34m"
-RED="\033[0;31m"
-NC="\033[0m"
-
-info()    { echo -e "${BLUE}==>${NC} $*"; }
-success() { echo -e "${GREEN}*${NC} $*"; }
-warn()    { echo -e "${YELLOW}*${NC} $*"; }
-fail()    { echo -e "${RED}*${NC} $*" >&2; exit 1; }
 
 ########################################
 # Parse Arguments
@@ -90,16 +87,39 @@ EOF
 done
 
 ########################################
+# Host guard
+########################################
+
+require_host "Deploy"
+
+########################################
 # Environment Variables
 ########################################
 
 REQUIRED_VARS=("DOMAIN" "TUNNEL_TOKEN")
 missing_vars=false
 
+is_known_placeholder() {
+    local var="$1" value="$2"
+    case "${var}:${value}" in
+        DOMAIN:example.com|DOMAIN:*.example.com|DOMAIN:yourdomain.com|DOMAIN:app.yourdomain.com|\
+        TUNNEL_TOKEN:your_cloudflare_tunnel_token|TUNNEL_TOKEN:your_cloudflare_tunnel_token_here|TUNNEL_TOKEN:your_token)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 for var in "${REQUIRED_VARS[@]}"; do
     if [[ -z "${!var:-}" ]]; then
         warn "Required environment variable '$var' is not set.
 Please ensure it is defined in your .env file or set manually."
+        missing_vars=true
+        continue
+    fi
+    if is_known_placeholder "$var" "${!var}"; then
+        warn "Required environment variable '$var' still has an example placeholder.
+Set the real value in your .env file; required template fields ship empty so this cannot pass silently."
         missing_vars=true
     fi
 done
@@ -119,22 +139,6 @@ if ! DEPLOYMENT_NAME="$(deployment_name "$(basename "$PWD")" "$DOMAIN")"; then
     fail "Unable to derive DEPLOYMENT_NAME (sha256sum is required)."
 fi
 export DEPLOYMENT_NAME
-# Compose prefers COMPOSE_PROJECT_NAME over the template's name: value; pin it so a
-# value exported elsewhere in the shell cannot rename this deployment.
-export COMPOSE_PROJECT_NAME="$DEPLOYMENT_NAME"
-
-persist_env_value() {
-    local key="$1" value="$2"
-    if [[ ! -f .env ]]; then
-        (umask 077; : > .env)
-    fi
-    if grep -qE "^[[:space:]]*(export )?${key}=" .env; then
-        sed -i -E "s|^[[:space:]]*(export )?${key}=.*|\1${key}=${value}|" .env
-    else
-        printf '%s=%s\n' "$key" "$value" >> .env
-    fi
-    chmod 600 .env
-}
 
 media_signing_secret="${MEDIA_SIGNING_SECRET:-}"
 if [[ -z "${media_signing_secret//[[:space:]]/}" ]]; then
@@ -164,30 +168,30 @@ if [[ -z "${AUTH_API_TOKEN:-}" || -z "${AUTH_API_TOKEN//[[:space:]]/}" ]]; then
 Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
 fi
 
-########################################
-# Devcontainer guard
-########################################
-
-if [[ -n "${REMOTE_CONTAINERS:-}" ]] || [[ -n "${CODESPACES:-}" ]]; then
-    fail "Devcontainer environment detected. Deploy must run on host."
-fi
-
 # Persist the derived name so `docker compose` in any host shell targets this
 # deployment. deploy.sh is the only writer; repeated runs replace the same
-# value idempotently.
-persist_env_value DEPLOYMENT_NAME "$DEPLOYMENT_NAME"
+# value idempotently. The shared helper creates .env if the values came only
+# from the shell.
+persist_env_value "${PROJECT_DIR}/.env" DEPLOYMENT_NAME "$DEPLOYMENT_NAME"
 
 ########################################
-# Compose Command Detection
+# Compose Command
 ########################################
 
-command -v docker >/dev/null 2>&1 || fail "Docker not found. Please install Docker."
-docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable."
+COMPOSE_FILE="${PROJECT_DIR}/docker-compose.yml"
+ENV_FILE="${PROJECT_DIR}/.env"
+[[ -f "$COMPOSE_FILE" ]] || fail "Missing ${COMPOSE_FILE}. Run ./web-deploy-env/scripts/bootstrap.sh first."
 
-compose_cmd=(docker compose)
-if ! "${compose_cmd[@]}" version >/dev/null 2>&1; then
-    fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
-fi
+require_docker
+require_compose
+
+compose_cmd=(
+    docker compose
+    -p "$DEPLOYMENT_NAME"
+    -f "$COMPOSE_FILE"
+    --project-directory "$PROJECT_DIR"
+    --env-file "$ENV_FILE"
+)
 info "Using: ${compose_cmd[*]}"
 
 ########################################
@@ -198,15 +202,18 @@ info "Using: ${compose_cmd[*]}"
 # the same small, user-scoped validator here and fail fast instead of mounting
 # an unvalidated path.
 validate_data_dir_or_fail() {
-    local name="$1" value="$2" resolved
-    if ! resolved="$(validate_data_dir "$value" "$PROJECT_DIR" "$name")"; then
-        fail "Refusing to use ${name}='${value}' as a data directory."
-    fi
-    printf '%s' "$resolved"
+    local name="$1" value="$2"
+    validate_data_dir "$value" "$PROJECT_DIR" "$name"
 }
-HOST_APP_DATA_DIR="$(validate_data_dir_or_fail HOST_APP_DATA_DIR "${HOST_APP_DATA_DIR:-./data/app}")"
-HOST_MEDIA_DATA_DIR="$(validate_data_dir_or_fail HOST_MEDIA_DATA_DIR "${HOST_MEDIA_DATA_DIR:-./data/media}")"
-HOST_AUTH_DATA_DIR="$(validate_data_dir_or_fail HOST_AUTH_DATA_DIR "${HOST_AUTH_DATA_DIR:-./data/auth}")"
+if ! HOST_APP_DATA_DIR="$(validate_data_dir_or_fail HOST_APP_DATA_DIR "${HOST_APP_DATA_DIR:-./data/app}")"; then
+    fail "Refusing to use HOST_APP_DATA_DIR as a data directory."
+fi
+if ! HOST_MEDIA_DATA_DIR="$(validate_data_dir_or_fail HOST_MEDIA_DATA_DIR "${HOST_MEDIA_DATA_DIR:-./data/media}")"; then
+    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
+fi
+if ! HOST_AUTH_DATA_DIR="$(validate_data_dir_or_fail HOST_AUTH_DATA_DIR "${HOST_AUTH_DATA_DIR:-./data/auth}")"; then
+    fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
+fi
 
 for dir in "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR"; do
     if [[ ! -d "$dir" ]]; then

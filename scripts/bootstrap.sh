@@ -7,28 +7,32 @@
 set -euo pipefail
 
 ########################################
-# Logging
-########################################
-
-GREEN="\033[0;32m"
-YELLOW="\033[1;33m"
-BLUE="\033[0;34m"
-RED="\033[0;31m"
-NC="\033[0m"
-
-info()    { echo -e "${BLUE}==>${NC} $*"; }
-success() { echo -e "${GREEN}*${NC} $*"; }
-warn()    { echo -e "${YELLOW}*${NC} $*"; }
-fail()    { echo -e "${RED}*${NC} $*" >&2; exit 1; }
-
-########################################
-# Pathing
+# Pathing and shared libraries
 ########################################
 
 SUBMODULE_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+# Committed helpers; CI runs plain shellcheck without -x.
+# shellcheck source=lib/logging.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/logging.sh"
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/project-root.sh"
+# shellcheck source=lib/env.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/env.sh"
+# shellcheck source=lib/env-init.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/env-init.sh"
+# shellcheck source=lib/data-dir.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/data-dir.sh"
+# shellcheck source=lib/docker.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/docker.sh"
+# shellcheck source=lib/host-guard.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/host-guard.sh"
 
 # Prefer the shared project-root helper (it handles invocation from a
 # subdirectory). On a first run the compose file does not exist yet, so the
@@ -45,12 +49,6 @@ pushd "$PROJECT_DIR" >/dev/null
 trap 'popd >/dev/null 2>&1 || true' EXIT
 
 # Load .env without overriding values already set in the shell.
-# shellcheck source=lib/env.sh
-# shellcheck disable=SC1091
-source "${SUBMODULE_DIR}/scripts/lib/env.sh"
-# shellcheck source=lib/data-dir.sh
-# shellcheck disable=SC1091
-source "${SUBMODULE_DIR}/scripts/lib/data-dir.sh"
 load_env "${PROJECT_DIR}/.env"
 
 ########################################
@@ -82,6 +80,7 @@ Options:
   --copy              Replace toolkit symlinks with project-owned copies
   --symlink           Symlink templates from the submodule (default)
   --force             Force overwrite existing templates / rebuild base images
+                      (never overwrites env files or data)
 EOF
             exit 0
             ;;
@@ -92,15 +91,12 @@ EOF
 done
 
 ########################################
-# Devcontainer guard
+# Host guard
 ########################################
 
-if [[ -n "${REMOTE_CONTAINERS:-}" ]] || [[ -n "${CODESPACES:-}" ]]; then
-    fail "Devcontainer environment detected. Bootstrap must run on host."
-fi
+require_host "Bootstrap"
 
-command -v docker >/dev/null 2>&1 || fail "Docker not found. Please install Docker."
-docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable."
+require_docker
 
 ########################################
 # Build Base Images
@@ -154,15 +150,18 @@ HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
 # Keep data paths inside the operator's own account. The validator explains the
 # small, user-scoped rule; it is not a system-directory blocklist.
 validate_or_fail() {
-    local name="$1" value="$2" resolved
-    if ! resolved="$(validate_data_dir "$value" "$PROJECT_DIR" "$name")"; then
-        fail "Refusing to use ${name}='${value}' as a data directory."
-    fi
-    printf '%s' "$resolved"
+    local name="$1" value="$2"
+    validate_data_dir "$value" "$PROJECT_DIR" "$name"
 }
-HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"
-HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"
-HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"
+if ! HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"; then
+    fail "Refusing to use HOST_APP_DATA_DIR as a data directory."
+fi
+if ! HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"; then
+    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
+fi
+if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"; then
+    fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
+fi
 
 mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}"
 
@@ -190,35 +189,13 @@ ENV_FILE="${PROJECT_DIR}/.env"
 APP_ENV_FILE="${PROJECT_DIR}/.env.app"
 MEDIA_ENV_FILE="${PROJECT_DIR}/.env.media"
 AUTH_ENV_FILE="${PROJECT_DIR}/.env.auth"
-touch "$ENV_FILE" "$APP_ENV_FILE" "$MEDIA_ENV_FILE" "$AUTH_ENV_FILE"
-chmod 600 "$ENV_FILE" "$APP_ENV_FILE" "$MEDIA_ENV_FILE" "$AUTH_ENV_FILE" 2>/dev/null || true
 
-random_hex() {
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -hex 32
-    else
-        od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
-    fi
-}
-
-env_secret_set() {
-    env_value "$1" "$2" >/dev/null 2>&1
-}
-
-ensure_env_secret() {
-    local file="$1" key="$2" value
-    if env_secret_set "$file" "$key"; then
-        success "${key} already set in $(basename "$file")."
-        return
-    fi
-    value="$(random_hex)"
-    if grep -qE "^[[:space:]]*(export )?${key}=" "$file"; then
-        sed -i -E "s|^[[:space:]]*(export )?${key}=.*|\1${key}=${value}|" "$file"
-    else
-        printf '%s=%s\n' "$key" "$value" >> "$file"
-    fi
-    success "Generated ${key} in $(basename "$file")."
-}
+# Real env files are provisioned from the authoritative examples on first run.
+# Existing files are never overwritten, blanked, or merged.
+init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.example" "$ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.app.example" "$APP_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.media.example" "$MEDIA_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.auth.example" "$AUTH_ENV_FILE"
 
 ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
 ensure_env_secret "$MEDIA_ENV_FILE" MEDIA_SIGNING_SECRET

@@ -82,15 +82,18 @@ done
 # The same small, user-scoped validator as bootstrap/deploy/restore: a backup
 # should not read or archive a path that a typo turned into the project root.
 validate_or_fail() {
-    local name="$1" value="$2" resolved
-    if ! resolved="$(validate_data_dir "$value" "$PROJECT_DIR" "$name")"; then
-        fail "Refusing to use ${name}='${value}' as a data directory."
-    fi
-    printf '%s' "$resolved"
+    local name="$1" value="$2"
+    validate_data_dir "$value" "$PROJECT_DIR" "$name"
 }
-HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"
-HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"
-HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"
+if ! HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"; then
+    fail "Refusing to use HOST_APP_DATA_DIR as a data directory."
+fi
+if ! HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"; then
+    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
+fi
+if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"; then
+    fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
+fi
 
 if [[ ! -d "$HOST_APP_DATA_DIR" && ! -d "$HOST_MEDIA_DATA_DIR" && ! -d "$HOST_AUTH_DATA_DIR" ]]; then
     fail "None of '$HOST_APP_DATA_DIR', '$HOST_MEDIA_DATA_DIR', or '$HOST_AUTH_DATA_DIR' exists. Nothing to back up."
