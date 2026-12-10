@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"context"
 	"math"
 	"path/filepath"
 	"testing"
@@ -15,7 +16,7 @@ func makeStore(t *testing.T) (*store.Store, *Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	policy, err := New(db, map[string]string{})
+	policy, err := New(context.Background(), db, map[string]string{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +30,7 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 
-	first, err := New(db, map[string]string{
+	first, err := New(context.Background(), db, map[string]string{
 		"access_ttl_seconds":  "120",
 		"token_ttl_seconds":   "99999",
 		"password_min_length": "not-a-number",
@@ -51,10 +52,10 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	}
 
 	// The database is authoritative afterwards.
-	if _, err := first.Update(map[string]any{"access_ttl_seconds": float64(300)}); err != nil {
+	if _, err := first.Update(context.Background(), map[string]any{"access_ttl_seconds": float64(300)}); err != nil {
 		t.Fatal(err)
 	}
-	second, err := New(db, map[string]string{"access_ttl_seconds": "999"})
+	second, err := New(context.Background(), db, map[string]string{"access_ttl_seconds": "999"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +66,7 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 
 func TestUpdateValidation(t *testing.T) {
 	_, policy := makeStore(t)
-	updated, err := policy.Update(map[string]any{
+	updated, err := policy.Update(context.Background(), map[string]any{
 		"login_rate_limit_per_ip": float64(42),
 		"audit_retention_days":    float64(0),
 	})
@@ -75,27 +76,27 @@ func TestUpdateValidation(t *testing.T) {
 	if updated["login_rate_limit_per_ip"] != 42 || updated["audit_retention_days"] != 0 {
 		t.Fatalf("unexpected update: %v", updated)
 	}
-	if _, err := policy.Update(map[string]any{"login_rate_limit_per_ip": float64(42)}); err != nil {
+	if _, err := policy.Update(context.Background(), map[string]any{"login_rate_limit_per_ip": float64(42)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := policy.Update(map[string]any{"login_rate_limit_per_ip": 42.6}); err != nil {
+	if _, err := policy.Update(context.Background(), map[string]any{"login_rate_limit_per_ip": 42.6}); err != nil {
 		t.Fatal(err)
 	}
 	if policy.Get("login_rate_limit_per_ip") != 43 {
 		t.Fatalf("fractional update = %d, want 43", policy.Get("login_rate_limit_per_ip"))
 	}
 	for _, bad := range []any{math.NaN(), math.Inf(1), math.Inf(-1), 1e300, -1e300} {
-		if _, err := policy.Update(map[string]any{"login_rate_limit_per_ip": bad}); err == nil {
+		if _, err := policy.Update(context.Background(), map[string]any{"login_rate_limit_per_ip": bad}); err == nil {
 			t.Fatalf("expected rejection for %v", bad)
 		}
 	}
-	if _, err := policy.Update(map[string]any{"nope": float64(1)}); err == nil {
+	if _, err := policy.Update(context.Background(), map[string]any{"nope": float64(1)}); err == nil {
 		t.Fatal("unknown key must fail")
 	}
-	if _, err := policy.Update(map[string]any{"access_ttl_seconds": float64(1)}); err == nil {
+	if _, err := policy.Update(context.Background(), map[string]any{"access_ttl_seconds": float64(1)}); err == nil {
 		t.Fatal("out-of-range value must fail")
 	}
-	if _, err := policy.Update(map[string]any{}); err == nil {
+	if _, err := policy.Update(context.Background(), map[string]any{}); err == nil {
 		t.Fatal("empty patch must fail")
 	}
 }

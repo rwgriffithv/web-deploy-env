@@ -3,6 +3,7 @@
 package access
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"time"
@@ -71,6 +72,7 @@ func BuildTokenPair(
 }
 
 func IssueTokenPair(
+	ctx context.Context,
 	cfg config.Config,
 	db *store.Store,
 	policy *settings.Store,
@@ -81,7 +83,7 @@ func IssueTokenPair(
 	if err != nil {
 		return TokenPair{}, err
 	}
-	if err := db.InsertRefresh(issued.RefreshRow); err != nil {
+	if err := db.InsertRefresh(ctx, issued.RefreshRow); err != nil {
 		return TokenPair{}, err
 	}
 	return issued.Pair, nil
@@ -97,6 +99,7 @@ func NewFamilyID() string {
 // failures return (nil, nil, nil) so callers answer with one generic error;
 // store failures are returned so an outage is not reported as a bad token.
 func ResolveAccessUser(
+	ctx context.Context,
 	cfg config.Config,
 	db *store.Store,
 	raw string,
@@ -109,7 +112,7 @@ func ResolveAccessUser(
 	if !ok {
 		return nil, nil, nil
 	}
-	user, err := db.GetUserBySub(claims.Sub)
+	user, err := db.GetUserBySub(ctx, claims.Sub)
 	if err != nil {
 		return nil, nil, fmt.Errorf("look up access user: %w", err)
 	}
@@ -119,14 +122,14 @@ func ResolveAccessUser(
 	if int(claims.TV) != user.TokenVersion {
 		return nil, nil, nil
 	}
-	revoked, err := db.IsTokenRevoked(claims.Jti)
+	revoked, err := db.IsTokenRevoked(ctx, claims.Jti)
 	if err != nil {
 		return nil, nil, fmt.Errorf("check access token revocation: %w", err)
 	}
 	if revoked {
 		return nil, nil, nil
 	}
-	active, err := db.HasActiveRefreshFamily(user.Sub, claims.Fam, now.Unix())
+	active, err := db.HasActiveRefreshFamily(ctx, user.Sub, claims.Fam, now.Unix())
 	if err != nil {
 		return nil, nil, fmt.Errorf("check refresh family: %w", err)
 	}
@@ -138,14 +141,15 @@ func ResolveAccessUser(
 
 // Audit records an event. Best effort: auditing must never fail the
 // operation it describes.
-func Audit(db *store.Store, sub *string, typ string, metadata map[string]any, ip *string) {
-	_ = db.InsertEvent(sub, typ, metadata, ip)
+func Audit(ctx context.Context, db *store.Store, sub *string, typ string, metadata map[string]any, ip *string) {
+	_ = db.InsertEvent(ctx, sub, typ, metadata, ip)
 }
 
 // IssueAccountToken mints a single-use token for an app-defined purpose. The
 // raw token is returned once for the app to deliver out of band; only its
 // digest is stored. ttlSeconds nil means the token_ttl_seconds setting.
 func IssueAccountToken(
+	ctx context.Context,
 	db *store.Store,
 	policy *settings.Store,
 	user *store.UserRecord,
@@ -159,7 +163,7 @@ func IssueAccountToken(
 	}
 	raw := token.GenerateOpaqueToken()
 	expiresAt := now.Unix() + int64(ttl)
-	if err := db.IssueAccountToken(store.NewAccountToken{
+	if err := db.IssueAccountToken(ctx, store.NewAccountToken{
 		Jti:       token.NewUUID(),
 		Sub:       user.Sub,
 		Purpose:   purpose,
@@ -174,19 +178,20 @@ func IssueAccountToken(
 // ResolveAccountToken validates a presented account token for one exact
 // purpose. All failures collapse to one generic 401.
 func ResolveAccountToken(
+	ctx context.Context,
 	db *store.Store,
 	raw string,
 	purpose string,
 	now time.Time,
 ) (string, *store.UserRecord, error) {
-	row, err := db.GetAccountTokenByHash(token.HashOpaque(raw))
+	row, err := db.GetAccountTokenByHash(ctx, token.HashOpaque(raw))
 	if err != nil {
 		return "", nil, err
 	}
 	if row == nil || row.Purpose != purpose || row.ConsumedAt != nil || row.ExpiresAt <= now.Unix() {
 		return "", nil, apierr.New(401, "invalid_token")
 	}
-	user, err := db.GetUserBySub(row.Sub)
+	user, err := db.GetUserBySub(ctx, row.Sub)
 	if err != nil {
 		return "", nil, err
 	}

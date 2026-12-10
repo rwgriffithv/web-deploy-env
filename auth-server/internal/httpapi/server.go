@@ -3,6 +3,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -57,7 +58,9 @@ func New(cfg config.Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy, err := settings.New(db, cfg.SettingsSeeds)
+	// Server construction runs before request scope exists; the store calls are
+	// local SQLite initialization, so a background context is the boundary.
+	policy, err := settings.New(context.Background(), db, cfg.SettingsSeeds)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -267,8 +270,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /auth/api/v1/maintenance/gc", s.mgmt(s.maintenanceGC))
 }
 
-func (s *Server) health(w http.ResponseWriter, _ *http.Request) error {
-	if !s.db.Ping() {
+func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
+	if !s.db.Ping(r.Context()) {
 		writeJSON(w, 503, map[string]string{"status": "error"})
 		return nil
 	}

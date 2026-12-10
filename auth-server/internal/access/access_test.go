@@ -1,6 +1,7 @@
 package access
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,13 +16,13 @@ func TestResolveAccessUserSurfacesStoreErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, err := db.InsertUser(store.NewUser{
+	user, err := db.InsertUser(context.Background(), store.NewUser{
 		Sub: "sub-1", Username: "alice", Name: "Alice", PasswordHash: "salt:hash",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.InsertRefresh(store.NewRefresh{
+	if err := db.InsertRefresh(context.Background(), store.NewRefresh{
 		Jti: "refresh-1", Sub: user.Sub, FamilyID: "fam-1", TokenHash: "refresh-hash",
 		TokenVersion: user.TokenVersion, ExpiresAt: time.Now().Add(time.Hour).Unix(),
 	}); err != nil {
@@ -34,7 +35,7 @@ func TestResolveAccessUserSurfacesStoreErrors(t *testing.T) {
 		300, "fam-1", time.Now(),
 	)
 
-	claims, resolved, err := ResolveAccessUser(cfg, db, raw, time.Now())
+	claims, resolved, err := ResolveAccessUser(context.Background(), cfg, db, raw, time.Now())
 	if err != nil || claims == nil || resolved == nil {
 		t.Fatalf("valid token: claims=%v user=%v err=%v", claims, resolved, err)
 	}
@@ -42,7 +43,7 @@ func TestResolveAccessUserSurfacesStoreErrors(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ResolveAccessUser(cfg, db, raw, time.Now()); err == nil {
+	if _, _, err := ResolveAccessUser(context.Background(), cfg, db, raw, time.Now()); err == nil {
 		t.Fatal("a store failure must be returned, not reported as an invalid token")
 	}
 }

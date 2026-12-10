@@ -3,6 +3,7 @@
 package settings
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"sync"
@@ -54,9 +55,9 @@ type Store struct {
 
 // New seeds absent rows from `seeds` (raw env values) and loads the stored
 // values. A row that already exists is never rewritten.
-func New(db *store.Store, seeds map[string]string) (*Store, error) {
+func New(ctx context.Context, db *store.Store, seeds map[string]string) (*Store, error) {
 	for _, def := range definitions {
-		existing, err := db.GetSetting(def.Key)
+		existing, err := db.GetSetting(ctx, def.Key)
 		if err != nil {
 			return nil, err
 		}
@@ -70,13 +71,13 @@ func New(db *store.Store, seeds map[string]string) (*Store, error) {
 				parsed = n
 			}
 		}
-		if err := db.SetSetting(def.Key, strconv.Itoa(clamp(def, parsed))); err != nil {
+		if err := db.SetSetting(ctx, def.Key, strconv.Itoa(clamp(def, parsed))); err != nil {
 			return nil, err
 		}
 	}
 	s := &Store{db: db, values: map[string]int{}}
 	for _, def := range definitions {
-		raw, err := db.GetSetting(def.Key)
+		raw, err := db.GetSetting(ctx, def.Key)
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +116,7 @@ func (s *Store) Definitions() []Definition {
 	return append([]Definition(nil), definitions...)
 }
 
-func (s *Store) Update(patch map[string]any) (map[string]int, error) {
+func (s *Store) Update(ctx context.Context, patch map[string]any) (map[string]int, error) {
 	type update struct {
 		key   string
 		value int
@@ -142,7 +143,7 @@ func (s *Store) Update(patch map[string]any) (map[string]int, error) {
 	for _, item := range updates {
 		values[item.key] = strconv.Itoa(item.value)
 	}
-	if err := s.db.SetSettings(values); err != nil {
+	if err := s.db.SetSettings(ctx, values); err != nil {
 		return nil, err
 	}
 	for _, item := range updates {

@@ -4,6 +4,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -157,9 +158,9 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) Ping() bool {
+func (s *Store) Ping(ctx context.Context) bool {
 	var one int
-	return s.db.QueryRow("SELECT 1").Scan(&one) == nil
+	return s.db.QueryRowContext(ctx, "SELECT 1").Scan(&one) == nil
 }
 
 // IsUniqueViolation reports only SQLite uniqueness errors; other failures
@@ -212,15 +213,15 @@ func scanUser(row rowScanner) (*UserRecord, error) {
 	return &u, nil
 }
 
-func (s *Store) InsertUser(user NewUser) (*UserRecord, error) {
-	_, err := s.db.Exec(
+func (s *Store) InsertUser(ctx context.Context, user NewUser) (*UserRecord, error) {
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO users (sub, username, name, password_hash) VALUES (?, ?, ?, ?)`,
 		user.Sub, user.Username, user.Name, user.PasswordHash,
 	)
 	if err != nil {
 		return nil, err
 	}
-	record, err := s.GetUserBySub(user.Sub)
+	record, err := s.GetUserBySub(ctx, user.Sub)
 	if err != nil {
 		return nil, err
 	}
@@ -230,13 +231,13 @@ func (s *Store) InsertUser(user NewUser) (*UserRecord, error) {
 	return record, nil
 }
 
-func (s *Store) GetUserBySub(sub string) (*UserRecord, error) {
-	return scanUser(s.db.QueryRow(`SELECT `+userColumns+` FROM users WHERE sub = ?`, sub))
+func (s *Store) GetUserBySub(ctx context.Context, sub string) (*UserRecord, error) {
+	return scanUser(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE sub = ?`, sub))
 }
 
-func (s *Store) GetUserByUsername(username string) (*UserRecord, error) {
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (*UserRecord, error) {
 	return scanUser(
-		s.db.QueryRow(`SELECT `+userColumns+` FROM users WHERE username = ? COLLATE NOCASE`, username),
+		s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE username = ? COLLATE NOCASE`, username),
 	)
 }
 
@@ -266,14 +267,14 @@ func escapeLike(value string) string {
 	return replacer.Replace(value)
 }
 
-func (s *Store) ListUsers(options ListUsersOptions) ([]IdentityUser, error) {
+func (s *Store) ListUsers(ctx context.Context, options ListUsersOptions) ([]IdentityUser, error) {
 	where, args := userFilter(options)
 	order := "created_at DESC"
 	if options.Deleted {
 		order = "deleted_at DESC"
 	}
 	args = append(args, options.Limit, options.Offset)
-	rows, err := s.db.Query(
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+userColumns+` FROM users WHERE `+where+`
 		 ORDER BY `+order+`, sub DESC LIMIT ? OFFSET ?`,
 		args...,
@@ -293,10 +294,10 @@ func (s *Store) ListUsers(options ListUsersOptions) ([]IdentityUser, error) {
 	return users, rows.Err()
 }
 
-func (s *Store) CountMatchingUsers(options ListUsersOptions) (int, error) {
+func (s *Store) CountMatchingUsers(ctx context.Context, options ListUsersOptions) (int, error) {
 	where, args := userFilter(options)
 	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE `+where, args...).Scan(&count)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE `+where, args...).Scan(&count)
 	return count, err
 }
 
@@ -306,7 +307,7 @@ type ProfilePatch struct {
 	IsActive *bool
 }
 
-func (s *Store) UpdateProfile(sub string, patch ProfilePatch) (*UserRecord, error) {
+func (s *Store) UpdateProfile(ctx context.Context, sub string, patch ProfilePatch) (*UserRecord, error) {
 	sets := []string{"updated_at = " + updatedAt}
 	args := []any{}
 	if patch.Username != nil {
@@ -326,23 +327,23 @@ func (s *Store) UpdateProfile(sub string, patch ProfilePatch) (*UserRecord, erro
 		}
 	}
 	args = append(args, sub)
-	if _, err := s.db.Exec(`UPDATE users SET `+strings.Join(sets, ", ")+` WHERE sub = ?`, args...); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE users SET `+strings.Join(sets, ", ")+` WHERE sub = ?`, args...); err != nil {
 		return nil, err
 	}
-	return s.GetUserBySub(sub)
+	return s.GetUserBySub(ctx, sub)
 }
 
 // SetPasswordAndRevoke changes the password and invalidates every existing
 // session in one transaction. A password change that commits without revoking
 // refresh tokens would leave stolen sessions usable, so callers must not split
 // these writes.
-func (s *Store) SetPasswordAndRevoke(sub, passwordHash string) error {
-	tx, err := s.db.Begin()
+func (s *Store) SetPasswordAndRevoke(ctx context.Context, sub, passwordHash string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := setPasswordAndRevoke(tx, sub, passwordHash); err != nil {
+	if err := setPasswordAndRevoke(ctx, tx, sub, passwordHash); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -351,14 +352,14 @@ func (s *Store) SetPasswordAndRevoke(sub, passwordHash string) error {
 // SetPasswordWithResetToken consumes one password-reset token and changes the
 // password in a single transaction. It returns false when the token was already
 // consumed (a concurrent confirmation won), leaving the password unchanged.
-func (s *Store) SetPasswordWithResetToken(sub, jti, passwordHash string) (bool, error) {
-	tx, err := s.db.Begin()
+func (s *Store) SetPasswordWithResetToken(ctx context.Context, sub, jti, passwordHash string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	result, err := tx.Exec(
+	result, err := tx.ExecContext(ctx,
 		`UPDATE account_tokens SET consumed_at = `+updatedAt+`
 		 WHERE jti = ? AND sub = ? AND purpose = 'password_reset' AND consumed_at IS NULL`,
 		jti, sub,
@@ -373,7 +374,7 @@ func (s *Store) SetPasswordWithResetToken(sub, jti, passwordHash string) (bool, 
 	if changed != 1 {
 		return false, nil
 	}
-	if err := setPasswordAndRevoke(tx, sub, passwordHash); err != nil {
+	if err := setPasswordAndRevoke(ctx, tx, sub, passwordHash); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -385,22 +386,22 @@ func (s *Store) SetPasswordWithResetToken(sub, jti, passwordHash string) (bool, 
 // setPasswordAndRevoke performs the writes shared by every password change:
 // update the hash, bump the token version, revoke refresh tokens, and consume
 // outstanding reset links.
-func setPasswordAndRevoke(tx *sql.Tx, sub, passwordHash string) error {
-	if _, err := tx.Exec(
+func setPasswordAndRevoke(ctx context.Context, tx *sql.Tx, sub, passwordHash string) error {
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE users SET password_hash = ?, token_version = token_version + 1,
 		   updated_at = `+updatedAt+` WHERE sub = ?`,
 		passwordHash, sub,
 	); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE refresh_tokens SET revoked_at = `+updatedAt+`
 		 WHERE sub = ? AND revoked_at IS NULL`,
 		sub,
 	); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE account_tokens SET consumed_at = `+updatedAt+`
 		 WHERE sub = ? AND purpose = 'password_reset' AND consumed_at IS NULL`,
 		sub,
@@ -411,36 +412,36 @@ func setPasswordAndRevoke(tx *sql.Tx, sub, passwordHash string) error {
 }
 
 // BumpTokenVersion invalidates every outstanding access token for the user.
-func (s *Store) BumpTokenVersion(sub string) error {
-	_, err := s.db.Exec(
+func (s *Store) BumpTokenVersion(ctx context.Context, sub string) error {
+	_, err := s.db.ExecContext(ctx,
 		`UPDATE users SET token_version = token_version + 1, updated_at = `+updatedAt+` WHERE sub = ?`,
 		sub,
 	)
 	return err
 }
 
-func (s *Store) BanUser(sub string, bannedUntil int64, reason *string) (*UserRecord, error) {
-	if _, err := s.db.Exec(
+func (s *Store) BanUser(ctx context.Context, sub string, bannedUntil int64, reason *string) (*UserRecord, error) {
+	if _, err := s.db.ExecContext(ctx,
 		`UPDATE users SET banned_until = ?, ban_reason = ?, updated_at = `+updatedAt+` WHERE sub = ?`,
 		bannedUntil, reason, sub,
 	); err != nil {
 		return nil, err
 	}
-	return s.GetUserBySub(sub)
+	return s.GetUserBySub(ctx, sub)
 }
 
-func (s *Store) UnbanUser(sub string) (*UserRecord, error) {
-	if _, err := s.db.Exec(
+func (s *Store) UnbanUser(ctx context.Context, sub string) (*UserRecord, error) {
+	if _, err := s.db.ExecContext(ctx,
 		`UPDATE users SET banned_until = NULL, ban_reason = NULL, updated_at = `+updatedAt+` WHERE sub = ?`,
 		sub,
 	); err != nil {
 		return nil, err
 	}
-	return s.GetUserBySub(sub)
+	return s.GetUserBySub(ctx, sub)
 }
 
-func (s *Store) SoftDeleteUser(sub string) (bool, error) {
-	result, err := s.db.Exec(
+func (s *Store) SoftDeleteUser(ctx context.Context, sub string) (bool, error) {
+	result, err := s.db.ExecContext(ctx,
 		`UPDATE users SET deleted_at = `+updatedAt+`, is_active = 0,
 		   token_version = token_version + 1, updated_at = `+updatedAt+`
 		 WHERE sub = ? AND deleted_at IS NULL`,
@@ -453,8 +454,8 @@ func (s *Store) SoftDeleteUser(sub string) (bool, error) {
 	return changed > 0, err
 }
 
-func (s *Store) RestoreUser(sub string) (*UserRecord, error) {
-	result, err := s.db.Exec(
+func (s *Store) RestoreUser(ctx context.Context, sub string) (*UserRecord, error) {
+	result, err := s.db.ExecContext(ctx,
 		`UPDATE users SET deleted_at = NULL, is_active = 1, updated_at = `+updatedAt+`
 		 WHERE sub = ? AND deleted_at IS NOT NULL`,
 		sub,
@@ -466,13 +467,13 @@ func (s *Store) RestoreUser(sub string) (*UserRecord, error) {
 	if err != nil || changed == 0 {
 		return nil, err
 	}
-	return s.GetUserBySub(sub)
+	return s.GetUserBySub(ctx, sub)
 }
 
 // PurgeUser hard-deletes a soft-deleted user. Refresh/account tokens cascade;
 // audit rows survive anonymized.
-func (s *Store) PurgeUser(sub string) (bool, error) {
-	result, err := s.db.Exec("DELETE FROM users WHERE sub = ? AND deleted_at IS NOT NULL", sub)
+func (s *Store) PurgeUser(ctx context.Context, sub string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, "DELETE FROM users WHERE sub = ? AND deleted_at IS NOT NULL", sub)
 	if err != nil {
 		return false, err
 	}
@@ -480,18 +481,18 @@ func (s *Store) PurgeUser(sub string) (bool, error) {
 	return changed > 0, err
 }
 
-func (s *Store) CountUsers() (total, active int, err error) {
-	err = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE ` + visibleUsers).Scan(&total)
+func (s *Store) CountUsers(ctx context.Context) (total, active int, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE `+visibleUsers).Scan(&total)
 	if err != nil {
 		return 0, 0, err
 	}
-	err = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE ` + visibleUsers + ` AND is_active = 1`).Scan(&active)
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE `+visibleUsers+` AND is_active = 1`).Scan(&active)
 	return total, active, err
 }
 
-func (s *Store) GetSetting(key string) (*string, error) {
+func (s *Store) GetSetting(ctx context.Context, key string) (*string, error) {
 	var value string
-	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -501,8 +502,8 @@ func (s *Store) GetSetting(key string) (*string, error) {
 	return &value, nil
 }
 
-func (s *Store) SetSetting(key, value string) error {
-	_, err := s.db.Exec(
+func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO settings (key, value) VALUES (?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
 		   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
@@ -513,14 +514,14 @@ func (s *Store) SetSetting(key, value string) error {
 
 // SetSettings writes several settings in one transaction so a mid-loop
 // failure cannot leave a partially applied policy.
-func (s *Store) SetSettings(values map[string]string) error {
-	tx, err := s.db.Begin()
+func (s *Store) SetSettings(ctx context.Context, values map[string]string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	for key, value := range values {
-		if _, err := tx.Exec(
+		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO settings (key, value) VALUES (?, ?)
 			 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
 			   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,

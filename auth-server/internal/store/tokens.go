@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -81,8 +82,8 @@ func nullableString(value sql.NullString) *string {
 	return &v
 }
 
-func (s *Store) InsertRefresh(row NewRefresh) error {
-	_, err := s.db.Exec(
+func (s *Store) InsertRefresh(ctx context.Context, row NewRefresh) error {
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO refresh_tokens (jti, sub, family_id, token_hash, token_version, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 		row.Jti, row.Sub, row.FamilyID, row.TokenHash, row.TokenVersion, row.ExpiresAt,
@@ -90,13 +91,13 @@ func (s *Store) InsertRefresh(row NewRefresh) error {
 	return err
 }
 
-func (s *Store) GetRefreshByHash(tokenHash string) (*RefreshTokenRow, error) {
+func (s *Store) GetRefreshByHash(ctx context.Context, tokenHash string) (*RefreshTokenRow, error) {
 	var (
 		row      RefreshTokenRow
 		replaced sql.NullString
 		revoked  sql.NullString
 	)
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT jti, sub, family_id, token_hash, token_version, expires_at,
 		   replaced_by_jti, revoked_at, created_at FROM refresh_tokens WHERE token_hash = ?`,
 		tokenHash,
@@ -119,14 +120,14 @@ func (s *Store) GetRefreshByHash(tokenHash string) (*RefreshTokenRow, error) {
 // transaction. It returns false when oldJti was already rotated/revoked (a
 // concurrent refresh won), so the caller can treat the loser as reuse
 // instead of minting a second live token in the same family.
-func (s *Store) RotateRefreshToken(oldJti string, newRow NewRefresh) (bool, error) {
-	tx, err := s.db.Begin()
+func (s *Store) RotateRefreshToken(ctx context.Context, oldJti string, newRow NewRefresh) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	result, err := tx.Exec(
+	result, err := tx.ExecContext(ctx,
 		`UPDATE refresh_tokens SET replaced_by_jti = ?, revoked_at = `+updatedAt+`
 		 WHERE jti = ? AND revoked_at IS NULL`,
 		newRow.Jti, oldJti,
@@ -141,7 +142,7 @@ func (s *Store) RotateRefreshToken(oldJti string, newRow NewRefresh) (bool, erro
 	if changed != 1 {
 		return false, nil
 	}
-	if _, err := tx.Exec(
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO refresh_tokens (jti, sub, family_id, token_hash, token_version, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 		newRow.Jti, newRow.Sub, newRow.FamilyID, newRow.TokenHash, newRow.TokenVersion, newRow.ExpiresAt,
@@ -154,8 +155,8 @@ func (s *Store) RotateRefreshToken(oldJti string, newRow NewRefresh) (bool, erro
 	return true, nil
 }
 
-func (s *Store) RevokeRefreshFamily(familyID string) (int64, error) {
-	result, err := s.db.Exec(
+func (s *Store) RevokeRefreshFamily(ctx context.Context, familyID string) (int64, error) {
+	result, err := s.db.ExecContext(ctx,
 		`UPDATE refresh_tokens SET revoked_at = `+updatedAt+` WHERE family_id = ? AND revoked_at IS NULL`,
 		familyID,
 	)
@@ -165,8 +166,8 @@ func (s *Store) RevokeRefreshFamily(familyID string) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (s *Store) RevokeRefreshFamilyForUser(sub, familyID string) (int64, error) {
-	result, err := s.db.Exec(
+func (s *Store) RevokeRefreshFamilyForUser(ctx context.Context, sub, familyID string) (int64, error) {
+	result, err := s.db.ExecContext(ctx,
 		`UPDATE refresh_tokens SET revoked_at = `+updatedAt+`
 		 WHERE sub = ? AND family_id = ? AND revoked_at IS NULL`,
 		sub, familyID,
@@ -177,8 +178,8 @@ func (s *Store) RevokeRefreshFamilyForUser(sub, familyID string) (int64, error) 
 	return result.RowsAffected()
 }
 
-func (s *Store) RevokeAllRefreshTokens(sub string) (int64, error) {
-	result, err := s.db.Exec(
+func (s *Store) RevokeAllRefreshTokens(ctx context.Context, sub string) (int64, error) {
+	result, err := s.db.ExecContext(ctx,
 		`UPDATE refresh_tokens SET revoked_at = `+updatedAt+` WHERE sub = ? AND revoked_at IS NULL`,
 		sub,
 	)
@@ -188,16 +189,16 @@ func (s *Store) RevokeAllRefreshTokens(sub string) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (s *Store) PruneExpiredRefreshTokens(now int64) (int64, error) {
-	result, err := s.db.Exec("DELETE FROM refresh_tokens WHERE expires_at <= ?", now)
+func (s *Store) PruneExpiredRefreshTokens(ctx context.Context, now int64) (int64, error) {
+	result, err := s.db.ExecContext(ctx, "DELETE FROM refresh_tokens WHERE expires_at <= ?", now)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
 }
 
-func (s *Store) ListActiveSessions(sub string, now int64) ([]SessionSummary, error) {
-	rows, err := s.db.Query(
+func (s *Store) ListActiveSessions(ctx context.Context, sub string, now int64) ([]SessionSummary, error) {
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT jti, family_id, token_version, expires_at, created_at FROM refresh_tokens
 		 WHERE sub = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC`,
 		sub, now,
@@ -229,9 +230,9 @@ func (s *Store) ListActiveSessions(sub string, now int64) ([]SessionSummary, err
 
 // HasActiveRefreshFamily reports whether the family still has a live
 // (unrevoked, unexpired) refresh token.
-func (s *Store) HasActiveRefreshFamily(sub, familyID string, now int64) (bool, error) {
+func (s *Store) HasActiveRefreshFamily(ctx context.Context, sub, familyID string, now int64) (bool, error) {
 	var one int
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT 1 FROM refresh_tokens
 		 WHERE sub = ? AND family_id = ? AND revoked_at IS NULL AND expires_at > ? LIMIT 1`,
 		sub, familyID, now,
@@ -242,18 +243,18 @@ func (s *Store) HasActiveRefreshFamily(sub, familyID string, now int64) (bool, e
 	return err == nil, err
 }
 
-func (s *Store) CountRefreshTokens(now int64) (total, active int, err error) {
-	if err = s.db.QueryRow("SELECT COUNT(*) FROM refresh_tokens").Scan(&total); err != nil {
+func (s *Store) CountRefreshTokens(ctx context.Context, now int64) (total, active int, err error) {
+	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM refresh_tokens").Scan(&total); err != nil {
 		return 0, 0, err
 	}
-	err = s.db.QueryRow(
+	err = s.db.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM refresh_tokens WHERE revoked_at IS NULL AND expires_at > ?", now,
 	).Scan(&active)
 	return total, active, err
 }
 
-func (s *Store) RevokeTokenJti(jti, sub string, expiresAt int64) error {
-	_, err := s.db.Exec(
+func (s *Store) RevokeTokenJti(ctx context.Context, jti, sub string, expiresAt int64) error {
+	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO revoked_tokens (jti, sub, expires_at) VALUES (?, ?, ?)
 		 ON CONFLICT(jti) DO NOTHING`,
 		jti, sub, expiresAt,
@@ -264,9 +265,9 @@ func (s *Store) RevokeTokenJti(jti, sub string, expiresAt int64) error {
 // IsTokenRevoked reports whether the jti is on the denylist. A store failure
 // is returned rather than collapsed into "not revoked", so an outage cannot
 // silently re-enable a revoked token.
-func (s *Store) IsTokenRevoked(jti string) (bool, error) {
+func (s *Store) IsTokenRevoked(ctx context.Context, jti string) (bool, error) {
 	var one int
-	err := s.db.QueryRow("SELECT 1 FROM revoked_tokens WHERE jti = ?", jti).Scan(&one)
+	err := s.db.QueryRowContext(ctx, "SELECT 1 FROM revoked_tokens WHERE jti = ?", jti).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -276,8 +277,8 @@ func (s *Store) IsTokenRevoked(jti string) (bool, error) {
 	return true, nil
 }
 
-func (s *Store) PruneRevokedTokens(now int64) (int64, error) {
-	result, err := s.db.Exec("DELETE FROM revoked_tokens WHERE expires_at <= ?", now)
+func (s *Store) PruneRevokedTokens(ctx context.Context, now int64) (int64, error) {
+	result, err := s.db.ExecContext(ctx, "DELETE FROM revoked_tokens WHERE expires_at <= ?", now)
 	if err != nil {
 		return 0, err
 	}
@@ -286,20 +287,20 @@ func (s *Store) PruneRevokedTokens(now int64) (int64, error) {
 
 // IssueAccountToken stores a token and consumes every older unconsumed token
 // of the same purpose for the user, atomically.
-func (s *Store) IssueAccountToken(row NewAccountToken) error {
-	tx, err := s.db.Begin()
+func (s *Store) IssueAccountToken(ctx context.Context, row NewAccountToken) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE account_tokens SET consumed_at = `+updatedAt+`
 		 WHERE sub = ? AND purpose = ? AND consumed_at IS NULL`,
 		row.Sub, row.Purpose,
 	); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO account_tokens (jti, sub, purpose, token_hash, expires_at)
 		 VALUES (?, ?, ?, ?, ?)`,
 		row.Jti, row.Sub, row.Purpose, row.TokenHash, row.ExpiresAt,
@@ -309,13 +310,13 @@ func (s *Store) IssueAccountToken(row NewAccountToken) error {
 	return tx.Commit()
 }
 
-func (s *Store) GetAccountTokenByHash(tokenHash string) (*AccountTokenRow, error) {
+func (s *Store) GetAccountTokenByHash(ctx context.Context, tokenHash string) (*AccountTokenRow, error) {
 	var (
 		row      AccountTokenRow
 		purpose  string
 		consumed sql.NullString
 	)
-	err := s.db.QueryRow(
+	err := s.db.QueryRowContext(ctx,
 		`SELECT jti, sub, purpose, token_hash, expires_at, consumed_at, created_at
 		 FROM account_tokens WHERE token_hash = ?`,
 		tokenHash,
@@ -331,7 +332,7 @@ func (s *Store) GetAccountTokenByHash(tokenHash string) (*AccountTokenRow, error
 	return &row, nil
 }
 
-func (s *Store) ListAccountTokensMetadata(sub string, purpose *string, limit, offset int) ([]AccountTokenSummary, error) {
+func (s *Store) ListAccountTokensMetadata(ctx context.Context, sub string, purpose *string, limit, offset int) ([]AccountTokenSummary, error) {
 	query := `SELECT jti, purpose, expires_at, consumed_at, created_at FROM account_tokens WHERE sub = ?`
 	args := []any{sub}
 	if purpose != nil {
@@ -341,7 +342,7 @@ func (s *Store) ListAccountTokensMetadata(sub string, purpose *string, limit, of
 	query += " ORDER BY created_at DESC, jti DESC LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -361,19 +362,19 @@ func (s *Store) ListAccountTokensMetadata(sub string, purpose *string, limit, of
 	return items, rows.Err()
 }
 
-func (s *Store) CountAccountTokens(sub string, purpose *string) (int, error) {
+func (s *Store) CountAccountTokens(ctx context.Context, sub string, purpose *string) (int, error) {
 	var count int
 	var err error
 	if purpose != nil {
-		err = s.db.QueryRow("SELECT COUNT(*) FROM account_tokens WHERE sub = ? AND purpose = ?", sub, *purpose).Scan(&count)
+		err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM account_tokens WHERE sub = ? AND purpose = ?", sub, *purpose).Scan(&count)
 	} else {
-		err = s.db.QueryRow("SELECT COUNT(*) FROM account_tokens WHERE sub = ?", sub).Scan(&count)
+		err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM account_tokens WHERE sub = ?", sub).Scan(&count)
 	}
 	return count, err
 }
 
-func (s *Store) ConsumeAccountToken(jti string) (bool, error) {
-	result, err := s.db.Exec(
+func (s *Store) ConsumeAccountToken(ctx context.Context, jti string) (bool, error) {
+	result, err := s.db.ExecContext(ctx,
 		`UPDATE account_tokens SET consumed_at = `+updatedAt+` WHERE jti = ? AND consumed_at IS NULL`,
 		jti,
 	)
@@ -384,15 +385,15 @@ func (s *Store) ConsumeAccountToken(jti string) (bool, error) {
 	return changed > 0, err
 }
 
-func (s *Store) PruneExpiredAccountTokens(now int64) (int64, error) {
-	result, err := s.db.Exec("DELETE FROM account_tokens WHERE expires_at <= ?", now)
+func (s *Store) PruneExpiredAccountTokens(ctx context.Context, now int64) (int64, error) {
+	result, err := s.db.ExecContext(ctx, "DELETE FROM account_tokens WHERE expires_at <= ?", now)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
 }
 
-func (s *Store) InsertEvent(sub *string, typ string, metadata map[string]any, ip *string) error {
+func (s *Store) InsertEvent(ctx context.Context, sub *string, typ string, metadata map[string]any, ip *string) error {
 	var payload any
 	if metadata != nil {
 		encoded, err := json.Marshal(metadata)
@@ -401,7 +402,7 @@ func (s *Store) InsertEvent(sub *string, typ string, metadata map[string]any, ip
 		}
 		payload = string(encoded)
 	}
-	_, err := s.db.Exec(
+	_, err := s.db.ExecContext(ctx,
 		"INSERT INTO audit_events (sub, type, metadata, ip) VALUES (?, ?, ?, ?)",
 		sub, typ, payload, ip,
 	)
@@ -437,10 +438,10 @@ func joinAnd(clauses []string) string {
 	return joined
 }
 
-func (s *Store) ListEvents(sub, typ string, limit, offset int) ([]AuditEvent, error) {
+func (s *Store) ListEvents(ctx context.Context, sub, typ string, limit, offset int) ([]AuditEvent, error) {
 	where, args := eventFilter(sub, typ)
 	args = append(args, limit, offset)
-	rows, err := s.db.Query(
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, sub, type, metadata, ip, created_at FROM audit_events`+where+`
 		 ORDER BY id DESC LIMIT ? OFFSET ?`,
 		args...,
@@ -473,15 +474,15 @@ func (s *Store) ListEvents(sub, typ string, limit, offset int) ([]AuditEvent, er
 	return events, rows.Err()
 }
 
-func (s *Store) CountEvents(sub, typ string) (int, error) {
+func (s *Store) CountEvents(ctx context.Context, sub, typ string) (int, error) {
 	where, args := eventFilter(sub, typ)
 	var count int
-	err := s.db.QueryRow("SELECT COUNT(*) FROM audit_events"+where, args...).Scan(&count)
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM audit_events"+where, args...).Scan(&count)
 	return count, err
 }
 
-func (s *Store) PruneEventsOlderThan(days int) (int64, error) {
-	result, err := s.db.Exec(
+func (s *Store) PruneEventsOlderThan(ctx context.Context, days int) (int64, error) {
+	result, err := s.db.ExecContext(ctx,
 		"DELETE FROM audit_events WHERE created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)",
 		"-"+strconv.Itoa(days)+" days",
 	)
