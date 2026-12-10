@@ -68,21 +68,17 @@ func (s *Server) enforceAccountMutationLimit(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
-	body, err := readJSON(w, r)
+	request, err := decodeObject[loginRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	identifier, err := validate.RequireString(record, "identifier", 254)
+	identifier, err := validate.String(request.Identifier, "identifier", 254)
 	if err != nil {
 		return err
 	}
 	identifier = strings.TrimSpace(identifier)
-	submitted, ok := record["password"].(string)
-	if !ok || submitted == "" {
+	submitted := request.Password.Value()
+	if !request.Password.Valid() || submitted == "" {
 		return apierr.New(400, "password_required")
 	}
 
@@ -140,15 +136,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) refresh(w http.ResponseWriter, r *http.Request) error {
-	body, err := readJSON(w, r)
+	request, err := decodeObject[refreshRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	raw, err := validate.RequireString(record, "refreshToken", 512)
+	raw, err := validate.String(request.RefreshToken, "refreshToken", 512)
 	if err != nil {
 		return err
 	}
@@ -212,17 +204,13 @@ func (s *Server) refresh(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
-	body, err := readJSON(w, r)
+	request, err := decodeObject[logoutRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	if raw, ok := record["refreshToken"]; ok && raw != nil {
-		value, isString := raw.(string)
-		if !isString || value == "" {
+	if request.RefreshToken.Present() && !request.RefreshToken.Null() {
+		value := request.RefreshToken.Value()
+		if !request.RefreshToken.Valid() || value == "" {
 			return apierr.New(400, "invalid_refresh_token")
 		}
 		row, err := s.db.GetRefreshByHash(r.Context(), token.HashOpaque(value))
@@ -264,22 +252,21 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) error {
 	ip := clientIP(r)
 	access.Audit(r.Context(), s.db, &auth.user.Sub, "token.revoked", map[string]any{"jti": auth.claims.Jti}, &ip)
 
-	body, err := readJSON(w, r)
+	request, err := decodeObject[revokeRequest](w, r, nil)
 	if err != nil {
 		return err
 	}
-	if record, ok := body.(map[string]any); ok {
-		if raw, ok := record["refreshToken"].(string); ok && raw != "" {
-			row, err := s.db.GetRefreshByHash(r.Context(), token.HashOpaque(raw))
-			if err != nil {
-				return err
+	if request.RefreshToken.Valid() && request.RefreshToken.Value() != "" {
+		raw := request.RefreshToken.Value()
+		row, err := s.db.GetRefreshByHash(r.Context(), token.HashOpaque(raw))
+		if err != nil {
+			return err
+		}
+		if row != nil && row.Sub == auth.user.Sub {
+			if _, err := s.db.RevokeRefreshFamily(r.Context(), row.FamilyID); err != nil {
+				return fmt.Errorf("revoke refresh family: %w", err)
 			}
-			if row != nil && row.Sub == auth.user.Sub {
-				if _, err := s.db.RevokeRefreshFamily(r.Context(), row.FamilyID); err != nil {
-					return fmt.Errorf("revoke refresh family: %w", err)
-				}
-				access.Audit(r.Context(), s.db, &auth.user.Sub, "session.revoked", map[string]any{"familyId": row.FamilyID}, &ip)
-			}
+			access.Audit(r.Context(), s.db, &auth.user.Sub, "session.revoked", map[string]any{"familyId": row.FamilyID}, &ip)
 		}
 	}
 	writeJSON(w, 200, map[string]bool{"success": true})
@@ -297,16 +284,12 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if !byIP.Allowed {
 		return s.rateLimited(w, byIP.ResetAt)
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[changePasswordRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	current, ok := record["currentPassword"].(string)
-	if !ok || current == "" {
+	current := request.CurrentPassword.Value()
+	if !request.CurrentPassword.Valid() || current == "" {
 		return apierr.New(400, "currentPassword_required")
 	}
 	if !password.Verify(current, auth.user.PasswordHash) {
@@ -320,7 +303,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	// A correct current password clears earlier failures for this account;
 	// the per-IP bucket still bounds total request volume.
 	s.limiter.Reset("change-password-id:" + auth.user.Sub)
-	next, err := validate.RequirePassword(record, "newPassword", s.settings.Get("password_min_length"))
+	next, err := validate.Password(request.NewPassword, "newPassword", s.settings.Get("password_min_length"))
 	if err != nil {
 		return err
 	}
@@ -399,18 +382,14 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 	if err := s.enforceAccountMutationLimit(w, r, auth.user.Sub); err != nil {
 		return err
 	}
-	body, err := readJSON(w, r)
-	if err != nil {
-		return err
-	}
-	record, err := validate.BodyRecord(body)
+	request, err := decodeObject[patchMeRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
 	var name, username *string
 	changed := []string{}
-	if raw, ok := record["name"]; ok && raw != nil {
-		value, err := validate.RequireString(record, "name", 128)
+	if request.Name.Present() && !request.Name.Null() {
+		value, err := validate.String(request.Name, "name", 128)
 		if err != nil {
 			return err
 		}
@@ -418,8 +397,8 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 		name = &trimmed
 		changed = append(changed, "name")
 	}
-	if raw, ok := record["username"]; ok && raw != nil {
-		value, err := validate.RequireUsername(record)
+	if request.Username.Present() && !request.Username.Null() {
+		value, err := validate.Username(request.Username)
 		if err != nil {
 			return err
 		}
@@ -460,19 +439,15 @@ func (s *Server) passwordResetConfirm(w http.ResponseWriter, r *http.Request) er
 	if !byIP.Allowed {
 		return s.rateLimited(w, byIP.ResetAt)
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[passwordResetConfirmRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
+	raw, err := validate.String(request.Token, "token", 512)
 	if err != nil {
 		return err
 	}
-	raw, err := validate.RequireString(record, "token", 512)
-	if err != nil {
-		return err
-	}
-	newPassword, err := validate.RequirePassword(record, "newPassword", s.settings.Get("password_min_length"))
+	newPassword, err := validate.Password(request.NewPassword, "newPassword", s.settings.Get("password_min_length"))
 	if err != nil {
 		return err
 	}

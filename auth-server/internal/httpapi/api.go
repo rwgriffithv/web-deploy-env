@@ -10,6 +10,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/access"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/password"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/token"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/validate"
@@ -19,19 +20,6 @@ import (
 // portable: on a 32-bit build an untyped 1<<53 converted to int would not
 // compile. A 2^31-1 offset is far beyond any real table.
 const maxPaginateOffset = math.MaxInt32
-
-func asInteger(value any) (int64, bool) {
-	number, ok := value.(float64)
-	if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number != math.Trunc(number) {
-		return 0, false
-	}
-	// The largest float64 below 2^63 converts safely; 2^63 itself and anything
-	// larger overflow int64, so reject them before converting.
-	if number < math.MinInt64 || number >= math.MaxInt64 {
-		return 0, false
-	}
-	return int64(number), true
-}
 
 // intQuery mirrors the TS helper: non-numeric, NaN, and infinite values fall
 // back; fractional values are floored; results are clamped so SQLite always
@@ -66,24 +54,20 @@ func (s *Server) getExistingOr404(r *http.Request) (*store.UserRecord, error) {
 }
 
 func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
-	body, err := readJSON(w, r)
+	request, err := decodeObject[createUserRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
+	username, err := validate.Username(request.Username)
 	if err != nil {
 		return err
 	}
-	username, err := validate.RequireUsername(record)
-	if err != nil {
-		return err
-	}
-	name, err := validate.RequireString(record, "name", 128)
+	name, err := validate.String(request.Name, "name", 128)
 	if err != nil {
 		return err
 	}
 	name = strings.TrimSpace(name)
-	rawPassword, err := validate.RequirePassword(record, "password", s.settings.Get("password_min_length"))
+	rawPassword, err := validate.Password(request.Password, "password", s.settings.Get("password_min_length"))
 	if err != nil {
 		return err
 	}
@@ -165,17 +149,13 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	body, err := readJSON(w, r)
-	if err != nil {
-		return err
-	}
-	record, err := validate.BodyRecord(body)
+	request, err := decodeObject[patchUserRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
 	patch := store.ProfilePatch{}
-	if _, ok := record["username"]; ok {
-		username, err := validate.RequireUsername(record)
+	if request.Username.Present() {
+		username, err := validate.Username(request.Username)
 		if err != nil {
 			return err
 		}
@@ -191,19 +171,19 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request) error {
 		}
 		patch.Username = &username
 	}
-	if _, ok := record["name"]; ok {
-		name, err := validate.RequireString(record, "name", 128)
+	if request.Name.Present() {
+		name, err := validate.String(request.Name, "name", 128)
 		if err != nil {
 			return err
 		}
 		trimmed := strings.TrimSpace(name)
 		patch.Name = &trimmed
 	}
-	if _, ok := record["isActive"]; ok {
-		active, ok := record["isActive"].(bool)
-		if !ok {
+	if request.IsActive.Present() {
+		if !request.IsActive.Valid() {
 			return apierr.New(400, "invalid_is_active")
 		}
+		active := request.IsActive.Value()
 		patch.IsActive = &active
 	}
 	if patch.Username == nil && patch.Name == nil && patch.IsActive == nil {
@@ -300,23 +280,19 @@ func (s *Server) banUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[banUserRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	duration, ok := asInteger(record["durationSeconds"])
+	duration, ok := integerField(request.DurationSeconds)
 	if !ok || duration <= 0 || duration > 315360000 {
 		return apierr.New(400, "invalid_duration")
 	}
 	var reason *string
-	if raw, ok := record["reason"]; ok && raw != nil {
-		value, isString := raw.(string)
+	if request.Reason.Present() && !request.Reason.Null() {
+		value := request.Reason.Value()
 		trimmed := strings.TrimSpace(value)
-		if !isString || trimmed == "" || len(value) > 256 {
+		if !request.Reason.Valid() || trimmed == "" || len(value) > 256 {
 			return apierr.New(400, "invalid_reason")
 		}
 		reason = &trimmed
@@ -359,21 +335,17 @@ func (s *Server) mintAccountToken(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[mintAccountTokenRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	purpose, err := validate.RequirePurpose(record)
+	purpose, err := validate.Purpose(request.Purpose)
 	if err != nil {
 		return err
 	}
 	var ttl *int
-	if raw, ok := record["ttlSeconds"]; ok && raw != nil {
-		seconds, isInteger := asInteger(raw)
+	if request.TTLSeconds.Present() && !request.TTLSeconds.Null() {
+		seconds, isInteger := integerField(request.TTLSeconds)
 		if !isInteger || seconds < 60 || seconds > access.MaxAccountTokenTTLSeconds {
 			return apierr.New(400, "invalid_ttl")
 		}
@@ -418,21 +390,17 @@ func (s *Server) adminResetPassword(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	body, err := readJSON(w, r)
-	if err != nil {
-		return err
-	}
-	record, err := validate.BodyRecord(body)
+	request, err := decodeObject[adminResetPasswordRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
 	// A matching password is not a new password: return before the policy so
 	// a raised minimum length never rejects an unchanged password.
-	if raw, ok := record["password"].(string); ok && raw != "" && len(raw) <= 1024 && password.Verify(raw, user.PasswordHash) {
+	if request.Password.Valid() && request.Password.Value() != "" && len(request.Password.Value()) <= 1024 && password.Verify(request.Password.Value(), user.PasswordHash) {
 		writeJSON(w, 200, map[string]any{"success": true, "changed": false})
 		return nil
 	}
-	raw, err := validate.RequirePassword(record, "password", s.settings.Get("password_min_length"))
+	raw, err := validate.Password(request.Password, "password", s.settings.Get("password_min_length"))
 	if err != nil {
 		return err
 	}
@@ -469,20 +437,16 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[revokeTokenRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	jti, err := validate.RequireString(record, "jti", 128)
+	jti, err := validate.String(request.Jti, "jti", 128)
 	if err != nil {
 		return err
 	}
 	jti = strings.TrimSpace(jti)
-	expiresAt, ok := asInteger(record["expiresAt"])
+	expiresAt, ok := integerField(request.ExpiresAt)
 	now := time.Now().Unix()
 	if !ok || expiresAt <= now || expiresAt > now+31*24*60*60 {
 		return apierr.New(400, "invalid_expires_at")
@@ -496,15 +460,11 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) passwordResetRequest(w http.ResponseWriter, r *http.Request) error {
-	body, err := readJSON(w, r)
+	request, err := decodeObject[passwordResetRequestPayload](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	identifier, err := validate.RequireString(record, "identifier", 254)
+	identifier, err := validate.String(request.Identifier, "identifier", 254)
 	if err != nil {
 		return err
 	}
@@ -550,16 +510,13 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) introspect(w http.ResponseWriter, r *http.Request) error {
-	body, err := readJSON(w, r)
+	request, err := decodeObject[introspectRequest](w, r, nil)
 	if err != nil {
 		return err
 	}
-	record, _ := body.(map[string]any)
 	raw := ""
-	if record != nil {
-		if value, ok := record["accessToken"].(string); ok {
-			raw = value
-		}
+	if request.AccessToken.Valid() {
+		raw = request.AccessToken.Value()
 	}
 	claims, user, err := access.ResolveAccessUser(r.Context(), s.cfg, s.db, raw, time.Now())
 	if err != nil {
@@ -585,19 +542,15 @@ func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) error {
 }
 
 func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) error {
-	body, err := readJSON(w, r)
+	patch, err := decodeObject[settings.Patch](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
-	if err != nil {
-		return err
-	}
-	keys := make([]string, 0, len(record))
-	for key := range record {
+	keys := make([]string, 0, len(patch))
+	for key := range patch {
 		keys = append(keys, key)
 	}
-	updated, err := s.settings.Update(r.Context(), record)
+	updated, err := s.settings.Update(r.Context(), patch)
 	if err != nil {
 		return err
 	}
@@ -663,19 +616,15 @@ func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) err
 	if !limited.Allowed {
 		return s.rateLimited(w, limited.ResetAt)
 	}
-	body, err := readJSON(w, r)
+	request, err := decodeObject[confirmAccountTokenRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	record, err := validate.BodyRecord(body)
+	raw, err := validate.String(request.Token, "token", 512)
 	if err != nil {
 		return err
 	}
-	raw, err := validate.RequireString(record, "token", 512)
-	if err != nil {
-		return err
-	}
-	purpose, err := validate.RequirePurpose(record)
+	purpose, err := validate.Purpose(request.Purpose)
 	if err != nil {
 		return err
 	}

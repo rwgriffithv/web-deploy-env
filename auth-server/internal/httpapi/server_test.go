@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/settings"
 )
 
 type testEnv struct {
@@ -280,8 +281,8 @@ func TestChangePasswordRateLimit(t *testing.T) {
 	env.createUser(t, "gina", "password123")
 	_, body := env.login(t, "gina", "password123")
 	access, _ := body["accessToken"].(string)
-	if _, err := env.server.settings.Update(context.Background(), map[string]any{
-		"change_password_rate_limit_per_identifier": float64(2),
+	if _, err := env.server.settings.Update(context.Background(), settings.Patch{
+		"change_password_rate_limit_per_identifier": json.RawMessage("2"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -318,8 +319,8 @@ func TestAccountMutationRateLimit(t *testing.T) {
 	env.createUser(t, "hank", "password123")
 	_, body := env.login(t, "hank", "password123")
 	access, _ := body["accessToken"].(string)
-	if _, err := env.server.settings.Update(context.Background(), map[string]any{
-		"account_mutation_rate_limit_per_identifier": float64(2),
+	if _, err := env.server.settings.Update(context.Background(), settings.Patch{
+		"account_mutation_rate_limit_per_identifier": json.RawMessage("2"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -345,8 +346,8 @@ func TestAccountMutationRateLimit(t *testing.T) {
 func TestRevokeRateLimit(t *testing.T) {
 	env := newTestEnv(t)
 	env.createUser(t, "ivy", "password123")
-	if _, err := env.server.settings.Update(context.Background(), map[string]any{
-		"account_mutation_rate_limit_per_identifier": float64(1),
+	if _, err := env.server.settings.Update(context.Background(), settings.Patch{
+		"account_mutation_rate_limit_per_identifier": json.RawMessage("1"),
 	}); err != nil {
 		t.Fatal(err)
 	}

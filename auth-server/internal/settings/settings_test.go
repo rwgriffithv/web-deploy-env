@@ -2,12 +2,16 @@ package settings
 
 import (
 	"context"
-	"math"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
 )
+
+func raw(value string) json.RawMessage {
+	return json.RawMessage(value)
+}
 
 func makeStore(t *testing.T) (*store.Store, *Store) {
 	t.Helper()
@@ -52,7 +56,7 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	}
 
 	// The database is authoritative afterwards.
-	if _, err := first.Update(context.Background(), map[string]any{"access_ttl_seconds": float64(300)}); err != nil {
+	if _, err := first.Update(context.Background(), Patch{"access_ttl_seconds": raw("300")}); err != nil {
 		t.Fatal(err)
 	}
 	second, err := New(context.Background(), db, map[string]string{"access_ttl_seconds": "999"})
@@ -66,9 +70,9 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 
 func TestUpdateValidation(t *testing.T) {
 	_, policy := makeStore(t)
-	updated, err := policy.Update(context.Background(), map[string]any{
-		"login_rate_limit_per_ip": float64(42),
-		"audit_retention_days":    float64(0),
+	updated, err := policy.Update(context.Background(), Patch{
+		"login_rate_limit_per_ip": raw("42"),
+		"audit_retention_days":    raw("0"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -76,27 +80,27 @@ func TestUpdateValidation(t *testing.T) {
 	if updated["login_rate_limit_per_ip"] != 42 || updated["audit_retention_days"] != 0 {
 		t.Fatalf("unexpected update: %v", updated)
 	}
-	if _, err := policy.Update(context.Background(), map[string]any{"login_rate_limit_per_ip": float64(42)}); err != nil {
+	if _, err := policy.Update(context.Background(), Patch{"login_rate_limit_per_ip": raw("42")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := policy.Update(context.Background(), map[string]any{"login_rate_limit_per_ip": 42.6}); err != nil {
+	if _, err := policy.Update(context.Background(), Patch{"login_rate_limit_per_ip": raw("42.6")}); err != nil {
 		t.Fatal(err)
 	}
 	if policy.Get("login_rate_limit_per_ip") != 43 {
 		t.Fatalf("fractional update = %d, want 43", policy.Get("login_rate_limit_per_ip"))
 	}
-	for _, bad := range []any{math.NaN(), math.Inf(1), math.Inf(-1), 1e300, -1e300} {
-		if _, err := policy.Update(context.Background(), map[string]any{"login_rate_limit_per_ip": bad}); err == nil {
-			t.Fatalf("expected rejection for %v", bad)
+	for _, bad := range []string{"NaN", "Inf", "+Inf", "-Inf", "1e300", "-1e300", `"42"`, "true", "null"} {
+		if _, err := policy.Update(context.Background(), Patch{"login_rate_limit_per_ip": raw(bad)}); err == nil {
+			t.Fatalf("expected rejection for %s", bad)
 		}
 	}
-	if _, err := policy.Update(context.Background(), map[string]any{"nope": float64(1)}); err == nil {
+	if _, err := policy.Update(context.Background(), Patch{"nope": raw("1")}); err == nil {
 		t.Fatal("unknown key must fail")
 	}
-	if _, err := policy.Update(context.Background(), map[string]any{"access_ttl_seconds": float64(1)}); err == nil {
+	if _, err := policy.Update(context.Background(), Patch{"access_ttl_seconds": raw("1")}); err == nil {
 		t.Fatal("out-of-range value must fail")
 	}
-	if _, err := policy.Update(context.Background(), map[string]any{}); err == nil {
+	if _, err := policy.Update(context.Background(), Patch{}); err == nil {
 		t.Fatal("empty patch must fail")
 	}
 }

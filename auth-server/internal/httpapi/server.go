@@ -151,32 +151,6 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	writeJSON(w, 500, map[string]string{"error": "internal_error"})
 }
 
-// readJSON decodes a JSON object body within the 1 MiB service limit. A
-// missing body is nil; other content types are ignored like Fastify's
-// content-type dispatch (downstream validation then reports body_required).
-func readJSON(w http.ResponseWriter, r *http.Request) (any, error) {
-	if r.Body == nil {
-		return nil, nil
-	}
-	contentType := r.Header.Get("Content-Type")
-	if contentType != "" && !strings.HasPrefix(contentType, "application/json") {
-		return nil, nil
-	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, config.JSONBodyLimit))
-	var body any
-	if err := decoder.Decode(&body); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, nil
-		}
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return nil, apierr.New(413, "payload_too_large")
-		}
-		return nil, apierr.New(400, "invalid_json_body")
-	}
-	return body, nil
-}
-
 func (s *Server) rateLimited(w http.ResponseWriter, resetAt time.Time) error {
 	retryAfter := int(time.Until(resetAt).Seconds())
 	if retryAfter < 1 {
