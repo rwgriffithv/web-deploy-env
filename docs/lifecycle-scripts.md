@@ -79,7 +79,7 @@ Files are written atomically with mode `600`. `.env.app` is intentionally
 co-owned: the toolkit seeds the template, and the operator appends the parent
 app's keys from its `.env.example`.
 
-`remote-dev.sh config`, `down`, `status`, `logs`, and `shell` use inert
+`remote-dev.sh validate`, `down`, `status`, `logs`, and `shell` use inert
 placeholders so the Compose model validates and teardown stays reachable after
 `init` or a cleared secret; `up` still rejects empty required values.
 
