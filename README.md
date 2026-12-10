@@ -294,11 +294,9 @@ overwritten, blanked, merged, or migrated; `--force` may replace project-owned
 templates and rebuild images, but never touches an env file. Edit the real files
 in the project root, not the examples.
 
-Upgrading from an older bootstrap: earlier versions created empty `.env*` files
-with `touch`. Copy-on-create intentionally does not fill an existing file, so a
-legacy empty file stays empty and deploy fails on missing required values. Move
-it aside and rerun `bootstrap.sh` to create it from the example (or add the
-template keys by hand); non-empty files are never changed.
+There is no migration or upgrade path for older env layouts. Old env files are
+discarded and recreated from the current templates; do not add compatibility
+branches for them.
 
 Templates are symlinked by default, so submodule updates propagate. Run
 `bootstrap.sh --copy` to replace the toolkit symlinks with copies of
