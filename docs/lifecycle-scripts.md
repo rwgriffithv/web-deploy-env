@@ -14,9 +14,8 @@ inconsistent Compose identity, two different env-file initialization schemes,
 and ad-hoc cross-submodule library discovery. The deployment behavior was
 correct; the maintenance contract was implicit.
 
-This record captures the design that made the contract explicit. It is the
-durable companion to `docs/tmp/PLAN-lifecycle-script-standardization.md`; the
-rules remain the source of truth for the constraints.
+This record captures the design that made the contract explicit. The rules
+remain the source of truth for the constraints.
 
 ## Design Decisions
 
