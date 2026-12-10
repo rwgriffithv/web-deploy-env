@@ -3,12 +3,15 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -36,6 +39,8 @@ func newEnv(t *testing.T) *env {
 		"MEDIA_API_TOKEN":      apiToken,
 		"MEDIA_SIGNING_SECRET": signingSecret,
 		"MEDIA_MAX_UPLOAD_MB":  "1",
+		// Keep uploads independent of the optional native image pipeline.
+		"MEDIA_STRIP_METADATA": "false",
 		"LOG_LEVEL":            "silent",
 	}
 	cfg, err := config.Load(func(name string) string { return values[name] })
@@ -229,5 +234,385 @@ func TestRateLimit(t *testing.T) {
 	}
 	if decode(t, payload)["error"] != "rate_limited" {
 		t.Fatalf("body = %s", payload)
+	}
+}
+
+// --- Response-contract characterization -------------------------------------
+//
+// These tests freeze the media API wire contract before the typed-response
+// refactor: key sets, JSON kinds, and both GC shapes' key sets. They run
+// against the current implementation and must stay green afterwards.
+
+func decodeRaw(t testing.TB, payload []byte) map[string]json.RawMessage {
+	t.Helper()
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &object); err != nil {
+		t.Fatalf("decode %q: %v", payload, err)
+	}
+	return object
+}
+
+func rawKind(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "empty"
+	}
+	switch trimmed[0] {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "boolean"
+	case 'n':
+		return "null"
+	default:
+		return "number"
+	}
+}
+
+func assertKeys(t testing.TB, label string, object map[string]json.RawMessage, want ...string) {
+	t.Helper()
+	got := make([]string, 0, len(object))
+	for key := range object {
+		got = append(got, key)
+	}
+	sort.Strings(got)
+	expected := append([]string(nil), want...)
+	sort.Strings(expected)
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("%s keys = [%s], want [%s]", label, strings.Join(got, " "), strings.Join(expected, " "))
+	}
+}
+
+func assertKind(t testing.TB, label string, raw json.RawMessage, want string) {
+	t.Helper()
+	if got := rawKind(raw); got != want {
+		t.Fatalf("%s kind = %s, want %s (%s)", label, got, want, raw)
+	}
+}
+
+func assertBoolean(t testing.TB, label string, raw json.RawMessage, want bool) {
+	t.Helper()
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatalf("%s: decode boolean: %v", label, err)
+	}
+	if value != want {
+		t.Fatalf("%s = %v, want %v", label, value, want)
+	}
+}
+
+func jsonString(t testing.TB, raw json.RawMessage) string {
+	t.Helper()
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatalf("decode string: %v", err)
+	}
+	return value
+}
+
+func rawObject(t testing.TB, label string, raw json.RawMessage) map[string]json.RawMessage {
+	t.Helper()
+	assertKind(t, label, raw, "object")
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		t.Fatalf("%s: decode object: %v", label, err)
+	}
+	return object
+}
+
+func firstArrayObject(t testing.TB, label string, raw json.RawMessage) map[string]json.RawMessage {
+	t.Helper()
+	assertKind(t, label, raw, "array")
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		t.Fatalf("%s: decode array: %v", label, err)
+	}
+	if len(items) == 0 {
+		t.Fatalf("%s: array is empty", label)
+	}
+	return rawObject(t, label+"[0]", items[0])
+}
+
+func assertNumberFields(t testing.TB, label string, object map[string]json.RawMessage) {
+	t.Helper()
+	for key, value := range object {
+		assertKind(t, label+"."+key, value, "number")
+	}
+}
+
+func assertHasKeys(t testing.TB, label string, object map[string]json.RawMessage, want ...string) {
+	t.Helper()
+	for _, key := range want {
+		if _, ok := object[key]; !ok {
+			t.Fatalf("%s missing key %q (have %v)", label, key, object)
+		}
+	}
+}
+
+func assertOnlyKeys(t testing.TB, label string, object map[string]json.RawMessage, allowed ...string) {
+	t.Helper()
+	set := make(map[string]struct{}, len(allowed))
+	for _, key := range allowed {
+		set[key] = struct{}{}
+	}
+	for key := range object {
+		if _, ok := set[key]; !ok {
+			t.Fatalf("%s has unexpected key %q", label, key)
+		}
+	}
+}
+
+func mustRaw(t testing.TB, object map[string]json.RawMessage) json.RawMessage {
+	t.Helper()
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+var mediaRowKeys = []string{
+	"id", "blobId", "originalName", "mime", "ext", "size", "width", "height",
+	"kind", "visibility", "createdAt", "referenced", "referencedAt", "unreferencedAt",
+}
+
+func assertMediaRowObject(t testing.TB, label string, object map[string]json.RawMessage) {
+	t.Helper()
+	assertKeys(t, label, object, mediaRowKeys...)
+	assertKind(t, label+".id", object["id"], "string")
+	assertKind(t, label+".size", object["size"], "number")
+	assertKind(t, label+".referenced", object["referenced"], "boolean")
+	assertKind(t, label+".kind", object["kind"], "string")
+	assertKind(t, label+".visibility", object["visibility"], "string")
+}
+
+var referenceKeys = []string{"namespace", "key", "assetId", "payload", "createdAt", "updatedAt"}
+
+func assertReferenceObject(t testing.TB, label string, object map[string]json.RawMessage) {
+	t.Helper()
+	assertKeys(t, label, object, referenceKeys...)
+	assertKind(t, label+".payload", object["payload"], "object")
+	assertKind(t, label+".assetId", object["assetId"], "string")
+}
+
+var gcResultKeys = []string{
+	"purgedAssets", "purgedBlobs", "removedFiles", "failedFiles",
+	"removedOrphanFiles", "removedGrants", "removedUploads", "removedTmp",
+	"missingFiles",
+}
+
+func testPNG(t testing.TB) []byte {
+	t.Helper()
+	// 1x1 transparent PNG.
+	raw, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestContractMediaCoreEnvelopes(t *testing.T) {
+	e := newEnv(t)
+
+	response, payload := e.request(t, http.MethodGet, "/healthz", nil, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("health = %d %s", response.StatusCode, payload)
+	}
+	health := decodeRaw(t, payload)
+	assertKeys(t, "health", health, "status")
+	assertKind(t, "health.status", health["status"], "string")
+
+	response, payload = e.request(t, http.MethodGet, "/nope", nil, nil)
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("notFound = %d", response.StatusCode)
+	}
+	notFound := decodeRaw(t, payload)
+	assertKeys(t, "notFound", notFound, "message", "error", "statusCode")
+	assertKind(t, "notFound.message", notFound["message"], "string")
+	assertKind(t, "notFound.error", notFound["error"], "string")
+	assertKind(t, "notFound.statusCode", notFound["statusCode"], "number")
+
+	response, payload = e.request(t, http.MethodGet, "/media/api/v1/media", nil, nil)
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthorized = %d", response.StatusCode)
+	}
+	failure := decodeRaw(t, payload)
+	assertKeys(t, "error", failure, "error")
+	assertKind(t, "error.error", failure["error"], "string")
+
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media", testPNG(t))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("upload = %d %s", response.StatusCode, payload)
+	}
+	uploaded := decodeRaw(t, payload)
+	assertMediaRowObject(t, "upload", uploaded)
+	mediaID := jsonString(t, uploaded["id"])
+
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/media/"+mediaID, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("getMedia = %d %s", response.StatusCode, payload)
+	}
+	assertMediaRowObject(t, "getMedia", decodeRaw(t, payload))
+
+	referenceBody := []byte(`{"assetId":"` + mediaID + `","payload":{"file":"original.png"}}`)
+	response, payload = e.api(t, http.MethodPut, "/media/api/v1/refs/test/key", referenceBody)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("putReference = %d %s", response.StatusCode, payload)
+	}
+	putReference := decodeRaw(t, payload)
+	assertKeys(t, "putReference", putReference, "ref", "asset")
+	assertReferenceObject(t, "putReference.ref", rawObject(t, "putReference.ref", putReference["ref"]))
+	assertMediaRowObject(t, "putReference.asset", rawObject(t, "putReference.asset", putReference["asset"]))
+
+	// listMedia only returns referenced assets, so it runs after the put.
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/media", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("listMedia = %d %s", response.StatusCode, payload)
+	}
+	list := decodeRaw(t, payload)
+	assertKeys(t, "listMedia", list, "items", "limit", "offset")
+	assertKind(t, "listMedia.items", list["items"], "array")
+	assertKind(t, "listMedia.limit", list["limit"], "number")
+	assertKind(t, "listMedia.offset", list["offset"], "number")
+	assertMediaRowObject(t, "listMedia.items[0]",
+		firstArrayObject(t, "listMedia.items", list["items"]))
+
+	// An empty list stays an array rather than turning into null.
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/media?kind=document", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("empty listMedia = %d %s", response.StatusCode, payload)
+	}
+	emptyList := decodeRaw(t, payload)
+	assertKind(t, "emptyListMedia.items", emptyList["items"], "array")
+	if got := string(bytes.TrimSpace(emptyList["items"])); got != "[]" {
+		t.Fatalf("emptyListMedia.items = %s, want []", got)
+	}
+
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/refs/test/key", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("getReference = %d %s", response.StatusCode, payload)
+	}
+	getReference := decodeRaw(t, payload)
+	assertKeys(t, "getReference", getReference, "ref", "asset")
+
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media/"+mediaID+"/sign",
+		[]byte(`{"file":"original.png"}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("signMedia = %d %s", response.StatusCode, payload)
+	}
+	signed := decodeRaw(t, payload)
+	assertKeys(t, "signMedia", signed, "url", "exp", "ttl")
+	assertKind(t, "signMedia.url", signed["url"], "string")
+	assertKind(t, "signMedia.exp", signed["exp"], "number")
+	assertKind(t, "signMedia.ttl", signed["ttl"], "number")
+
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/upload-grants", []byte(`{}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("uploadGrant = %d %s", response.StatusCode, payload)
+	}
+	grant := decodeRaw(t, payload)
+	assertKeys(t, "uploadGrant", grant, "token", "maxBytes", "exp", "uploadUrl")
+	assertKind(t, "uploadGrant.token", grant["token"], "string")
+	assertKind(t, "uploadGrant.maxBytes", grant["maxBytes"], "number")
+	assertKind(t, "uploadGrant.exp", grant["exp"], "number")
+	assertKind(t, "uploadGrant.uploadUrl", grant["uploadUrl"], "string")
+
+	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/refs/test/key", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("deleteReference = %d %s", response.StatusCode, payload)
+	}
+	deletedRef := decodeRaw(t, payload)
+	assertKeys(t, "deleteReference", deletedRef, "success")
+	assertBoolean(t, "deleteReference.success", deletedRef["success"], true)
+
+	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/media/"+mediaID, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("deleteMedia = %d %s", response.StatusCode, payload)
+	}
+	deletedMedia := decodeRaw(t, payload)
+	assertKeys(t, "deleteMedia", deletedMedia, "success", "purged")
+	assertBoolean(t, "deleteMedia.success", deletedMedia["success"], true)
+	assertKind(t, "deleteMedia.purged", deletedMedia["purged"], "boolean")
+}
+
+func TestContractMediaSettingsStatsAndGC(t *testing.T) {
+	e := newEnv(t)
+
+	response, payload := e.api(t, http.MethodGet, "/media/api/v1/settings", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("getSettings = %d %s", response.StatusCode, payload)
+	}
+	settingsBody := decodeRaw(t, payload)
+	assertKeys(t, "getSettings", settingsBody, "settings", "definitions", "variants")
+	settings := rawObject(t, "getSettings.settings", settingsBody["settings"])
+	if len(settings) == 0 {
+		t.Fatal("getSettings.settings is empty")
+	}
+	assertNumberFields(t, "getSettings.settings", settings)
+	assertKind(t, "getSettings.definitions", settingsBody["definitions"], "array")
+	definition := firstArrayObject(t, "getSettings.definitions", settingsBody["definitions"])
+	assertHasKeys(t, "getSettings.definitions[0]", definition, "key", "label", "default", "min", "max")
+	assertOnlyKeys(t, "getSettings.definitions[0]", definition,
+		"key", "label", "default", "min", "max", "unit")
+	assertKind(t, "getSettings.definitions[0].key", definition["key"], "string")
+	assertKind(t, "getSettings.definitions", settingsBody["definitions"], "array")
+	assertKind(t, "getSettings.variants", settingsBody["variants"], "array")
+	variant := firstArrayObject(t, "getSettings.variants", settingsBody["variants"])
+	assertKeys(t, "getSettings.variants[0]", variant, "name", "width")
+	assertKind(t, "getSettings.variants[0].name", variant["name"], "string")
+	assertKind(t, "getSettings.variants[0].width", variant["width"], "number")
+
+	response, payload = e.api(t, http.MethodPatch, "/media/api/v1/settings", []byte(`{"rate_limit_public":500}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("patchSettings = %d %s", response.StatusCode, payload)
+	}
+	patched := decodeRaw(t, payload)
+	assertKeys(t, "patchSettings", patched, "settings")
+	assertNumberFields(t, "patchSettings.settings", rawObject(t, "patchSettings.settings", patched["settings"]))
+
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/stats", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("stats = %d %s", response.StatusCode, payload)
+	}
+	stats := decodeRaw(t, payload)
+	assertKeys(t, "stats", stats,
+		"uptimeSeconds", "counters", "storage", "settings", "maintenance",
+		"pendingFileDeletions", "references", "missingFiles")
+	assertKind(t, "stats.uptimeSeconds", stats["uptimeSeconds"], "number")
+	assertKeys(t, "stats.counters", rawObject(t, "stats.counters", stats["counters"]),
+		"requests", "rateLimited", "overloaded", "uploadsCompleted", "transforms")
+	assertNumberFields(t, "stats.counters", rawObject(t, "stats.counters", stats["counters"]))
+	storage := rawObject(t, "stats.storage", stats["storage"])
+	assertKeys(t, "stats.storage", storage, "bytes", "media", "assets", "variants")
+	assertNumberFields(t, "stats.storage", storage)
+	maintenance := rawObject(t, "stats.maintenance", stats["maintenance"])
+	assertHasKeys(t, "stats.maintenance", maintenance,
+		"lastRunAt", "lastSuccessAt", "runs", "failures", "missingFiles")
+	assertOnlyKeys(t, "stats.maintenance", maintenance,
+		"lastRunAt", "lastSuccessAt", "lastError", "runs", "failures", "missingFiles")
+	for _, key := range []string{"runs", "failures", "missingFiles"} {
+		assertKind(t, "stats.maintenance."+key, maintenance[key], "number")
+	}
+	for _, key := range []string{"pendingFileDeletions", "references", "missingFiles"} {
+		assertKind(t, "stats."+key, stats[key], "number")
+	}
+	assertNumberFields(t, "stats.settings", rawObject(t, "stats.settings", stats["settings"]))
+
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/maintenance/gc", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("maintenanceGC = %d %s", response.StatusCode, payload)
+	}
+	gc := decodeRaw(t, payload)
+	if _, partial := gc["result"]; partial {
+		assertKeys(t, "maintenanceGC.partial", gc, "result", "errors")
+		assertKeys(t, "maintenanceGC.partial.result", rawObject(t, "result", gc["result"]), gcResultKeys...)
+		assertKind(t, "maintenanceGC.partial.errors", gc["errors"], "array")
+	} else {
+		assertKeys(t, "maintenanceGC", gc, gcResultKeys...)
+		assertNumberFields(t, "maintenanceGC", gc)
 	}
 }
