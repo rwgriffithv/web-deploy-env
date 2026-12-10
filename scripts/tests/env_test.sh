@@ -197,4 +197,28 @@ if (init_env_file_from_example "${tmp_dir}/missing.env" "${tmp_dir}/never.env") 
     fail_test "init should fail when the example is missing"
 fi
 
+# Duplicate assignments resolve last-wins, including a later empty assignment;
+# the value the file loaded earlier is replaced, but a real shell value wins.
+dup_file="${tmp_dir}/duplicate.env"
+cat >"$dup_file" <<'ENV'
+DUP=first
+DUP=second
+CLEARED=first
+CLEARED=
+SHELL_WINS=file
+ENV
+
+(
+    export SHELL_WINS=shell
+    load_env "$dup_file"
+    assert_eq "second" "${DUP:-}" "load_env last assignment"
+    [[ -z "${CLEARED+x}" ]] ||
+        fail_test "load_env should unset a key cleared by a later empty assignment"
+    assert_eq "shell" "${SHELL_WINS:-}" "load_env shell precedence"
+)
+assert_eq "second" "$(env_value "$dup_file" DUP)" "env_value last assignment"
+if env_value "$dup_file" CLEARED >/dev/null; then
+    fail_test "env_value should fail when a later empty assignment clears the key"
+fi
+
 printf 'env-init tests passed\n'

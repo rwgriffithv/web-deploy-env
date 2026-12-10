@@ -58,13 +58,26 @@ parse_env_line() {
 }
 
 load_env() {
-    local file="${1:-.env}" line
+    local file="${1:-.env}" line loaded=" "
     [[ -f "$file" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         parse_env_line "$line" || continue
-        # The shell wins over .env (empty is unset).
-        [[ -n "${!ENV_KEY:-}" ]] && continue
-        export "$ENV_KEY=$ENV_VALUE"
+        # The shell wins over .env (empty is unset). A value this function
+        # loaded from the file is not a shell value, so a later assignment in
+        # the same file replaces it, matching Compose and the Node parser.
+        case "$loaded" in
+            *" $ENV_KEY "*) ;;
+            *) [[ -n "${!ENV_KEY:-}" ]] && continue ;;
+        esac
+        if [[ -z "$ENV_VALUE" ]]; then
+            unset "$ENV_KEY"
+        else
+            export "$ENV_KEY=$ENV_VALUE"
+        fi
+        case "$loaded" in
+            *" $ENV_KEY "*) ;;
+            *) loaded+="$ENV_KEY " ;;
+        esac
     done < "$file"
 }
 
