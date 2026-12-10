@@ -366,15 +366,6 @@ func assertOnlyKeys(t testing.TB, label string, object map[string]json.RawMessag
 	}
 }
 
-func mustRaw(t testing.TB, object map[string]json.RawMessage) json.RawMessage {
-	t.Helper()
-	encoded, err := json.Marshal(object)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return encoded
-}
-
 var mediaRowKeys = []string{
 	"id", "blobId", "originalName", "mime", "ext", "size", "width", "height",
 	"kind", "visibility", "createdAt", "referenced", "referencedAt", "unreferencedAt",
