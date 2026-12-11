@@ -34,7 +34,7 @@ The app does not inspect the socket peer. Its trust in `CF-Connecting-IP` rests 
 The app's same-origin CSRF check compares the browser's `Origin` host to the request's public host. Neither value is used for client identity or authorization.
 
 - `Host` is the browser's target host; Caddy passes it through unchanged.
-- `X-Forwarded-Host` is Caddy's assertion of that same host. Caddy sets it from `Host` and ignores a client-supplied value unless the peer is configured as a trusted proxy; this deployment configures none. The Caddyfile sets it explicitly on the app route so the guarantee does not depend on that default.
+- `X-Forwarded-Host` is Caddy's assertion of that same host. Caddy sets it from `Host` by default and ignores a client-supplied value unless the peer is configured as a trusted proxy; this deployment configures none. Do not add `trusted_proxies` without revalidating the app's Origin check.
 - Next.js standalone builds `request.url` from `HOSTNAME`/`PORT` (`http://0.0.0.0:3000`), not from `Host`, so the app compares `X-Forwarded-Host`/`Host` instead of the URL. The scheme is ignored because Cloudflare terminates TLS: the browser's Origin is `https://<host>` while the forwarding hop is HTTP.
 
 A missing `Origin` is allowed for server-to-server callers; a foreign or `null` Origin is rejected. Rejection logs strip control characters and clamp each header value, and never include cookies, bodies, or query strings.
@@ -44,7 +44,6 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 `templates/Caddyfile`:
 
 - preserves `CF-Connecting-IP` for the app (explicitly) and media (Caddy passes headers through by default);
-- sets `X-Forwarded-Host` from the request `Host` on the app route, so the Origin check has an explicit public host;
 - removes `X-Forwarded-For` on every public route (`header_up -X-Forwarded-For`), so neither a client-supplied chain nor Caddy's default peer entry reaches any service — it is never trusted as identity or used for rate limiting;
 - deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the app and all media routes;
 - answers `404` for `/auth/*`, except the exact public `/.well-known/jwks.json`
