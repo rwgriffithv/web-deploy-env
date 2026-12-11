@@ -150,6 +150,36 @@ func TestCacheFetchAndRefresh(t *testing.T) {
 	}
 }
 
+func TestCacheHonorsNoStoreAndZeroMaxAge(t *testing.T) {
+	public, _, kid := keyMaterial(t)
+	body := document(t, keyJSON(t, public, kid))
+	for _, header := range []string{"no-store", "max-age=0"} {
+		t.Run(header, func(t *testing.T) {
+			var requests atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Cache-Control", header)
+				_, _ = w.Write(body)
+			}))
+			defer server.Close()
+
+			cache := jwks.NewCache(server.URL, jwks.WithHTTPClient(server.Client()))
+			if err := cache.Ensure(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := cache.PublicKey(kid); !ok {
+				t.Fatal("key missing after fetch")
+			}
+			if err := cache.Ensure(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if requests.Load() != 2 {
+				t.Fatalf("cache-control %q requests = %d, want 2 (not cached)", header, requests.Load())
+			}
+		})
+	}
+}
+
 func TestCacheUnavailable(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", http.StatusInternalServerError)

@@ -87,9 +87,14 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	visibility := store.VisibilityPublic
-	if r.Header.Get("X-Visibility") == "private" {
+	var visibility store.Visibility
+	switch value := strings.TrimSpace(r.Header.Get("X-Visibility")); value {
+	case "", string(store.VisibilityPublic):
+		visibility = store.VisibilityPublic
+	case string(store.VisibilityPrivate):
 		visibility = store.VisibilityPrivate
+	default:
+		return apierr.New(400, "invalid_visibility")
 	}
 	temp := s.storage.CreateTempPath(".upload")
 	limit := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024

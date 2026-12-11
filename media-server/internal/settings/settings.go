@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strconv"
 	"sync"
@@ -79,9 +80,11 @@ func New(ctx context.Context, db *store.Store, caps map[string]int, seeds map[st
 		}
 		parsed := def.Default
 		if raw := seeds[def.Key]; raw != "" {
-			if n, err := strconv.Atoi(raw); err == nil {
-				parsed = n
+			n, err := strconv.Atoi(raw)
+			if err != nil {
+				return nil, fmt.Errorf("setting %s: invalid seed %q", def.Key, raw)
 			}
+			parsed = n
 		}
 		if err := db.SetSetting(ctx, def.Key, strconv.Itoa(s.clamp(def, parsed))); err != nil {
 			return nil, err
@@ -96,9 +99,11 @@ func New(ctx context.Context, db *store.Store, caps map[string]int, seeds map[st
 		}
 		value := def.Default
 		if raw != nil {
-			if n, err := strconv.Atoi(*raw); err == nil {
-				value = n
+			n, err := strconv.Atoi(*raw)
+			if err != nil {
+				return nil, fmt.Errorf("setting %s: invalid stored value %q", def.Key, *raw)
 			}
+			value = n
 		}
 		s.values[def.Key] = s.clamp(def, value)
 	}

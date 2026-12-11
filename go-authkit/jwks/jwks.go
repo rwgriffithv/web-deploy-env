@@ -279,28 +279,26 @@ func (cache *Cache) Refresh(ctx context.Context, force bool) error {
 }
 
 func (cache *Cache) cacheLifetime(header string) time.Duration {
+	if header != "" {
+		lower := strings.ToLower(header)
+		if strings.Contains(lower, "no-store") {
+			return 0
+		}
+		if match := maxAgePattern.FindStringSubmatch(lower); match != nil {
+			seconds, err := strconv.Atoi(match[1])
+			if err == nil {
+				if seconds > maxCacheControlAge {
+					seconds = maxCacheControlAge
+				}
+				return time.Duration(seconds) * time.Second
+			}
+		}
+	}
 	lifetime := cache.maxAge
-	if header == "" {
-		if lifetime > maxCacheControlAge*time.Second {
-			return maxCacheControlAge * time.Second
-		}
-		return lifetime
+	if lifetime > maxCacheControlAge*time.Second {
+		return maxCacheControlAge * time.Second
 	}
-	match := maxAgePattern.FindStringSubmatch(strings.ToLower(header))
-	if match == nil {
-		if lifetime > maxCacheControlAge*time.Second {
-			return maxCacheControlAge * time.Second
-		}
-		return lifetime
-	}
-	seconds, err := strconv.Atoi(match[1])
-	if err != nil || seconds <= 0 {
-		return time.Duration(maxCacheControlAge) * time.Second
-	}
-	if seconds > maxCacheControlAge {
-		seconds = maxCacheControlAge
-	}
-	return time.Duration(seconds) * time.Second
+	return lifetime
 }
 
 func (cache *Cache) PublicKey(kid string) (ed25519.PublicKey, bool) {

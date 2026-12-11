@@ -74,6 +74,18 @@ func TestUploadPreservesNonLatinFilename(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsUnknownVisibility(t *testing.T) {
+	e := newEnv(t)
+	for _, visibility := range []string{"Private", "pubic", "public,private"} {
+		t.Run(visibility, func(t *testing.T) {
+			response, payload := e.upload(t, samplePDF, "application/pdf", "doc.pdf", visibility, "")
+			if response.StatusCode != http.StatusBadRequest || decode(t, payload)["error"] != "invalid_visibility" {
+				t.Fatalf("visibility %q = %d %s", visibility, response.StatusCode, payload)
+			}
+		})
+	}
+}
+
 func TestUploadRejectsInvalidFilenameEncoding(t *testing.T) {
 	e := newEnv(t)
 	response, payload := e.request(t, http.MethodPost, "/media/api/v1/media", map[string]string{

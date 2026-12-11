@@ -128,6 +128,31 @@ func TestSeedAboveRuntimeCapIsClamped(t *testing.T) {
 	}
 }
 
+func TestRejectsMalformedSeed(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := New(context.Background(), db, nil, map[string]string{"upload_grant_max_ttl": "2h"}); err == nil {
+		t.Fatal("expected a non-numeric seed to fail")
+	}
+}
+
+func TestRejectsMalformedStoredValue(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.SetSetting(context.Background(), "private_url_ttl", "ten-minutes"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(context.Background(), db, nil, nil); err == nil {
+		t.Fatal("expected a malformed stored value to fail")
+	}
+}
+
 func TestSeedsOnlyFirstBoot(t *testing.T) {
 	policy, db := newSettings(t, nil, map[string]string{"private_url_ttl": "120"})
 	if policy.Get("private_url_ttl") != 120 {
