@@ -25,7 +25,7 @@ rule, number type, nesting, or status code changed.
 1. **Envelope-only DTOs.** Response structs live in the transport package and
    reuse the existing JSON-tagged domain types for leaf records (`store.*`,
    `settings.Definition`, `config.VariantConfig`, `maintenance.*`,
-   `metrics.CounterSnapshot`, `access.TokenPair`). There is no second parallel
+   `metrics.CounterSnapshot`, `store.IdentityUser`). There is no second parallel
    model and no duplication of JSON tags.
 2. **`settings` stays a map.** Settings values are data keyed by name, so they
    are the documented response-map exception. Closed counter sets became
@@ -53,26 +53,35 @@ rule, number type, nesting, or status code changed.
 | `GET /healthz` | `healthResponse` |
 | all API errors | `errorResponse` |
 | `login` banned account | `bannedLoginResponse` |
-| `createUser`, `getUser`, `patchUser`, `restoreUser`, `banUser`, `unbanUser` | `store.IdentityUser` |
+| `createUser`, `getUser`, `patchUser`, `restoreUser`, `banUser`, `unbanUser`, `patchMe` | `store.IdentityUser` |
 | `listUsers` | `identityListResponse` |
 | `deleteUser` (soft) | `successResponse` |
 | `deleteUser?purge=true` | `deleteUserResponse` |
 | `adminResetPassword` | `successChangedResponse` |
-| `revokeTokens`, `revokeToken`, `logout`, `revoke`, `revokeSession`, `adminRevokeSession`, `passwordResetConfirm` | `successResponse` |
-| `login`, `refresh`, `changePassword` | `access.TokenPair` |
+| `logout`, `revokeSession`, `revokeOtherSessions`, `adminRevokeSession`, `adminRevokeAllSessions`, `passwordResetConfirm`, `deletePurpose`, `revokeCapability`, `revokeClientSecret` | `successResponse` |
+| `login`, `changePassword` | `loginResponse` |
+| `currentSession` | `currentSessionResponse` |
 | `getMe` | `meResponse` |
 | `getConfig` | `authConfigResponse` |
 | `listSessions`, `adminListSessions` | `sessionListResponse` |
+| `mintAccessToken` | `accessTokenResponse` |
+| `mintCapability` | `capabilityResponse` |
 | `mintAccountToken` | `issuedAccountTokenResponse` |
 | `confirmAccountToken` | `confirmedAccountTokenResponse` |
 | `listAccountTokens` | `accountTokenListResponse` |
 | `passwordResetRequest` | `passwordResetRequestResponse` |
 | `listEvents` | `auditEventListResponse` |
-| `introspect` | `introspectResponse` |
+| `introspectAccessToken` | `accessIntrospectResponse` |
+| `introspectCapability` | `capabilityIntrospectResponse` |
 | `getSettings` | `authSettingsResponse` |
 | `patchSettings` | `settingsUpdateResponse` |
 | `stats` | `authStatsResponse` (`countPair`, `authCounterSnapshot`) |
 | `maintenanceGC` | `authMaintenanceGCResponse` |
+| `listClients`, `upsertClient`, `getClient` | `clientListResponse`, `store.Client` |
+| `createClientSecret`, `listClientSecrets` | `createdClientSecretResponse`, `clientSecretListResponse` |
+| `listPurposes`, `upsertPurpose`, `getPurpose`, `upsertPurposeMinters` | `purposeListResponse`, `store.CapabilityPurpose` |
+| `getJWKS` | `jwksResponse` |
+| `listKeys`, `rotateKey`, `emergencyRotateKey` | `keyListResponse`, `keyRotateResponse` |
 
 ### Media server
 

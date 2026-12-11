@@ -21,7 +21,9 @@ The archive mirrors the host layout:
 
 - `data/app/` → `HOST_APP_DATA_DIR` (SQLite databases under `sqlite/`, plus any other app files)
 - `data/media/` → `HOST_MEDIA_DATA_DIR` (media files plus a consistent `db/media.db`; `tmp/` excluded)
-- `data/auth/` → `HOST_AUTH_DATA_DIR` (a consistent `db/auth.db`)
+- `data/auth/` → `HOST_AUTH_DATA_DIR` (a consistent `db/auth.db` plus the `keys/` signing-key directory)
+
+Auth signing keys are credentials material: losing them invalidates outstanding access and capability tokens, and leaking them lets an attacker mint tokens. They are included in the archive and restored with the key directory at mode `0700` and private files at `0600`; the auth service refuses to start if those permissions are wrong.
 
 Each backup is accompanied by a SHA-256 checksum for integrity verification. Backups older than 7 days are automatically rotated (deleted).
 

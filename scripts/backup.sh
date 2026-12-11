@@ -198,8 +198,12 @@ else
     warn "Media storage dir '$HOST_MEDIA_DATA_DIR' not found; skipping media."
 fi
 
-# Auth service state: consistent DB copies (no loose files to stage).
+# Auth service state: consistent DB copies plus the signing key directory.
 if [[ -d "$HOST_AUTH_DATA_DIR" ]]; then
+    if [[ -d "$HOST_AUTH_DATA_DIR/keys" ]]; then
+        mkdir -p "$STAGING_DIR/data/auth/keys"
+        cp -a "$HOST_AUTH_DATA_DIR/keys/." "$STAGING_DIR/data/auth/keys/"
+    fi
     shopt -s nullglob
     auth_dbs=("$HOST_AUTH_DATA_DIR"/db/*.db)
     shopt -u nullglob

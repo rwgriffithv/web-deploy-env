@@ -1,15 +1,18 @@
-// Package access ties tokens to accounts: it issues token pairs, resolves
-// presented credentials to live users, and records audit events.
+// Package access ties opaque sessions and account tokens to accounts. Signed
+// access/capability JWTs are minted in their own packages.
 package access
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/apierr"
-	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/jwt"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/keys"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/token"
@@ -19,135 +22,227 @@ import (
 // account-token TTL (7 days).
 const MaxAccountTokenTTLSeconds = 7 * 24 * 60 * 60
 
-type TokenPair struct {
-	AccessToken      string             `json:"accessToken"`
-	AccessExpiresAt  int64              `json:"accessExpiresAt"`
-	RefreshToken     string             `json:"refreshToken"`
-	RefreshExpiresAt int64              `json:"refreshExpiresAt"`
-	User             store.IdentityUser `json:"user"`
+var ErrInvalidSession = errors.New("invalid session")
+
+type Session struct {
+	Record *store.SessionRecord
+	User   *store.UserRecord
+	Client *store.Client
 }
 
-type IssuedTokenPair struct {
-	Pair       TokenPair
-	RefreshRow store.NewRefresh
-}
-
-// BuildTokenPair constructs a pair and its refresh row without persisting.
-func BuildTokenPair(
-	cfg config.Config,
+func CreateSession(
+	ctx context.Context,
+	db *store.Store,
 	policy *settings.Store,
+	client *store.Client,
 	user *store.UserRecord,
-	familyID string,
+	userAgent, clientIP *string,
 	now time.Time,
-) (IssuedTokenPair, error) {
-	if cfg.SigningSecret == "" {
-		return IssuedTokenPair{}, apierr.New(503, "signing_secret_not_configured")
+) (string, *store.SessionRecord, error) {
+	raw := token.GenerateOpaqueToken()
+	created := now.Unix()
+	absolute := created + int64(policy.Get("session_absolute_ttl_seconds"))
+	idle := created + int64(policy.Get("session_idle_ttl_seconds"))
+	if idle > absolute {
+		idle = absolute
 	}
-	rawAccess, accessExpiresAt := token.CreateAccessToken(
-		cfg.SigningSecret,
-		token.UserClaims{Sub: user.Sub, Username: user.Username, Name: user.Name, TV: user.TokenVersion},
-		int64(policy.Get("access_ttl_seconds")),
-		familyID,
-		now,
-	)
-	refreshToken := token.GenerateOpaqueToken()
-	refreshExpiresAt := now.Unix() + int64(policy.Get("refresh_ttl_seconds"))
-	return IssuedTokenPair{
-		Pair: TokenPair{
-			AccessToken:      rawAccess,
-			AccessExpiresAt:  accessExpiresAt,
-			RefreshToken:     refreshToken,
-			RefreshExpiresAt: refreshExpiresAt,
-			User:             user.IdentityUser,
-		},
-		RefreshRow: store.NewRefresh{
-			Jti:          token.NewUUID(),
-			Sub:          user.Sub,
-			FamilyID:     familyID,
-			TokenHash:    token.HashOpaque(refreshToken),
-			TokenVersion: user.TokenVersion,
-			ExpiresAt:    refreshExpiresAt,
-		},
+	record := store.NewSession{
+		ID:                token.NewUUID(),
+		Sub:               user.Sub,
+		TokenHash:         token.HashOpaque(raw),
+		CreatedAt:         created,
+		LastSeenAt:        created,
+		IdleExpiresAt:     idle,
+		AbsoluteExpiresAt: absolute,
+		ClientID:          client.ClientID,
+		UserAgent:         userAgent,
+		ClientIP:          clientIP,
+	}
+	if err := db.CreateSession(ctx, record); err != nil {
+		return "", nil, fmt.Errorf("create session: %w", err)
+	}
+	return raw, &store.SessionRecord{
+		ID:                record.ID,
+		Sub:               record.Sub,
+		TokenHash:         record.TokenHash,
+		CreatedAt:         record.CreatedAt,
+		LastSeenAt:        record.LastSeenAt,
+		IdleExpiresAt:     record.IdleExpiresAt,
+		AbsoluteExpiresAt: record.AbsoluteExpiresAt,
+		ClientID:          record.ClientID,
+		UserAgent:         record.UserAgent,
+		ClientIP:          record.ClientIP,
 	}, nil
 }
 
-func IssueTokenPair(
+// ResolveSession validates the opaque bearer, account state, and client state,
+// then extends the idle window at most once per touch interval.
+func ResolveSession(
 	ctx context.Context,
-	cfg config.Config,
 	db *store.Store,
 	policy *settings.Store,
-	user *store.UserRecord,
-	familyID string,
-) (TokenPair, error) {
-	issued, err := BuildTokenPair(cfg, policy, user, familyID, time.Now())
-	if err != nil {
-		return TokenPair{}, err
-	}
-	if err := db.InsertRefresh(ctx, issued.RefreshRow); err != nil {
-		return TokenPair{}, err
-	}
-	return issued.Pair, nil
-}
-
-func NewFamilyID() string {
-	return token.NewUUID()
-}
-
-// ResolveAccessUser resolves an access token to its live user record:
-// signature and expiry, then existence, deletion, activation, ban, the
-// revocation counter, the jti denylist, and the session family. Ordinary
-// failures return (nil, nil, nil) so callers answer with one generic error;
-// store failures are returned so an outage is not reported as a bad token.
-func ResolveAccessUser(
-	ctx context.Context,
-	cfg config.Config,
-	db *store.Store,
 	raw string,
 	now time.Time,
-) (*token.Claims, *store.UserRecord, error) {
-	if cfg.SigningSecret == "" || raw == "" {
-		return nil, nil, nil
+) (*Session, error) {
+	if raw == "" {
+		return nil, ErrInvalidSession
 	}
-	claims, ok := token.VerifyAccessToken(cfg.SigningSecret, raw, now)
-	if !ok {
-		return nil, nil, nil
-	}
-	user, err := db.GetUserBySub(ctx, claims.Sub)
+	record, err := db.GetSessionByTokenHash(ctx, token.HashOpaque(raw))
 	if err != nil {
-		return nil, nil, fmt.Errorf("look up access user: %w", err)
+		return nil, fmt.Errorf("look up session: %w", err)
 	}
-	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now.Unix()) {
-		return nil, nil, nil
-	}
-	if int(claims.TV) != user.TokenVersion {
-		return nil, nil, nil
-	}
-	revoked, err := db.IsTokenRevoked(ctx, claims.Jti)
+	session, err := liveSession(ctx, db, record, now.Unix())
 	if err != nil {
-		return nil, nil, fmt.Errorf("check access token revocation: %w", err)
+		return nil, err
 	}
-	if revoked {
-		return nil, nil, nil
+	idleTTL := int64(policy.Get("session_idle_ttl_seconds"))
+	touchInterval := int64(policy.Get("session_touch_interval_seconds"))
+	if err := db.TouchSession(ctx, record.ID, now.Unix(), idleTTL, touchInterval); err != nil {
+		return nil, fmt.Errorf("touch session: %w", err)
 	}
-	active, err := db.HasActiveRefreshFamily(ctx, user.Sub, claims.Fam, now.Unix())
-	if err != nil {
-		return nil, nil, fmt.Errorf("check refresh family: %w", err)
+	// TouchSession applies under the same conditions; reflect the write in the
+	// returned record so responses do not report a stale idle expiry.
+	if touchInterval > 0 && record.LastSeenAt <= now.Unix()-touchInterval {
+		record.LastSeenAt = now.Unix()
+		record.IdleExpiresAt = now.Unix() + idleTTL
+		if record.IdleExpiresAt > record.AbsoluteExpiresAt {
+			record.IdleExpiresAt = record.AbsoluteExpiresAt
+		}
 	}
-	if !active {
-		return nil, nil, nil
-	}
-	return claims, user, nil
+	return session, nil
 }
 
-// Audit records an event. Best effort: auditing must never fail the
-// operation it describes.
+// ResolveSessionByID checks a session referenced by an access token without
+// extending it; introspection uses this path.
+func ResolveSessionByID(ctx context.Context, db *store.Store, id string, now time.Time) (*Session, error) {
+	record, err := db.GetSessionByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("look up session: %w", err)
+	}
+	return liveSession(ctx, db, record, now.Unix())
+}
+
+func liveSession(ctx context.Context, db *store.Store, record *store.SessionRecord, now int64) (*Session, error) {
+	if record == nil || record.RevokedAt != nil || record.IdleExpiresAt <= now || record.AbsoluteExpiresAt <= now {
+		return nil, ErrInvalidSession
+	}
+	user, err := db.GetUserBySub(ctx, record.Sub)
+	if err != nil {
+		return nil, fmt.Errorf("look up session user: %w", err)
+	}
+	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now) {
+		return nil, ErrInvalidSession
+	}
+	client, err := db.GetClient(ctx, record.ClientID)
+	if err != nil {
+		return nil, fmt.Errorf("look up session client: %w", err)
+	}
+	if client == nil || !client.Enabled {
+		return nil, ErrInvalidSession
+	}
+	return &Session{Record: record, User: user, Client: client}, nil
+}
+
+// NormalizeScopes trims, deduplicates, and rejects empty scope values.
+func NormalizeScopes(values []string) ([]string, error) {
+	seen := map[string]struct{}{}
+	out := []string{}
+	for _, raw := range values {
+		value := strings.TrimSpace(raw)
+		if value == "" || len(value) > 128 {
+			return nil, apierr.New(400, "invalid_scope")
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	if len(out) == 0 {
+		return nil, apierr.New(400, "scope_required")
+	}
+	return out, nil
+}
+
+type MintedAccessToken struct {
+	Token     string   `json:"token"`
+	ExpiresAt int64    `json:"expiresAt"`
+	Audience  string   `json:"audience"`
+	Scopes    []string `json:"scopes"`
+	SessionID string   `json:"sessionId"`
+}
+
+func MintAccessToken(
+	ctx context.Context,
+	db *store.Store,
+	policy *settings.Store,
+	manager *keys.Manager,
+	issuer string,
+	session *Session,
+	audience string,
+	scopes []string,
+	ttlSeconds *int,
+	now time.Time,
+) (*MintedAccessToken, error) {
+	if session == nil || session.Client == nil {
+		return nil, apierr.New(401, "invalid_session")
+	}
+	audience = strings.TrimSpace(audience)
+	if audience == "" || len(audience) > 128 {
+		return nil, apierr.New(400, "invalid_audience")
+	}
+	if len(scopes) == 0 {
+		return nil, apierr.New(400, "scope_required")
+	}
+	for _, scope := range scopes {
+		allowed, err := db.ClientAllows(ctx, session.Client.ClientID, audience, scope)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, apierr.New(403, "scope_not_allowed")
+		}
+	}
+	ttl := policy.Get("access_ttl_seconds")
+	if ttlSeconds != nil {
+		if *ttlSeconds < 60 || *ttlSeconds > policy.Get("access_ttl_seconds") {
+			return nil, apierr.New(400, "invalid_ttl")
+		}
+		ttl = *ttlSeconds
+	}
+	issuedAt := now.Unix()
+	claims := jwt.Claims{
+		Issuer:    issuer,
+		Subject:   session.User.Sub,
+		Audience:  audience,
+		Scope:     strings.Join(scopes, " "),
+		ClientID:  session.Client.ClientID,
+		SessionID: session.Record.ID,
+		TokenUse:  "access",
+		JTI:       token.NewUUID(),
+		IssuedAt:  issuedAt,
+		NotBefore: issuedAt,
+		ExpiresAt: issuedAt + int64(ttl),
+	}
+	signed, err := jwt.Sign(manager, jwt.Header{Typ: "at+jwt"}, claims)
+	if err != nil {
+		return nil, err
+	}
+	return &MintedAccessToken{
+		Token:     signed,
+		ExpiresAt: claims.ExpiresAt,
+		Audience:  audience,
+		Scopes:    scopes,
+		SessionID: session.Record.ID,
+	}, nil
+}
+
+// Audit records an event. Best effort: auditing must never fail the operation
+// it describes.
 func Audit(ctx context.Context, db *store.Store, sub *string, typ string, metadata map[string]any, ip *string) {
-	_ = db.InsertEvent(ctx, sub, typ, metadata, ip)
+	_ = db.InsertEvent(ctx, sub, typ, metadata, ip, time.Now().Unix())
 }
 
-// IssueAccountToken mints a single-use token for an app-defined purpose. The
-// raw token is returned once for the app to deliver out of band; only its
-// digest is stored. ttlSeconds nil means the token_ttl_seconds setting.
 func IssueAccountToken(
 	ctx context.Context,
 	db *store.Store,
@@ -169,14 +264,12 @@ func IssueAccountToken(
 		Purpose:   purpose,
 		TokenHash: token.HashOpaque(raw),
 		ExpiresAt: expiresAt,
-	}); err != nil {
+	}, now.Unix()); err != nil {
 		return "", 0, fmt.Errorf("issue account token: %w", err)
 	}
 	return raw, expiresAt, nil
 }
 
-// ResolveAccountToken validates a presented account token for one exact
-// purpose. All failures collapse to one generic 401.
 func ResolveAccountToken(
 	ctx context.Context,
 	db *store.Store,

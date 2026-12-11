@@ -234,9 +234,19 @@ restore_dir() {
     log "Restored ${name} to ${target}."
 }
 
+# Signing keys require 0700/0600; the generic data permissions would fail the
+# auth service's fail-closed key checks.
+secure_auth_keys() {
+    local key_dir="${HOST_AUTH_DATA_DIR}/keys"
+    [[ -d "$key_dir" ]] || return 0
+    chmod 700 "$key_dir"
+    find "$key_dir" -type f -exec chmod 600 {} +
+}
+
 restore_dir "$STAGING_DIR/data/app" "$HOST_APP_DATA_DIR" "app data"
 restore_dir "$STAGING_DIR/data/media" "$HOST_MEDIA_DATA_DIR" "media data"
 restore_dir "$STAGING_DIR/data/auth" "$HOST_AUTH_DATA_DIR" "auth data"
+secure_auth_keys
 
 integrity_check() {
     local db="$1" result

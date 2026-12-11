@@ -188,7 +188,8 @@ services:
       <<: *deployment-labels
       com.web-deploy-env.role: "auth"
     volumes:
-      # All auth-service state: accounts DB and hashed refresh tokens.
+      # All auth-service state: identities, sessions, and signing keys.
+      # The service self-initializes db/ and keys/.
       - ${HOST_AUTH_DATA_DIR:-./data/auth}:/app/data/auth
     env_file:
       - .env.auth
@@ -196,6 +197,7 @@ services:
       - AUTH_PORT=${AUTH_PORT:-8082}
       - AUTH_DATA_DIR=/app/data/auth
       - AUTH_DB_PATH=/app/data/auth/db/auth.db
+      - AUTH_KEY_DIR=/app/data/auth/keys
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
     networks:
       - backend
@@ -228,6 +230,7 @@ services:
       - MEDIA_MAX_UPLOAD_MB=${MEDIA_MAX_UPLOAD_MB:-100}
       - MEDIA_PORT=${MEDIA_PORT:-8081}
       - APP_PORT=${PORT:-3000}
+      - AUTH_PORT=${AUTH_PORT:-8082}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile
     depends_on:

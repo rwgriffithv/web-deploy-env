@@ -1,7 +1,7 @@
 // Package ratelimit implements the fixed-window limiter used for login,
-// refresh, and token confirmation buckets. Unlike the single-threaded TS
-// original it guards its map with a mutex, since Go handlers run
-// concurrently.
+// session, token-confirmation, mutation, and capability buckets. Unlike the
+// single-threaded TS original it guards its map with a mutex, since Go handlers
+// run concurrently.
 package ratelimit
 
 import (

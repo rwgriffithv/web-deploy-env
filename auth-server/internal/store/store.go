@@ -1,6 +1,5 @@
 // Package store owns the SQLite schema and every query. It is the single
-// mapping point between snake_case rows and domain records, mirroring the
-// TypeScript service's AuthDb.
+// mapping point between snake_case rows and domain records.
 package store
 
 import (
@@ -11,14 +10,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-const updatedAt = `strftime('%Y-%m-%dT%H:%M:%fZ','now')`
+// SchemaVersion is the current auth database shape. It is recorded in
+// PRAGMA user_version. A mismatch is a hard startup error: the service never
+// migrates an old database at runtime (migration-standards.md).
+const SchemaVersion = 1
 
 const schema = `
-CREATE TABLE IF NOT EXISTS users (
+CREATE TABLE users (
   sub TEXT PRIMARY KEY,
   username TEXT NOT NULL COLLATE NOCASE,
   banned_until INTEGER,
@@ -26,57 +29,159 @@ CREATE TABLE IF NOT EXISTS users (
   name TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-  token_version INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  deleted_at TEXT
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  deleted_at INTEGER
 ) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username ON users(username);
-CREATE TABLE IF NOT EXISTS refresh_tokens (
-  jti TEXT PRIMARY KEY,
+CREATE UNIQUE INDEX uq_users_username ON users(username);
+
+CREATE TABLE clients (
+  client_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('first_party', 'service')),
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  can_introspect INTEGER NOT NULL DEFAULT 0 CHECK (can_introspect IN (0, 1)),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+) STRICT;
+
+CREATE TABLE client_secrets (
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+  secret_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  expires_at INTEGER,
+  revoked_at INTEGER
+) STRICT;
+CREATE INDEX idx_client_secrets_client ON client_secrets(client_id);
+
+CREATE TABLE client_audiences (
+  client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+  audience TEXT NOT NULL,
+  PRIMARY KEY (client_id, audience)
+) STRICT;
+
+CREATE TABLE client_scopes (
+  client_id TEXT NOT NULL,
+  audience TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  PRIMARY KEY (client_id, audience, scope),
+  FOREIGN KEY (client_id, audience)
+    REFERENCES client_audiences(client_id, audience) ON DELETE CASCADE
+) STRICT;
+
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY,
   sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
-  family_id TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
-  token_version INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  replaced_by_jti TEXT,
-  revoked_at TEXT,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  idle_expires_at INTEGER NOT NULL,
+  absolute_expires_at INTEGER NOT NULL,
+  revoked_at INTEGER,
+  revoke_reason TEXT,
+  client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE RESTRICT,
+  user_agent TEXT,
+  client_ip TEXT
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_sub ON refresh_tokens(sub);
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id);
-CREATE TABLE IF NOT EXISTS account_tokens (
+CREATE INDEX idx_sessions_sub ON sessions(sub) WHERE revoked_at IS NULL;
+CREATE INDEX idx_sessions_absolute_expires ON sessions(absolute_expires_at);
+CREATE INDEX idx_sessions_idle_expires ON sessions(idle_expires_at);
+
+CREATE TABLE account_tokens (
   jti TEXT PRIMARY KEY,
   sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
   purpose TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
   expires_at INTEGER NOT NULL,
-  consumed_at TEXT,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  consumed_at INTEGER,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_account_tokens_sub_purpose ON account_tokens(sub, purpose);
-CREATE TABLE IF NOT EXISTS audit_events (
+CREATE INDEX idx_account_tokens_sub_purpose ON account_tokens(sub, purpose);
+
+CREATE TABLE audit_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sub TEXT REFERENCES users(sub) ON DELETE SET NULL,
   type TEXT NOT NULL,
   metadata TEXT,
   ip TEXT,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
-CREATE TABLE IF NOT EXISTS revoked_tokens (
-  jti TEXT PRIMARY KEY,
-  sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
-  expires_at INTEGER NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-) STRICT;
-CREATE TABLE IF NOT EXISTS settings (
+CREATE INDEX idx_audit_events_sub_created ON audit_events(sub, created_at DESC);
+CREATE INDEX idx_audit_events_created ON audit_events(created_at DESC);
+
+CREATE TABLE settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
-  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_audit_events_sub_created ON audit_events(sub, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_audit_events_created ON audit_events(created_at DESC);
+
+CREATE TABLE capability_purposes (
+  name TEXT PRIMARY KEY,
+  audience TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  default_ttl_seconds INTEGER NOT NULL,
+  max_ttl_seconds INTEGER NOT NULL,
+  claim_schema TEXT NOT NULL CHECK (json_valid(claim_schema)),
+  revocable INTEGER NOT NULL DEFAULT 0 CHECK (revocable IN (0, 1)),
+  require_introspection INTEGER NOT NULL DEFAULT 0 CHECK (require_introspection IN (0, 1)),
+  max_mints_per_minute INTEGER NOT NULL DEFAULT 60,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+) STRICT;
+
+CREATE TABLE capability_purpose_minters (
+  purpose TEXT NOT NULL REFERENCES capability_purposes(name) ON DELETE CASCADE,
+  client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+  PRIMARY KEY (purpose, client_id)
+) STRICT;
+
+CREATE TABLE capability_purpose_session_minters (
+  purpose TEXT NOT NULL REFERENCES capability_purposes(name) ON DELETE CASCADE,
+  client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+  PRIMARY KEY (purpose, client_id)
+) STRICT;
+
+CREATE TABLE revoked_capabilities (
+  jti TEXT PRIMARY KEY,
+  purpose TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  sub TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  revoked_at INTEGER NOT NULL,
+  reason TEXT
+) STRICT;
+CREATE INDEX idx_revoked_capabilities_expires ON revoked_capabilities(expires_at);
 `
+
+func formatTimestamp(seconds int64) string {
+	return time.Unix(seconds, 0).UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+func nullableTimestamp(value sql.NullInt64) *string {
+	if !value.Valid {
+		return nil
+	}
+	formatted := formatTimestamp(value.Int64)
+	return &formatted
+}
+
+func nullableInt(value sql.NullInt64) *int64 {
+	if !value.Valid {
+		return nil
+	}
+	v := value.Int64
+	return &v
+}
+
+func nullableString(value sql.NullString) *string {
+	if !value.Valid {
+		return nil
+	}
+	v := value.String
+	return &v
+}
 
 type IdentityUser struct {
 	Sub         string  `json:"sub"`
@@ -94,7 +199,6 @@ type IdentityUser struct {
 type UserRecord struct {
 	IdentityUser
 	PasswordHash string
-	TokenVersion int
 }
 
 func (u *UserRecord) IsBanned(now int64) bool {
@@ -113,8 +217,7 @@ type ListUsersOptions struct {
 	Offset   int
 	Q        string
 	Username string
-	// Deleted selects tombstones instead of live accounts.
-	Deleted bool
+	Deleted  bool
 }
 
 type Store struct {
@@ -144,14 +247,40 @@ func Open(dbPath string) (*Store, error) {
 			return nil, err
 		}
 	}
-	// One current schema only (migration-standards.md): no runtime upgrades
-	// of older tables. Pre-release databases are recreated by operator
-	// tooling, never migrated by this code path.
-	if _, err := db.Exec(schema); err != nil {
+	if err := initSchema(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return &Store{db: db}, nil
+}
+
+// initSchema creates the current schema on an empty database and rejects any
+// other version. It never upgrades or repairs an old shape.
+func initSchema(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	var tables int
+	if err := db.QueryRow(
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+	).Scan(&tables); err != nil {
+		return err
+	}
+	if version == 0 && tables == 0 {
+		if _, err := db.Exec(schema); err != nil {
+			return err
+		}
+		_, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion))
+		return err
+	}
+	if version != SchemaVersion {
+		return fmt.Errorf(
+			"auth database schema version %d is incompatible with this release (%d); back up and recreate the auth data directory (see docs/auth-server.md)",
+			version, SchemaVersion,
+		)
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -163,8 +292,6 @@ func (s *Store) Ping(ctx context.Context) bool {
 	return s.db.QueryRowContext(ctx, "SELECT 1").Scan(&one) == nil
 }
 
-// IsUniqueViolation reports only SQLite uniqueness errors; other failures
-// must surface as 500s.
 func IsUniqueViolation(err error) bool {
 	if err == nil {
 		return false
@@ -174,7 +301,7 @@ func IsUniqueViolation(err error) bool {
 }
 
 const userColumns = `sub, username, banned_until, ban_reason, name, password_hash,
-	is_active, token_version, created_at, updated_at, deleted_at`
+	is_active, created_at, updated_at, deleted_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -186,11 +313,13 @@ func scanUser(row rowScanner) (*UserRecord, error) {
 		banned    sql.NullInt64
 		banReason sql.NullString
 		isActive  int
-		deletedAt sql.NullString
+		created   int64
+		updated   int64
+		deleted   sql.NullInt64
 	)
 	if err := row.Scan(
 		&u.Sub, &u.Username, &banned, &banReason, &u.Name, &u.PasswordHash,
-		&isActive, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt, &deletedAt,
+		&isActive, &created, &updated, &deleted,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -205,11 +334,10 @@ func scanUser(row rowScanner) (*UserRecord, error) {
 		v := banReason.String
 		u.BanReason = &v
 	}
-	if deletedAt.Valid {
-		v := deletedAt.String
-		u.DeletedAt = &v
-	}
 	u.IsActive = isActive == 1
+	u.CreatedAt = formatTimestamp(created)
+	u.UpdatedAt = formatTimestamp(updated)
+	u.DeletedAt = nullableTimestamp(deleted)
 	return &u, nil
 }
 
@@ -307,9 +435,17 @@ type ProfilePatch struct {
 	IsActive *bool
 }
 
-func (s *Store) UpdateProfile(ctx context.Context, sub string, patch ProfilePatch) (*UserRecord, error) {
-	sets := []string{"updated_at = " + updatedAt}
-	args := []any{}
+// UpdateProfile applies a profile patch. Deactivation revokes every session in
+// the same transaction; reactivation does not resurrect them.
+func (s *Store) UpdateProfile(ctx context.Context, sub string, patch ProfilePatch, now int64) (*UserRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	sets := []string{"updated_at = ?"}
+	args := []any{now}
 	if patch.Username != nil {
 		sets = append(sets, "username = ?")
 		args = append(args, *patch.Username)
@@ -327,32 +463,33 @@ func (s *Store) UpdateProfile(ctx context.Context, sub string, patch ProfilePatc
 		}
 	}
 	args = append(args, sub)
-	if _, err := s.db.ExecContext(ctx, `UPDATE users SET `+strings.Join(sets, ", ")+` WHERE sub = ?`, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE users SET `+strings.Join(sets, ", ")+` WHERE sub = ?`, args...); err != nil {
+		return nil, err
+	}
+	if patch.IsActive != nil && !*patch.IsActive {
+		if _, err := revokeAllSessionsTx(ctx, tx, sub, "deactivated", now); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetUserBySub(ctx, sub)
 }
 
-// SetPasswordAndRevoke changes the password and invalidates every existing
-// session in one transaction. A password change that commits without revoking
-// refresh tokens would leave stolen sessions usable, so callers must not split
-// these writes.
-func (s *Store) SetPasswordAndRevoke(ctx context.Context, sub, passwordHash string) error {
+func (s *Store) SetPasswordAndRevoke(ctx context.Context, sub, passwordHash string, now int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := setPasswordAndRevoke(ctx, tx, sub, passwordHash); err != nil {
+	if err := setPasswordAndRevoke(ctx, tx, sub, passwordHash, now); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// SetPasswordWithResetToken consumes one password-reset token and changes the
-// password in a single transaction. It returns false when the token was already
-// consumed (a concurrent confirmation won), leaving the password unchanged.
-func (s *Store) SetPasswordWithResetToken(ctx context.Context, sub, jti, passwordHash string) (bool, error) {
+func (s *Store) SetPasswordWithResetToken(ctx context.Context, sub, jti, passwordHash string, now int64) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -360,9 +497,9 @@ func (s *Store) SetPasswordWithResetToken(ctx context.Context, sub, jti, passwor
 	defer func() { _ = tx.Rollback() }()
 
 	result, err := tx.ExecContext(ctx,
-		`UPDATE account_tokens SET consumed_at = `+updatedAt+`
+		`UPDATE account_tokens SET consumed_at = ?
 		 WHERE jti = ? AND sub = ? AND purpose = 'password_reset' AND consumed_at IS NULL`,
-		jti, sub,
+		now, jti, sub,
 	)
 	if err != nil {
 		return false, err
@@ -374,7 +511,7 @@ func (s *Store) SetPasswordWithResetToken(ctx context.Context, sub, jti, passwor
 	if changed != 1 {
 		return false, nil
 	}
-	if err := setPasswordAndRevoke(ctx, tx, sub, passwordHash); err != nil {
+	if err := setPasswordAndRevoke(ctx, tx, sub, passwordHash, now); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -383,82 +520,103 @@ func (s *Store) SetPasswordWithResetToken(ctx context.Context, sub, jti, passwor
 	return true, nil
 }
 
-// setPasswordAndRevoke performs the writes shared by every password change:
-// update the hash, bump the token version, revoke refresh tokens, and consume
-// outstanding reset links.
-func setPasswordAndRevoke(ctx context.Context, tx *sql.Tx, sub, passwordHash string) error {
+func setPasswordAndRevoke(ctx context.Context, tx *sql.Tx, sub, passwordHash string, now int64) error {
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE users SET password_hash = ?, token_version = token_version + 1,
-		   updated_at = `+updatedAt+` WHERE sub = ?`,
-		passwordHash, sub,
+		`UPDATE users SET password_hash = ?, updated_at = ? WHERE sub = ?`,
+		passwordHash, now, sub,
 	); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE refresh_tokens SET revoked_at = `+updatedAt+`
-		 WHERE sub = ? AND revoked_at IS NULL`,
-		sub,
-	); err != nil {
+	if _, err := revokeAllSessionsTx(ctx, tx, sub, "password_change", now); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE account_tokens SET consumed_at = `+updatedAt+`
+		`UPDATE account_tokens SET consumed_at = ?
 		 WHERE sub = ? AND purpose = 'password_reset' AND consumed_at IS NULL`,
-		sub,
+		now, sub,
 	); err != nil {
 		return err
 	}
 	return nil
 }
 
-// BumpTokenVersion invalidates every outstanding access token for the user.
-func (s *Store) BumpTokenVersion(ctx context.Context, sub string) error {
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE users SET token_version = token_version + 1, updated_at = `+updatedAt+` WHERE sub = ?`,
-		sub,
+func revokeAllSessionsTx(ctx context.Context, tx *sql.Tx, sub, reason string, now int64) (int64, error) {
+	result, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET revoked_at = ?, revoke_reason = ?
+		 WHERE sub = ? AND revoked_at IS NULL`,
+		now, reason, sub,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
-func (s *Store) BanUser(ctx context.Context, sub string, bannedUntil int64, reason *string) (*UserRecord, error) {
+func (s *Store) BanUser(ctx context.Context, sub string, bannedUntil int64, reason *string, now int64) (*UserRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE users SET banned_until = ?, ban_reason = ?, updated_at = ? WHERE sub = ?`,
+		bannedUntil, reason, now, sub,
+	); err != nil {
+		return nil, err
+	}
+	if _, err := revokeAllSessionsTx(ctx, tx, sub, "banned", now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetUserBySub(ctx, sub)
+}
+
+func (s *Store) UnbanUser(ctx context.Context, sub string, now int64) (*UserRecord, error) {
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE users SET banned_until = ?, ban_reason = ?, updated_at = `+updatedAt+` WHERE sub = ?`,
-		bannedUntil, reason, sub,
+		`UPDATE users SET banned_until = NULL, ban_reason = NULL, updated_at = ? WHERE sub = ?`,
+		now, sub,
 	); err != nil {
 		return nil, err
 	}
 	return s.GetUserBySub(ctx, sub)
 }
 
-func (s *Store) UnbanUser(ctx context.Context, sub string) (*UserRecord, error) {
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE users SET banned_until = NULL, ban_reason = NULL, updated_at = `+updatedAt+` WHERE sub = ?`,
-		sub,
-	); err != nil {
-		return nil, err
+func (s *Store) SoftDeleteUser(ctx context.Context, sub string, now int64) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
 	}
-	return s.GetUserBySub(ctx, sub)
-}
-
-func (s *Store) SoftDeleteUser(ctx context.Context, sub string) (bool, error) {
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE users SET deleted_at = `+updatedAt+`, is_active = 0,
-		   token_version = token_version + 1, updated_at = `+updatedAt+`
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx,
+		`UPDATE users SET deleted_at = ?, is_active = 0, updated_at = ?
 		 WHERE sub = ? AND deleted_at IS NULL`,
-		sub,
+		now, now, sub,
 	)
 	if err != nil {
 		return false, err
 	}
 	changed, err := result.RowsAffected()
-	return changed > 0, err
+	if err != nil {
+		return false, err
+	}
+	if changed > 0 {
+		if _, err := revokeAllSessionsTx(ctx, tx, sub, "deleted", now); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed > 0, nil
 }
 
-func (s *Store) RestoreUser(ctx context.Context, sub string) (*UserRecord, error) {
+func (s *Store) RestoreUser(ctx context.Context, sub string, now int64) (*UserRecord, error) {
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE users SET deleted_at = NULL, is_active = 1, updated_at = `+updatedAt+`
+		`UPDATE users SET deleted_at = NULL, is_active = 1, updated_at = ?
 		 WHERE sub = ? AND deleted_at IS NOT NULL`,
-		sub,
+		now, sub,
 	)
 	if err != nil {
 		return nil, err
@@ -470,8 +628,6 @@ func (s *Store) RestoreUser(ctx context.Context, sub string) (*UserRecord, error
 	return s.GetUserBySub(ctx, sub)
 }
 
-// PurgeUser hard-deletes a soft-deleted user. Refresh/account tokens cascade;
-// audit rows survive anonymized.
 func (s *Store) PurgeUser(ctx context.Context, sub string) (bool, error) {
 	result, err := s.db.ExecContext(ctx, "DELETE FROM users WHERE sub = ? AND deleted_at IS NOT NULL", sub)
 	if err != nil {
@@ -502,19 +658,17 @@ func (s *Store) GetSetting(ctx context.Context, key string) (*string, error) {
 	return &value, nil
 }
 
-func (s *Store) SetSetting(ctx context.Context, key, value string) error {
+func (s *Store) SetSetting(ctx context.Context, key, value string, now int64) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO settings (key, value) VALUES (?, ?)
+		`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-		   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
-		key, value,
+		   updated_at = excluded.updated_at`,
+		key, value, now,
 	)
 	return err
 }
 
-// SetSettings writes several settings in one transaction so a mid-loop
-// failure cannot leave a partially applied policy.
-func (s *Store) SetSettings(ctx context.Context, values map[string]string) error {
+func (s *Store) SetSettings(ctx context.Context, values map[string]string, now int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -522,10 +676,10 @@ func (s *Store) SetSettings(ctx context.Context, values map[string]string) error
 	defer func() { _ = tx.Rollback() }()
 	for key, value := range values {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO settings (key, value) VALUES (?, ?)
+			`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
 			 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-			   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
-			key, value,
+			   updated_at = excluded.updated_at`,
+			key, value, now,
 		); err != nil {
 			return err
 		}

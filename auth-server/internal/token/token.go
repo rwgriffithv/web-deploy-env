@@ -1,5 +1,6 @@
-// Package token mints and verifies the service's credentials: HMAC-signed
-// access tokens and opaque refresh/account tokens stored only as digests.
+// Package token owns opaque credential generation and hashing. Signed
+// access/capability JWTs live in internal/jwt; this package never holds a
+// signing secret.
 package token
 
 import (
@@ -8,38 +9,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"strings"
-	"time"
 )
-
-type Claims struct {
-	Typ      string  `json:"typ"`
-	Sub      string  `json:"sub"`
-	Username string  `json:"username"`
-	Name     string  `json:"name"`
-	TV       float64 `json:"tv"`
-	Fam      string  `json:"fam"`
-	Jti      string  `json:"jti"`
-	Iat      float64 `json:"iat"`
-	Exp      float64 `json:"exp"`
-}
-
-type UserClaims struct {
-	Sub      string
-	Username string
-	Name     string
-	TV       int
-}
 
 func encode(value []byte) string {
 	return base64.RawURLEncoding.EncodeToString(value)
-}
-
-func hmacSum(secret, value string) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(value))
-	return base64.URLEncoding.WithPadding(base64.NoPadding).EncodeToString(mac.Sum(nil))
 }
 
 // SafeEqual compares two strings in constant time, refusing length mismatches.
@@ -80,87 +54,7 @@ func NewUUID() string {
 	}, "-")
 }
 
-func CreateAccessToken(secret string, user UserClaims, ttlSeconds int64, familyID string, now time.Time) (string, int64) {
-	issuedAt := now.Unix()
-	expiresAt := issuedAt + ttlSeconds
-	claims := Claims{
-		Typ:      "access",
-		Sub:      user.Sub,
-		Username: user.Username,
-		Name:     user.Name,
-		TV:       float64(user.TV),
-		Fam:      familyID,
-		Jti:      NewJTI(),
-		Iat:      float64(issuedAt),
-		Exp:      float64(expiresAt),
-	}
-	payload, err := json.Marshal(claims)
-	if err != nil {
-		panic(err) // a struct of strings and numbers cannot fail to marshal
-	}
-	encoded := encode(payload)
-	return encoded + "." + hmacSum(secret, encoded), expiresAt
-}
-
-// VerifyAccessToken validates signature and expiry and returns the claims.
-// It mirrors the TS checks: a correctly signed token must carry the access
-// type, string claims, a non-empty family, and an unexpired exp.
-func VerifyAccessToken(secret, raw string, now time.Time) (*Claims, bool) {
-	parts := strings.Split(raw, ".")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return nil, false
-	}
-	if !SafeEqual(hmacSum(secret, parts[0]), parts[1]) {
-		return nil, false
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return nil, false
-	}
-	var fields map[string]any
-	if err := json.Unmarshal(payload, &fields); err != nil || fields == nil {
-		return nil, false
-	}
-	claims := Claims{}
-	if v, ok := fields["typ"].(string); ok {
-		claims.Typ = v
-	}
-	if v, ok := fields["sub"].(string); ok {
-		claims.Sub = v
-	}
-	if v, ok := fields["username"].(string); ok {
-		claims.Username = v
-	}
-	if v, ok := fields["name"].(string); ok {
-		claims.Name = v
-	}
-	if v, ok := fields["fam"].(string); ok {
-		claims.Fam = v
-	}
-	if v, ok := fields["jti"].(string); ok {
-		claims.Jti = v
-	}
-	claims.TV, _ = fields["tv"].(float64)
-	claims.Iat, _ = fields["iat"].(float64)
-	claims.Exp, _ = fields["exp"].(float64)
-	_, hasTV := fields["tv"].(float64)
-	_, hasExp := fields["exp"].(float64)
-	if claims.Typ != "access" ||
-		!isString(fields, "sub") || !isString(fields, "username") || !isString(fields, "name") ||
-		!hasTV || !hasExp || !isString(fields, "fam") || claims.Fam == "" ||
-		!isString(fields, "jti") ||
-		claims.Exp <= float64(now.Unix()) {
-		return nil, false
-	}
-	return &claims, true
-}
-
-func isString(fields map[string]any, key string) bool {
-	_, ok := fields[key].(string)
-	return ok
-}
-
-// GenerateOpaqueToken returns a 256-bit bearer token (refresh or account).
+// GenerateOpaqueToken returns a 256-bit bearer token (session or account).
 func GenerateOpaqueToken() string {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {

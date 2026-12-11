@@ -148,7 +148,7 @@ if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_
     fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
 fi
 
-mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}"
+mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_AUTH_DATA_DIR}/keys"
 
 set_data_permissions() {
     local dir
@@ -158,6 +158,13 @@ set_data_permissions() {
     done
 }
 
+# Signing keys are stricter than ordinary auth data: the service requires a
+# 0700 key directory and 0600 private key files, and fails closed otherwise.
+secure_auth_keys() {
+    chmod 700 "${HOST_AUTH_DATA_DIR}/keys"
+    find "${HOST_AUTH_DATA_DIR}/keys" -type f -exec chmod 600 {} +
+}
+
 if chown -R 1000:1000 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" 2>/dev/null; then
     set_data_permissions "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}"
 else
@@ -165,6 +172,7 @@ else
     warn "Run: sudo chown -R 1000:1000 ${HOST_APP_DATA_DIR} ${HOST_MEDIA_DATA_DIR} ${HOST_AUTH_DATA_DIR}"
     set_data_permissions "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}"
 fi
+secure_auth_keys
 
 ########################################
 # Ensure secrets
@@ -187,7 +195,6 @@ init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.auth.example" "$AUTH
 ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
 ensure_env_secret "$MEDIA_ENV_FILE" MEDIA_SIGNING_SECRET
 ensure_env_secret "$ENV_FILE" AUTH_API_TOKEN
-ensure_env_secret "$AUTH_ENV_FILE" AUTH_SIGNING_SECRET
 
 for var in DOMAIN TUNNEL_TOKEN; do
     # Use the same parser as the services: `VAR= # comment` is unset.

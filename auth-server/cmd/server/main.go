@@ -44,8 +44,8 @@ func main() {
 	if cfg.APIToken == "" {
 		fmt.Fprintln(os.Stderr, "auth-server: AUTH_API_TOKEN is not set; management API is disabled")
 	}
-	if cfg.SigningSecret == "" {
-		fmt.Fprintln(os.Stderr, "auth-server: AUTH_SIGNING_SECRET is not set; login and token issuance are disabled")
+	if cfg.Issuer == "" {
+		fmt.Fprintln(os.Stderr, "auth-server: AUTH_ISSUER is not set; signed token verification will fail")
 	}
 
 	server, err := httpapi.New(cfg)

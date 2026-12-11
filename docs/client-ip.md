@@ -36,13 +36,14 @@ The app does not inspect the socket peer. Its trust in `CF-Connecting-IP` rests 
 - preserves `CF-Connecting-IP` for the app (explicitly) and media (Caddy passes headers through by default);
 - removes `X-Forwarded-For` on every public route (`header_up -X-Forwarded-For`), so neither a client-supplied chain nor Caddy's default peer entry reaches any service — it is never trusted as identity or used for rate limiting;
 - deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the app and all media routes;
-- answers `404` for `/auth/*`.
+- answers `404` for `/auth/*`, except the exact public `/.well-known/jwks.json`
+  verification-keys path;
 
 ## Services
 
 | Service | Exposure | Resolution (source) | Consequence |
 |---|---|---|---|
-| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only, validates it as an IP, and asserts it as `X-Client-IP` for auth login/refresh and the verify confirm (`src/lib/auth.ts` `forwardedClientIp`); private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
+| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only, validates it as an IP, and asserts it as `X-Client-IP` for auth session login and password-reset confirmation (`src/lib/auth.ts` `forwardedClientIp`); private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
 | **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
 | **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
 
@@ -60,15 +61,15 @@ The principled minimum set today:
 
 | Auth endpoint | Forward? | Why |
 |---|---|---|
-| `POST /login` | **Always** | Always browser-originated; limits password guessing per source. |
-| `POST /refresh` | **Always** | Always browser-originated; limits refresh-token guessing per source. |
-| `POST /password-reset/confirm`, `POST /tokens/confirm` | **When an app proxies them for a browser** | Per-IP limited; the starter's `/verify` demo does this for `tokens/confirm`. |
+| `POST /sessions` (login) | **Always** | Always browser-originated; limits password guessing per source. |
+| `POST /password-reset/confirm` | **When an app proxies it for a browser** | Per-IP limited; the starter's reset flow proxies it. |
 
 Not required:
 
-- bearer-authenticated calls (`/me`, `/change-password`, sessions, revoke) - the access token identifies the caller;
-- `POST /logout` - not per-IP limited;
-- management/admin calls with the service token - the caller acts on another account, so the end-user IP is not the caller's identity.
+- bearer-authenticated calls (`/sessions/current`, `/me`, `/change-password`, session list/revoke) — the session token identifies the caller;
+- `DELETE /sessions/current` (logout) — not per-IP limited;
+- management/admin calls with the service token — the caller acts on another account, so the end-user IP is not the caller's identity.
+- `POST /capabilities` and introspection — service-client or session bearer credentials; mint limits are per client/purpose.
 
 This table is the requirement set, not a description of the demo app: the demo forwards for the paths it proxies and may not exercise the others. The auth server records the asserted IP in audit metadata when present; other calls audit the calling container's address.
 

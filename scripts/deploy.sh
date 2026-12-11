@@ -154,12 +154,6 @@ if [[ -z "${MEDIA_API_TOKEN:-}" || -z "${MEDIA_API_TOKEN//[[:space:]]/}" ]]; the
 Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
 fi
 
-auth_signing_secret="$(env_value .env.auth AUTH_SIGNING_SECRET || true)"
-if [[ -z "${auth_signing_secret//[[:space:]]/}" ]]; then
-    warn "AUTH_SIGNING_SECRET is not set in .env.auth; login and token issuance stay disabled.
-Run ./web-deploy-env/scripts/bootstrap.sh to generate it in .env.auth. A shell export is not forwarded to the service."
-fi
-
 if [[ -z "${AUTH_API_TOKEN:-}" || -z "${AUTH_API_TOKEN//[[:space:]]/}" ]]; then
     warn "AUTH_API_TOKEN is not set; the web app cannot use the auth management/introspection APIs until it is set.
 Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."

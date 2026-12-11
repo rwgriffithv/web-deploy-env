@@ -14,13 +14,14 @@ import (
 const JSONBodyLimit = 1024 * 1024
 
 type Config struct {
-	Host          string
-	Port          int
-	DataDir       string
-	DBPath        string
-	APIToken      string
-	SigningSecret string
-	LogLevel      string
+	Host     string
+	Port     int
+	DataDir  string
+	DBPath   string
+	KeyDir   string
+	APIToken string
+	Issuer   string
+	LogLevel string
 	// SettingsSeeds holds raw env values for first-boot settings seeding.
 	SettingsSeeds map[string]string
 }
@@ -35,8 +36,6 @@ func stringEnv(getenv Getenv, name, fallback string) string {
 	return fallback
 }
 
-// trimmedEnv normalizes a raw setting seed at the environment boundary, so the
-// settings store can parse `AUTH_ACCESS_TTL_SECONDS=" 3600 "` like `3600`.
 func trimmedEnv(getenv func(string) string, name string) string {
 	return strings.TrimSpace(getenv(name))
 }
@@ -66,29 +65,46 @@ func Load(getenv Getenv) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	keyDir, err := filepath.Abs(stringEnv(getenv, "AUTH_KEY_DIR", filepath.Join(dataDir, "keys")))
+	if err != nil {
+		return Config{}, err
+	}
+	issuer := strings.TrimRight(stringEnv(getenv, "AUTH_ISSUER", "http://auth:8082"), "/")
+	if issuer == "" {
+		return Config{}, fmt.Errorf("AUTH_ISSUER must not be empty")
+	}
 	return Config{
-		Host:          stringEnv(getenv, "AUTH_HOST", "0.0.0.0"),
-		Port:          port,
-		DataDir:       dataDir,
-		DBPath:        dbPath,
-		APIToken:      strings.TrimSpace(getenv("AUTH_API_TOKEN")),
-		SigningSecret: strings.TrimSpace(getenv("AUTH_SIGNING_SECRET")),
-		LogLevel:      stringEnv(getenv, "LOG_LEVEL", "info"),
+		Host:     stringEnv(getenv, "AUTH_HOST", "0.0.0.0"),
+		Port:     port,
+		DataDir:  dataDir,
+		DBPath:   dbPath,
+		KeyDir:   keyDir,
+		APIToken: strings.TrimSpace(getenv("AUTH_API_TOKEN")),
+		Issuer:   issuer,
+		LogLevel: stringEnv(getenv, "LOG_LEVEL", "info"),
 		SettingsSeeds: map[string]string{
-			"access_ttl_seconds":                         trimmedEnv(getenv, "AUTH_ACCESS_TTL_SECONDS"),
-			"refresh_ttl_seconds":                        trimmedEnv(getenv, "AUTH_REFRESH_TTL_SECONDS"),
-			"token_ttl_seconds":                          trimmedEnv(getenv, "AUTH_TOKEN_TTL_SECONDS"),
-			"password_min_length":                        trimmedEnv(getenv, "AUTH_PASSWORD_MIN_LENGTH"),
-			"login_rate_limit_per_ip":                    trimmedEnv(getenv, "AUTH_LOGIN_RATE_LIMIT_PER_IP"),
-			"login_rate_limit_per_identifier":            trimmedEnv(getenv, "AUTH_LOGIN_RATE_LIMIT_PER_IDENTIFIER"),
-			"refresh_rate_limit_per_ip":                  trimmedEnv(getenv, "AUTH_REFRESH_RATE_LIMIT_PER_IP"),
-			"token_confirm_rate_limit_per_ip":            trimmedEnv(getenv, "AUTH_TOKEN_CONFIRM_RATE_LIMIT_PER_IP"),
-			"change_password_rate_limit_per_ip":          trimmedEnv(getenv, "AUTH_CHANGE_PASSWORD_RATE_LIMIT_PER_IP"),
-			"change_password_rate_limit_per_identifier":  trimmedEnv(getenv, "AUTH_CHANGE_PASSWORD_RATE_LIMIT_PER_IDENTIFIER"),
-			"account_mutation_rate_limit_per_ip":         trimmedEnv(getenv, "AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IP"),
-			"account_mutation_rate_limit_per_identifier": trimmedEnv(getenv, "AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IDENTIFIER"),
-			"rate_limit_window_seconds":                  trimmedEnv(getenv, "AUTH_RATE_LIMIT_WINDOW_SECONDS"),
-			"audit_retention_days":                       trimmedEnv(getenv, "AUTH_AUDIT_RETENTION_DAYS"),
+			"session_idle_ttl_seconds":                    trimmedEnv(getenv, "AUTH_SESSION_IDLE_TTL_SECONDS"),
+			"session_absolute_ttl_seconds":                trimmedEnv(getenv, "AUTH_SESSION_ABSOLUTE_TTL_SECONDS"),
+			"session_touch_interval_seconds":              trimmedEnv(getenv, "AUTH_SESSION_TOUCH_INTERVAL_SECONDS"),
+			"access_ttl_seconds":                          trimmedEnv(getenv, "AUTH_ACCESS_TTL_SECONDS"),
+			"clock_skew_seconds":                          trimmedEnv(getenv, "AUTH_CLOCK_SKEW_SECONDS"),
+			"token_ttl_seconds":                           trimmedEnv(getenv, "AUTH_TOKEN_TTL_SECONDS"),
+			"capability_default_ttl_seconds":              trimmedEnv(getenv, "AUTH_CAPABILITY_DEFAULT_TTL_SECONDS"),
+			"capability_max_ttl_seconds":                  trimmedEnv(getenv, "AUTH_CAPABILITY_MAX_TTL_SECONDS"),
+			"capability_mint_rate_limit_per_client":       trimmedEnv(getenv, "AUTH_CAPABILITY_MINT_RATE_LIMIT_PER_CLIENT"),
+			"capability_introspect_rate_limit_per_client": trimmedEnv(getenv, "AUTH_CAPABILITY_INTROSPECT_RATE_LIMIT_PER_CLIENT"),
+			"access_introspect_rate_limit_per_client":     trimmedEnv(getenv, "AUTH_ACCESS_INTROSPECT_RATE_LIMIT_PER_CLIENT"),
+			"access_token_mint_rate_limit_per_session":    trimmedEnv(getenv, "AUTH_ACCESS_TOKEN_MINT_RATE_LIMIT_PER_SESSION"),
+			"password_min_length":                         trimmedEnv(getenv, "AUTH_PASSWORD_MIN_LENGTH"),
+			"login_rate_limit_per_ip":                     trimmedEnv(getenv, "AUTH_LOGIN_RATE_LIMIT_PER_IP"),
+			"login_rate_limit_per_identifier":             trimmedEnv(getenv, "AUTH_LOGIN_RATE_LIMIT_PER_IDENTIFIER"),
+			"token_confirm_rate_limit_per_ip":             trimmedEnv(getenv, "AUTH_TOKEN_CONFIRM_RATE_LIMIT_PER_IP"),
+			"change_password_rate_limit_per_ip":           trimmedEnv(getenv, "AUTH_CHANGE_PASSWORD_RATE_LIMIT_PER_IP"),
+			"change_password_rate_limit_per_identifier":   trimmedEnv(getenv, "AUTH_CHANGE_PASSWORD_RATE_LIMIT_PER_IDENTIFIER"),
+			"account_mutation_rate_limit_per_ip":          trimmedEnv(getenv, "AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IP"),
+			"account_mutation_rate_limit_per_identifier":  trimmedEnv(getenv, "AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IDENTIFIER"),
+			"rate_limit_window_seconds":                   trimmedEnv(getenv, "AUTH_RATE_LIMIT_WINDOW_SECONDS"),
+			"audit_retention_days":                        trimmedEnv(getenv, "AUTH_AUDIT_RETENTION_DAYS"),
 		},
 	}, nil
 }

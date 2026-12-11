@@ -1,14 +1,35 @@
 # Auth Server
 
-The shared identity service for every site deployed with `web-deploy-env`. One container (`auth`), built from `auth-server/`, that owns user accounts, password login, and token issuance/revocation. It answers **"who is calling?"** — each web app still answers **"what may they do here?"** by owning its own roles, user→role assignments, and permission checks.
+The shared identity service for every site deployed with `web-deploy-env`. One
+container (`auth`) built from `auth-server/`, backend-only, owning user
+accounts, password login, sessions, and derived credentials. It answers **"who
+is calling?"** — each web app still answers **"what may they do here?"** with
+its own roles, assignments, and permission checks.
+
+The current design is session-rooted and asymmetric:
+
+- The **session token** is the only root credential. There are no refresh
+  tokens.
+- **Access tokens** are short-lived Ed25519 JWTs scoped to one audience.
+- **Capability tokens** are Ed25519 JWTs bound to one purpose and audience,
+  with a strict custom-claim schema.
+- **JWKS** publishes public keys so verifiers validate locally. Management,
+  service, session, access, and capability credentials are not interchangeable.
+- A fresh database and an empty key directory are valid, self-initializing
+  states. An old auth database is rejected by a schema guard; there is no
+  in-app migration.
 
 ## Quick start
 
-1. Bootstrap creates the deployment symlinks and data directories, and generates `AUTH_API_TOKEN` in `.env` and `AUTH_SIGNING_SECRET` in `.env.auth` if they are missing:
+1. Bootstrap creates deployment symlinks, data directories, and env files, and
+   generates `AUTH_API_TOKEN` in `.env` if missing:
 
    ```bash
    ./web-deploy-env/scripts/bootstrap.sh
    ```
+
+   It also creates the empty, correctly-owned `HOST_AUTH_DATA_DIR/keys`
+   directory. The auth service generates the first Ed25519 key on startup.
 
 2. Set `DOMAIN` and `TUNNEL_TOKEN` in `.env`, then deploy:
 
@@ -16,228 +37,615 @@ The shared identity service for every site deployed with `web-deploy-env`. One c
    ./deploy.sh
    ```
 
-   `deploy.sh` starts auth first, runs the app image's one-shot `seed` service, then starts the rest of the stack. The seed creates or reconciles only the env-configured account through the management API; it never writes the auth database directly. Create additional accounts via the management API from a container on the backend network (the auth port is not published on the host).
+   `deploy.sh` starts auth first, runs the app image's one-shot seed service,
+   then starts the rest of the stack. The seed registers the app's first-party
+   client through `PUT /auth/api/v1/admin/clients/{clientId}` and reconciles
+   the configured account through the management API. It never writes the auth
+   database directly.
 
-3. From the web app (server-side), validate a login:
+3. From the app's server code, log in and resolve the session:
 
    ```bash
-   curl -s -X POST http://auth:${AUTH_PORT:-8082}/auth/api/v1/login \
+   curl -s -X POST http://auth:${AUTH_PORT:-8082}/auth/api/v1/sessions \
      -H "Content-Type: application/json" \
-     -d '{"identifier":"alice","password":"…"}'
-   curl -s http://auth:${AUTH_PORT:-8082}/auth/api/v1/me -H "Authorization: Bearer <accessToken>"
+     -d '{"identifier":"alice","password":"…","clientId":"app"}'
+
+   curl -s http://auth:${AUTH_PORT:-8082}/auth/api/v1/sessions/current \
+     -H "Authorization: Bearer <sessionToken>"
    ```
 
-The auth service is **backend-only**: Caddy answers 404 for every public `/auth/*` path. Browsers never talk to it directly; the web app proxies login/refresh/logout from its own server actions and route handlers, exactly like media upload grants.
+The auth service is **backend-only**: Caddy answers 404 for every public
+`/auth/*` path except the exact public JWKS route. The app proxies login and
+session handling from its own server actions/route handlers.
 
 ## Architecture
 
 ```
 Cloudflare Tunnel → Caddy → app:${APP_PORT:-3000} ──(backend network)──→ auth:${AUTH_PORT:-8082}
-                              │  login / refresh / logout / introspect
-                              └── app stores only the auth `sub` + its own roles
+                              │  login / session / logout / access tokens
+                              └── app stores the auth sub + its own roles
+
+public verifier ──→ https://<domain>/.well-known/jwks.json ──→ auth (public keys only)
 ```
 
-- `auth` joins only the `backend` network (no internet access, no published ports, no Caddy route).
-- One process: Go (`net/http`) + SQLite (pure-Go driver). No Redis, no worker, no JWT library — access tokens are HMAC-signed claims (same pattern as media upload grants), refresh tokens are opaque and hashed at rest.
-- Runs as the `developer` user (UID 1000), like the other containers.
+- `auth` joins only the `backend` network: no internet access, no published
+  ports, no public API surface.
+- One process: Go (`net/http`) + SQLite (pure-Go driver) + an in-process rate
+  limiter. No Redis, no worker, no external JWT library.
+- Runs as UID/GID 1000 with a read-only root filesystem; its data directory and
+  key directory are the only writable mounts.
+- One auth instance and one SQLite writer are assumed. Rate limits and key
+  writes are in-process.
 
 ## Storage layout
 
-All under the auth storage root (`HOST_AUTH_DATA_DIR`, default `./data/auth`, mounted at `/app/data/auth`):
+All state lives under `HOST_AUTH_DATA_DIR` (default `./data/auth`, mounted at
+`/app/data/auth`):
 
 ```
 auth/
-  db/auth.db    # users + refresh_tokens (WAL)
+  db/auth.db          # users, clients, sessions, account tokens, audit, settings
+  keys/keys.json      # key metadata: active kid, status, timestamps
+  keys/<kid>.pem      # Ed25519 private key, PKCS#8 PEM, mode 0600
 ```
 
-- `users`: `sub` (UUID), `username` (unique, case-insensitive — the only login identifier; email-shaped values are allowed), `name`, scrypt `password_hash`, `is_active`, `banned_until`/`ban_reason` (null or past = not banned; a past timestamp is a lapsed timed ban), `token_version`, timestamps, `deleted_at`. **There is no role column and no email column** — roles and contact/delivery details are the app's data.
-- `refresh_tokens`: one row per issued refresh token with its SHA-256 digest, family id, expiry, replacement link, and revocation time. One family = one session.
-- `account_tokens`: single-use account tokens for app-defined purposes (password reset, verification, invites, …), SHA-256-hashed, with purpose, expiry, and consumption time.
-- `revoked_tokens`: single-token revocation denylist (`jti`, owning `sub`, the token's own expiry; pruned by GC).
-- `audit_events`: append-only account lifecycle log (`sub` is nulled if the user is purged, so history survives anonymized), with a small JSON metadata payload and client IP when known. Never contains passwords or token values. Failed logins omit the submitted identifier entirely; a known account is attributable through `sub`, and an unknown attempt leaves `sub` null. Password-reset requests likewise rely on `sub` rather than duplicating the identifier.
-- `settings`: runtime policy (TTLs, password minimum, rate limits, retention), seeded from env on first boot and DB-authoritative after that.
-- `backup.sh` backs up `auth/db/*.db` consistently with the other databases.
+- `db/auth.db` uses WAL. All timestamps are integer Unix seconds; the HTTP
+  boundary maps identity/audit/account-token timestamps to ISO-8601.
+- The key directory is mode `0700`; private key files are `0600`. The service
+  refuses to start if metadata is corrupt, a key file is missing, or
+  permissions are too open.
+- The database never stores signing keys. Back up the database **and** the key
+  directory together.
+
+Tables:
+
+- `users`: identity, password hash, active/banned/deleted state. No roles and
+  no email.
+- `clients`: first-party and service clients; `enabled`, `can_introspect`.
+- `client_secrets`: SHA-256 digests of service-client secrets, with optional
+  expiry and revocation.
+- `client_audiences` / `client_scopes`: the per-client audience/scope
+  allowlists used for access-token minting.
+- `sessions`: one row per login, the unit of liveness and revocation.
+- `account_tokens`: single-use purpose-bound opaque tokens.
+- `audit_events`: append-only lifecycle log; metadata is JSON.
+- `settings`: runtime policy seeded from env on first boot.
+- `capability_purposes`, `capability_purpose_minters`,
+  `capability_purpose_session_minters`, `revoked_capabilities`.
 
 ## Configuration
 
-The authoritative variable names, defaults, and comments are [`templates/.env.auth.example`](../templates/.env.auth.example) for service-only values and [`templates/.env.example`](../templates/.env.example) for shared values (the service token and port). Container-internal paths and the listen port are fixed or interpolated in [`templates/docker-compose.yml`](../templates/docker-compose.yml). This document describes behavior, not a second copy of that list.
+[`templates/.env.auth.example`](../templates/.env.auth.example) is the
+authoritative list of service-only variables; [`templates/.env.example`](../templates/.env.example)
+owns shared values such as `AUTH_API_TOKEN` and `AUTH_PORT`.
+[`templates/docker-compose.yml`](../templates/docker-compose.yml) fixes the
+container paths and mounts.
 
-Only the service token (`AUTH_API_TOKEN`, shared via `.env`), the signing secret (`AUTH_SIGNING_SECRET`, `.env.auth`), and listen/storage settings are deployment environment, changed by restart. Everything else — token TTLs, password minimum, rate limits, audit retention — is a **runtime setting** in the `settings` table, exactly like the media server: the env values only **seed first boot**, after which the database is authoritative and env changes do nothing. Read/write them via the management settings API (`GET`/`PATCH /auth/api/v1/settings`, service token) or an admin UI built on it; changes apply immediately to new tokens/limits (already-issued tokens keep their baked-in lifetimes).
+Only a few values are deployment environment:
 
-The shared configuration layering and format-selection rules are in [`agent-dev-env/rules/config-standards.md`](../../agent-dev-env/rules/config-standards.md).
+| Variable | Owner | Meaning |
+|---|---|---|
+| `AUTH_API_TOKEN` | `.env` | Management/seed credential. Rotate deliberately. |
+| `AUTH_ISSUER` | `.env.auth` (optional) | `iss` value; defaults to the internal service URL. Set the public origin when external verifiers validate tokens. |
+| `AUTH_KEY_DIR` | `.env.auth` (optional) | Key directory; defaults to `AUTH_DATA_DIR/keys`. Compose fixes it at `/app/data/auth/keys`. |
+| `AUTH_DATA_DIR` / `AUTH_DB_PATH` | Compose | Fixed container paths. |
+| `AUTH_PORT` | `.env` | Internal listen port (default 8082). |
 
-`AUTH_DATA_DIR` and `AUTH_DB_PATH` are independent settings (the DB path does not derive from the data dir) — set both together outside compose. Already-issued tokens keep the TTL they were minted with.
+Everything else — session/access/capability TTLs, password minimum, rate
+limits, audit retention — is a **runtime setting** in the `settings` table.
+Env values only seed first boot; after that the database is authoritative and
+editing `.env.auth` does nothing. Change settings through
+`PATCH /auth/api/v1/admin/settings` or an admin UI built on it. Already-issued
+tokens keep their baked-in lifetimes.
 
-## API
+There is no `AUTH_SIGNING_SECRET` and no refresh setting. Do not add legacy
+aliases.
 
-### Session endpoints (called by the web app's server side)
+## Credentials and trust boundaries
 
-```
-GET  /auth/api/v1/config          (no credential) → {passwordMinLength, accessTtlSeconds, refreshTtlSeconds, tokenTtlSeconds}
-POST /auth/api/v1/login           {identifier, password} → token pair + identity
-POST /auth/api/v1/refresh         {refreshToken} → rotated token pair
-POST /auth/api/v1/logout          {refreshToken} → revoke that token's family (idempotent)
-GET  /auth/api/v1/me              Bearer <accessToken> → identity + expiry
-PATCH /auth/api/v1/me             Bearer <accessToken> {name?, username?} → identity
-POST /auth/api/v1/change-password Bearer <accessToken> {currentPassword, newPassword} → fresh pair
-GET  /auth/api/v1/sessions        Bearer <accessToken> → your active sessions
-DELETE /auth/api/v1/sessions/:familyId  Bearer <accessToken> → revoke one of your sessions
-POST /auth/api/v1/revoke          Bearer <accessToken> → denylist this access token (session survives)
-```
+| Credential | Holder | Form | Used for |
+|---|---|---|---|
+| Management token (`AUTH_API_TOKEN`) | Operator, app admin server, seed job | Deployment secret in `Authorization: Bearer` | `/auth/api/v1/admin/*` |
+| Service client secret | Capability minter, verifier | 256-bit random, SHA-256 at rest | `POST /capabilities`, introspection |
+| Session token | App/BFF/CLI server | Opaque 256-bit random, SHA-256 at rest | Session self-service, access-token minting |
+| Access token | Calling service | Ed25519 JWT (`typ=at+jwt`) | Resource-service calls; local JWKS verification |
+| Capability token | Bearer of a signed grant | Ed25519 JWT (`typ=cap+jwt`) | One purpose/audience operation |
 
-`GET /config` exists so apps can render forms against the service's actual policy instead of duplicating env defaults. `PATCH /me` changes name/username immediately (uniqueness enforced, 409 on clash). Revoking a session kills its refresh path and its access tokens at once: access tokens are family-bound (`fam` claim, required — there is no unbound token format) and validation re-checks that the family is still active.
+- The browser never receives any auth credential. The BFF sets its own
+  `__Host-` session cookie; CSRF is the BFF's responsibility.
+- The auth service does not trust client-supplied identity headers.
+  `X-Client-IP` is accepted only from a private peer; `X-Forwarded-For` is
+  never trusted. See [client-ip.md](client-ip.md).
+- Management credentials have no user identity. Audit events describe the actor
+  in metadata (`self`, `admin`, `system`), never by pretending it is a `sub`.
 
-Authenticated mutations are bounded too: `POST /change-password` has a per-IP request bucket and a per-account bucket that counts **failed current-password proofs** (a correct password clears it, so a legitimate change is not locked out); failures are audited as `password.change_failed`. `PATCH /me` and `POST /revoke` share a lower-priority per-IP/per-account volume bucket. All four limits are runtime settings (`change_password_rate_limit_*`, `account_mutation_rate_limit_*`) and return `429` with `Retry-After`.
+## Sessions and self-service API
 
-- `identifier` is a username (case-insensitive; may be email-shaped). Unknown identifiers and wrong passwords return the same generic `401 invalid_credentials`, and unknown identifiers still pay a scrypt verification against a dummy hash. Failed-login events identify a known account by `sub`; they never store the submitted identifier, because a mistyped password can arrive in that field.
-- **Refresh rotation:** every successful refresh consumes the presented token and issues a new one in the same family. Presenting an already-rotated token again returns `401 refresh_reuse_detected` and revokes the entire family — a leaked token kills the session it rode in on.
-- **Revocation** has three granularities, kept separate on purpose: a single access token (its `jti` is denylisted via `POST /auth/api/v1/revoke` self-service or `POST /users/:sub/revoke-token` management — the session's refresh chain survives), one session (family revocation above — kills its refresh path and family-bound access tokens, other sessions unaffected), and the whole user (password reset/change and admin revoke-tokens bump `token_version`, invalidating every access token, which carries the version it was issued under, and revoke all refresh tokens). Deactivating (`isActive: false`) also invalidates immediately — login, refresh, `/me`, and introspection all re-check account state — as does soft-deleting. Note deactivation itself does not bump `token_version` or revoke refresh rows; the live state checks are what stop those tokens.
+All routes are prefixed with `/auth/api/v1`. Session endpoints take
+`Authorization: Bearer <sessionToken>` unless noted.
 
-### Management API (Bearer `AUTH_API_TOKEN`, backend network only)
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/config` | Non-secret policy: password minimum, TTLs, issuer, JWKS URL. |
+| `POST` | `/sessions` | Login with `{identifier, password, clientId}`. |
+| `GET` | `/sessions/current` | Validate/touch the current session. |
+| `DELETE` | `/sessions/current` | Logout; revoke the current session (idempotent). |
+| `GET` | `/sessions` | List the caller's active sessions. |
+| `DELETE` | `/sessions/{id}` | Revoke one of the caller's sessions. |
+| `POST` | `/sessions/revoke-others` | Revoke every session except the current one. |
+| `POST` | `/sessions/current/access-tokens` | Mint an audience/scope access token. |
+| `GET` / `PATCH` | `/me` | Read/update the caller's name or username. |
+| `POST` | `/change-password` | Verify the current password, revoke all sessions, return a fresh session. |
+| `POST` | `/password-reset/confirm` | Consume a reset token, set the password, revoke all sessions. |
 
-```
-POST   /auth/api/v1/users                  {username, name, password} → 201 identity (never the hash)
-GET    /auth/api/v1/users                  list (?limit=&offset=&q=&username=&deleted=true) → {items, total, limit, offset}
-GET    /auth/api/v1/users/:sub             identity or 404
-PATCH  /auth/api/v1/users/:sub             {username?, name?, isActive?}
-DELETE /auth/api/v1/users/:sub             soft-delete + revoke all tokens (?purge=true hard-deletes, see below)
-POST   /auth/api/v1/users/:sub/restore     undo a soft-delete (clears deleted_at, reactivates)
-POST   /auth/api/v1/users/:sub/ban         {durationSeconds, reason?} → ban (timed)
-POST   /auth/api/v1/users/:sub/unban       lift a ban
-POST   /auth/api/v1/users/:sub/password    admin password reset (idempotent; revokes all tokens only when it changes)
-POST   /auth/api/v1/users/:sub/revoke-tokens  bump token_version + revoke all refresh tokens
-POST   /auth/api/v1/users/:sub/revoke-token   {jti, expiresAt} → denylist one access token
-GET    /auth/api/v1/users/:sub/sessions    active sessions (refresh families) for the user
-DELETE /auth/api/v1/users/:sub/sessions/:familyId  revoke one session
-POST   /auth/api/v1/users/:sub/tokens      {purpose, ttlSeconds?} → issue an account token for the app to deliver
-GET    /auth/api/v1/users/:sub/tokens      token metadata (?purpose=&limit=&offset=) → {items, limit, offset}
-POST   /auth/api/v1/tokens/confirm         {token, purpose} → consume an app-defined token → {sub, username, purpose}
-POST   /auth/api/v1/password-reset/request {identifier} → {found, token?, expiresAt?} (see Account tokens)
-GET    /auth/api/v1/events                 audit log (?sub=&type=&limit=&offset=) → {items, total, limit, offset}
-POST   /auth/api/v1/introspect             {accessToken} → {active, sub, username, name, expiresAt}
-GET    /auth/api/v1/stats                  counters + account/token counts
-GET    /auth/api/v1/settings               runtime settings + definitions
-PATCH  /auth/api/v1/settings               update runtime settings (validated per definition)
-POST   /auth/api/v1/maintenance/gc         prune expired refresh/account tokens and aged audit events
-```
+Login requires a registered, enabled **first-party** client. The service binds
+that `client_id` to the session; it never accepts a caller-supplied identity
+for access-token minting. Unknown identifiers, wrong passwords, and disabled or
+unknown clients all return generic 401-style errors; `account_disabled`,
+`account_banned` (with `bannedUntil`), and rate limits are the only distinct
+login outcomes after a correct password.
 
-Creation rules: `username` is 3–254 chars (`[A-Za-z0-9._@+-]`, unique case-insensitively — email-shaped usernames are allowed and used as-is). A soft-deleted account is a tombstone that **keeps its username reserved**: creating an account with that name answers `409 {error: "username_reserved"}`. Releasing the name is a deliberate two-step: an operator permanently deletes the tombstone first (`DELETE /users/:sub?purge=true`), then creates the new account. `name` is 1–128 chars, and `password` must satisfy `AUTH_PASSWORD_MIN_LENGTH` (max 1024). List filters: `q` is a case-insensitive substring match over username/name; `username` is an exact match; they combine with `AND`. `total` counts matches excluding soft-deleted accounts unless `deleted=true` selects tombstones instead (each item then carries `deletedAt`). Soft-deleted accounts are invisible to `GET`/`PATCH`/`DELETE` (soft)/`password`/`revoke-tokens`/`sessions` (404), but can be restored with `/restore`. Purging is a deliberate two-step: soft-delete first, then `DELETE …?purge=true` hard-deletes (409 if not soft-deleted) — refresh/account tokens cascade, audit history survives with `sub` nulled and a `user.purged` event records the purged sub. Restore does not resurrect old tokens: refresh rows stay revoked and `token_version` was already bumped at deletion, so the user simply signs in again. Restore also does not clear an unexpired ban — a banned-then-deleted user comes back still banned until the ban lapses or is lifted via `/unban` (deletion + restore must not launder a ban). **Ban** is a third, distinct state (not deactivation, not deletion): `POST /users/:sub/ban {durationSeconds, reason?}` requires a duration in seconds (1–315360000; there is no permanent ban) and sets `banned_until` plus an optional reason (≤256 chars), exposed as `bannedUntil`/`banReason` on the identity. While `banned_until` is in the future, validation rejects the user everywhere (login answers `403 {error: "account_banned", bannedUntil}` only after correct password proof; refresh and `/me`/introspect fail live), but refresh rows are **preserved**: a ban lifts on its own when it expires and an unban (`POST /users/:sub/unban`) restores access immediately, including via a still-valid refresh token. Password-reset requests for banned users issue no token (`found: false`).
+The login response is:
 
-### Account tokens (password reset and app-defined purposes)
-
-Account tokens are 256-bit random, single-use (consumed atomically on first successful confirm), stored only as SHA-256 digests, and expire after their TTL (default `token_ttl_seconds`, seeded from `AUTH_TOKEN_TTL_SECONDS`; a mint may request 60 s–7 days). Issuing a new token invalidates older unconsumed tokens **for the same user and purpose**, and any password change (self-service or admin) consumes outstanding password-reset tokens. The service has no delivery channel of its own — **your app delivers the token** out-of-band however it likes (in-app inbox, email, support channel, QR); build links from your own configured origin, never a request `Host` header.
-
-Purposes are app-defined labels matching `[a-z][a-z0-9_]{2,63}` (for example `password_reset`, `verify`, `invite`). The service enforces the format and exact matching at confirm; it does not enforce what a purpose means.
-
-Password reset (the service owns the effect):
-
-```
-POST /auth/api/v1/password-reset/request      (service token) {identifier} → {found, token?, expiresAt?}
-POST /auth/api/v1/password-reset/confirm      {token, newPassword} → set password, bump token_version, revoke all sessions
-POST /auth/api/v1/users/:sub/tokens           (service token) {purpose: "password_reset"} → {token, expiresAt, purpose}
-```
-
-Generic purposes (the app owns the effect):
-
-```
-POST /auth/api/v1/users/:sub/tokens   (service token) {purpose, ttlSeconds?} → {token, expiresAt, purpose}
-GET  /auth/api/v1/users/:sub/tokens   (service token) ?purpose=&limit=&offset=
-                                     → {items: [{jti, purpose, expiresAt, consumedAt, createdAt}], total, limit, offset}
-POST /auth/api/v1/tokens/confirm      (service token) {token, purpose} → {sub, username, purpose}
+```json
+{
+  "sessionToken": "<opaque>",
+  "session": {
+    "id": "<uuid>", "createdAt": "...", "lastSeenAt": "...",
+    "idleExpiresAt": 1730000000, "absoluteExpiresAt": 1730043200,
+    "clientId": "app", "userAgent": "...", "clientIp": "..."
+  },
+  "user": { "sub": "...", "username": "...", "name": "...", "...": "..." }
+}
 ```
 
-`POST /tokens/confirm` proves the token was minted for exactly that purpose and consumes it once, returning the identity it belongs to; the app then applies its own effect. That is **at most once** — if the app fails after confirm, the token is gone — so app effects must be idempotent or re-mintable. `password_reset` is rejected there (`400 use_password_reset_confirm`) because its effect belongs to the service. Tokens for deleted, deactivated, or banned accounts fail the same generic `401 invalid_token`.
+Session behavior:
 
-`password-reset/request` is rate-limited per identifier. Its response distinguishes found/not-found *for your server only* — render one generic message to browsers either way ("if an account exists, a link is on its way"), and only deliver a token when `found` is true. `identifier` is the username. Confirms are rate-limited per IP and answer one generic `401 invalid_token` for unknown/expired/consumed tokens. The service has no email field and no delivery: contact-address proofing is the app's, built on the generic token primitive if it wants one.
+- Idle TTL default 30 min, absolute TTL 12 h, touch interval 60 s. Touching
+  extends `idle_expires_at`, capped at `absolute_expires_at`.
+- A session is live only while `revoked_at IS NULL` and both expiry instants
+  are in the future. Validation also re-checks that the account is active,
+  not deleted, not banned, and the client is still enabled.
+- Logout revokes one session. Password change/reset, deactivation, ban, and
+  delete revoke all sessions in the same transaction as the state change.
+  Restore/unban require a fresh login.
+- `GET /sessions` returns `{items: [...]}` with the public session id, client,
+  timestamps, current marker, and revoke metadata where applicable.
+- `DELETE /sessions/{id}` revokes only a session owned by the caller; unknown
+  or other-user ids return 404.
 
-### Health
+Access-token minting:
 
 ```
-GET /healthz -> { "status": "ok" }   (503 { "status": "error" } if the database ping fails)
+POST /auth/api/v1/sessions/current/access-tokens
+{ "audience": "media", "scopes": ["media:read"], "ttlSeconds": 900 }
 ```
 
-Every fixed-shape response envelope is a named Go type in
-`auth-server/internal/httpapi/responses.go`, pinned by contract tests. See
-[`api-response-contracts.md`](api-response-contracts.md) for the inventory,
-the `settings` map exception, and how to change a response safely.
+The session's client must have every requested audience/scope registered. The
+response is `{token, expiresAt, audience, scopes, sessionId}`. TTL is capped at
+the `access_ttl_seconds` setting (default 900 s) and may not be below 60 s.
 
-## Authentication model
+## Client registry
 
-Three credentials, each with a different holder and lifetime:
+One registry covers first-party clients, service clients, and verifiers:
 
-| Credential | Header / parameter | Holder | Lifetime | Reusable? |
-|---|---|---|---|---|
-| Service token | `Authorization: Bearer <AUTH_API_TOKEN>` | Your app's server process | Deployment | Yes |
-| Access token | `Authorization: Bearer <token>` / app session cookie | The signed-in user (via your app) | Hours (`AUTH_ACCESS_TTL_SECONDS`) | Yes, until expiry/revocation |
-| Refresh token | Request body / app refresh cookie | Your app's server side only | Days (`AUTH_REFRESH_TTL_SECONDS`) | No — rotates on every use |
-| Account token | Email link corroborated by your app | The account holder | Minutes (`AUTH_TOKEN_TTL_SECONDS`) | No — single use, superseded by newer tokens |
+- `first_party`: may log users in and mint access tokens from a session. It has
+  no secret; its `client_id` is policy metadata bound at login, not a bearer
+  credential. The BFF registers it through the one-shot seed.
+- `service`: holds hashed secrets and is used by server-to-server callers.
+  With `can_introspect`, it may call the access/capability introspection
+  endpoints.
+- Every client declares its allowed `audiences` and per-audience `scopes`.
+  Scopes are opaque strings owned by the resource service; auth enforces only
+  the registered allowlist.
 
-- The **service token** authenticates your application to the management/introspection APIs. It is a deployment secret, not a user credential.
-- The **access token** is an HMAC-signed claim set (`typ`, `sub`, `username`, `name`, `tv` — the token-version snapshot — `fam` — the session family it belongs to — `jti`, `iat`, `exp`) minted at login. `fam` is required: tokens without it are rejected, there is no unbound format. Apps should validate it through `/me` or `/introspect` rather than sharing `AUTH_SIGNING_SECRET` — that secret never leaves the auth container.
-- The **refresh token** is opaque; only its SHA-256 digest is stored. Rotation + family reuse-detection make theft detectable and revocation immediate.
-- An **account token** is also opaque and hashed, single-use, and short-lived; it is minted for password reset, delivered by your app out-of-band (any channel), and presenting it is the credential.
+Management endpoints:
 
-## Recommended web app integration
+```
+PUT    /auth/api/v1/admin/clients/{clientId}     upsert (idempotent; seed-safe)
+GET    /auth/api/v1/admin/clients                list
+GET    /auth/api/v1/admin/clients/{clientId}     read
+POST   /auth/api/v1/admin/clients/{clientId}/secrets        create; raw secret returned once
+GET    /auth/api/v1/admin/clients/{clientId}/secrets        list metadata
+DELETE /auth/api/v1/admin/clients/{clientId}/secrets/{id}   revoke
+```
 
-1. **Keep the service token and signing secret server-side.** `AUTH_API_TOKEN` never ships to the browser; `AUTH_SIGNING_SECRET` never leaves the auth container at all.
-2. **Authorize roles in your app.** Store the auth `sub` alongside your own role assignments (for example a `user_roles(auth_sub, role)` table in your app database). Your admin/permission checks read the app's tables, never an auth-server field.
-3. **Proxy login through your app, and assert the client IP.** The login form posts to your server-side handler, which calls auth login/refresh server-side, sets httpOnly cookies (access + refresh), and asserts the original client IP in `X-Client-IP` (see [client-ip.md](client-ip.md) for the trust model). This keeps the backend-only boundary and makes the auth service's per-IP limits per-client instead of per-app-container. Never forward `X-Forwarded-For` or a browser-supplied value.
-4. **Validate on every request that matters.** Call `/me` (or introspect) when resolving the current user; a bumped `token_version` then logs the user out everywhere immediately.
-5. **Refresh server-side.** Rotate via the refresh endpoint from server actions/route handlers and rewrite both cookies. Refresh cookies should be httpOnly, secure, and short-scoped (`SameSite=Lax` or `Strict`).
-6. **Username 401/403/429 explicitly.** `invalid_credentials` is generic by design — show it verbatim. `account_disabled` only follows a correct password. `429` carries `Retry-After`.
-7. **Bootstrap the first admin with a one-shot seed job.** The app image ships a small `seed` command (the starter app compiles `scripts/seed.ts` to `dist/scripts/seed.js`, reusing `src/lib/initial-admin.ts`). `deploy.sh` starts auth, waits for health, runs `docker compose --profile seed run --rm seed`, then starts (or restarts) the app. The job uses the management API to create the env-configured admin when auth has no accounts and enforce its password, then writes the app-owned role through the app's own database layer; it refuses to unban or restore a deliberately banned or soft-deleted account and never touches other accounts. Credentials come from the owning env file (never baked-in production defaults), and the long-running app does not receive the admin password. Local development may keep a dev-only startup fallback that runs the same reconciliation function; production uses the explicit job. Direct `docker compose up` bypasses the job, so deploy through `deploy.sh` (or run the `seed` service yourself).
-8. **Offer a sessions screen.** List the signed-in user's sessions (`GET /sessions`) and let them revoke any of them (`DELETE /sessions/:familyId`); use management revoke-tokens for the nuclear option.
-9. **Forgot password:** your form calls `password-reset/request` server-side, you deliver the returned token through your chosen channel (in-app inbox, email, support-assisted) as a link built from your configured origin, and the reset page posts it to `password-reset/confirm`. Show the same message whether or not `found` is true. Completing a reset ends every existing session.
-10. **Treat audit metadata as sensitive.** Events contain account identifiers, IPs, and operation metadata (never passwords or tokens); failed-login events omit the submitted identifier because it may be a mistyped password. Restrict `GET /events` to your operators and prune with the GC endpoint's retention setting.
-11. **App-defined one-time flows (invites, channel verification, …):** mint with `POST /users/:sub/tokens {purpose, ttlSeconds?}`, deliver the token yourself, and confirm server-side with `POST /tokens/confirm {token, purpose}` before applying your effect. Keep the token out of logs and third-party requests, render one generic error for any failure, and make the effect idempotent (confirm is at-most-once). Use `GET /users/:sub/tokens` to track outstanding tokens.
+Only service clients may hold secrets. Secret creation returns the raw value
+once; only its SHA-256 digest is stored. A secret may have an `expiresAt` for
+overlap during rotation. Disabling a client invalidates its sessions at
+validation time; deleting is not the normal disable path.
 
-## Abuse resistance and limits
+## Access tokens and JWKS
+
+Access-token claims:
+
+```json
+{
+  "iss": "https://example.com",
+  "sub": "<user sub>",
+  "aud": "media",
+  "scope": "media:read media:write",
+  "client_id": "app",
+  "sid": "<session id>",
+  "jti": "<uuid>",
+  "iat": 1730000000,
+  "nbf": 1730000000,
+  "exp": 1730000900,
+  "token_use": "access"
+}
+```
+
+JOSE header: `alg="EdDSA"`, `kid="<RFC 7638 thumbprint>"`, `typ="at+jwt"`.
+One audience per token. No `tv`, no `fam`, no token-version claim.
+
+Public keys:
+
+```
+GET /auth/api/v1/jwks.json        backend network
+GET /.well-known/jwks.json        public through Caddy
+```
+
+The public response is `{keys:[{kty:"OKP",crv:"Ed25519",x,kid,alg:"EdDSA",use:"sig"}]}`
+with `Cache-Control: public, max-age=300` and an `ETag`. Private fields are
+never exposed. `/auth/*` remains 404 publicly; only the exact well-known path
+is proxied.
+
+Verifiers should:
+
+1. Cache the JWKS.
+2. Require `alg` in an allowlist (`EdDSA` only), require `kid`, and reject
+   `none`/HMAC.
+3. Check `iss`, `aud`, `token_use`, `exp`, `nbf`, and the required scope.
+4. On an unknown `kid`, refresh the JWKS once and retry.
+5. Bound cache age. Never fetch keys on every request.
+
+Introspection is the revocation-sensitive path:
+
+```
+POST /auth/api/v1/introspect
+{ "token": "<access token>", "audience": "media" }
+Authorization: Bearer <service client secret>
+```
+
+The verifier client must have `can_introspect`. An invalid/expired token or a
+revoked session returns `{"active": false}` with no identity data. An active
+response includes the user, client, session, audience, scope, JTI, and expiry.
+Rate limits key on the authenticated verifier client.
+
+## Capability tokens
+
+A capability is a signed statement authorizing a specific action on specific
+resources, with no user session required. Example claims:
+
+```json
+{
+  "iss": "https://example.com",
+  "sub": "user:<user-sub>",
+  "aud": "storage-proxy",
+  "purpose": "raw_asset_fetch",
+  "client_id": "ingestion",
+  "sid": "<session id, user-initiated only>",
+  "jti": "<uuid>",
+  "iat": 1730000000,
+  "nbf": 1730000000,
+  "exp": 1730000600,
+  "token_use": "capability",
+  "claims": {
+    "bucket": "media-raw",
+    "object_key": "job-8841/track.wav",
+    "max_bytes": 524288000
+  }
+}
+```
+
+JOSE header: `alg="EdDSA"`, `kid`, `typ="cap+jwt"`.
+
+- A purpose defines exactly one audience. A request cannot override `aud` or
+  `purpose`.
+- `sub` is `user:<sub>` for session-initiated capabilities and
+  `client:<clientId>` for service-initiated capabilities. Callers cannot
+  override it.
+- `sid` is present only for session-initiated capabilities. Introspection
+  checks that the session is still live.
+- Custom claims live under `claims`. Reserved names cannot be overridden, and
+  unknown claims are rejected.
+
+Purpose registry (management):
+
+```
+GET    /auth/api/v1/admin/capability-purposes
+PUT    /auth/api/v1/admin/capability-purposes/{name}
+GET    /auth/api/v1/admin/capability-purposes/{name}
+DELETE /auth/api/v1/admin/capability-purposes/{name}
+PUT    /auth/api/v1/admin/capability-purposes/{name}/minters
+```
+
+Each purpose defines `audience`, `description`, `defaultTtlSeconds`,
+`maxTtlSeconds`, a strict `claimSchema`, `revocable`,
+`requireIntrospection`, `maxMintsPerMinute`, `enabled`, and the service/session
+minter sets. Schemas are a deliberately small JSON subset: `required`,
+`properties` with `type` (`string`, `integer`, `number`, `boolean`), `enum`,
+`minimum`, `maximum`, `minLength`, `maxLength`, `pattern`, and `format`
+(`uuid`, `date-time`, `uri`). The object is flat, `additionalProperties` is
+always false, and property count/serialized size are bounded.
+
+Minting:
+
+```
+POST /auth/api/v1/capabilities
+{ "purpose": "raw_asset_fetch", "ttlSeconds": 300, "claims": { ... } }
+Authorization: Bearer <service client secret or session token>
+```
+
+The caller must be an assigned minter for that purpose. The service validates
+the caller, purpose, schema, reserved names, TTL, and rate limit, then signs and
+audits. Response: `{token, jti, expiresAt, purpose, audience, sub}`.
+
+Verification:
+
+```
+POST /auth/api/v1/capabilities/introspect
+{ "token": "<capability>", "audience": "storage-proxy", "purpose": "raw_asset_fetch" }
+Authorization: Bearer <verifier service client secret>
+```
+
+The verifier client must have `can_introspect`. The service validates the
+signature/issuer/audience/purpose/use/time window, the session when `sid` is
+present, and the revocation denylist. Invalid tokens return
+`{"active": false}`. Active responses include the claims payload.
+
+Revocation: short TTL is the primary control. Revoked `jti` values are stored
+only for revocable purposes and checked on introspection:
+`POST /auth/api/v1/admin/capabilities/revoke {token, reason?}`. Purposes with
+`requireIntrospection` must not be validated locally. Local verification is
+bounded by TTL or the verifier's explicit cache policy.
+
+## Management API
+
+`Authorization: Bearer <AUTH_API_TOKEN>`; backend network only.
+
+### Users
+
+```
+POST   /admin/users                         create
+GET    /admin/users                         list (?limit=&offset=&q=&username=&deleted=true)
+GET    /admin/users/{sub}                   read
+PATCH  /admin/users/{sub}                   {username?, name?, isActive?}
+DELETE /admin/users/{sub}                   soft-delete (?purge=true hard-deletes)
+POST   /admin/users/{sub}/restore           restore a tombstone
+POST   /admin/users/{sub}/ban               {durationSeconds, reason?}
+POST   /admin/users/{sub}/unban             lift a ban
+POST   /admin/users/{sub}/password          admin reset; revokes sessions only when changed
+```
+
+Creation rules: `username` is 3–254 chars (`[A-Za-z0-9._@+-]`, unique
+case-insensitively; email-shaped values are allowed), `name` is 1–128 chars,
+and `password` must satisfy `password_min_length` (max 1024). A soft-deleted
+account keeps its username reserved (`409 username_reserved`); purging is a
+deliberate two-step (`DELETE` then `DELETE ?purge=true`). Soft-deleted accounts
+are invisible to normal reads and can be restored. Restore does not clear an
+unexpired ban and does not resurrect old sessions.
+
+Ban is a timed state (`durationSeconds` 1–315360000). Login after a correct
+password returns `403 {"error":"account_banned","bannedUntil":...}`. Ban revokes
+all sessions atomically; unban does not restore them — sign in again.
+
+### Sessions
+
+```
+GET    /admin/users/{sub}/sessions                  active by default; ?includeRevoked=true
+DELETE /admin/users/{sub}/sessions/{id}             revoke one
+POST   /admin/users/{sub}/sessions/revoke-all       revoke all
+```
+
+### Account tokens
+
+```
+POST /admin/users/{sub}/account-tokens              {purpose, ttlSeconds?} -> {token, expiresAt, purpose}
+GET  /admin/users/{sub}/account-tokens              metadata (?purpose=&limit=&offset=)
+POST /admin/account-tokens/confirm                  {token, purpose} -> consume
+POST /admin/password-reset/request                  {identifier} -> {found, token?, expiresAt?}
+```
+
+Account tokens are 256-bit random, single-use, stored as SHA-256 digests,
+purpose-bound, and expire after the configured TTL (default 3600 s; a mint may
+request 60 s–7 days). Issuing a new token for the same user/purpose consumes
+older unconsumed tokens. Password changes consume outstanding reset tokens.
+`password_reset` is rejected by the generic confirm endpoint; use
+`/password-reset/confirm` so the service owns the effect. The app delivers the
+token out-of-band.
+
+### Clients, purposes, settings, operations
+
+```
+GET/PUT/DELETE  /admin/clients...
+GET/PUT/DELETE  /admin/capability-purposes...
+GET/PATCH       /admin/settings
+GET             /admin/events                       (?sub=&type=&limit=&offset=)
+GET             /admin/stats
+POST            /admin/maintenance/gc
+GET             /admin/keys
+POST            /admin/keys/rotate
+POST            /admin/keys/emergency-rotate
+```
+
+`/admin/events` lists the audit log; metadata never contains passwords, raw
+tokens, or secret values. `/admin/stats` returns counters, user/session/client/
+purpose counts, and current settings. GC prunes expired/revoked sessions,
+expired account tokens, aged audit events, expired capability revocations, and
+retirable keys.
+
+## Key management
+
+Keys live in `AUTH_KEY_DIR` (default `AUTH_DATA_DIR/keys`):
+
+- The service self-initializes an empty directory with one active Ed25519 key.
+- Metadata `keys.json` records version, active `kid`, and per-key status
+  (`active`, `retiring`, `retired`), creation/activation/retirement instants.
+- `kid` is the RFC 7638 thumbprint of the public key.
+- Startup fails closed on corrupt metadata, a missing active key, orphan key
+  files without metadata, or private-key permissions broader than `0600`.
+
+Scheduled rotation:
+
+```
+POST /auth/api/v1/admin/keys/rotate
+```
+
+Generates a new key, adds it to JWKS, marks the previous active key `retiring`,
+and activates the new key. The retiring key remains in JWKS until
+`max(access_ttl, capability_max_ttl) + clock_skew + 300 s`, then GC removes it.
+Verifiers refresh on an unknown `kid`.
+
+Emergency rotation:
+
+```
+POST /auth/api/v1/admin/keys/emergency-rotate
+```
+
+Activates a new key, removes every prior key from JWKS immediately, revokes all
+sessions, and audits the event. Existing access/capability JWTs fail
+verification; users must log in again. This is the response to key compromise,
+not routine rotation.
+
+`GET /admin/keys` returns metadata only; key files are never returned by the
+API. Back up the key directory with the database. Losing keys invalidates
+outstanding JWTs; existing sessions can mint new tokens once a key exists.
+
+## Schema guard and destructive reset
+
+`PRAGMA user_version = 1` records the current schema. Startup behavior:
+
+- version 0 with no user tables → create the current schema and set version 1;
+- version 0 with old tables → fail with a reset message;
+- version 1 → proceed;
+- any other version → fail with a reset message.
+
+There is no in-app migration, no compatibility read, and no dual schema. This
+is an initialization guard per the toolkit's migration policy.
+
+Reset runbook (destructive: auth identities and app roles keyed by `sub` are
+lost):
+
+1. Back up the deployment (`./backup.sh`), including `data/auth/db` and
+   `data/auth/keys`.
+2. Stop the deployment (`./down.sh`).
+3. Move or remove `HOST_AUTH_DATA_DIR`.
+4. Run `./deploy.sh` (or start auth and the seed job) so auth initializes a
+   fresh database and key set and the seed registers the first-party client and
+   configured admin.
+5. Reconcile app-owned data keyed by `auth_sub` (for example `user_roles`) for
+   the recreated accounts.
+
+An identity-preserving migration is future operator tooling, not startup logic.
+
+## Recommended app integration
+
+1. **Keep every credential server-side.** `AUTH_API_TOKEN` and session tokens
+   never reach browser JavaScript. Access tokens are minted server-to-server.
+2. **Own authorization in the app.** Store the auth `sub` alongside local role
+   assignments (for example `user_roles(auth_sub, role)`). Admin checks read
+   the app database, never an auth field.
+3. **Proxy login through the app.** The server action posts
+   `{identifier, password, clientId}` to auth, sets one `__Host-` session
+   cookie (`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`), and
+   asserts the original client IP in `X-Client-IP`. Never forward
+   `X-Forwarded-For`.
+4. **Resolve identity with the session.** Call `GET /sessions/current` on each
+   request that matters. Use request-scoped memoization only; do not add a
+   cross-request identity cache by default.
+5. **Logout** calls `DELETE /sessions/current` and clears the cookie.
+6. **Password change** calls `/change-password` and replaces the cookie with
+   the returned fresh session token.
+7. **Seed the first-party client** from the app's one-shot seed:
+   `PUT /admin/clients/{AUTH_CLIENT_ID}` with the app's audiences/scopes, then
+   reconcile the configured admin. The seed is idempotent.
+8. **Access tokens** are for server-to-server calls. Mint with the session
+   token, send to the resource service, and let that service verify locally via
+   JWKS. Use `/introspect` for revocation-sensitive operations.
+9. **Capabilities** are for resource operations without a session (signed
+   download/upload links, webhooks). Mint from a service client or a permitted
+   session; verifiers check the purpose/audience and, when required, call
+   introspection.
+10. **Session UI:** list/revoke by public session id; show client, created,
+    last seen, idle/absolute expiry, and the current marker. Admin routes can
+    list/revoke another user's sessions.
+
+Roles remain in the app. The auth database cannot answer "is this user an
+admin here?".
+
+## Abuse resistance
 
 | Layer | Control |
 |---|---|
-| Network | Backend-only: no public route, no host ports; Caddy 404s `/auth/*` |
-| Login | Per-IP **and** per-identifier fixed-window limits; generic errors; dummy scrypt verify for unknown identifiers |
-| Authenticated mutations | Password changes: per-IP request limit plus per-account failed-proof limit and audit. `PATCH /me` / `revoke`: per-IP and per-account volume limits |
-| Tokens | Short-lived access tokens; rotating refresh tokens with family reuse-detection; `token_version` revocation |
-| Passwords | Scrypt (`salt:hash`, 64-byte key), configurable minimum length, per-user salts |
-| Storage | Refresh/account tokens hashed (SHA-256) at rest; expired tokens pruned via the GC endpoint |
-| Recovery | Account tokens single-use, ≤1h by guidance, superseded by newer ones; reset requests rate-limited per identifier with generic app-facing responses; completing a reset revokes all sessions |
+| Network | Backend-only; no public route except the exact JWKS path |
+| Login | Per-IP and per-identifier fixed-window limits; generic errors; dummy password verify for unknown identifiers |
+| Authenticated mutations | Per-IP/per-account limits; failed current-password proofs counted and cleared on success |
+| Tokens | Short access TTL; session revocation; capability TTL caps and per-client rate limits |
+| Passwords | Scrypt (`salt:hash`), configurable minimum, per-user salts |
+| Storage | Session/account tokens and client secrets hashed at rest; JWTs asymmetric |
+| Recovery | Account tokens single-use, purpose-bound, superseded; reset revokes all sessions; requests rate-limited |
 
-Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md) (this service is backend-only, so it accepts the app tier's `X-Client-IP` assertion from a private peer). The per-identifier login limit counts **failed** attempts only and is cleared by a successful login, so a known username cannot be locked out; per-IP buckets are per real client when the app forwards the IP (otherwise all users share the app container's bucket).
+Rate limiting keys on the client IP resolved per [client-ip.md](client-ip.md).
+The service is backend-only, so it accepts the app tier's `X-Client-IP`
+assertion from a private peer; a shell/container peer that is not private is
+not trusted.
 
 ## Security model
 
-- **No anonymous account creation:** accounts are made only through the service-token management API (including the one-shot seed job), never by a public sign-up endpoint in this framework or by tooling that writes the database directly.
-- **No role data:** the auth DB cannot answer "is this user an admin here?" — that is unrepresentable by design, so a profile leak carries no privilege information.
-- **Enumeration resistance:** one generic login error, case-insensitive username uniqueness enforced at the index level, and no password hashes in any response.
-- **Revocation is real:** unlike a purely stateless JWT, every validation path re-checks account state and `token_version` in the database.
-- **Recovery tokens are bearer credentials:** 256-bit random, hashed at rest, single-use, superseded by newer tokens, expired within `AUTH_TOKEN_TTL_SECONDS`, and their confirmations are rate-limited. Completing a password reset revokes all existing sessions and invalidates other outstanding reset tokens. Build reset links from your own configured origin, never from request headers.
-- **Auditability:** mutating operations append events (creation, updates, deletion/restore/purge, password changes, token issuance, logins, revocations, reuse detection). Events never contain passwords or token values, and failed-login events do not store the submitted identifier at all — a mistyped password must not become an audit record.
-
-## Design boundaries
-
-Decisions other apps should plan around — these are deliberate, not oversights. Changing them needs explicit direction (see `TODO.md`):
-
-- **Identity is username-only.** Every account has a required, unique `username` (the sole login identifier; email-shaped values are allowed when an app wants email-as-username) and a display `name`. There is no email field, no contact verification, and no delivery channel in this service: password-reset tokens are issued for the app to deliver however it chooses (in-app inbox, email, support-assisted), and contact details/proofing live in the app. This keeps kiosk-style deployments (no email at all) and future message-service deployments first-class rather than special cases.
-- **Token format is service-specific (decision):** access tokens are this service's HMAC format, not JWTs — there is no JWKS or offline verification. Always validate through `/me` or `/introspect`, which are also the revocation-authoritative paths. Revisit only if external verifiers or an OIDC provider role become real requirements (see below). Tokens are family-bound (`fam` required); there is no unbound token format and no compatibility path for one.
-- **Revocation granularities are separate (decision):** single-token, session, and global (`token_version`) revocation are three distinct operations with distinct scopes — revoking one token does not kill its session, and revoking one session does not sign the user out elsewhere. This keeps routine per-device hygiene from becoming global sign-out, and keeps incident response (password reset, revoke-tokens) an explicit, auditable act.
-- **Deliberately not chosen, not missing:** MFA/passkeys, JWT/JWKS/OIDC provider flows, and external-IdP linking are out of scope for this design — future support remains an option if a deployment needs it (see below and `TODO.md`); nothing here promises or schedules it.
-
-## Deliberately not chosen: MFA, passkeys, JWT/OIDC
-
-TOTP MFA, WebAuthn passkeys, JWT/JWKS/OIDC provider flows, and external-IdP linking are **deliberately not chosen in this design for now** — a scope decision about this framework, not missing work and not a promise. Future support remains an option if a deployment's needs change the calculus:
-
-- Both are more advanced auth features than password login. Passkeys in particular need browser/platform authenticator support, a registered origin/RP configuration per site, and a coherent mobile-app story before they feel finished rather than bolted on.
-- Each adds enrollment, recovery, and support surface (lost authenticators, locked-out admins) that is disproportionate for a deployment starter whose sites mostly need "admins can sign in securely and sessions can be revoked."
-- The boundary is chosen so they can be added later without redesign: session issuance already separates password verification (`POST /login`) from token minting (`issueTokenPair`), so a second factor would slot between the two, and refresh/management/revocation semantics would not change.
-
-See `TODO.md`: these are recorded as not-chosen options requiring explicit direction, not as planned work. The same applies to JWT/JWKS/OIDC provider support — the current HMAC token format is the deliberate choice for this deployment shape (see Design boundaries), and a future deployment that needs external verification is where that decision would be revisited.
+- **No anonymous account creation.** Accounts exist only through the
+  management API or the one-shot seed job.
+- **No role data in auth.** A profile leak cannot reveal app privileges.
+- **Enumeration resistance.** Generic login errors, case-insensitive unique
+  usernames, no password hashes in responses.
+- **Revocation is real for introspection.** Session revocation immediately
+  affects current-session, access introspection, and session-derived
+  capabilities. Locally verified tokens remain valid until expiry; access TTL
+  is deliberately short.
+- **Strict token classes.** `token_use` and JOSE `typ` separate access and
+  capability tokens; session tokens are opaque and rejected by verifier paths.
+  Negative tests cover cross-class confusion.
+- **Keys fail closed.** Corrupt metadata, missing keys, or open permissions stop
+  startup rather than generating a replacement that invalidates outstanding
+  tokens.
+- **Auditability.** Mutations append events; events never contain passwords,
+  raw tokens, secret values, or sensitive capability claims.
+- **Capability authority is bounded.** Per-client secrets, purpose/minter
+  allowlists, strict schemas, short TTLs, audit, and rate limits constrain
+  minting.
 
 ## Development
 
 ```bash
 cd auth-server
-go run ./cmd/server   # or: go build -o server ./cmd/server && ./server
+go run ./cmd/server          # or: go build -o server ./cmd/server && ./server
 go vet ./...
 go test -race ./...
+gofmt -l .
 ```
+
+The healthcheck subcommand is used by Compose:
+
+```bash
+./server healthcheck
+```
+
+The service reads `AUTH_HOST`/`AUTH_PORT`, `AUTH_DATA_DIR`, `AUTH_DB_PATH`,
+`AUTH_KEY_DIR`, `AUTH_ISSUER`, `AUTH_API_TOKEN`, and `LOG_LEVEL`. All other
+policy is DB-backed.
+
+## Design boundaries
+
+- Identity is username-only. There is no email field, contact verification, or
+  delivery channel; the app delivers account tokens.
+- There is no refresh token, no access-token denylist, and no `token_version`.
+  The session is the revocation unit.
+- The auth service does not perform app authorization, roles, permissions, or
+  resource policy.
+- There is no migration path from the old HMAC/refresh schema. Use the
+  destructive reset runbook above.
+- Media's existing HMAC links are not migrated by this redesign; capability
+  adoption is a separate consumer change.
+- Multi-replica coordination, OIDC/third-party clients, MFA/passkeys, and a
+  reusable verifier library are out of scope. Each consuming service owns its
+  verifier implementation.

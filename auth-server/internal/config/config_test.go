@@ -24,6 +24,29 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DBPath != filepath.Join(wd, "data", "auth", "db", "auth.db") {
 		t.Fatalf("db path = %q", cfg.DBPath)
 	}
+	if cfg.KeyDir != filepath.Join(wd, "data", "auth", "keys") {
+		t.Fatalf("key dir = %q", cfg.KeyDir)
+	}
+	if cfg.Issuer != "http://auth:8082" {
+		t.Fatalf("issuer = %q", cfg.Issuer)
+	}
+}
+
+func TestIssuerAndKeyDir(t *testing.T) {
+	cfg, err := Load(getenv(map[string]string{
+		"AUTH_DATA_DIR": "/srv/auth",
+		"AUTH_ISSUER":   " https://example.com/ ",
+		"AUTH_KEY_DIR":  " /srv/auth/keys ",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Issuer != "https://example.com" {
+		t.Fatalf("issuer = %q", cfg.Issuer)
+	}
+	if cfg.KeyDir != "/srv/auth/keys" {
+		t.Fatalf("key dir = %q", cfg.KeyDir)
+	}
 }
 
 func TestWhitespaceValues(t *testing.T) {

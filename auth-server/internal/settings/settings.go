@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
@@ -24,13 +25,21 @@ type Definition struct {
 }
 
 var definitions = []Definition{
-	{Key: "access_ttl_seconds", Label: "Access token lifetime", Default: 28800, Min: 60, Max: 604800, Unit: "seconds"},
-	{Key: "refresh_ttl_seconds", Label: "Refresh token lifetime", Default: 2592000, Min: 3600, Max: 7776000, Unit: "seconds"},
+	{Key: "session_idle_ttl_seconds", Label: "Session idle lifetime", Default: 1800, Min: 60, Max: 86400, Unit: "seconds"},
+	{Key: "session_absolute_ttl_seconds", Label: "Session absolute lifetime", Default: 43200, Min: 300, Max: 2592000, Unit: "seconds"},
+	{Key: "session_touch_interval_seconds", Label: "Session last-seen write interval", Default: 60, Min: 0, Max: 3600, Unit: "seconds"},
+	{Key: "access_ttl_seconds", Label: "Access token lifetime", Default: 900, Min: 300, Max: 3600, Unit: "seconds"},
+	{Key: "clock_skew_seconds", Label: "Token clock skew tolerance", Default: 60, Min: 0, Max: 300, Unit: "seconds"},
 	{Key: "token_ttl_seconds", Label: "Default account-token lifetime", Default: 3600, Min: 60, Max: 3600, Unit: "seconds"},
+	{Key: "capability_default_ttl_seconds", Label: "Default capability lifetime", Default: 300, Min: 60, Max: 3600, Unit: "seconds"},
+	{Key: "capability_max_ttl_seconds", Label: "Maximum capability lifetime", Default: 3600, Min: 60, Max: 86400, Unit: "seconds"},
+	{Key: "capability_mint_rate_limit_per_client", Label: "Capability mints per client/purpose", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "capability_introspect_rate_limit_per_client", Label: "Capability introspection requests per client", Default: 600, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "access_introspect_rate_limit_per_client", Label: "Access introspection requests per client", Default: 600, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "access_token_mint_rate_limit_per_session", Label: "Access-token mints per session", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "password_min_length", Label: "Minimum password length", Default: 8, Min: 1, Max: 128},
 	{Key: "login_rate_limit_per_ip", Label: "Login attempts per IP", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
-	{Key: "login_rate_limit_per_identifier", Label: "Login attempts per username", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
-	{Key: "refresh_rate_limit_per_ip", Label: "Refresh attempts per IP", Default: 30, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "login_rate_limit_per_identifier", Label: "Failed logins per username", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "token_confirm_rate_limit_per_ip", Label: "Token confirm attempts per IP", Default: 30, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "change_password_rate_limit_per_ip", Label: "Password change attempts per IP", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "change_password_rate_limit_per_identifier", Label: "Password change failures per account", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
@@ -58,6 +67,7 @@ type Store struct {
 // New seeds absent rows from `seeds` (raw env values) and loads the stored
 // values. A row that already exists is never rewritten.
 func New(ctx context.Context, db *store.Store, seeds map[string]string) (*Store, error) {
+	now := time.Now().Unix()
 	for _, def := range definitions {
 		existing, err := db.GetSetting(ctx, def.Key)
 		if err != nil {
@@ -73,7 +83,7 @@ func New(ctx context.Context, db *store.Store, seeds map[string]string) (*Store,
 				parsed = n
 			}
 		}
-		if err := db.SetSetting(ctx, def.Key, strconv.Itoa(clamp(def, parsed))); err != nil {
+		if err := db.SetSetting(ctx, def.Key, strconv.Itoa(clamp(def, parsed)), now); err != nil {
 			return nil, err
 		}
 	}
@@ -119,8 +129,7 @@ func (s *Store) Definitions() []Definition {
 }
 
 // Patch is a dynamic settings update: setting names mapped to their raw JSON
-// values. Update validates every key against the definition table, so a struct
-// cannot model this payload.
+// values. Update validates every key against the definition table.
 type Patch map[string]json.RawMessage
 
 func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error) {
@@ -138,24 +147,37 @@ func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error)
 		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < float64(def.Min) || number > float64(def.Max) {
 			return nil, apierr.New(400, "invalid_setting: "+key+" ("+strconv.Itoa(def.Min)+"-"+strconv.Itoa(def.Max)+")")
 		}
-		value := int(math.Round(number))
-		updates = append(updates, update{key: key, value: value})
+		updates = append(updates, update{key: key, value: int(math.Round(number))})
 	}
 	if len(updates) == 0 {
 		return nil, apierr.New(400, "no_settings_provided")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	next := make(map[string]int, len(s.values))
+	for key, value := range s.values {
+		next[key] = value
+	}
+	for _, item := range updates {
+		next[item.key] = item.value
+	}
+	if next["session_idle_ttl_seconds"] > next["session_absolute_ttl_seconds"] {
+		return nil, apierr.New(400, "session_idle_ttl_seconds must not exceed session_absolute_ttl_seconds")
+	}
+	if next["session_touch_interval_seconds"] > next["session_idle_ttl_seconds"] {
+		return nil, apierr.New(400, "session_touch_interval_seconds must not exceed session_idle_ttl_seconds")
+	}
+	if next["capability_default_ttl_seconds"] > next["capability_max_ttl_seconds"] {
+		return nil, apierr.New(400, "capability_default_ttl_seconds must not exceed capability_max_ttl_seconds")
+	}
 	values := make(map[string]string, len(updates))
 	for _, item := range updates {
 		values[item.key] = strconv.Itoa(item.value)
 	}
-	if err := s.db.SetSettings(ctx, values); err != nil {
+	if err := s.db.SetSettings(ctx, values, time.Now().Unix()); err != nil {
 		return nil, err
 	}
-	for _, item := range updates {
-		s.values[item.key] = item.value
-	}
+	s.values = next
 	copyValues := make(map[string]int, len(s.values))
 	for key, value := range s.values {
 		copyValues[key] = value
@@ -163,8 +185,6 @@ func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error)
 	return copyValues, nil
 }
 
-// toFloat accepts JSON numbers only; numeric strings have never been valid
-// setting values in this service.
 func toFloat(raw json.RawMessage) (float64, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] == '"' {

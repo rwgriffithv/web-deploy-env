@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,11 +21,43 @@ func openTest(t *testing.T) *Store {
 
 func seedUser(t *testing.T, s *Store, username string) *UserRecord {
 	t.Helper()
-	user, err := s.InsertUser(context.Background(), NewUser{Sub: "sub-" + username, Username: username, Name: username, PasswordHash: "salt:hash"})
+	user, err := s.InsertUser(context.Background(), NewUser{
+		Sub: "sub-" + username, Username: username, Name: username, PasswordHash: "salt:hash",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return user
+}
+
+func seedClient(t *testing.T, s *Store, clientID, kind string, canIntrospect bool, audience string, scopes ...string) *Client {
+	t.Helper()
+	client, err := s.UpsertClient(context.Background(), UpsertClient{
+		ClientID: clientID, Name: clientID, Kind: kind, Enabled: true,
+		CanIntrospect: canIntrospect, Audiences: []string{audience},
+		Scopes: map[string][]string{audience: scopes},
+	}, 1_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func seedSession(t *testing.T, s *Store, user *UserRecord, clientID, id string, created, idle, absolute int64) *SessionRecord {
+	t.Helper()
+	record := NewSession{
+		ID: id, Sub: user.Sub, TokenHash: "hash-" + id,
+		CreatedAt: created, LastSeenAt: created,
+		IdleExpiresAt: idle, AbsoluteExpiresAt: absolute, ClientID: clientID,
+	}
+	if err := s.CreateSession(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := s.GetSessionByID(context.Background(), id)
+	if err != nil || stored == nil {
+		t.Fatalf("get session %s: %v", id, err)
+	}
+	return stored
 }
 
 func TestStoreHonorsCanceledContext(t *testing.T) {
@@ -73,52 +107,61 @@ func TestUsers(t *testing.T) {
 	if items, _ := s.ListUsers(context.Background(), ListUsersOptions{Limit: 10, Username: "ALICE"}); len(items) != 1 {
 		t.Fatal("exact username filter")
 	}
-	if _, err := s.SoftDeleteUser(context.Background(), user.Sub); err != nil {
+	if _, err := s.SoftDeleteUser(context.Background(), user.Sub, 2_000); err != nil {
 		t.Fatal(err)
 	}
 	if items, _ := s.ListUsers(context.Background(), ListUsersOptions{Limit: 10, Username: "alice"}); len(items) != 0 {
 		t.Fatal("soft-deleted users are hidden")
 	}
+	if deleted, _ := s.ListUsers(context.Background(), ListUsersOptions{Limit: 10, Deleted: true}); len(deleted) != 1 {
+		t.Fatalf("deleted list = %d", len(deleted))
+	}
 }
 
 func TestUserLifecycle(t *testing.T) {
 	s := openTest(t)
+	client := seedClient(t, s, "app", "first_party", false, "app", "profile:read")
 	user := seedUser(t, s, "alice")
 
 	name := "Alice A."
-	updated, err := s.UpdateProfile(context.Background(), user.Sub, ProfilePatch{Name: &name})
+	updated, err := s.UpdateProfile(context.Background(), user.Sub, ProfilePatch{Name: &name}, 2_000)
 	if err != nil || updated == nil || updated.Name != "Alice A." {
 		t.Fatalf("update profile: %v", err)
 	}
-	if err := s.SetPasswordAndRevoke(context.Background(), user.Sub, "new:hash"); err != nil {
+
+	seedSession(t, s, user, client.ClientID, "sid-1", 1_000, 2_000, 10_000)
+	if err := s.SetPasswordAndRevoke(context.Background(), user.Sub, "new:hash", 3_000); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := s.GetUserBySub(context.Background(), user.Sub)
-	if after.TokenVersion != user.TokenVersion+1 || after.PasswordHash != "new:hash" {
-		t.Fatal("password change bumps token version")
+	if after.PasswordHash != "new:hash" {
+		t.Fatal("password change")
+	}
+	if session, _ := s.GetSessionByID(context.Background(), "sid-1"); session == nil || session.RevokedAt == nil {
+		t.Fatal("password change must revoke sessions")
 	}
 
-	banned, _ := s.BanUser(context.Background(), user.Sub, 100, nil)
-	if !banned.IsBanned(99) || banned.IsBanned(100) {
+	banned, _ := s.BanUser(context.Background(), user.Sub, 3_100, nil, 3_050)
+	if !banned.IsBanned(3_099) || banned.IsBanned(3_100) {
 		t.Fatal("ban is live until its timestamp")
 	}
-	if unbanned, _ := s.UnbanUser(context.Background(), user.Sub); unbanned.IsBanned(1) {
+	if unbanned, _ := s.UnbanUser(context.Background(), user.Sub, 3_200); unbanned.IsBanned(3_201) {
 		t.Fatal("unban clears the ban")
 	}
 
-	if deleted, _ := s.SoftDeleteUser(context.Background(), user.Sub); !deleted {
+	if deleted, _ := s.SoftDeleteUser(context.Background(), user.Sub, 4_000); !deleted {
 		t.Fatal("soft delete")
 	}
-	if deleted, _ := s.SoftDeleteUser(context.Background(), user.Sub); deleted {
+	if deleted, _ := s.SoftDeleteUser(context.Background(), user.Sub, 4_000); deleted {
 		t.Fatal("second soft delete is a no-op")
 	}
-	if restored, _ := s.RestoreUser(context.Background(), user.Sub); restored == nil || restored.DeletedAt != nil {
+	if restored, _ := s.RestoreUser(context.Background(), user.Sub, 4_100); restored == nil || restored.DeletedAt != nil {
 		t.Fatal("restore")
 	}
-	if _, err := s.RestoreUser(context.Background(), user.Sub); err != nil {
-		t.Fatal(err)
+	if restored, err := s.RestoreUser(context.Background(), user.Sub, 4_200); err != nil || restored != nil {
+		t.Fatalf("restoring a live user must be a no-op, got %v %v", restored, err)
 	}
-	if _, err := s.SoftDeleteUser(context.Background(), user.Sub); err != nil {
+	if _, err := s.SoftDeleteUser(context.Background(), user.Sub, 4_300); err != nil {
 		t.Fatal(err)
 	}
 	if purged, _ := s.PurgeUser(context.Background(), user.Sub); !purged {
@@ -131,36 +174,32 @@ func TestUserLifecycle(t *testing.T) {
 
 func TestSetPasswordAndRevoke(t *testing.T) {
 	s := openTest(t)
+	client := seedClient(t, s, "app", "first_party", false, "app", "profile:read")
 	user := seedUser(t, s, "alice")
-	if err := s.InsertRefresh(context.Background(), NewRefresh{
-		Jti: "jti-1", Sub: user.Sub, FamilyID: "fam-1", TokenHash: "refresh-hash",
-		TokenVersion: user.TokenVersion, ExpiresAt: 2_000_000,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	seedSession(t, s, user, client.ClientID, "sid-1", 1_000, 2_000, 10_000)
 	if err := s.IssueAccountToken(context.Background(), NewAccountToken{
 		Jti: "token-1", Sub: user.Sub, Purpose: "password_reset",
 		TokenHash: "reset-hash", ExpiresAt: 2_000_000,
-	}); err != nil {
+	}, 1_000); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := s.SetPasswordAndRevoke(context.Background(), user.Sub, "new:hash"); err != nil {
+	if err := s.SetPasswordAndRevoke(context.Background(), user.Sub, "new:hash", 5_000); err != nil {
 		t.Fatal(err)
 	}
 	after, err := s.GetUserBySub(context.Background(), user.Sub)
 	if err != nil || after == nil {
 		t.Fatalf("get user: %v", err)
 	}
-	if after.TokenVersion != user.TokenVersion+1 || after.PasswordHash != "new:hash" {
-		t.Fatal("password change must bump the token version")
+	if after.PasswordHash != "new:hash" {
+		t.Fatal("password change must update the hash")
 	}
-	refresh, err := s.GetRefreshByHash(context.Background(), "refresh-hash")
-	if err != nil || refresh == nil {
-		t.Fatalf("get refresh: %v", err)
+	session, err := s.GetSessionByID(context.Background(), "sid-1")
+	if err != nil || session == nil {
+		t.Fatalf("get session: %v", err)
 	}
-	if refresh.RevokedAt == nil {
-		t.Fatal("password change must revoke refresh tokens")
+	if session.RevokedAt == nil || session.RevokeReason == nil || *session.RevokeReason != "password_change" {
+		t.Fatal("password change must revoke sessions")
 	}
 	reset, err := s.GetAccountTokenByHash(context.Background(), "reset-hash")
 	if err != nil || reset == nil {
@@ -173,15 +212,17 @@ func TestSetPasswordAndRevoke(t *testing.T) {
 
 func TestSetPasswordWithResetToken(t *testing.T) {
 	s := openTest(t)
+	client := seedClient(t, s, "app", "first_party", false, "app", "profile:read")
 	user := seedUser(t, s, "alice")
+	seedSession(t, s, user, client.ClientID, "sid-1", 1_000, 2_000, 10_000)
 	if err := s.IssueAccountToken(context.Background(), NewAccountToken{
 		Jti: "reset-1", Sub: user.Sub, Purpose: "password_reset",
 		TokenHash: "reset-hash", ExpiresAt: 2_000_000,
-	}); err != nil {
+	}, 1_000); err != nil {
 		t.Fatal(err)
 	}
 
-	changed, err := s.SetPasswordWithResetToken(context.Background(), user.Sub, "other-token", "new:hash")
+	changed, err := s.SetPasswordWithResetToken(context.Background(), user.Sub, "other-token", "new:hash", 5_000)
 	if err != nil || changed {
 		t.Fatalf("mismatched token: changed=%v err=%v", changed, err)
 	}
@@ -197,7 +238,7 @@ func TestSetPasswordWithResetToken(t *testing.T) {
 		t.Fatalf("rejected token must stay unconsumed: %+v %v", reset, err)
 	}
 
-	changed, err = s.SetPasswordWithResetToken(context.Background(), user.Sub, "reset-1", "new:hash")
+	changed, err = s.SetPasswordWithResetToken(context.Background(), user.Sub, "reset-1", "new:hash", 5_100)
 	if err != nil || !changed {
 		t.Fatalf("reset: changed=%v err=%v", changed, err)
 	}
@@ -205,15 +246,18 @@ func TestSetPasswordWithResetToken(t *testing.T) {
 	if err != nil || after == nil {
 		t.Fatalf("get user: %v", err)
 	}
-	if after.PasswordHash != "new:hash" || after.TokenVersion != user.TokenVersion+1 {
-		t.Fatal("reset must update the password and bump the token version")
+	if after.PasswordHash != "new:hash" {
+		t.Fatal("reset must update the password")
 	}
 	reset, err = s.GetAccountTokenByHash(context.Background(), "reset-hash")
 	if err != nil || reset == nil || reset.ConsumedAt == nil {
 		t.Fatalf("reset token must be consumed: %+v %v", reset, err)
 	}
+	if session, _ := s.GetSessionByID(context.Background(), "sid-1"); session == nil || session.RevokedAt == nil {
+		t.Fatal("reset must revoke sessions")
+	}
 
-	changed, err = s.SetPasswordWithResetToken(context.Background(), user.Sub, "reset-1", "third:hash")
+	changed, err = s.SetPasswordWithResetToken(context.Background(), user.Sub, "reset-1", "third:hash", 5_200)
 	if err != nil || changed {
 		t.Fatalf("reused token: changed=%v err=%v", changed, err)
 	}
@@ -223,39 +267,226 @@ func TestSetPasswordWithResetToken(t *testing.T) {
 	}
 }
 
-func TestRefreshTokens(t *testing.T) {
+func TestSessions(t *testing.T) {
 	s := openTest(t)
+	client := seedClient(t, s, "app", "first_party", false, "app", "profile:read")
 	user := seedUser(t, s, "alice")
-	now := int64(1_000_000)
-	first := NewRefresh{Jti: "jti-1", Sub: user.Sub, FamilyID: "fam-1", TokenHash: "hash-1", TokenVersion: 1, ExpiresAt: now + 3600}
-	if err := s.InsertRefresh(context.Background(), first); err != nil {
+	base := int64(1_000_000)
+
+	record := seedSession(t, s, user, client.ClientID, "sid-1", base, base+1_800, base+43_200)
+	if record.TokenHash != "hash-sid-1" || record.ClientID != "app" {
+		t.Fatalf("session: %+v", record)
+	}
+	if found, _ := s.GetSessionByTokenHash(context.Background(), "hash-sid-1"); found == nil || found.ID != "sid-1" {
+		t.Fatal("lookup by token hash")
+	}
+	if found, _ := s.GetSessionByTokenHash(context.Background(), "missing"); found != nil {
+		t.Fatal("unknown token hash is nil")
+	}
+
+	// Touching inside the interval is a no-op.
+	if err := s.TouchSession(context.Background(), "sid-1", base+30, 1_800, 60); err != nil {
 		t.Fatal(err)
 	}
-	second := NewRefresh{Jti: "jti-2", Sub: user.Sub, FamilyID: "fam-1", TokenHash: "hash-2", TokenVersion: 1, ExpiresAt: now + 3600}
-	rotated, err := s.RotateRefreshToken(context.Background(), "jti-1", second)
-	if err != nil || !rotated {
-		t.Fatalf("first rotation: %v %v", rotated, err)
+	if found, _ := s.GetSessionByID(context.Background(), "sid-1"); found.LastSeenAt != base {
+		t.Fatalf("touch inside interval wrote last_seen_at = %d", found.LastSeenAt)
 	}
-	if again, _ := s.RotateRefreshToken(context.Background(), "jti-1", NewRefresh{Jti: "jti-3", Sub: user.Sub, FamilyID: "fam-1", TokenHash: "hash-3", TokenVersion: 1, ExpiresAt: now + 3600}); again {
-		t.Fatal("a consumed token must not rotate twice")
+	// A later touch extends idle but never beyond absolute.
+	if err := s.TouchSession(context.Background(), "sid-1", base+120, 1_800, 60); err != nil {
+		t.Fatal(err)
 	}
-	if row, _ := s.GetRefreshByHash(context.Background(), "hash-1"); row == nil || row.ReplacedByJti == nil || *row.ReplacedByJti != "jti-2" {
-		t.Fatal("rotation records the replacement")
+	found, _ := s.GetSessionByID(context.Background(), "sid-1")
+	if found.LastSeenAt != base+120 || found.IdleExpiresAt != base+1_920 {
+		t.Fatalf("touch: %+v", found)
 	}
-	if active, _ := s.HasActiveRefreshFamily(context.Background(), user.Sub, "fam-1", now); !active {
-		t.Fatal("family is live")
+	if err := s.TouchSession(context.Background(), "sid-1", base+1_900, 100_000, 60); err != nil {
+		t.Fatal(err)
 	}
-	if sessions, _ := s.ListActiveSessions(context.Background(), user.Sub, now); len(sessions) != 1 || sessions[0].FamilyID != "fam-1" {
-		t.Fatalf("sessions: %v", sessions)
+	found, _ = s.GetSessionByID(context.Background(), "sid-1")
+	if found.IdleExpiresAt != base+43_200 {
+		t.Fatalf("idle expiry must cap at absolute, got %d", found.IdleExpiresAt)
 	}
-	if revoked, _ := s.RevokeRefreshFamily(context.Background(), "fam-1"); revoked != 1 {
-		t.Fatalf("revoked = %d", revoked)
+
+	seedSession(t, s, user, client.ClientID, "sid-2", base+200, base+2_000, base+43_200)
+	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, false); len(items) != 2 {
+		t.Fatalf("active sessions = %d", len(items))
 	}
-	if active, _ := s.HasActiveRefreshFamily(context.Background(), user.Sub, "fam-1", now); active {
-		t.Fatal("family is revoked")
+	if count, err := s.RevokeOtherSessions(context.Background(), user.Sub, "sid-1", "logout", base+300); err != nil || count != 1 {
+		t.Fatalf("revoke others = %d %v", count, err)
 	}
-	if pruned, _ := s.PruneExpiredRefreshTokens(context.Background(), now+7200); pruned != 2 {
-		t.Fatalf("pruned = %d", pruned)
+	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, false); len(items) != 1 || items[0].ID != "sid-1" {
+		t.Fatalf("after revoke others: %+v", items)
+	}
+	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, true); len(items) != 2 {
+		t.Fatalf("including revoked = %d", len(items))
+	}
+
+	if revoked, _ := s.RevokeSession(context.Background(), "other", "sid-1", "logout", base+400); revoked {
+		t.Fatal("revoking another user's session must fail")
+	}
+	if revoked, _ := s.RevokeSession(context.Background(), user.Sub, "sid-1", "logout", base+400); !revoked {
+		t.Fatal("revoke own session")
+	}
+	if revoked, _ := s.RevokeSession(context.Background(), user.Sub, "sid-1", "logout", base+401); revoked {
+		t.Fatal("a revoked session must not revoke twice")
+	}
+	if count, _ := s.RevokeAllSessions(context.Background(), user.Sub, "admin_revoke_all", base+500); count != 0 {
+		t.Fatalf("revoke all active = %d", count)
+	}
+
+	seedSession(t, s, user, client.ClientID, "sid-3", base+600, base+2_400, base+43_800)
+	if count, _ := s.RevokeAllSessions(context.Background(), user.Sub, "admin_revoke_all", base+700); count != 1 {
+		t.Fatalf("revoke all = %d", count)
+	}
+	total, active, err := s.CountSessions(context.Background(), base+800)
+	if err != nil || total != 3 || active != 0 {
+		t.Fatalf("counts = %d/%d %v", total, active, err)
+	}
+	seedSession(t, s, user, client.ClientID, "sid-expired", base+800, base+900, base+901)
+	if pruned, _ := s.PruneSessions(context.Background(), base+1_000); pruned != 4 {
+		t.Fatalf("prune = %d", pruned)
+	}
+	if remaining, _ := s.ListSessions(context.Background(), user.Sub, base+1_000, true); len(remaining) != 0 {
+		t.Fatalf("after prune: %+v", remaining)
+	}
+}
+
+func TestClients(t *testing.T) {
+	s := openTest(t)
+	client := seedClient(t, s, "app", "first_party", false, "app", "profile:read", "profile:write")
+	if !client.Enabled || client.CanIntrospect || client.Kind != "first_party" {
+		t.Fatalf("client: %+v", client)
+	}
+	if len(client.Audiences) != 1 || len(client.Scopes["app"]) != 2 {
+		t.Fatalf("client policy: %+v", client)
+	}
+	if allowed, _ := s.ClientAllows(context.Background(), "app", "app", "profile:read"); !allowed {
+		t.Fatal("allowed scope")
+	}
+	if allowed, _ := s.ClientAllows(context.Background(), "app", "app", "admin"); allowed {
+		t.Fatal("unregistered scope")
+	}
+	if allowed, _ := s.ClientAllows(context.Background(), "app", "other", "profile:read"); allowed {
+		t.Fatal("unregistered audience")
+	}
+
+	seedClient(t, s, "worker", "service", true, "app", "service:call")
+	clients, err := s.ListClients(context.Background())
+	if err != nil || len(clients) != 2 {
+		t.Fatalf("list clients = %d %v", len(clients), err)
+	}
+	for _, item := range clients {
+		if len(item.Audiences) == 0 || len(item.Scopes) == 0 {
+			t.Fatalf("list must include policy: %+v", item)
+		}
+	}
+
+	if err := s.CreateClientSecret(context.Background(), "secret-1", "worker", "hash-1", 1_000, nil); err != nil {
+		t.Fatal(err)
+	}
+	expires := int64(2_000)
+	if err := s.CreateClientSecret(context.Background(), "secret-2", "worker", "hash-2", 1_000, &expires); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := s.ResolveClientSecret(context.Background(), "hash-1", 1_500)
+	if err != nil || resolved == nil || resolved.ClientID != "worker" {
+		t.Fatalf("resolve secret: %+v %v", resolved, err)
+	}
+	if resolved, _ := s.ResolveClientSecret(context.Background(), "hash-2", 2_000); resolved != nil {
+		t.Fatal("expired secret must not resolve")
+	}
+	secrets, err := s.ListClientSecrets(context.Background(), "worker")
+	if err != nil || len(secrets) != 2 {
+		t.Fatalf("list secrets = %d %v", len(secrets), err)
+	}
+	if revoked, _ := s.RevokeClientSecret(context.Background(), "worker", "secret-1", 3_000); !revoked {
+		t.Fatal("revoke secret")
+	}
+	if resolved, _ := s.ResolveClientSecret(context.Background(), "hash-1", 3_100); resolved != nil {
+		t.Fatal("revoked secret must not resolve")
+	}
+	total, enabled, err := s.CountClients(context.Background())
+	if err != nil || total != 2 || enabled != 2 {
+		t.Fatalf("client counts = %d/%d %v", total, enabled, err)
+	}
+}
+
+func TestCapabilities(t *testing.T) {
+	s := openTest(t)
+	seedClient(t, s, "ingest", "service", false, "storage", "service:call")
+	seedClient(t, s, "app", "first_party", false, "storage", "capability:request")
+	schema := `{"required":["bucket"],"properties":{"bucket":{"type":"string"},"max_bytes":{"type":"integer"}}}`
+
+	purpose, err := s.UpsertPurpose(context.Background(), UpsertPurpose{
+		Name: "raw_asset_fetch", Audience: "storage-proxy", Description: "raw fetch",
+		DefaultTTLSeconds: 300, MaxTTLSeconds: 600, ClaimSchema: schema,
+		Revocable: true, RequireIntrospection: true, MaxMintsPerMinute: 30, Enabled: true,
+		ServiceMinters: []string{"ingest"}, SessionMinters: []string{"app"},
+	}, 1_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if purpose.Name != "raw_asset_fetch" || !purpose.Revocable || !purpose.RequireIntrospection {
+		t.Fatalf("purpose: %+v", purpose)
+	}
+	if len(purpose.ServiceMinters) != 1 || len(purpose.SessionMinters) != 1 {
+		t.Fatalf("minters: %+v", purpose)
+	}
+	if ok, _ := s.IsServiceMinter(context.Background(), "raw_asset_fetch", "ingest"); !ok {
+		t.Fatal("service minter")
+	}
+	if ok, _ := s.IsServiceMinter(context.Background(), "raw_asset_fetch", "app"); ok {
+		t.Fatal("first-party client is not a service minter")
+	}
+	if ok, _ := s.IsSessionMinter(context.Background(), "raw_asset_fetch", "app"); !ok {
+		t.Fatal("session minter")
+	}
+
+	if err := s.SetPurposeMinters(context.Background(), "raw_asset_fetch", []string{"ingest"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.IsSessionMinter(context.Background(), "raw_asset_fetch", "app"); ok {
+		t.Fatal("minters must be replaced")
+	}
+
+	if _, err := s.UpsertPurpose(context.Background(), UpsertPurpose{
+		Name: "second", Audience: "storage-proxy", DefaultTTLSeconds: 60, MaxTTLSeconds: 120,
+		ClaimSchema: schema, MaxMintsPerMinute: 10, Enabled: true,
+	}, 1_000); err != nil {
+		t.Fatal(err)
+	}
+	purposes, err := s.ListPurposes(context.Background())
+	if err != nil || len(purposes) != 2 {
+		t.Fatalf("list purposes = %d %v", len(purposes), err)
+	}
+	total, enabled, err := s.CountPurposes(context.Background())
+	if err != nil || total != 2 || enabled != 2 {
+		t.Fatalf("purpose counts = %d/%d %v", total, enabled, err)
+	}
+
+	if err := s.RevokeCapability(context.Background(), "jti-1", "raw_asset_fetch", "ingest",
+		"client:ingest", 1_500, ptr("test"), 1_100); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeCapability(context.Background(), "jti-1", "raw_asset_fetch", "ingest",
+		"client:ingest", 1_500, nil, 1_200); err != nil {
+		t.Fatalf("repeat revocation must be idempotent: %v", err)
+	}
+	if revoked, _ := s.IsCapabilityRevoked(context.Background(), "jti-1"); !revoked {
+		t.Fatal("revoked capability")
+	}
+	if pruned, _ := s.PruneRevokedCapabilities(context.Background(), 1_500); pruned != 1 {
+		t.Fatalf("prune revoked = %d", pruned)
+	}
+	if revoked, _ := s.IsCapabilityRevoked(context.Background(), "jti-1"); revoked {
+		t.Fatal("pruned revocation must be gone")
+	}
+
+	if deleted, _ := s.DeletePurpose(context.Background(), "second"); !deleted {
+		t.Fatal("delete purpose")
+	}
+	if deleted, _ := s.DeletePurpose(context.Background(), "second"); deleted {
+		t.Fatal("second delete is a no-op")
 	}
 }
 
@@ -263,14 +494,14 @@ func TestAccountTokens(t *testing.T) {
 	s := openTest(t)
 	user := seedUser(t, s, "alice")
 	now := int64(1_000_000)
-	if err := s.IssueAccountToken(context.Background(), NewAccountToken{Jti: "v1", Sub: user.Sub, Purpose: "verify", TokenHash: "vh1", ExpiresAt: now + 3600}); err != nil {
+	if err := s.IssueAccountToken(context.Background(), NewAccountToken{Jti: "v1", Sub: user.Sub, Purpose: "verify", TokenHash: "vh1", ExpiresAt: now + 3600}, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.IssueAccountToken(context.Background(), NewAccountToken{Jti: "i1", Sub: user.Sub, Purpose: "invite", TokenHash: "ih1", ExpiresAt: now + 3600}); err != nil {
+	if err := s.IssueAccountToken(context.Background(), NewAccountToken{Jti: "i1", Sub: user.Sub, Purpose: "invite", TokenHash: "ih1", ExpiresAt: now + 3600}, now); err != nil {
 		t.Fatal(err)
 	}
 	// Superseding is scoped to the purpose.
-	if err := s.IssueAccountToken(context.Background(), NewAccountToken{Jti: "v2", Sub: user.Sub, Purpose: "verify", TokenHash: "vh2", ExpiresAt: now + 7200}); err != nil {
+	if err := s.IssueAccountToken(context.Background(), NewAccountToken{Jti: "v2", Sub: user.Sub, Purpose: "verify", TokenHash: "vh2", ExpiresAt: now + 7200}, now+1); err != nil {
 		t.Fatal(err)
 	}
 	if row, _ := s.GetAccountTokenByHash(context.Background(), "vh1"); row == nil || row.ConsumedAt == nil {
@@ -293,10 +524,10 @@ func TestAccountTokens(t *testing.T) {
 		t.Fatalf("total = %d", total)
 	}
 
-	if consumed, _ := s.ConsumeAccountToken(context.Background(), "v2"); !consumed {
+	if consumed, _ := s.ConsumeAccountToken(context.Background(), "v2", now+2); !consumed {
 		t.Fatal("consume")
 	}
-	if consumed, _ := s.ConsumeAccountToken(context.Background(), "v2"); consumed {
+	if consumed, _ := s.ConsumeAccountToken(context.Background(), "v2", now+3); consumed {
 		t.Fatal("second consume fails")
 	}
 	if pruned, _ := s.PruneExpiredAccountTokens(context.Background(), now+7200); pruned != 3 {
@@ -307,10 +538,11 @@ func TestAccountTokens(t *testing.T) {
 func TestEventsAndSettings(t *testing.T) {
 	s := openTest(t)
 	user := seedUser(t, s, "alice")
-	if err := s.InsertEvent(context.Background(), &user.Sub, "user.created", map[string]any{"username": "alice"}, nil); err != nil {
+	now := int64(1_000_000)
+	if err := s.InsertEvent(context.Background(), &user.Sub, "user.created", map[string]any{"username": "alice"}, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.InsertEvent(context.Background(), nil, "login.failed", nil, ptr("203.0.113.7")); err != nil {
+	if err := s.InsertEvent(context.Background(), nil, "login.failed", nil, ptr("203.0.113.7"), now); err != nil {
 		t.Fatal(err)
 	}
 	events, err := s.ListEvents(context.Background(), user.Sub, "", 10, 0)
@@ -320,14 +552,14 @@ func TestEventsAndSettings(t *testing.T) {
 	if count, _ := s.CountEvents(context.Background(), "", "login.failed"); count != 1 {
 		t.Fatalf("count = %d", count)
 	}
-	if pruned, _ := s.PruneEventsOlderThan(context.Background(), 0); pruned != 2 {
+	if pruned, _ := s.PruneEventsOlderThan(context.Background(), 0, now+1); pruned != 2 {
 		t.Fatalf("pruned = %d", pruned)
 	}
 
-	if err := s.SetSetting(context.Background(), "k", "1"); err != nil {
+	if err := s.SetSetting(context.Background(), "k", "1", now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetSetting(context.Background(), "k", "2"); err != nil {
+	if err := s.SetSetting(context.Background(), "k", "2", now+1); err != nil {
 		t.Fatal(err)
 	}
 	if value, err := s.GetSetting(context.Background(), "k"); err != nil || value == nil || *value != "2" {
@@ -336,6 +568,71 @@ func TestEventsAndSettings(t *testing.T) {
 	if value, err := s.GetSetting(context.Background(), "missing"); err != nil || value != nil {
 		t.Fatalf("missing setting = %v, %v", value, err)
 	}
+	if err := s.SetSettings(context.Background(), map[string]string{"a": "1", "b": "2"}, now+2); err != nil {
+		t.Fatal(err)
+	}
+	if value, _ := s.GetSetting(context.Background(), "b"); value == nil || *value != "2" {
+		t.Fatal("batch settings")
+	}
+}
+
+func TestSchemaGuard(t *testing.T) {
+	t.Run("legacy database is rejected", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.db")
+		db, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE TABLE legacy (id TEXT PRIMARY KEY)`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "incompatible") {
+			t.Fatalf("legacy database must be rejected, got %v", err)
+		}
+	})
+
+	t.Run("future version is rejected", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.db")
+		db, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 99`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "incompatible") {
+			t.Fatalf("future version must be rejected, got %v", err)
+		}
+	})
+
+	t.Run("fresh database records the schema version", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.db")
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		var version int
+		if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		if version != SchemaVersion {
+			t.Fatalf("user_version = %d, want %d", version, SchemaVersion)
+		}
+	})
 }
 
 func ptr[T any](value T) *T {

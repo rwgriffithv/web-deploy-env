@@ -32,17 +32,8 @@ type adminResetPasswordRequest struct {
 	Password validate.Field[string] `json:"password"`
 }
 
-type revokeTokenRequest struct {
-	Jti       validate.Field[string]      `json:"jti"`
-	ExpiresAt validate.Field[json.Number] `json:"expiresAt"`
-}
-
 type passwordResetRequestPayload struct {
 	Identifier validate.Field[string] `json:"identifier"`
-}
-
-type introspectRequest struct {
-	AccessToken validate.Field[string] `json:"accessToken"`
 }
 
 type confirmAccountTokenRequest struct {
@@ -53,18 +44,25 @@ type confirmAccountTokenRequest struct {
 type loginRequest struct {
 	Identifier validate.Field[string] `json:"identifier"`
 	Password   validate.Field[string] `json:"password"`
+	ClientID   validate.Field[string] `json:"clientId"`
 }
 
-type refreshRequest struct {
-	RefreshToken validate.Field[string] `json:"refreshToken"`
+type mintAccessTokenRequest struct {
+	Audience   validate.Field[string]      `json:"audience"`
+	Scopes     []string                    `json:"scopes"`
+	TTLSeconds validate.Field[json.Number] `json:"ttlSeconds"`
 }
 
-type logoutRequest struct {
-	RefreshToken validate.Field[string] `json:"refreshToken"`
+type mintCapabilityRequest struct {
+	Purpose    validate.Field[string]      `json:"purpose"`
+	TTLSeconds validate.Field[json.Number] `json:"ttlSeconds"`
+	Claims     map[string]any              `json:"claims"`
 }
 
-type revokeRequest struct {
-	RefreshToken validate.Field[string] `json:"refreshToken"`
+type introspectRequest struct {
+	Token    validate.Field[string] `json:"token"`
+	Audience validate.Field[string] `json:"audience"`
+	Purpose  validate.Field[string] `json:"purpose"`
 }
 
 type changePasswordRequest struct {
@@ -80,4 +78,45 @@ type patchMeRequest struct {
 type passwordResetConfirmRequest struct {
 	Token       validate.Field[string] `json:"token"`
 	NewPassword validate.Field[string] `json:"newPassword"`
+}
+
+type upsertClientRequest struct {
+	Name          validate.Field[string] `json:"name"`
+	Kind          validate.Field[string] `json:"kind"`
+	Enabled       validate.Field[bool]   `json:"enabled"`
+	CanIntrospect validate.Field[bool]   `json:"canIntrospect"`
+	Audiences     []string               `json:"audiences"`
+	Scopes        map[string][]string    `json:"scopes"`
+}
+
+type createClientSecretRequest struct {
+	ExpiresAt validate.Field[json.Number] `json:"expiresAt"`
+}
+
+type upsertPurposeRequest struct {
+	Audience             validate.Field[string]      `json:"audience"`
+	Description          validate.Field[string]      `json:"description"`
+	DefaultTTLSeconds    validate.Field[json.Number] `json:"defaultTtlSeconds"`
+	MaxTTLSeconds        validate.Field[json.Number] `json:"maxTtlSeconds"`
+	ClaimSchema          json.RawMessage             `json:"claimSchema"`
+	Revocable            validate.Field[bool]        `json:"revocable"`
+	RequireIntrospection validate.Field[bool]        `json:"requireIntrospection"`
+	MaxMintsPerMinute    validate.Field[json.Number] `json:"maxMintsPerMinute"`
+	Enabled              validate.Field[bool]        `json:"enabled"`
+	ServiceMinters       []string                    `json:"serviceMinters"`
+	SessionMinters       []string                    `json:"sessionMinters"`
+}
+
+type purposeMintersRequest struct {
+	ServiceMinters []string `json:"serviceMinters"`
+	SessionMinters []string `json:"sessionMinters"`
+}
+
+type revokeCapabilityRequest struct {
+	Token  validate.Field[string] `json:"token"`
+	Reason validate.Field[string] `json:"reason"`
+}
+
+type rotateKeyRequest struct {
+	Reason validate.Field[string] `json:"reason"`
 }

@@ -35,14 +35,14 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	first, err := New(context.Background(), db, map[string]string{
-		"access_ttl_seconds":  "120",
+		"access_ttl_seconds":  "600",
 		"token_ttl_seconds":   "99999",
 		"password_min_length": "not-a-number",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Get("access_ttl_seconds") != 120 {
+	if first.Get("access_ttl_seconds") != 600 {
 		t.Fatalf("seeded access ttl = %d", first.Get("access_ttl_seconds"))
 	}
 	if first.Get("token_ttl_seconds") != 3600 {
@@ -51,7 +51,7 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	if first.Get("password_min_length") != 8 {
 		t.Fatal("non-numeric seed must fall back to the default")
 	}
-	if first.Get("refresh_ttl_seconds") != 2592000 {
+	if first.Get("session_idle_ttl_seconds") != 1800 {
 		t.Fatal("absent seed must fall back to the default")
 	}
 
@@ -59,7 +59,7 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	if _, err := first.Update(context.Background(), Patch{"access_ttl_seconds": raw("300")}); err != nil {
 		t.Fatal(err)
 	}
-	second, err := New(context.Background(), db, map[string]string{"access_ttl_seconds": "999"})
+	second, err := New(context.Background(), db, map[string]string{"access_ttl_seconds": "900"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,5 +102,25 @@ func TestUpdateValidation(t *testing.T) {
 	}
 	if _, err := policy.Update(context.Background(), Patch{}); err == nil {
 		t.Fatal("empty patch must fail")
+	}
+}
+
+func TestCrossFieldValidation(t *testing.T) {
+	_, policy := makeStore(t)
+	cases := []Patch{
+		// Idle cannot exceed absolute.
+		{"session_idle_ttl_seconds": raw("50000")},
+		// Touch interval cannot exceed idle.
+		{"session_touch_interval_seconds": raw("7200")},
+		// Capability default cannot exceed capability max.
+		{"capability_max_ttl_seconds": raw("60")},
+	}
+	for _, patch := range cases {
+		if _, err := policy.Update(context.Background(), patch); err == nil {
+			t.Fatalf("expected rejection for %v", patch)
+		}
+	}
+	if policy.Get("session_idle_ttl_seconds") != 1800 {
+		t.Fatal("a rejected patch must not change stored values")
 	}
 }
