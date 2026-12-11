@@ -33,6 +33,8 @@ The internal upload endpoint (`POST /media/api/v1/media`) takes the original fil
 
 It also accepts an optional `X-Allowed-Kinds` header (comma-separated `image,video,audio,document`). When present, the sniffed media kind is checked before anything is written to storage, so callers can reject e.g. a mislabeled document without leaving an orphan behind.
 
+`X-Visibility` sets the stored asset visibility: `public` (the default when absent) or `private`. Any other value returns `400 invalid_visibility`; the endpoint does not fall back to public.
+
 ## Architecture
 
 ```
