@@ -169,6 +169,7 @@ func TestWhitespaceAndBoolNormalization(t *testing.T) {
 		"MEDIA_PORT":              " 9091 ",
 		"MEDIA_STRIP_METADATA":    " TRUE ",
 		"MEDIA_RATE_LIMIT_PUBLIC": " 10 ",
+		"MEDIA_RATE_LIMIT_API":    " 1000 ",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +182,9 @@ func TestWhitespaceAndBoolNormalization(t *testing.T) {
 	}
 	if got := cfg.SettingsSeeds["rate_limit_public"]; got != "10" {
 		t.Fatalf("settings seed = %q, want %q", got, "10")
+	}
+	if got := cfg.SettingsSeeds["rate_limit_api"]; got != "1000" {
+		t.Fatalf("api rate settings seed = %q, want %q", got, "1000")
 	}
 
 	cfg, err = Load(getenv(map[string]string{"MEDIA_STRIP_METADATA": " false "}))

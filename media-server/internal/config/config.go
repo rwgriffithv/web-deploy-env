@@ -254,6 +254,7 @@ func Load(getenv func(string) string) (Config, error) {
 			"rate_limit_public":           trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PUBLIC"),
 			"rate_limit_private":          trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PRIVATE"),
 			"rate_limit_upload":           trimmedEnv(getenv, "MEDIA_RATE_LIMIT_UPLOAD"),
+			"rate_limit_api":              trimmedEnv(getenv, "MEDIA_RATE_LIMIT_API"),
 			"max_upload_mb":               trimmedEnv(getenv, "MEDIA_MAX_UPLOAD_MB"),
 			"max_total_gb":                trimmedEnv(getenv, "MEDIA_MAX_TOTAL_GB"),
 			"private_url_ttl":             trimmedEnv(getenv, "MEDIA_PRIVATE_URL_TTL"),
