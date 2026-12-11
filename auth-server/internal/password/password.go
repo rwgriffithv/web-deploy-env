@@ -52,11 +52,15 @@ func Verify(value, stored string) bool {
 // NeedsRehash reports whether stored is malformed or uses different parameters
 // than Hash currently produces.
 func NeedsRehash(stored string) bool {
-	params, _, _, ok := parse(stored)
+	params, salt, key, ok := parse(stored)
 	if !ok {
 		return true
 	}
-	return params.memory != memoryKiB || params.iterations != iterations || params.parallelism != parallelism
+	return params.memory != memoryKiB ||
+		params.iterations != iterations ||
+		params.parallelism != parallelism ||
+		len(salt) != saltLength ||
+		len(key) != keyLength
 }
 
 type params struct {
