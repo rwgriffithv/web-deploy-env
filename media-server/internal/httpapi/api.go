@@ -160,21 +160,6 @@ func (s *Server) mediaOr404(r *http.Request) (*store.MediaRow, error) {
 	return media, nil
 }
 
-func (s *Server) referencedOr404(r *http.Request) (*store.MediaRow, error) {
-	mediaID := r.PathValue("mediaId")
-	if !storage.IsValidHash(mediaID) {
-		return nil, apierr.New(404, "not_found")
-	}
-	media, err := s.db.GetReferencedMedia(r.Context(), mediaID)
-	if err != nil {
-		return nil, err
-	}
-	if media == nil {
-		return nil, apierr.New(404, "not_found")
-	}
-	return media, nil
-}
-
 func (s *Server) getMedia(w http.ResponseWriter, r *http.Request) error {
 	media, err := s.mediaOr404(r)
 	if err != nil {
