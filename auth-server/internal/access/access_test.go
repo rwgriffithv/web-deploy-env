@@ -304,6 +304,17 @@ func TestAccountTokens(t *testing.T) {
 	}
 }
 
+func TestBearerTokenSchemeIsCaseInsensitive(t *testing.T) {
+	for _, header := range []string{"Bearer token", "bearer token", "BEARER token", "BeArEr\ttoken"} {
+		if got := BearerToken(header); got != "token" {
+			t.Fatalf("BearerToken(%q) = %q", header, got)
+		}
+	}
+	if got := BearerToken("Basic token"); got != "" {
+		t.Fatalf("non-Bearer scheme = %q", got)
+	}
+}
+
 func TestNormalizeScopes(t *testing.T) {
 	scopes, err := NormalizeScopes([]string{" profile:read ", "profile:read", "profile:write"})
 	if err != nil || len(scopes) != 2 || scopes[0] != "profile:read" || scopes[1] != "profile:write" {

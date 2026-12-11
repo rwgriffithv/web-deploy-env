@@ -36,7 +36,7 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	return body, nil
 }
 
-// decodeObject decodes a JSON object body into T, ignoring unknown fields.
+// decodeObject decodes a JSON object body into T with strict field checking.
 // emptyErr is returned when the body is absent or not an object; nil emptyErr
 // treats those bodies as an empty request.
 func decodeObject[T any](w http.ResponseWriter, r *http.Request, emptyErr error) (T, error) {
@@ -49,7 +49,13 @@ func decodeObject[T any](w http.ResponseWriter, r *http.Request, emptyErr error)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return request, emptyErr
 	}
-	if err := json.NewDecoder(bytes.NewReader(trimmed)).Decode(&request); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		return request, apierr.New(400, "invalid_json_body")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return request, apierr.New(400, "invalid_json_body")
 	}
 	return request, nil

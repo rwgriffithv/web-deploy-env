@@ -134,7 +134,9 @@ Only a few values are deployment environment:
 Everything else — session/access/capability TTLs, password minimum, rate
 limits, audit retention — is a **runtime setting** in the `settings` table.
 Env values only seed first boot; after that the database is authoritative and
-editing `.env.auth` does nothing. Change settings through
+editing `.env.auth` does nothing. Malformed, out-of-range, or cross-field
+inconsistent seeds fail startup instead of falling back or clamping. Settings
+are integers; fractional updates are rejected. Change settings through
 `PATCH /auth/api/v1/admin/settings` or an admin UI built on it. Already-issued
 tokens keep their baked-in lifetimes.
 
@@ -162,7 +164,8 @@ aliases.
 ## Sessions and self-service API
 
 All routes are prefixed with `/auth/api/v1`. Session endpoints take
-`Authorization: Bearer <sessionToken>` unless noted.
+`Authorization: Bearer <sessionToken>` unless noted. JSON request bodies are
+capped at 1 MiB; unknown fields and trailing JSON values are rejected.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -212,8 +215,10 @@ Session behavior:
 - `GET /sessions` returns `{items, total, limit, offset}` with the public session
   id, client, timestamps, current marker, and revoke metadata where applicable.
   `limit` defaults to 50 (max 200) and `offset` pages through the result.
-- GC deletes a session only after its absolute expiry. A revoked session stays
-  visible through `?includeRevoked=true` until then.
+- GC deletes a session once it can no longer be used: at idle expiry for a
+  session that was never revoked, and at absolute expiry for every session. A
+  revoked session stays visible through `?includeRevoked=true` until its
+  absolute expiry.
 - `DELETE /sessions/{id}` revokes only a session owned by the caller; unknown
   or other-user ids return 404.
 
@@ -394,10 +399,10 @@ Authorization: Bearer <verifier service client secret>
 
 The verifier client must have `can_introspect`. The service validates the
 signature/issuer/audience/use/time window, the session when `sid` is present,
-and the revocation denylist. When `purpose` is supplied, the token's purpose
-must match; omit it only when any purpose for that audience is acceptable.
-Invalid tokens return `{"active": false}`. Active responses include the claims
-payload.
+the revocation denylist, and that the token's purpose still exists and is
+enabled. When `purpose` is supplied, the token's purpose must match; omit it
+only when any purpose for that audience is acceptable. Invalid tokens return
+`{"active": false}`. Active responses include the claims payload.
 
 Revocation: short TTL is the primary control. Revoked `jti` values are stored
 only for revocable purposes and checked on introspection:

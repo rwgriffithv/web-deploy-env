@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"strconv"
 	"sync"
@@ -66,43 +67,81 @@ type Store struct {
 }
 
 // New seeds absent rows from `seeds` (raw env values) and loads the stored
-// values. A row that already exists is never rewritten.
+// values. A row that already exists is never rewritten. Invalid seeds or
+// stored values fail startup instead of silently falling back or clamping.
 func New(ctx context.Context, db *store.Store, seeds map[string]string) (*Store, error) {
-	now := time.Now().Unix()
+	values := make(map[string]int, len(definitions))
+	missing := make(map[string]string, len(definitions))
 	for _, def := range definitions {
 		existing, err := db.GetSetting(ctx, def.Key)
 		if err != nil {
 			return nil, err
 		}
 		if existing != nil {
+			value, err := parseStored(def, *existing)
+			if err != nil {
+				return nil, err
+			}
+			values[def.Key] = value
 			continue
 		}
-		raw, ok := seeds[def.Key]
-		parsed := def.Default
-		if ok && raw != "" {
-			if n, err := strconv.Atoi(raw); err == nil {
-				parsed = n
-			}
-		}
-		if err := db.SetSetting(ctx, def.Key, strconv.Itoa(clamp(def, parsed)), now); err != nil {
-			return nil, err
-		}
-	}
-	s := &Store{db: db, values: map[string]int{}}
-	for _, def := range definitions {
-		raw, err := db.GetSetting(ctx, def.Key)
-		if err != nil {
-			return nil, err
-		}
 		value := def.Default
-		if raw != nil {
-			if n, err := strconv.Atoi(*raw); err == nil {
-				value = n
+		if raw, ok := seeds[def.Key]; ok && raw != "" {
+			parsed, err := parseSeed(def, raw)
+			if err != nil {
+				return nil, err
 			}
+			value = parsed
 		}
-		s.values[def.Key] = clamp(def, value)
+		values[def.Key] = value
+		missing[def.Key] = strconv.Itoa(value)
 	}
-	return s, nil
+	if err := validateValues(values); err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		if err := db.SetSettings(ctx, missing, time.Now().Unix()); err != nil {
+			return nil, err
+		}
+	}
+	return &Store{db: db, values: values}, nil
+}
+
+func parseSeed(def Definition, raw string) (int, error) {
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, errors.New("invalid seed for " + def.Key + ": must be an integer")
+	}
+	if value < def.Min || value > def.Max {
+		return 0, errors.New("invalid seed for " + def.Key + ": must be within " +
+			strconv.Itoa(def.Min) + "-" + strconv.Itoa(def.Max))
+	}
+	return value, nil
+}
+
+func parseStored(def Definition, raw string) (int, error) {
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, errors.New("stored setting " + def.Key + " is not an integer")
+	}
+	if value < def.Min || value > def.Max {
+		return 0, errors.New("stored setting " + def.Key + " is outside " +
+			strconv.Itoa(def.Min) + "-" + strconv.Itoa(def.Max))
+	}
+	return value, nil
+}
+
+func validateValues(values map[string]int) error {
+	if values["session_idle_ttl_seconds"] > values["session_absolute_ttl_seconds"] {
+		return errors.New("session_idle_ttl_seconds must not exceed session_absolute_ttl_seconds")
+	}
+	if values["session_touch_interval_seconds"] > values["session_idle_ttl_seconds"] {
+		return errors.New("session_touch_interval_seconds must not exceed session_idle_ttl_seconds")
+	}
+	if values["capability_default_ttl_seconds"] > values["capability_max_ttl_seconds"] {
+		return errors.New("capability_default_ttl_seconds must not exceed capability_max_ttl_seconds")
+	}
+	return nil
 }
 
 func (s *Store) Get(key string) int {
@@ -155,10 +194,11 @@ func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error)
 			return nil, apierr.New(400, "unknown_setting: "+key)
 		}
 		number, ok := toFloat(raw)
-		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < float64(def.Min) || number > float64(def.Max) {
+		if !ok || math.IsNaN(number) || math.IsInf(number, 0) || math.Trunc(number) != number ||
+			number < float64(def.Min) || number > float64(def.Max) {
 			return nil, apierr.New(400, "invalid_setting: "+key+" ("+strconv.Itoa(def.Min)+"-"+strconv.Itoa(def.Max)+")")
 		}
-		updates = append(updates, update{key: key, value: int(math.Round(number))})
+		updates = append(updates, update{key: key, value: int(number)})
 	}
 	if len(updates) == 0 {
 		return nil, apierr.New(400, "no_settings_provided")
@@ -172,14 +212,8 @@ func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error)
 	for _, item := range updates {
 		next[item.key] = item.value
 	}
-	if next["session_idle_ttl_seconds"] > next["session_absolute_ttl_seconds"] {
-		return nil, apierr.New(400, "session_idle_ttl_seconds must not exceed session_absolute_ttl_seconds")
-	}
-	if next["session_touch_interval_seconds"] > next["session_idle_ttl_seconds"] {
-		return nil, apierr.New(400, "session_touch_interval_seconds must not exceed session_idle_ttl_seconds")
-	}
-	if next["capability_default_ttl_seconds"] > next["capability_max_ttl_seconds"] {
-		return nil, apierr.New(400, "capability_default_ttl_seconds must not exceed capability_max_ttl_seconds")
+	if err := validateValues(next); err != nil {
+		return nil, apierr.New(400, err.Error())
 	}
 	values := make(map[string]string, len(updates))
 	for _, item := range updates {
@@ -207,14 +241,4 @@ func toFloat(raw json.RawMessage) (float64, bool) {
 	}
 	parsed, err := strconv.ParseFloat(number.String(), 64)
 	return parsed, err == nil
-}
-
-func clamp(def Definition, value int) int {
-	if value < def.Min {
-		return def.Min
-	}
-	if value > def.Max {
-		return def.Max
-	}
-	return value
 }

@@ -360,6 +360,74 @@ func TestCapabilityLifecycle(t *testing.T) {
 	}
 }
 
+func TestCapabilityIntrospectionRequiresEnabledPurpose(t *testing.T) {
+	env := newTestEnv(t)
+	minter := env.createServiceClient(t, "minter", false, "storage")
+	verifier := env.createServiceClient(t, "verifier", true, "storage")
+	purposeBody := map[string]any{
+		"audience": "storage-proxy",
+		"claimSchema": map[string]any{
+			"properties": map[string]any{
+				"object_key": map[string]any{"type": "string"},
+			},
+		},
+		"serviceMinters": []string{"minter"},
+	}
+	if status, body := env.do(t, "PUT", "/auth/api/v1/admin/capability-purposes/asset_fetch",
+		purposeBody, serviceHeaders()); status != 200 {
+		t.Fatalf("create purpose = %d %v", status, body)
+	}
+	status, minted := env.do(t, "POST", "/auth/api/v1/capabilities", map[string]any{
+		"purpose": "asset_fetch", "claims": map[string]any{"object_key": "a"},
+	}, bearer(minter))
+	if status != 201 {
+		t.Fatalf("mint = %d %v", status, minted)
+	}
+	capabilityToken := mustString(t, minted, "token")
+	introspect := func() bool {
+		t.Helper()
+		status, body := env.do(t, "POST", "/auth/api/v1/capabilities/introspect", map[string]any{
+			"token": capabilityToken, "audience": "storage-proxy", "purpose": "asset_fetch",
+		}, bearer(verifier))
+		if status != 200 {
+			t.Fatalf("introspect = %d %v", status, body)
+		}
+		return body["active"] == true
+	}
+	if !introspect() {
+		t.Fatal("enabled purpose should introspect active")
+	}
+
+	disabled := map[string]any{}
+	for key, value := range purposeBody {
+		disabled[key] = value
+	}
+	disabled["enabled"] = false
+	if status, body := env.do(t, "PUT", "/auth/api/v1/admin/capability-purposes/asset_fetch",
+		disabled, serviceHeaders()); status != 200 {
+		t.Fatalf("disable purpose = %d %v", status, body)
+	}
+	if introspect() {
+		t.Fatal("disabled purpose must introspect inactive")
+	}
+
+	delete(disabled, "enabled")
+	if status, body := env.do(t, "PUT", "/auth/api/v1/admin/capability-purposes/asset_fetch",
+		disabled, serviceHeaders()); status != 200 {
+		t.Fatalf("re-enable purpose = %d %v", status, body)
+	}
+	if !introspect() {
+		t.Fatal("re-enabled purpose should introspect active")
+	}
+	if status, body := env.do(t, "DELETE", "/auth/api/v1/admin/capability-purposes/asset_fetch",
+		nil, serviceHeaders()); status != 200 {
+		t.Fatalf("delete purpose = %d %v", status, body)
+	}
+	if introspect() {
+		t.Fatal("deleted purpose must introspect inactive")
+	}
+}
+
 func TestDeactivationRevokesSessions(t *testing.T) {
 	env := newTestEnv(t)
 	env.createClient(t, "app", "first_party", false, []string{"app"}, map[string][]string{"app": {"profile:read"}})

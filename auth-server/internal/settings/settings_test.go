@@ -35,9 +35,7 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	first, err := New(context.Background(), db, map[string]string{
-		"access_ttl_seconds":  "600",
-		"token_ttl_seconds":   "99999",
-		"password_min_length": "not-a-number",
+		"access_ttl_seconds": "600",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -46,10 +44,10 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 		t.Fatalf("seeded access ttl = %d", first.Get("access_ttl_seconds"))
 	}
 	if first.Get("token_ttl_seconds") != 3600 {
-		t.Fatal("out-of-range seed must clamp to the definition max")
+		t.Fatal("absent seed must fall back to the default")
 	}
 	if first.Get("password_min_length") != 8 {
-		t.Fatal("non-numeric seed must fall back to the default")
+		t.Fatal("absent seed must fall back to the default")
 	}
 	if first.Get("session_idle_ttl_seconds") != 1800 {
 		t.Fatal("absent seed must fall back to the default")
@@ -68,6 +66,62 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	}
 }
 
+func TestInvalidSeedsFailStartup(t *testing.T) {
+	cases := []struct {
+		name  string
+		seeds map[string]string
+	}{
+		{
+			name:  "non-numeric",
+			seeds: map[string]string{"password_min_length": "not-a-number"},
+		},
+		{
+			name:  "out-of-range",
+			seeds: map[string]string{"token_ttl_seconds": "99999"},
+		},
+		{
+			name: "inconsistent values",
+			seeds: map[string]string{
+				"session_idle_ttl_seconds":     "50000",
+				"session_absolute_ttl_seconds": "300",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := store.Open(filepath.Join(t.TempDir(), "auth.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+
+			if _, err := New(context.Background(), db, tc.seeds); err == nil {
+				t.Fatal("invalid seed must fail startup")
+			}
+			if raw, err := db.GetSetting(context.Background(), "access_ttl_seconds"); err != nil || raw != nil {
+				t.Fatalf("startup failure must not write settings: %v %v", raw, err)
+			}
+		})
+	}
+}
+
+func TestInvalidStoredSettingFails(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.SetSettings(context.Background(), map[string]string{
+		"access_ttl_seconds": "not-a-number",
+	}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(context.Background(), db, nil); err == nil {
+		t.Fatal("invalid stored setting must fail startup")
+	}
+}
+
 func TestUpdateValidation(t *testing.T) {
 	_, policy := makeStore(t)
 	updated, err := policy.Update(context.Background(), Patch{
@@ -83,11 +137,14 @@ func TestUpdateValidation(t *testing.T) {
 	if _, err := policy.Update(context.Background(), Patch{"login_rate_limit_per_ip": raw("42")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := policy.Update(context.Background(), Patch{"login_rate_limit_per_ip": raw("42.6")}); err != nil {
-		t.Fatal(err)
+	if _, err := policy.Update(context.Background(), Patch{"login_rate_limit_per_ip": raw("42.6")}); err == nil {
+		t.Fatal("fractional update must fail")
 	}
-	if policy.Get("login_rate_limit_per_ip") != 43 {
-		t.Fatalf("fractional update = %d, want 43", policy.Get("login_rate_limit_per_ip"))
+	if policy.Get("login_rate_limit_per_ip") != 42 {
+		t.Fatalf("rejected fractional update changed the value to %d", policy.Get("login_rate_limit_per_ip"))
+	}
+	if _, err := policy.Update(context.Background(), Patch{"login_rate_limit_per_ip": raw("42.0")}); err != nil {
+		t.Fatal(err)
 	}
 	for _, bad := range []string{"NaN", "Inf", "+Inf", "-Inf", "1e300", "-1e300", `"42"`, "true", "null"} {
 		if _, err := policy.Update(context.Background(), Patch{"login_rate_limit_per_ip": raw(bad)}); err == nil {

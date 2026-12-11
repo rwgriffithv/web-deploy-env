@@ -15,6 +15,32 @@ func TestRequireObjectBody(t *testing.T) {
 	}
 }
 
+func TestStrictJSONDecoding(t *testing.T) {
+	env := newTestEnv(t)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "unknown field",
+			body: `{"identifier":"alice","password":"x","clientId":"app","extra":true}`,
+		},
+		{
+			name: "trailing value",
+			body: `{"identifier":"alice","password":"x","clientId":"app"}{}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, payload := env.doRaw(t, "POST", "/auth/api/v1/sessions",
+				strings.NewReader(tc.body), "application/json")
+			if status != 400 || payload["error"] != "invalid_json_body" {
+				t.Fatalf("strict decode = %d %v", status, payload)
+			}
+		})
+	}
+}
+
 func TestRequestFieldErrors(t *testing.T) {
 	env := newTestEnv(t)
 	env.createClient(t, "app", "first_party", false, []string{"app"}, map[string][]string{"app": {"profile:read"}})

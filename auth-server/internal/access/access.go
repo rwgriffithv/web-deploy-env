@@ -294,7 +294,7 @@ func ResolveAccountToken(
 	return row.Jti, user, nil
 }
 
-var bearerPattern = regexp.MustCompile(`^Bearer\s+(.+)$`)
+var bearerPattern = regexp.MustCompile(`(?i)^Bearer\s+(.+)$`)
 
 func BearerToken(header string) string {
 	match := bearerPattern.FindStringSubmatch(header)

@@ -366,6 +366,14 @@ func (s *Server) introspectCapability(w http.ResponseWriter, r *http.Request) er
 		s.writeJSON(w, 200, capabilityIntrospectResponse{Active: false})
 		return nil
 	}
+	registered, err := s.db.GetPurpose(r.Context(), claims.Purpose)
+	if err != nil {
+		return err
+	}
+	if registered == nil || !registered.Enabled {
+		s.writeJSON(w, 200, capabilityIntrospectResponse{Active: false})
+		return nil
+	}
 	if claims.SessionID != "" {
 		if _, err := access.ResolveSessionByID(r.Context(), s.db, claims.SessionID, now); err != nil {
 			if errors.Is(err, access.ErrInvalidSession) {
