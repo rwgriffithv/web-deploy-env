@@ -107,38 +107,22 @@ IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
 # Local base images are latest-only. There is no image version tag and no
 # release process: after pulling toolkit updates, rerun bootstrap.sh --force.
 DEFAULT_TS_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-ts-base:latest"
-if [[ "$FORCE_OVERWRITE" == true ]] || ! image_exists "${DEFAULT_TS_BASE_IMAGE}"; then
-    info "Building app base image: ${DEFAULT_TS_BASE_IMAGE}..."
-    docker build -t "${DEFAULT_TS_BASE_IMAGE}" -f "${SUBMODULE_DIR}/Dockerfile.ts-base" "${SUBMODULE_DIR}"
-    success "Built app base image."
-else
-    success "App base image ${DEFAULT_TS_BASE_IMAGE} already exists (use --force to rebuild after Dockerfile changes)."
-fi
+build_image_if_needed "app base image" "${DEFAULT_TS_BASE_IMAGE}" \
+    "${SUBMODULE_DIR}/Dockerfile.ts-base" "${SUBMODULE_DIR}"
 
 # Go service runtime base (never the Node app image).
 DEFAULT_GO_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-go-base:latest"
-if [[ "$FORCE_OVERWRITE" == true ]] || ! image_exists "${DEFAULT_GO_BASE_IMAGE}"; then
-    info "Building Go service base image: ${DEFAULT_GO_BASE_IMAGE}..."
-    docker build -t "${DEFAULT_GO_BASE_IMAGE}" -f "${SUBMODULE_DIR}/Dockerfile.go-base" "${SUBMODULE_DIR}"
-    success "Built Go service base image."
-else
-    success "Go service base image ${DEFAULT_GO_BASE_IMAGE} already exists (use --force to rebuild after Dockerfile changes)."
-fi
+build_image_if_needed "Go service base image" "${DEFAULT_GO_BASE_IMAGE}" \
+    "${SUBMODULE_DIR}/Dockerfile.go-base" "${SUBMODULE_DIR}"
 
 # Development/toolchain base (TS + Go + libvips). Built from the app base and
 # never deployed. The media service uses it as its cgo builder, and parent
 # devcontainers may inherit it. The name is fixed and registry-relative;
 # IMAGE_REGISTRY relocates it. Consumers own any custom base they choose.
 DEV_BASE_REF="${IMAGE_REGISTRY}/web-deploy-dev-base:latest"
-if [[ "$FORCE_OVERWRITE" == true ]] || ! image_exists "${DEV_BASE_REF}"; then
-    info "Building development base image: ${DEV_BASE_REF}..."
-    docker build -t "${DEV_BASE_REF}" \
-        --build-arg IMAGE_REGISTRY="${IMAGE_REGISTRY}" \
-        -f "${SUBMODULE_DIR}/Dockerfile.dev-base" "${SUBMODULE_DIR}"
-    success "Built development base image."
-else
-    success "Development base image ${DEV_BASE_REF} already exists (use --force to rebuild after Dockerfile changes)."
-fi
+build_image_if_needed "development base image" "${DEV_BASE_REF}" \
+    "${SUBMODULE_DIR}/Dockerfile.dev-base" "${SUBMODULE_DIR}" \
+    --build-arg IMAGE_REGISTRY="${IMAGE_REGISTRY}"
 
 ########################################
 # Create data directories

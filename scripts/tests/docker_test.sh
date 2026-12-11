@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 #
-# Regression tests for scripts/lib/docker.sh's Compose-image extraction.
+# Regression tests for scripts/lib/docker.sh's Compose-image extraction and
+# image-build policy.
 #
-# No Docker is needed; the helper only reads a Compose file.
+# No Docker daemon is needed; the helpers read a Compose file and call a stubbed
+# Docker command.
 #
 set -euo pipefail
 
@@ -18,6 +20,10 @@ fail_test() {
     printf 'FAIL: %s\n' "$*" >&2
     exit 1
 }
+
+# The helper logs through logging.sh in production; keep the test focused.
+info() { :; }
+success() { :; }
 
 compose_file="${tmp_dir}/docker-compose.yml"
 cat >"$compose_file" <<'YAML'
@@ -53,14 +59,49 @@ if compose_literal_images "${tmp_dir}/missing.yml" >/dev/null 2>&1; then
     fail_test "a missing Compose file should fail"
 fi
 
-# image_exists is a side-effect-free predicate; stub Docker to prove both
-# branches without needing a daemon.
+# image_exists and build_image_if_needed are side-effect-free predicates apart
+# from the build call; stub Docker to prove the branches without a daemon.
+docker_calls=()
 docker() {
-    [[ "$1" == "image" && "$2" == "inspect" && "$3" == "present:latest" ]]
+    docker_calls+=("$*")
+    if [[ "$1" == "image" && "$2" == "inspect" ]]; then
+        [[ "$3" == "present:latest" ]]
+        return
+    fi
+    [[ "$1" == "build" ]]
 }
+
 image_exists "present:latest" || fail_test "image_exists should find an existing image"
 if image_exists "missing:latest"; then
     fail_test "image_exists should report a missing image"
 fi
+
+# An existing image is reused unless --force is passed.
+export FORCE_OVERWRITE=false
+docker_calls=()
+build_image_if_needed "test image" "present:latest" "Dockerfile.test" "."
+[[ ${#docker_calls[@]} -eq 1 ]] ||
+    fail_test "an existing image should not be rebuilt: ${docker_calls[*]}"
+[[ "${docker_calls[0]}" == "image inspect present:latest" ]] ||
+    fail_test "unexpected existing-image calls: ${docker_calls[*]}"
+
+# --force rebuilds an existing image and forwards the extra build arguments.
+export FORCE_OVERWRITE=true
+docker_calls=()
+build_image_if_needed "test image" "present:latest" "Dockerfile.test" "." \
+    --build-arg TEST=1
+[[ ${#docker_calls[@]} -eq 1 ]] ||
+    fail_test "a forced image should be rebuilt once: ${docker_calls[*]}"
+[[ "${docker_calls[0]}" == "build -t present:latest --build-arg TEST=1 -f Dockerfile.test ." ]] ||
+    fail_test "unexpected forced build call: ${docker_calls[0]}"
+
+# A missing image is built without --force.
+export FORCE_OVERWRITE=false
+docker_calls=()
+build_image_if_needed "test image" "missing:latest" "Dockerfile.test" "."
+[[ ${#docker_calls[@]} -eq 2 ]] ||
+    fail_test "a missing image should be built: ${docker_calls[*]}"
+[[ "${docker_calls[1]}" == "build -t missing:latest -f Dockerfile.test ." ]] ||
+    fail_test "unexpected missing-image build call: ${docker_calls[1]}"
 
 printf 'docker tests passed\n'

@@ -5,13 +5,16 @@
 # Docker/Compose preflight and Compose-file helpers. Source this file; it
 # defines functions only and has no side effects.
 #
-# Requires logging.sh for `fail`.
+# Requires logging.sh for `fail`, `info`, and `success`.
 #
 #   require_docker                 Fail when Docker is missing or the daemon is
 #                                  unreachable.
 #   require_compose                Fail when the Compose v2 plugin is missing.
 #   image_exists <image>           Report whether an image is present; no output
 #                                  and no failure on a miss.
+#   build_image_if_needed <label> <image> <dockerfile> <context> [args...]
+#                                  Build an image when it is absent or
+#                                  FORCE_OVERWRITE=true; otherwise reuse it.
 #   require_image <image> [hint]   Fail when the image is absent; `hint` is an
 #                                  actionable next step appended to the error.
 #   compose_literal_images <file>  Print literal `image:` references, one per
@@ -31,6 +34,22 @@ require_compose() {
 image_exists() {
     local image="${1:?image_exists: image required}"
     docker image inspect "$image" >/dev/null 2>&1
+}
+
+build_image_if_needed() {
+    local label="${1:?build_image_if_needed: label required}"
+    local image="${2:?build_image_if_needed: image required}"
+    local dockerfile="${3:?build_image_if_needed: dockerfile required}"
+    local context="${4:?build_image_if_needed: context required}"
+    shift 4
+
+    if [[ "${FORCE_OVERWRITE:-false}" == true ]] || ! image_exists "$image"; then
+        info "Building ${label}: ${image}..."
+        docker build -t "$image" "$@" -f "$dockerfile" "$context"
+        success "Built ${label}: ${image}."
+    else
+        success "Existing ${label} kept: ${image} (use --force to rebuild after Dockerfile changes)."
+    fi
 }
 
 require_image() {

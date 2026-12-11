@@ -44,7 +44,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | Library | Responsibility |
 |---|---|
 | `logging.sh` | `info`, `success`, `warn`, `fail`, `section`; `warn`/`fail` to stderr |
-| `docker.sh` | Docker/Compose/image preflight (`image_exists`); `compose_literal_images` |
+| `docker.sh` | Docker/Compose/image preflight (`image_exists`, `build_image_if_needed`); `compose_literal_images` |
 | `host-guard.sh` | Host-only guard |
 | `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example`, `append_missing_env_keys` |
 | `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`) |
