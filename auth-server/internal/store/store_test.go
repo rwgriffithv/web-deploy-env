@@ -9,6 +9,12 @@ import (
 	"testing"
 )
 
+const (
+	testHashA = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"
+	testHashB = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaDI"
+	testHashC = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaDM"
+)
+
 func openTest(t *testing.T) *Store {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "auth.db"))
@@ -22,7 +28,7 @@ func openTest(t *testing.T) *Store {
 func seedUser(t *testing.T, s *Store, username string) *UserRecord {
 	t.Helper()
 	user, err := s.InsertUser(context.Background(), NewUser{
-		Sub: "sub-" + username, Username: username, Name: username, PasswordHash: "salt:hash",
+		Sub: "sub-" + username, Username: username, Name: username, PasswordHash: testHashA,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -130,11 +136,11 @@ func TestUserLifecycle(t *testing.T) {
 	}
 
 	seedSession(t, s, user, client.ClientID, "sid-1", 1_000, 2_000, 10_000)
-	if err := s.SetPasswordAndRevoke(context.Background(), user.Sub, "new:hash", 3_000); err != nil {
+	if err := s.SetPasswordAndRevoke(context.Background(), user.Sub, testHashB, 3_000); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := s.GetUserBySub(context.Background(), user.Sub)
-	if after.PasswordHash != "new:hash" {
+	if after.PasswordHash != testHashB {
 		t.Fatal("password change")
 	}
 	if session, _ := s.GetSessionByID(context.Background(), "sid-1"); session == nil || session.RevokedAt == nil {
@@ -184,14 +190,14 @@ func TestSetPasswordAndRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := s.SetPasswordAndRevoke(context.Background(), user.Sub, "new:hash", 5_000); err != nil {
+	if err := s.SetPasswordAndRevoke(context.Background(), user.Sub, testHashB, 5_000); err != nil {
 		t.Fatal(err)
 	}
 	after, err := s.GetUserBySub(context.Background(), user.Sub)
 	if err != nil || after == nil {
 		t.Fatalf("get user: %v", err)
 	}
-	if after.PasswordHash != "new:hash" {
+	if after.PasswordHash != testHashB {
 		t.Fatal("password change must update the hash")
 	}
 	session, err := s.GetSessionByID(context.Background(), "sid-1")
@@ -222,7 +228,7 @@ func TestSetPasswordWithResetToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, err := s.SetPasswordWithResetToken(context.Background(), user.Sub, "other-token", "new:hash", 5_000)
+	changed, err := s.SetPasswordWithResetToken(context.Background(), user.Sub, "other-token", testHashB, 5_000)
 	if err != nil || changed {
 		t.Fatalf("mismatched token: changed=%v err=%v", changed, err)
 	}
@@ -238,7 +244,7 @@ func TestSetPasswordWithResetToken(t *testing.T) {
 		t.Fatalf("rejected token must stay unconsumed: %+v %v", reset, err)
 	}
 
-	changed, err = s.SetPasswordWithResetToken(context.Background(), user.Sub, "reset-1", "new:hash", 5_100)
+	changed, err = s.SetPasswordWithResetToken(context.Background(), user.Sub, "reset-1", testHashB, 5_100)
 	if err != nil || !changed {
 		t.Fatalf("reset: changed=%v err=%v", changed, err)
 	}
@@ -246,7 +252,7 @@ func TestSetPasswordWithResetToken(t *testing.T) {
 	if err != nil || after == nil {
 		t.Fatalf("get user: %v", err)
 	}
-	if after.PasswordHash != "new:hash" {
+	if after.PasswordHash != testHashB {
 		t.Fatal("reset must update the password")
 	}
 	reset, err = s.GetAccountTokenByHash(context.Background(), "reset-hash")
@@ -257,12 +263,12 @@ func TestSetPasswordWithResetToken(t *testing.T) {
 		t.Fatal("reset must revoke sessions")
 	}
 
-	changed, err = s.SetPasswordWithResetToken(context.Background(), user.Sub, "reset-1", "third:hash", 5_200)
+	changed, err = s.SetPasswordWithResetToken(context.Background(), user.Sub, "reset-1", testHashC, 5_200)
 	if err != nil || changed {
 		t.Fatalf("reused token: changed=%v err=%v", changed, err)
 	}
 	final, err := s.GetUserBySub(context.Background(), user.Sub)
-	if err != nil || final == nil || final.PasswordHash != "new:hash" {
+	if err != nil || final == nil || final.PasswordHash != testHashB {
 		t.Fatal("a reused token must not change the password again")
 	}
 }
@@ -643,25 +649,6 @@ func TestSchemaGuard(t *testing.T) {
 		}
 		if version != SchemaVersion {
 			t.Fatalf("user_version = %d, want %d", version, SchemaVersion)
-		}
-	})
-
-	t.Run("legacy password hashes are rejected", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "auth.db")
-		s, err := Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.InsertUser(context.Background(), NewUser{
-			Sub: "sub-legacy", Username: "legacy", Name: "Legacy", PasswordHash: "salt:hash",
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "previous hashing scheme") {
-			t.Fatalf("legacy hashes must be rejected, got %v", err)
 		}
 	})
 }

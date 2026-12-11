@@ -25,7 +25,7 @@ func TestHashRoundTrip(t *testing.T) {
 	}
 }
 
-func TestVerifyRejectsMalformedAndLegacyHashes(t *testing.T) {
+func TestVerifyRejectsMalformedHashes(t *testing.T) {
 	for _, stored := range []string{
 		"",
 		"not-a-hash",

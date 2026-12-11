@@ -46,7 +46,7 @@ func testDeps(t *testing.T) *deps {
 		t.Fatal(err)
 	}
 	user, err := db.InsertUser(context.Background(), store.NewUser{
-		Sub: "sub-alice", Username: "alice", Name: "Alice", PasswordHash: "salt:hash",
+		Sub: "sub-alice", Username: "alice", Name: "Alice", PasswordHash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
 	})
 	if err != nil {
 		t.Fatal(err)
