@@ -82,6 +82,13 @@ http://{$DOMAIN} {
 	handle {
 		reverse_proxy app:{$APP_PORT:3000} {
 			header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
+			# The app compares the browser Origin against the public host for
+			# CSRF. Caddy passes Host through and normally sets X-Forwarded-Host
+			# from it, but only after discarding client values when the peer is
+			# untrusted. Set it explicitly from Host so the contract survives a
+			# future trusted_proxies change; it is a routing/CSRF value, never a
+			# client identity.
+			header_up X-Forwarded-Host {http.request.hostport}
 			# X-Client-IP is an app-tier assertion, never an edge header.
 			header_up -X-Client-IP
 			# Remove the header Caddy adds by default; no service reads it.
