@@ -13,7 +13,7 @@
 # built by bootstrap.sh from Dockerfile.go-base. It is separate from the Node
 # app image on purpose: Go services ship static binaries and need no Node.
 ARG IMAGE_REGISTRY=local
-ARG GO_IMAGE=golang:1.27.5-bookworm
+ARG GO_IMAGE=golang:1.27.5-trixie
 
 FROM ${GO_IMAGE} AS build
 WORKDIR /src

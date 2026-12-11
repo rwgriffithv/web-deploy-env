@@ -1,7 +1,8 @@
-# Node/TypeScript app runtime base: Node 22 (slim) with UID/GID 1000
-# `developer`. Built by bootstrap.sh; the app image and the development base
-# inherit from it.
-FROM node:22.22.3-bookworm-slim
+# Node/TypeScript app runtime base: Node 26 on Debian 13 (trixie), slim, with
+# UID/GID 1000 `developer`. Built by bootstrap.sh; the app image and the
+# development base inherit from it.
+ARG NODE_VERSION=26.15.0
+FROM node:${NODE_VERSION}-trixie-slim
 
 # Prevent unnecessary npm noise
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false \

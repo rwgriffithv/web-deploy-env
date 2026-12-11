@@ -10,6 +10,8 @@
 #   require_docker                 Fail when Docker is missing or the daemon is
 #                                  unreachable.
 #   require_compose                Fail when the Compose v2 plugin is missing.
+#   image_exists <image>           Report whether an image is present; no output
+#                                  and no failure on a miss.
 #   require_image <image> [hint]   Fail when the image is absent; `hint` is an
 #                                  actionable next step appended to the error.
 #   compose_literal_images <file>  Print literal `image:` references, one per
@@ -26,10 +28,15 @@ require_compose() {
     docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
 }
 
+image_exists() {
+    local image="${1:?image_exists: image required}"
+    docker image inspect "$image" >/dev/null 2>&1
+}
+
 require_image() {
     local image="${1:?require_image: image required}"
     local hint="${2:-}"
-    if docker image inspect "$image" >/dev/null 2>&1; then
+    if image_exists "$image"; then
         return 0
     fi
     if [[ -n "$hint" ]]; then

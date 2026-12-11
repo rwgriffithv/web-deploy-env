@@ -27,6 +27,25 @@ jobs:
       - name: Test Compose image extraction
         run: bash scripts/tests/docker_test.sh
 
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Node/TypeScript base
+        run: docker build -t local/web-deploy-ts-base:latest -f Dockerfile.ts-base .
+      - name: Build Go service base
+        run: docker build -t local/web-deploy-go-base:latest -f Dockerfile.go-base .
+      - name: Build development base
+        run: docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f Dockerfile.dev-base .
+      - name: Build media image
+        run: docker build -t local/media:trixie-ci -f media-server/Dockerfile media-server
+      - name: Verify the Node runtime in the bases
+        run: |
+          node_version="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' Dockerfile.ts-base)"
+          test -n "$node_version"
+          test "$(docker run --rm --entrypoint node local/web-deploy-ts-base:latest --version)" = "v${node_version}"
+          test "$(docker run --rm --entrypoint node local/web-deploy-dev-base:latest --version)" = "v${node_version}"
+
   changes:
     runs-on: ubuntu-latest
     outputs:

@@ -53,4 +53,14 @@ if compose_literal_images "${tmp_dir}/missing.yml" >/dev/null 2>&1; then
     fail_test "a missing Compose file should fail"
 fi
 
+# image_exists is a side-effect-free predicate; stub Docker to prove both
+# branches without needing a daemon.
+docker() {
+    [[ "$1" == "image" && "$2" == "inspect" && "$3" == "present:latest" ]]
+}
+image_exists "present:latest" || fail_test "image_exists should find an existing image"
+if image_exists "missing:latest"; then
+    fail_test "image_exists should report a missing image"
+fi
+
 printf 'docker tests passed\n'

@@ -11,7 +11,7 @@
 # runtime image stays toolchain-free.
 ARG GO_VERSION=1.27.5
 ARG IMAGE_REGISTRY=local
-FROM golang:${GO_VERSION}-bookworm AS go-toolchain
+FROM golang:${GO_VERSION}-trixie AS go-toolchain
 
 FROM ${IMAGE_REGISTRY}/web-deploy-ts-base:latest
 

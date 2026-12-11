@@ -22,7 +22,7 @@ FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest AS prod
 # this image, never in the shared Go base that auth also uses.
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libvips42 \
+    libvips42t64 \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /tmp/server /app/server

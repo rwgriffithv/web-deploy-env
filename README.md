@@ -318,9 +318,9 @@ symlinked; never copy them.
 | Step | Action |
 |------|--------|
 | 1 | **Project-root resolution** — Resolves the project root from the invocation path; running from the submodule or a subdirectory is supported |
-| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `Dockerfile.ts-base` (skips if already exists, unless `--force`) |
-| 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (separate from the Node app image; skips if already exists, unless `--force`) |
-| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media builder and parent devcontainers, never deployed) |
+| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `Dockerfile.ts-base` on Node 26 / Debian 13, tagged `:node-<version>` (rebuilds when the version tag is missing, or with `--force`) |
+| 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists, unless `--force`) |
+| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media builder and parent devcontainers, never deployed; tagged `:node-<version>` and rebuilt like the app base) |
 | 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR` exist and are owned by UID/GID 1000 |
 | 6 | **Create env files** — Copies `templates/.env*.example` to `.env`, `.env.app`, `.env.seed`, `.env.media`, and `.env.auth` when absent, blanks required values, sets mode 600, and never rewrites an existing file |
 | 7 | **Generate secrets** — Creates any missing shared or service signing secret in the file that owns it (idempotent) |

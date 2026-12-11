@@ -1,6 +1,6 @@
 # Lifecycle Scripts
 
-- **Date:** 2026-12-10
+- **Date:** 2026-12-11
 - **Status:** Implemented
 - **Rules:** `agent-dev-env/rules/scripting-standards.md` (§8, §12–§17),
   `agent-dev-env/rules/env-standards.md` (§1, §4, §7).
@@ -44,7 +44,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | Library | Responsibility |
 |---|---|
 | `logging.sh` | `info`, `success`, `warn`, `fail`, `section`; `warn`/`fail` to stderr |
-| `docker.sh` | Docker/Compose/image preflight; `compose_literal_images` |
+| `docker.sh` | Docker/Compose/image preflight (`image_exists`); `compose_literal_images` |
 | `host-guard.sh` | Host-only guard |
 | `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example`, `append_missing_env_keys` |
 | `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`) |
@@ -86,6 +86,17 @@ removes a key. The app service loads only `.env.app`; the seed job loads
 placeholders so the Compose model validates and teardown stays reachable after
 `init` or a cleared secret; `up` still rejects empty required values.
 
+### Base image convergence
+
+The TS and dev bases are pinned by `ARG NODE_VERSION` in
+`Dockerfile.ts-base`. `bootstrap.sh` reads that pin and tags each built image
+`:latest` plus `:node-<version>`. The version tag is the build cache key:
+if it is missing, the base is rebuilt; if it exists, `:latest` is re-pointed
+at it. A Node bump therefore cannot leave a consumer running an older base,
+and a non-Node Dockerfile change still needs an explicit `--force` rebuild.
+The Go runtime base keeps a single `:latest` tag and is rebuilt when missing
+or forced.
+
 ### Copy vs. symlink
 
 `--copy` applies only to declarative artifacts (Dockerfile, Compose file,
@@ -119,6 +130,8 @@ also runs the shared library tests.
   `--env-file` pin Compose; teardown works with a lost env file when the project
   name is exported.
 - [x] Env files are copy-on-create, mode 600, never merged or migrated.
+- [x] Node-based base images carry a `:node-<version>` tag; a missing tag
+  triggers a rebuild and `:latest` always follows the version tag.
 - [x] Generated secrets are idempotent and never overwrite a non-empty value.
 - [x] Lifecycle scripts are always symlinked; `--copy` is declarative-only.
 - [x] Parent `setup.sh --check` is read-only and reports every failure.

@@ -31,15 +31,3 @@
   safe original/backup) at read time instead of pinning a derivative filename
   that an operator can remove from `MEDIA_VARIANTS`. Related audit finding:
   Audit 6 L7.
-
-## Deferred — Node 26 runtime upgrade
-
-- **Status:** deferred; next infrastructure plan.
-- **Scope:** upgrade `Dockerfile.ts-base` from `node:22.22.3` to Node 26 LTS,
-  update the CI `node-version` and devcontainer base, rebuild
-  `web-deploy-ts-base`, and keep `@types/node` 26.
-- **Why:** the app runs Node 22 (Maintenance LTS, EOL 2027-04-30) while
-  `@types/node` is 26, so Node 26-only APIs would typecheck but fail at
-  runtime. Node 26 is Active LTS (EOL 2029-04-30).
-- **Guardrail:** change the base image in this submodule, bump the parent
-  pointer, and run the full matrix; do not edit the submodule from the parent.
