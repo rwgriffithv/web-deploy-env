@@ -24,7 +24,7 @@ jobs:
         run: bash scripts/tests/health_test.sh
       - name: Test env helpers
         run: bash scripts/tests/env_test.sh
-      - name: Test Compose image extraction
+      - name: Test Docker helpers
         run: bash scripts/tests/docker_test.sh
 
   images:

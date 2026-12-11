@@ -2,8 +2,8 @@
 #
 # scripts/lib/docker.sh
 #
-# Docker/Compose preflight and Compose-file helpers. Source this file; it
-# defines functions only and has no side effects.
+# Docker, Compose, and image helpers. Source this file; it defines functions
+# only and has no side effects.
 #
 # Requires logging.sh for `fail`, `info`, and `success`.
 #
