@@ -3,6 +3,7 @@ package access
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -61,6 +62,14 @@ func errStatus(t *testing.T, err error) (int, string) {
 		t.Fatalf("expected apierr, got %v", err)
 	}
 	return apiErr.Status, apiErr.Message
+}
+
+func scopeNames(n int) []string {
+	scopes := make([]string, n)
+	for i := range scopes {
+		scopes[i] = fmt.Sprintf("scope:%d", i)
+	}
+	return scopes
 }
 
 func TestSessionLifecycle(t *testing.T) {
@@ -235,6 +244,15 @@ func TestMintAccessToken(t *testing.T) {
 	}
 
 	if _, err := MintAccessToken(ctx, d.db, d.policy, d.manager, "https://auth.test",
+		session, "app", scopeNames(MaxScopesPerToken+1), nil, now); err != nil {
+		if status, message := errStatus(t, err); status != 400 || message != "too_many_scopes" {
+			t.Fatalf("direct over-limit scopes = %d %s", status, message)
+		}
+	} else {
+		t.Fatal("MintAccessToken must reject over-limit scopes even for direct callers")
+	}
+
+	if _, err := MintAccessToken(ctx, d.db, d.policy, d.manager, "https://auth.test",
 		session, "app", []string{"admin"}, nil, now); err != nil {
 		if status, message := errStatus(t, err); status != 403 || message != "scope_not_allowed" {
 			t.Fatalf("disallowed scope = %d %s", status, message)
@@ -332,5 +350,17 @@ func TestNormalizeScopes(t *testing.T) {
 	}
 	if _, err := NormalizeScopes([]string{long}); err == nil {
 		t.Fatal("scopes over 128 characters must be rejected")
+	}
+	atLimit := scopeNames(MaxScopesPerToken)
+	if normalized, err := NormalizeScopes(atLimit); err != nil || len(normalized) != MaxScopesPerToken {
+		t.Fatalf("scope limit = %d %v", len(normalized), err)
+	}
+	overLimit := scopeNames(MaxScopesPerToken + 1)
+	if _, err := NormalizeScopes(overLimit); err != nil {
+		if status, message := errStatus(t, err); status != 400 || message != "too_many_scopes" {
+			t.Fatalf("over-limit scopes = %d %s", status, message)
+		}
+	} else {
+		t.Fatal("scope sets over the limit must be rejected")
 	}
 }

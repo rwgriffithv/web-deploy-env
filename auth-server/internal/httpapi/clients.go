@@ -134,23 +134,7 @@ func validateAudiences(values []string) ([]string, error) {
 }
 
 func validateScopes(values []string) ([]string, error) {
-	seen := map[string]struct{}{}
-	out := []string{}
-	for _, raw := range values {
-		value := strings.TrimSpace(raw)
-		if value == "" || len(value) > 128 {
-			return nil, apierr.New(400, "invalid_scope")
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		out = append(out, value)
-	}
-	if len(out) == 0 {
-		return nil, apierr.New(400, "scope_required")
-	}
-	return out, nil
+	return access.NormalizeScopes(values)
 }
 
 func contains(values []string, target string) bool {

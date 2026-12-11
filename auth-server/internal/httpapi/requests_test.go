@@ -1,9 +1,20 @@
 package httpapi
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/access"
 )
+
+func scopeNames(n int) []string {
+	scopes := make([]string, n)
+	for i := range scopes {
+		scopes[i] = fmt.Sprintf("scope:%d", i)
+	}
+	return scopes
+}
 
 func TestRequireObjectBody(t *testing.T) {
 	env := newTestEnv(t)
@@ -160,6 +171,11 @@ func TestRequestFieldErrors(t *testing.T) {
 			status: 400, code: "scope_required",
 		},
 		{
+			name: "access token too many scopes", method: "POST", path: "/auth/api/v1/sessions/current/access-tokens",
+			body:    map[string]any{"audience": "app", "scopes": scopeNames(access.MaxScopesPerToken + 1)},
+			headers: bearer(sessionToken), status: 400, code: "too_many_scopes",
+		},
+		{
 			name: "access token ttl fractional", method: "POST", path: "/auth/api/v1/sessions/current/access-tokens",
 			body:    map[string]any{"audience": "app", "scopes": []string{"profile:read"}, "ttlSeconds": 60.5},
 			headers: bearer(sessionToken), status: 400, code: "invalid_ttl",
@@ -183,6 +199,12 @@ func TestRequestFieldErrors(t *testing.T) {
 			name: "client enabled wrong type", method: "PUT", path: "/auth/api/v1/admin/clients/thing",
 			body:    map[string]any{"name": "Thing", "kind": "first_party", "enabled": "yes", "audiences": []string{"app"}},
 			headers: serviceHeaders(), status: 400, code: "invalid_enabled",
+		},
+		{
+			name: "client too many scopes", method: "PUT", path: "/auth/api/v1/admin/clients/thing",
+			body: map[string]any{"name": "Thing", "kind": "service", "audiences": []string{"app"},
+				"scopes": map[string][]string{"app": scopeNames(access.MaxScopesPerToken + 1)}},
+			headers: serviceHeaders(), status: 400, code: "too_many_scopes",
 		},
 		{
 			name: "client introspection wrong type", method: "PUT", path: "/auth/api/v1/admin/clients/thing",

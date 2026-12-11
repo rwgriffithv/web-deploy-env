@@ -22,6 +22,11 @@ import (
 // account-token TTL (7 days).
 const MaxAccountTokenTTLSeconds = 7 * 24 * 60 * 60
 
+// MaxScopesPerToken bounds a scope set at both client registration and access-
+// token minting. It matches the shared capability property bound and keeps a
+// maximum-length scope claim below typical proxy header limits.
+const MaxScopesPerToken = 32
+
 var ErrInvalidSession = errors.New("invalid session")
 
 type Session struct {
@@ -161,6 +166,9 @@ func NormalizeScopes(values []string) ([]string, error) {
 	if len(out) == 0 {
 		return nil, apierr.New(400, "scope_required")
 	}
+	if len(out) > MaxScopesPerToken {
+		return nil, apierr.New(400, "too_many_scopes")
+	}
 	return out, nil
 }
 
@@ -191,9 +199,11 @@ func MintAccessToken(
 	if audience == "" || len(audience) > 128 {
 		return nil, apierr.New(400, "invalid_audience")
 	}
-	if len(scopes) == 0 {
-		return nil, apierr.New(400, "scope_required")
+	normalized, err := NormalizeScopes(scopes)
+	if err != nil {
+		return nil, err
 	}
+	scopes = normalized
 	for _, scope := range scopes {
 		allowed, err := db.ClientAllows(ctx, session.Client.ClientID, audience, scope)
 		if err != nil {

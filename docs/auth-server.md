@@ -238,7 +238,9 @@ POST /auth/api/v1/sessions/current/access-tokens
 
 The session's client must have every requested audience/scope registered. The
 response is `{token, expiresAt, audience, scopes, sessionId}`. TTL is capped at
-the `access_ttl_seconds` setting (default 900 s) and may not be below 60 s.
+the `access_ttl_seconds` setting (default 900 s) and may not be below 60 s. A
+token carries at most 32 scopes; duplicates are removed before the limit is
+applied. The same limit applies when registering a client's scope allowlist.
 
 ## Client registry
 
@@ -252,7 +254,8 @@ One registry covers first-party clients, service clients, and verifiers:
   endpoints.
 - Every client declares its allowed `audiences` and per-audience `scopes`.
   Scopes are opaque strings owned by the resource service; auth enforces only
-  the registered allowlist.
+  the registered allowlist. A client may register at most 32 scopes per
+  audience.
 
 Management endpoints:
 
