@@ -385,7 +385,9 @@ minter sets. Schemas are a deliberately small JSON subset: `required`,
 `properties` with `type` (`string`, `integer`, `number`, `boolean`), `enum`,
 `minimum`, `maximum`, `minLength`, `maxLength`, `pattern`, and `format`
 (`uuid`, `date-time`, `uri`). The object is flat, `additionalProperties` is
-always false, and property count/serialized size are bounded.
+always false, and property count/serialized size are bounded. Unsupported
+schema keys are rejected, so a misspelled constraint fails registration
+instead of being silently ignored.
 
 Minting:
 

@@ -5,10 +5,13 @@ package capability
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -42,9 +45,15 @@ type Schema struct {
 }
 
 func ParseSchema(raw string) (*Schema, error) {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
 	var schema Schema
-	if err := json.Unmarshal([]byte(raw), &schema); err != nil {
+	if err := decoder.Decode(&schema); err != nil {
 		return nil, err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("claim schema must contain exactly one JSON value")
 	}
 	if err := ValidateSchema(&schema); err != nil {
 		return nil, err

@@ -64,14 +64,17 @@ func TestValidateClaims(t *testing.T) {
 
 func TestSchemaValidation(t *testing.T) {
 	cases := map[string]string{
-		"not json":            `{`,
-		"no properties":       `{"required":[],"properties":{}}`,
-		"required undeclared": `{"required":["x"],"properties":{}}`,
-		"reserved name":       `{"properties":{"sub":{"type":"string"}}}`,
-		"bad type":            `{"properties":{"x":{"type":"array"}}}`,
-		"bad pattern":         `{"properties":{"x":{"type":"string","pattern":"["}}}`,
-		"min exceeds max":     `{"properties":{"x":{"type":"integer","minimum":2,"maximum":1}}}`,
-		"bad enum type":       `{"properties":{"x":{"type":"integer","enum":["a"]}}}`,
+		"not json":             `{`,
+		"no properties":        `{"required":[],"properties":{}}`,
+		"required undeclared":  `{"required":["x"],"properties":{}}`,
+		"reserved name":        `{"properties":{"sub":{"type":"string"}}}`,
+		"bad type":             `{"properties":{"x":{"type":"array"}}}`,
+		"bad pattern":          `{"properties":{"x":{"type":"string","pattern":"["}}}`,
+		"min exceeds max":      `{"properties":{"x":{"type":"integer","minimum":2,"maximum":1}}}`,
+		"bad enum type":        `{"properties":{"x":{"type":"integer","enum":["a"]}}}`,
+		"unknown schema key":   `{"properties":{"x":{"type":"string"}},"additionalProperties":false}`,
+		"unknown property key": `{"properties":{"x":{"type":"string","maxLenght":5}}}`,
+		"trailing value":       `{"properties":{"x":{"type":"string"}}}{}`,
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
