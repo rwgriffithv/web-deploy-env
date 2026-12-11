@@ -105,6 +105,7 @@ func Load(getenv Getenv) (Config, error) {
 			"account_mutation_rate_limit_per_identifier":  trimmedEnv(getenv, "AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IDENTIFIER"),
 			"rate_limit_window_seconds":                   trimmedEnv(getenv, "AUTH_RATE_LIMIT_WINDOW_SECONDS"),
 			"audit_retention_days":                        trimmedEnv(getenv, "AUTH_AUDIT_RETENTION_DAYS"),
+			"gc_interval_hours":                           trimmedEnv(getenv, "AUTH_GC_INTERVAL_HOURS"),
 		},
 	}, nil
 }
