@@ -67,7 +67,7 @@ Five long-running Docker services plus a one-shot seed job, connected over two i
 | **caddy** | `caddy:2.11.9-alpine` | frontend + backend | Security gateway — reverse proxy, security headers, network isolation |
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, capability-gated private reads |
-| **auth** | Build from `templates/Dockerfile.go-service` with context `auth-server/` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
+| **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
 | **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration + first-account initialization; run by `deploy.sh` after auth health and before the app is (re)started |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
