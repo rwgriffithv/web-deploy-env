@@ -140,17 +140,8 @@ if ! DEPLOYMENT_NAME="$(deployment_name "$(basename "$PWD")" "$DOMAIN")"; then
 fi
 export DEPLOYMENT_NAME
 
-# The media/auth containers read these service-only values from their own
-# env_file. Compose does not forward a shell export, so checking it here would
-# suppress the warning while leaving the service disabled.
-media_signing_secret="$(env_value .env.media MEDIA_SIGNING_SECRET || true)"
-if [[ -z "${media_signing_secret//[[:space:]]/}" ]]; then
-    warn "MEDIA_SIGNING_SECRET is not set in .env.media; media uploads and private media stay disabled.
-Run ./web-deploy-env/scripts/bootstrap.sh to generate it in .env.media. A shell export is not forwarded to the service."
-fi
-
 if [[ -z "${MEDIA_API_TOKEN:-}" || -z "${MEDIA_API_TOKEN//[[:space:]]/}" ]]; then
-    warn "MEDIA_API_TOKEN is not set; the web app cannot manage media (uploads, signing) until it is set.
+    warn "MEDIA_API_TOKEN is not set; the web app cannot manage media or register the capability contract until it is set.
 Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
 fi
 
@@ -228,8 +219,8 @@ fi
 ########################################
 
 # The template provides an optional one-shot seed service. Keep deploy.sh
-# compatible with projects that removed it: only take the auth-first path when
-# the service exists in the composed model.
+# compatible with projects that removed it: only take the service-first path
+# when the service exists in the composed model.
 seed_services="$("${compose_cmd[@]}" --profile seed config --services)"
 SEED_SERVICE=false
 if grep -qx seed <<<"$seed_services"; then
@@ -237,14 +228,14 @@ if grep -qx seed <<<"$seed_services"; then
 fi
 
 if [[ "$SEED_SERVICE" == true ]]; then
-    info "Starting auth and waiting for it to become healthy..."
-    if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 120 auth; then
-        fail "Auth did not become healthy; the seed job was not run."
+    info "Starting auth and media and waiting for both to become healthy..."
+    if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 180 auth media; then
+        fail "Auth or media did not become healthy; the seed job was not run."
     fi
 
-    info "Initializing the configured account..."
+    info "Initializing the configured account and media capability contract..."
     if ! "${compose_cmd[@]}" --profile seed run --rm seed; then
-        fail "Account initialization failed; the new app release was not started. A previously running release, if any, is still serving. Inspect the seed output above, fix .env.seed or auth state, then rerun ./deploy.sh."
+        fail "Account or media contract initialization failed; the new app release was not started. A previously running release, if any, is still serving. Inspect the seed output above, fix .env.seed or service state, then rerun ./deploy.sh."
     fi
 fi
 

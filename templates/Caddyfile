@@ -24,7 +24,7 @@ http://{$DOMAIN} {
 		respond "not found" 404
 	}
 
-	# Media service: public reads and signed private reads.
+	# Media service: public reads and capability-authorized private reads.
 	# Services never trust X-Client-IP or X-Forwarded-For; strip any
 	# client-supplied values so edge traffic cannot choose its rate-limit
 	# bucket. Caddy would otherwise add its own X-Forwarded-For entry.
@@ -41,7 +41,7 @@ http://{$DOMAIN} {
 		}
 	}
 
-	# Resumable uploads (authorized by short-lived upload grants).
+	# Resumable uploads (authorized by a short-lived media_upload capability).
 	# MEDIA_MAX_UPLOAD_MB here is the Caddy edge cap from .env. The media
 	# service has its own MEDIA_MAX_UPLOAD_MB in .env.media; the lower effective
 	# limit applies.

@@ -193,7 +193,6 @@ init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.media.example" "$MED
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.auth.example" "$AUTH_ENV_FILE"
 
 ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
-ensure_env_secret "$MEDIA_ENV_FILE" MEDIA_SIGNING_SECRET
 ensure_env_secret "$ENV_FILE" AUTH_API_TOKEN
 
 for var in DOMAIN TUNNEL_TOKEN; do

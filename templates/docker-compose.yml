@@ -116,11 +116,15 @@ services:
     environment:
       - DATABASE_URL=file:/app/data/app/sqlite/prod.db
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
+      - MEDIA_SERVICE_URL=http://media:${MEDIA_PORT:-8081}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
+      - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
     networks:
       - backend
     depends_on:
       auth:
+        condition: service_healthy
+      media:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
@@ -133,8 +137,8 @@ services:
   # The Media File Server
   media:
     build:
-      context: ./web-deploy-env/media-server
-      dockerfile: Dockerfile
+      context: ./web-deploy-env
+      dockerfile: media-server/Dockerfile
       args:
         - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-media:latest"
@@ -158,6 +162,9 @@ services:
       - MEDIA_DB_PATH=/app/data/media/db/media.db
       - MEDIA_TUS_DIR=/app/data/media/tmp/tus
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
+      # Backend-only auth base URL used for issuer discovery, JWKS, and
+      # optional capability introspection. Compose owns this value.
+      - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
     networks:
       - backend
     security_opt:
@@ -177,10 +184,11 @@ services:
   # The Auth Server (identity only; apps own roles/permissions)
   auth:
     build:
-      context: ./web-deploy-env/auth-server
-      dockerfile: ../templates/Dockerfile.go-service
+      context: ./web-deploy-env
+      dockerfile: templates/Dockerfile.go-service
       args:
         - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
+        - SERVICE_DIR=auth-server
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-auth:latest"
     restart: unless-stopped
     logging: *default-logging

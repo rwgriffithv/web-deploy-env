@@ -1,5 +1,5 @@
-# Multi-stage build for Go backend services (auth-server, media-server).
-# Build context: the service directory (go.mod at its root).
+# Multi-stage build for Go backend services (auth-server and future services).
+# Build context: web-deploy-env/ (the service and go-authkit are siblings).
 #
 # Compose tags the built service as
 # <IMAGE_REGISTRY>/<DEPLOYMENT_NAME>-<service>:latest.
@@ -7,22 +7,32 @@
 #
 #   docker build -t local/auth-server:dev \
 #     --build-arg IMAGE_REGISTRY=local \
-#     -f web-deploy-env/templates/Dockerfile.go-service web-deploy-env/auth-server
+#     --build-arg SERVICE_DIR=auth-server \
+#     -f web-deploy-env/templates/Dockerfile.go-service web-deploy-env
 #
 # Runtime is web-deploy-go-base (Debian slim + CA certs + UID 1000 developer),
 # built by bootstrap.sh from Dockerfile.go-base. It is separate from the Node
 # app image on purpose: Go services ship static binaries and need no Node.
 ARG IMAGE_REGISTRY=local
 ARG GO_IMAGE=golang:1.27.5-trixie
+ARG SERVICE_DIR=auth-server
 
 FROM ${GO_IMAGE} AS build
+ARG SERVICE_DIR
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
+# The service consumes the shared auth library through a relative replace.
+# Copy only module metadata first so dependency downloads stay cached.
+COPY go-authkit/go.mod ./go-authkit/
+COPY ${SERVICE_DIR}/go.mod ${SERVICE_DIR}/go.sum ./${SERVICE_DIR}/
+WORKDIR /src/${SERVICE_DIR}
+RUN GOWORK=off go mod download
+WORKDIR /src
+COPY go-authkit ./go-authkit
+COPY ${SERVICE_DIR} ./${SERVICE_DIR}
+WORKDIR /src/${SERVICE_DIR}
 # Static binary: the runtime image has no libc toolchain or Node.
 ARG MAIN_PACKAGE=./cmd/server
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/server ${MAIN_PACKAGE}
+RUN GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/server ${MAIN_PACKAGE}
 
 FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest AS prod
 COPY --from=build /out/server /app/server
