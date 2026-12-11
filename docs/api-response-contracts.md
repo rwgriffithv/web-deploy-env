@@ -39,6 +39,10 @@ rule, number type, nesting, or status code changed.
    encoder itself has failed, and it still matches `errorResponse`.
 5. **This record.** The durable description lives here; `go-standards.md`
    points at it.
+6. **`metrics.CounterSnapshot` owns its JSON tags.** The media `metrics`
+   package defines the closed counter set, so `httpapi` imports it rather than
+   redeclaring a transport copy; the tags live with the counters to avoid
+   duplication and an import cycle.
 
 ## Blueprint
 
@@ -113,6 +117,16 @@ guard; do not add a silent map literal.
 - Domain types are reused as fields, never re-declared with copied JSON tags.
 - `storageStats` keeps its historical names despite reading inverted: `media`
   is the referenced-asset count and `assets` is the total asset-row count.
+
+### Client adherence
+
+The web app models these envelopes in `src/lib/auth-client.ts` and
+`src/lib/media-client.ts`. Each client guards the whole envelope at the
+boundary, including fields the UI does not render yet, and unwraps to a leaf
+only where the public function intentionally returns one. `getMediaStats()` is
+the reference implementation for a read-only consumer: it validates the stats
+envelope and applies a finite timeout. Add a field to the Go struct and this
+record first, then extend the corresponding client type and guard.
 
 ## Compliance
 
