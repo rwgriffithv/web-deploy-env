@@ -533,6 +533,11 @@ outstanding JWTs; existing sessions can mint new tokens once a key exists.
 There is no in-app migration, no compatibility read, and no dual schema. This
 is an initialization guard per the toolkit's migration policy.
 
+The same guard rejects a database containing password hashes from the previous
+scrypt scheme. The schema shape is unchanged, but those hashes cannot be
+verified by the Argon2id-only build; use the destructive reset runbook below
+(or reset each affected password) before serving.
+
 Reset runbook (destructive: auth identities and app roles keyed by `sub` are
 lost):
 

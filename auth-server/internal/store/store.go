@@ -280,6 +280,18 @@ func initSchema(db *sql.DB) error {
 			version, SchemaVersion,
 		)
 	}
+	var legacyHashes int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM users WHERE password_hash NOT LIKE '$argon2id$%'`,
+	).Scan(&legacyHashes); err != nil {
+		return err
+	}
+	if legacyHashes > 0 {
+		return fmt.Errorf(
+			"auth database contains %d password hashes from the previous hashing scheme; back up and recreate the auth data directory (see docs/auth-server.md)",
+			legacyHashes,
+		)
+	}
 	return nil
 }
 

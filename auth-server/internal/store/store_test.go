@@ -645,6 +645,25 @@ func TestSchemaGuard(t *testing.T) {
 			t.Fatalf("user_version = %d, want %d", version, SchemaVersion)
 		}
 	})
+
+	t.Run("legacy password hashes are rejected", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.db")
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.InsertUser(context.Background(), NewUser{
+			Sub: "sub-legacy", Username: "legacy", Name: "Legacy", PasswordHash: "salt:hash",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "previous hashing scheme") {
+			t.Fatalf("legacy hashes must be rejected, got %v", err)
+		}
+	})
 }
 
 func ptr[T any](value T) *T {
