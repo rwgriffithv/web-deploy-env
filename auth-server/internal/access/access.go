@@ -137,7 +137,7 @@ func liveSession(ctx context.Context, db *store.Store, record *store.SessionReco
 	if err != nil {
 		return nil, fmt.Errorf("look up session client: %w", err)
 	}
-	if client == nil || !client.Enabled {
+	if client == nil || !client.Enabled || client.Kind != "first_party" {
 		return nil, ErrInvalidSession
 	}
 	return &Session{Record: record, User: user, Client: client}, nil

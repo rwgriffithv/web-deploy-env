@@ -148,6 +148,18 @@ func TestSessionHonorsAccountAndClientState(t *testing.T) {
 	if _, err := ResolveSessionByID(ctx, d.db, record.ID, now.Add(time.Minute)); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("disabled client by id = %v", err)
 	}
+
+	// Re-enabling the same client as a service client must not revive a
+	// browser session: sessions belong to first-party clients.
+	if _, err := d.db.UpsertClient(ctx, store.UpsertClient{
+		ClientID: "app", Name: "App", Kind: "service", Enabled: true,
+		Audiences: []string{"app"}, Scopes: map[string][]string{"app": {"profile:read"}},
+	}, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveSession(ctx, d.db, d.policy, raw, now.Add(time.Minute)); !errors.Is(err, ErrInvalidSession) {
+		t.Fatalf("service client session = %v", err)
+	}
 }
 
 func TestSessionStoreErrorsAreNotInvalidSession(t *testing.T) {
