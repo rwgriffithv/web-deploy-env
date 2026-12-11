@@ -104,36 +104,16 @@ require_docker
 
 IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
 
-# The Node runtime pin lives in the production base Dockerfile. Derived bases
-# carry the same `node-<version>` tag so a runtime bump cannot silently reuse
-# an existing `:latest` image.
-NODE_VERSION="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' "${SUBMODULE_DIR}/Dockerfile.ts-base" | head -n 1)"
-if [[ -z "$NODE_VERSION" ]]; then
-    fail "Cannot read NODE_VERSION from ${SUBMODULE_DIR}/Dockerfile.ts-base."
+# Local base images are latest-only. There is no image version tag and no
+# release process: after pulling toolkit updates, rerun bootstrap.sh --force.
+DEFAULT_TS_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-ts-base:latest"
+if [[ "$FORCE_OVERWRITE" == true ]] || ! image_exists "${DEFAULT_TS_BASE_IMAGE}"; then
+    info "Building app base image: ${DEFAULT_TS_BASE_IMAGE}..."
+    docker build -t "${DEFAULT_TS_BASE_IMAGE}" -f "${SUBMODULE_DIR}/Dockerfile.ts-base" "${SUBMODULE_DIR}"
+    success "Built app base image."
+else
+    success "App base image ${DEFAULT_TS_BASE_IMAGE} already exists (use --force to rebuild after Dockerfile changes)."
 fi
-
-# Build a base that inherits the Node runtime. The version tag is the cache
-# key; `:latest` is always re-pointed at it so consumers cannot keep a stale
-# base after the pin changes. Extra arguments are passed to `docker build`.
-build_node_base() {
-    local name="$1" dockerfile="$2"
-    shift 2
-    local latest="${IMAGE_REGISTRY}/${name}:latest"
-    local versioned="${IMAGE_REGISTRY}/${name}:node-${NODE_VERSION}"
-
-    if [[ "$FORCE_OVERWRITE" == true ]] || ! image_exists "$versioned"; then
-        info "Building ${latest} (node-${NODE_VERSION})..."
-        docker build -t "${versioned}" "$@" -f "${dockerfile}" "${SUBMODULE_DIR}"
-        docker tag "${versioned}" "${latest}"
-        success "Built ${latest}."
-    else
-        docker tag "${versioned}" "${latest}"
-        success "${latest} is current (node-${NODE_VERSION})."
-    fi
-}
-
-# App deployment base (Node/TypeScript runtime).
-build_node_base "web-deploy-ts-base" "${SUBMODULE_DIR}/Dockerfile.ts-base"
 
 # Go service runtime base (never the Node app image).
 DEFAULT_GO_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-go-base:latest"
@@ -142,15 +122,23 @@ if [[ "$FORCE_OVERWRITE" == true ]] || ! image_exists "${DEFAULT_GO_BASE_IMAGE}"
     docker build -t "${DEFAULT_GO_BASE_IMAGE}" -f "${SUBMODULE_DIR}/Dockerfile.go-base" "${SUBMODULE_DIR}"
     success "Built Go service base image."
 else
-    success "Go service base image ${DEFAULT_GO_BASE_IMAGE} already exists."
+    success "Go service base image ${DEFAULT_GO_BASE_IMAGE} already exists (use --force to rebuild after Dockerfile changes)."
 fi
 
 # Development/toolchain base (TS + Go + libvips). Built from the app base and
 # never deployed. The media service uses it as its cgo builder, and parent
 # devcontainers may inherit it. The name is fixed and registry-relative;
 # IMAGE_REGISTRY relocates it. Consumers own any custom base they choose.
-build_node_base "web-deploy-dev-base" "${SUBMODULE_DIR}/Dockerfile.dev-base" \
-    --build-arg IMAGE_REGISTRY="${IMAGE_REGISTRY}"
+DEV_BASE_REF="${IMAGE_REGISTRY}/web-deploy-dev-base:latest"
+if [[ "$FORCE_OVERWRITE" == true ]] || ! image_exists "${DEV_BASE_REF}"; then
+    info "Building development base image: ${DEV_BASE_REF}..."
+    docker build -t "${DEV_BASE_REF}" \
+        --build-arg IMAGE_REGISTRY="${IMAGE_REGISTRY}" \
+        -f "${SUBMODULE_DIR}/Dockerfile.dev-base" "${SUBMODULE_DIR}"
+    success "Built development base image."
+else
+    success "Development base image ${DEV_BASE_REF} already exists (use --force to rebuild after Dockerfile changes)."
+fi
 
 ########################################
 # Create data directories

@@ -45,6 +45,11 @@ jobs:
           test -n "$node_version"
           test "$(docker run --rm --entrypoint node local/web-deploy-ts-base:latest --version)" = "v${node_version}"
           test "$(docker run --rm --entrypoint node local/web-deploy-dev-base:latest --version)" = "v${node_version}"
+      - name: Verify the Debian release in the bases
+        run: |
+          for image in local/web-deploy-ts-base:latest local/web-deploy-dev-base:latest local/web-deploy-go-base:latest; do
+            test "$(docker run --rm --entrypoint sh "$image" -c '. /etc/os-release; printf %s "$VERSION_ID"')" = "13"
+          done
 
   changes:
     runs-on: ubuntu-latest

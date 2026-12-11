@@ -318,9 +318,9 @@ symlinked; never copy them.
 | Step | Action |
 |------|--------|
 | 1 | **Project-root resolution** — Resolves the project root from the invocation path; running from the submodule or a subdirectory is supported |
-| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `Dockerfile.ts-base` on Node 26 / Debian 13, tagged `:node-<version>` (rebuilds when the version tag is missing, or with `--force`) |
-| 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists, unless `--force`) |
-| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media builder and parent devcontainers, never deployed; tagged `:node-<version>` and rebuilt like the app base) |
+| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `Dockerfile.ts-base` on Node 26 / Debian 13 (skips if already exists; use `--force` after Dockerfile changes) |
+| 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
+| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media builder and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
 | 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, and `HOST_AUTH_DATA_DIR` exist and are owned by UID/GID 1000 |
 | 6 | **Create env files** — Copies `templates/.env*.example` to `.env`, `.env.app`, `.env.seed`, `.env.media`, and `.env.auth` when absent, blanks required values, sets mode 600, and never rewrites an existing file |
 | 7 | **Generate secrets** — Creates any missing shared or service signing secret in the file that owns it (idempotent) |
@@ -423,14 +423,23 @@ When you improve the `web-deploy-env` (e.g., adding security headers to the `Cad
 
 ```bash
 git submodule update --remote
-./web-deploy-env/scripts/bootstrap.sh
+./web-deploy-env/scripts/bootstrap.sh --force
 ```
 
-This non-destructive update refreshes your infrastructure symlinks while leaving your project-specific data and `.env` configuration untouched. Templates copied with `--copy` are project-owned and are only replaced with `--force`.
+Local base images use `:latest` only; there are no image version tags and no
+release process. Pulling an update is a manual operation: review what changed
+and run `bootstrap.sh --force` so the TS, Go, and dev bases are rebuilt from the
+current Dockerfiles. Without `--force`, existing images are reused and
+Dockerfile changes do not take effect.
+
+This non-destructive update refreshes your infrastructure symlinks while
+leaving your project-specific data and `.env` configuration untouched.
+Templates copied with `--copy` are project-owned and are only replaced with
+`--force`.
 
 ### Image Version Policy
 
-Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific version tags in `templates/docker-compose.yml`. They do not auto-update, and `setup-host.sh` derives its pre-cache list from that file. To update them:
+Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific version tags in `templates/docker-compose.yml`. They do not auto-update, and `setup-host.sh` derives its pre-cache list from that file. Locally built bases (`web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-dev-base`) are `:latest` only; they do not self-update, so run `bootstrap.sh --force` after pulling changes or editing a Dockerfile. To update the infrastructure images:
 
 1. Check the latest stable tags on Docker Hub.
 2. Update the tag in `templates/docker-compose.yml` — the pre-cache step follows automatically.
