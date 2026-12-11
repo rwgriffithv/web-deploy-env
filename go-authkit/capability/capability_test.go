@@ -12,7 +12,8 @@ const schemaJSON = `{
 		"asset_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
 		"file": {"type": "string", "maxLength": 32},
 		"count": {"type": "integer", "minimum": 1, "maximum": 10},
-		"kind": {"type": "string", "enum": ["image", "video"]}
+		"kind": {"type": "string", "enum": ["image", "video"]},
+		"id": {"type": "string", "format": "uuid"}
 	}
 }`
 
@@ -32,6 +33,7 @@ func TestValidateClaims(t *testing.T) {
 		"file":     "original.png",
 		"count":    float64(4),
 		"kind":     "image",
+		"id":       "123e4567-e89b-12d3-a456-426614174000",
 	}
 	if err := capability.ValidateClaims(schema, valid); err != nil {
 		t.Fatalf("valid claims: %v", err)
@@ -47,6 +49,8 @@ func TestValidateClaims(t *testing.T) {
 		"above maximum":    {"asset_id": valid["asset_id"], "count": float64(11)},
 		"fractional":       {"asset_id": valid["asset_id"], "count": 1.5},
 		"bad enum":         {"asset_id": valid["asset_id"], "kind": "audio"},
+		"bad uuid":         {"asset_id": valid["asset_id"], "id": "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"},
+		"uuid no hyphens":  {"asset_id": valid["asset_id"], "id": "123e4567e89b12d3a456426614174000"},
 		"reserved claim":   {"asset_id": valid["asset_id"], "iss": "x"},
 	}
 	for name, claims := range cases {

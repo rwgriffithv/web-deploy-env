@@ -25,6 +25,15 @@ func TestReferenceRequestFields(t *testing.T) {
 	}
 }
 
+func TestDecodeObjectRejectsTrailingValues(t *testing.T) {
+	e := newEnv(t)
+	response, payload := e.api(t, http.MethodPatch, "/media/api/v1/settings",
+		[]byte(`{"rate_limit_public":120}{"rate_limit_public":1}`))
+	if response.StatusCode != http.StatusBadRequest || decode(t, payload)["error"] != "invalid_json_body" {
+		t.Fatalf("trailing JSON = %d %s", response.StatusCode, payload)
+	}
+}
+
 func TestSettingsPatchValidation(t *testing.T) {
 	e := newEnv(t)
 	for _, body := range [][]byte{nil, []byte(`[]`), []byte(`null`)} {

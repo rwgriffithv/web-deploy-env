@@ -97,7 +97,12 @@ func decodeObject[T any](w http.ResponseWriter, r *http.Request, emptyErr error)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return request, emptyErr
 	}
-	if err := json.NewDecoder(bytes.NewReader(trimmed)).Decode(&request); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := decoder.Decode(&request); err != nil {
+		return request, apierr.New(400, "invalid_json_body")
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); err != io.EOF {
 		return request, apierr.New(400, "invalid_json_body")
 	}
 	return request, nil

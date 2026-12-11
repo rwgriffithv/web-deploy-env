@@ -88,8 +88,8 @@ Capability verification configuration:
 - `AUTH_SERVICE_URL` is Compose-owned (default `http://auth:8082`). Media uses it to discover the issuer from `GET /config`; there is deliberately no `AUTH_ISSUER` override.
 - `AUTH_JWKS_URL` optionally overrides the internal JWKS URL. The default is `${AUTH_SERVICE_URL}/auth/api/v1/jwks.json`, not the issuer-derived `jwksUrl`.
 - `MEDIA_AUTH_CLOCK_SKEW_SECONDS` defaults to `60` (range 0–300).
-- `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. The current media contract verifies locally.
-- The read lifetime cap is the live `private_url_ttl` setting. The upload lifetime cap is `upload_grant_max_ttl`. `upload_grant_grace_hours` controls binding-row cleanup. Environment values seed these settings on first boot; the database wins afterwards.
+- `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. Set the same value in `.env.seed`; the deployment seed fails before registration when a purpose requires introspection and the verifier secret is absent. The current media contract verifies locally.
+- The read lifetime cap is the live `private_url_ttl` setting. The upload lifetime cap is `upload_grant_max_ttl`. `upload_grant_grace_hours` controls binding-row cleanup. Environment values seed these settings on first boot; the database wins afterwards. Lowering either TTL cap immediately invalidates already-issued tokens whose original lifetime exceeds the new cap, even before their `exp`.
 
 Media starts and serves public reads even when auth is down. Capability-protected operations fail closed with `503 auth_unavailable` until issuer/JWKS discovery succeeds; a warm JWKS cache continues to verify until it expires.
 

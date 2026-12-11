@@ -17,6 +17,8 @@ const (
 	MaxClaimProperties = 32
 )
 
+var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
 var reservedClaims = map[string]struct{}{
 	"iss": {}, "sub": {}, "aud": {}, "exp": {}, "nbf": {}, "iat": {}, "jti": {},
 	"scope": {}, "client_id": {}, "sid": {}, "purpose": {}, "token_use": {},
@@ -182,7 +184,7 @@ func validateValue(name string, property Property, value any) error {
 		if property.Format != nil {
 			switch *property.Format {
 			case "uuid":
-				if len(typed) != 36 {
+				if !uuidPattern.MatchString(typed) {
 					return fmt.Errorf("claim %q is not a UUID", name)
 				}
 			case "date-time":
