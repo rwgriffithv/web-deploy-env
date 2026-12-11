@@ -15,30 +15,28 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcaptest"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 )
 
-const (
-	apiToken      = "test-api-token"
-	signingSecret = "test-signing-secret"
-)
+const apiToken = "test-api-token"
 
 type env struct {
 	server *Server
 	http   *httptest.Server
 	cfg    config.Config
+	auth   *authcaptest.Harness
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	dir := t.TempDir()
 	values := map[string]string{
-		"MEDIA_DATA_DIR":       filepath.Join(dir, "media"),
-		"MEDIA_DB_PATH":        filepath.Join(dir, "sqlite", "media.db"),
-		"MEDIA_TUS_DIR":        filepath.Join(dir, "tus"),
-		"MEDIA_API_TOKEN":      apiToken,
-		"MEDIA_SIGNING_SECRET": signingSecret,
-		"MEDIA_MAX_UPLOAD_MB":  "1",
+		"MEDIA_DATA_DIR":      filepath.Join(dir, "media"),
+		"MEDIA_DB_PATH":       filepath.Join(dir, "sqlite", "media.db"),
+		"MEDIA_TUS_DIR":       filepath.Join(dir, "tus"),
+		"MEDIA_API_TOKEN":     apiToken,
+		"MEDIA_MAX_UPLOAD_MB": "1",
 		// Keep uploads independent of the optional native image pipeline.
 		"MEDIA_STRIP_METADATA": "false",
 		"LOG_LEVEL":            "silent",
@@ -47,7 +45,8 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := New(cfg)
+	auth := authcaptest.New(t)
+	server, err := New(cfg, auth.Verifier)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +57,46 @@ func newEnv(t *testing.T) *env {
 		httpServer.Close()
 		_ = server.Close()
 	})
-	return &env{server: server, http: httpServer, cfg: cfg}
+	return &env{server: server, http: httpServer, cfg: cfg, auth: auth}
+}
+
+func (e *env) readAssetToken(assetID string, file string) string {
+	claims := map[string]any{"asset_id": assetID}
+	if file != "" {
+		claims["file"] = file
+	}
+	return e.auth.Sign("media_read_asset", claims, nil)
+}
+
+func (e *env) readReferenceToken(namespace, key, file string) string {
+	claims := map[string]any{"namespace": namespace, "key": key}
+	if file != "" {
+		claims["file"] = file
+	}
+	return e.auth.Sign("media_read_reference", claims, nil)
+}
+
+func (e *env) readNamespaceToken(namespace, prefix, file string) string {
+	claims := map[string]any{"namespace": namespace}
+	if prefix != "" {
+		claims["prefix"] = prefix
+	}
+	if file != "" {
+		claims["file"] = file
+	}
+	return e.auth.Sign("media_read_namespace", claims, nil)
+}
+
+func (e *env) uploadToken(maxBytes int64, visibility, kind string) string {
+	claims := map[string]any{"max_bytes": float64(maxBytes), "visibility": visibility}
+	if kind != "" {
+		claims["kind"] = kind
+	}
+	return e.auth.Sign("media_upload", claims, nil)
+}
+
+func privatePath(mediaID, file, token string) string {
+	return "/media/private/" + mediaID + "/" + file + "?cap=" + token
 }
 
 func (e *env) request(t *testing.T, method, path string, headers map[string]string, body []byte) (*http.Response, []byte) {
@@ -490,27 +528,44 @@ func TestContractMediaCoreEnvelopes(t *testing.T) {
 	getReference := decodeRaw(t, payload)
 	assertKeys(t, "getReference", getReference, "ref", "asset")
 
-	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media/"+mediaID+"/sign",
-		[]byte(`{"file":"original.png"}`))
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/capability-contract", nil)
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("signMedia = %d %s", response.StatusCode, payload)
+		t.Fatalf("capabilityContract = %d %s", response.StatusCode, payload)
 	}
-	signed := decodeRaw(t, payload)
-	assertKeys(t, "signMedia", signed, "url", "exp", "ttl")
-	assertKind(t, "signMedia.url", signed["url"], "string")
-	assertKind(t, "signMedia.exp", signed["exp"], "number")
-	assertKind(t, "signMedia.ttl", signed["ttl"], "number")
+	contract := decodeRaw(t, payload)
+	assertKeys(t, "capabilityContract", contract, "version", "audience", "purposes")
+	assertKind(t, "capabilityContract.version", contract["version"], "number")
+	assertKind(t, "capabilityContract.audience", contract["audience"], "string")
+	contractPurpose := firstArrayObject(t, "capabilityContract.purposes", contract["purposes"])
+	assertHasKeys(t, "capabilityContract.purposes[0]", contractPurpose,
+		"name", "description", "audience", "defaultTtlSeconds", "maxTtlSeconds",
+		"claimSchema", "revocable", "requireIntrospection", "maxMintsPerMinute")
+	if response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("capabilityContract Cache-Control = %q", response.Header.Get("Cache-Control"))
+	}
 
-	response, payload = e.api(t, http.MethodPost, "/media/api/v1/upload-grants", []byte(`{}`))
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/refs?namespace=test&prefix=key", nil)
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("uploadGrant = %d %s", response.StatusCode, payload)
+		t.Fatalf("listReferences = %d %s", response.StatusCode, payload)
 	}
-	grant := decodeRaw(t, payload)
-	assertKeys(t, "uploadGrant", grant, "token", "maxBytes", "exp", "uploadUrl")
-	assertKind(t, "uploadGrant.token", grant["token"], "string")
-	assertKind(t, "uploadGrant.maxBytes", grant["maxBytes"], "number")
-	assertKind(t, "uploadGrant.exp", grant["exp"], "number")
-	assertKind(t, "uploadGrant.uploadUrl", grant["uploadUrl"], "string")
+	references := decodeRaw(t, payload)
+	assertKeys(t, "listReferences", references, "items", "total", "limit", "offset")
+	assertKind(t, "listReferences.items", references["items"], "array")
+	assertKind(t, "listReferences.total", references["total"], "number")
+	item := firstArrayObject(t, "listReferences.items", references["items"])
+	assertKeys(t, "listReferences.items[0]", item, "ref", "asset")
+	assertReferenceObject(t, "listReferences.items[0].ref", rawObject(t, "listReferences.items[0].ref", item["ref"]))
+	assertMediaRowObject(t, "listReferences.items[0].asset", rawObject(t, "listReferences.items[0].asset", item["asset"]))
+
+	// The old HMAC issuance endpoints are gone, not aliased.
+	response, _ = e.api(t, http.MethodPost, "/media/api/v1/media/"+mediaID+"/sign", []byte(`{}`))
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("sign endpoint = %d, want 404", response.StatusCode)
+	}
+	response, _ = e.api(t, http.MethodPost, "/media/api/v1/upload-grants", []byte(`{}`))
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("upload-grants endpoint = %d, want 404", response.StatusCode)
+	}
 
 	response, payload = e.api(t, http.MethodDelete, "/media/api/v1/refs/test/key", nil)
 	if response.StatusCode != http.StatusOK {

@@ -64,10 +64,6 @@ func TestMediaScalarResponseStructs(t *testing.T) {
 		{"notFoundResponse", notFoundResponse{Message: "Route GET:/x not found", Error: "Not Found", StatusCode: 404},
 			[]string{"message", "error", "statusCode"}},
 		{"deleteMediaResponse", deleteMediaResponse{Success: true, Purged: true}, []string{"success", "purged"}},
-		{"signMediaResponse", signMediaResponse{URL: "/media/private/x/original.png?exp=1&sig=s", Exp: 1, TTL: 60},
-			[]string{"url", "exp", "ttl"}},
-		{"uploadGrantResponse", uploadGrantResponse{Token: "t", MaxBytes: 1, Exp: 2, UploadURL: "/media/uploads"},
-			[]string{"token", "maxBytes", "exp", "uploadUrl"}},
 		{"mediaListResponse", mediaListResponse{Items: []store.MediaRow{}, Limit: 50}, []string{"items", "limit", "offset"}},
 	}
 	for _, tc := range cases {
@@ -184,6 +180,19 @@ func TestMediaReferenceAndGCResponseStructs(t *testing.T) {
 		wantKeys(t, "referenceResponse", object, "ref", "asset")
 		wantKeys(t, "ref", decodeObjectRaw(t, object["ref"]),
 			"namespace", "key", "assetId", "payload", "createdAt", "updatedAt")
+	})
+
+	t.Run("referenceListResponse", func(t *testing.T) {
+		object := marshalToObject(t, referenceListResponse{
+			Items: []store.ReferenceAsset{{
+				Ref:   &store.Reference{Namespace: "n", Key: "k", AssetID: "a", Payload: json.RawMessage(`{}`)},
+				Asset: &store.MediaRow{ID: "a", Kind: store.KindImage, Visibility: store.VisibilityPrivate},
+			}},
+			Total: 1, Limit: 50, Offset: 0,
+		})
+		wantKeys(t, "referenceListResponse", object, "items", "total", "limit", "offset")
+		item := firstArrayObject(t, "referenceListResponse.items", object["items"])
+		wantKeys(t, "referenceListResponse.items[0]", item, "ref", "asset")
 	})
 
 	t.Run("gcPartialResponse", func(t *testing.T) {

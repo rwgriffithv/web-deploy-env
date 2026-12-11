@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -13,15 +12,12 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ingest"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/maintenance"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/token"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
 // maxPaginateOffset matches the TS helper's 2^53 bound in spirit but stays
@@ -51,40 +47,6 @@ func intQuery(raw string, fallback, min, maxValue int) int {
 	return int(floored)
 }
 
-func toFloat(value any) (float64, bool) {
-	switch v := value.(type) {
-	case float64:
-		return v, true
-	case int:
-		return float64(v), true
-	case int64:
-		return float64(v), true
-	case json.Number:
-		parsed, err := strconv.ParseFloat(v.String(), 64)
-		return parsed, err == nil
-	case string:
-		parsed, err := strconv.ParseFloat(v, 64)
-		return parsed, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func parseTTL(value any, fallback int) int {
-	parsed, ok := toFloat(value)
-	if !ok || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed <= 0 {
-		return fallback
-	}
-	parsed = math.Floor(parsed)
-	if parsed < 60 {
-		return 60
-	}
-	if parsed > 3600 {
-		return 3600
-	}
-	return int(parsed)
-}
-
 func parseAllowedKinds(value string) []store.MediaKind {
 	if strings.TrimSpace(value) == "" {
 		return nil
@@ -100,27 +62,6 @@ func parseAllowedKinds(value string) []store.MediaKind {
 		return nil
 	}
 	return kinds
-}
-
-func parseSignFile(file field[string], cfg config.Config, kind store.MediaKind) (string, error) {
-	if !file.Valid() {
-		return "", apierr.New(400, "file_required")
-	}
-	value := file.Value()
-	if originalPattern.MatchString(value) {
-		return value, nil
-	}
-	if value == poster.FileName {
-		if kind != store.KindVideo {
-			return "", apierr.New(400, "invalid_file")
-		}
-		return value, nil
-	}
-	match := variantPattern.FindStringSubmatch(value)
-	if match == nil || !variants.ValidFormat(match[2]) || !hasVariant(cfg, match[1]) {
-		return "", apierr.New(400, "invalid_file")
-	}
-	return value, nil
 }
 
 // uploadFilename decodes the UTF-8 filename from its base64url header form.
@@ -269,58 +210,9 @@ func (s *Server) deleteMedia(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) signMedia(w http.ResponseWriter, r *http.Request) error {
-	media, err := s.referencedOr404(r)
-	if err != nil {
-		return err
-	}
-	if s.cfg.SigningSecret == "" {
-		return apierr.New(503, "signing_secret_not_configured")
-	}
-	request, err := decodeObject[signMediaRequest](w, r, nil)
-	if err != nil {
-		return err
-	}
-	file, err := parseSignFile(request.File, s.cfg, media.Kind)
-	if err != nil {
-		return err
-	}
-	ttl := parseTTL(request.TTL.Any(), s.settings.Get("private_url_ttl"))
-	exp := time.Now().Unix() + int64(ttl)
-	urlPath := "/media/private/" + media.ID + "/" + file
-	sig := token.SignURLPath(s.cfg.SigningSecret, urlPath, exp)
-	s.writeJSON(w, http.StatusOK, signMediaResponse{
-		URL: urlPath + "?exp=" + strconv.FormatInt(exp, 10) + "&sig=" + sig,
-		Exp: exp,
-		TTL: ttl,
-	})
-	return nil
-}
-
-func (s *Server) createUploadGrant(w http.ResponseWriter, r *http.Request) error {
-	if s.cfg.SigningSecret == "" {
-		return apierr.New(503, "signing_secret_not_configured")
-	}
-	request, err := decodeObject[createUploadGrantRequest](w, r, nil)
-	if err != nil {
-		return err
-	}
-	maxAllowed := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
-	maxBytes := maxAllowed
-	if parsed, ok := toFloat(request.MaxBytes.Any()); ok && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed != 0 {
-		// Clamp in float space before converting: int() on an out-of-range
-		// float is implementation-defined and can wrap to a negative value.
-		parsed = math.Min(math.Max(parsed, 1), float64(maxAllowed))
-		maxBytes = int64(parsed)
-	}
-	ttl := parseTTL(request.TTL.Any(), 900)
-	value := token.CreateUploadGrant(s.cfg.SigningSecret, maxBytes, time.Duration(ttl)*time.Second, time.Now())
-	s.writeJSON(w, http.StatusOK, uploadGrantResponse{
-		Token:     value,
-		MaxBytes:  maxBytes,
-		Exp:       time.Now().Unix() + int64(ttl),
-		UploadURL: "/media/uploads",
-	})
+func (s *Server) capabilityContract(w http.ResponseWriter, _ *http.Request) error {
+	w.Header().Set("Cache-Control", "no-store")
+	s.writeJSON(w, http.StatusOK, authcontract.Contract())
 	return nil
 }
 

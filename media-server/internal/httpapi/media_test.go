@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
 )
 
 var samplePDF = []byte("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<<>>\n%%EOF\n")
@@ -187,15 +189,12 @@ func TestDocumentLifecycle(t *testing.T) {
 		t.Fatalf("items after reference = %v", items)
 	}
 
-	// A public asset may still be read through a signed URL.
-	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media/"+hash+"/sign", []byte(`{"file":"original.pdf","ttl":300}`))
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("sign public asset = %d %s", response.StatusCode, payload)
-	}
-	signedURL := decode(t, payload)["url"].(string)
-	response, body = e.request(t, http.MethodGet, signedURL, nil, nil)
+	// A public asset may still be read through the private route when a
+	// capability covers it; visibility controls anonymous access only.
+	token := e.readAssetToken(hash, "original.pdf")
+	response, body = e.request(t, http.MethodGet, privatePath(hash, "original.pdf", token), nil, nil)
 	if response.StatusCode != http.StatusOK || string(body) != string(samplePDF) {
-		t.Fatalf("signed read of public asset = %d %q", response.StatusCode, body)
+		t.Fatalf("capability read of public asset = %d %q", response.StatusCode, body)
 	}
 
 	// Admin delete refuses a referenced asset; removing the reference first
@@ -242,7 +241,7 @@ func TestMissingOriginalReturns404(t *testing.T) {
 	}
 }
 
-func TestPrivateMediaAndSigning(t *testing.T) {
+func TestPrivateMediaCapabilities(t *testing.T) {
 	e := newEnv(t)
 	response, payload := e.upload(t, privatePDF, "application/pdf", "secret.pdf", "private", "")
 	if response.StatusCode != http.StatusOK {
@@ -251,23 +250,35 @@ func TestPrivateMediaAndSigning(t *testing.T) {
 	hash := decode(t, payload)["id"].(string)
 	e.referenceAsset(t, hash)
 
+	response, payload = e.upload(t, []byte("%PDF-1.6\nsecond private document\n%%EOF\n"), "application/pdf", "second.pdf", "private", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("second upload = %d %s", response.StatusCode, payload)
+	}
+	other := decode(t, payload)["id"].(string)
+	e.referenceAs(t, "other", other)
+
 	if response, _ := e.request(t, http.MethodGet, "/media/public/"+hash+"/original.pdf", nil, nil); response.StatusCode != http.StatusNotFound {
 		t.Fatalf("public read of private media = %d", response.StatusCode)
 	}
 
-	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media/"+hash+"/sign", []byte(`{"file":"original.pdf","ttl":300}`))
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("sign = %d %s", response.StatusCode, payload)
+	response, payload = e.request(t, http.MethodGet, "/media/private/"+hash+"/original.pdf", nil, nil)
+	if response.StatusCode != http.StatusUnauthorized || decode(t, payload)["error"] != "capability_required" {
+		t.Fatalf("missing capability = %d %s", response.StatusCode, payload)
 	}
-	signed := decode(t, payload)
-	signedURL := signed["url"].(string)
-	if signed["ttl"] != float64(300) {
-		t.Fatalf("signed = %v", signed)
+	response, payload = e.request(t, http.MethodGet, "/media/private/"+hash+"/original.pdf?cap=not-a-token", nil, nil)
+	if response.StatusCode != http.StatusUnauthorized || decode(t, payload)["error"] != "invalid_capability" {
+		t.Fatalf("malformed capability = %d %s", response.StatusCode, payload)
+	}
+	response, payload = e.request(t, http.MethodGet,
+		privatePath(hash, "original.pdf", e.readAssetToken(hash, ""))+"&cap="+e.readAssetToken(hash, ""), nil, nil)
+	if response.StatusCode != http.StatusUnauthorized || decode(t, payload)["error"] != "invalid_capability" {
+		t.Fatalf("duplicate capability = %d %s", response.StatusCode, payload)
 	}
 
-	response, body := e.request(t, http.MethodGet, signedURL, nil, nil)
+	token := e.readAssetToken(hash, "original.pdf")
+	response, body := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", token), nil, nil)
 	if response.StatusCode != http.StatusOK || string(body) != string(privatePDF) {
-		t.Fatalf("signed read = %d %q", response.StatusCode, body)
+		t.Fatalf("capability read = %d %q", response.StatusCode, body)
 	}
 	if response.Header.Get("Cache-Control") != "private, no-store" {
 		t.Fatalf("cache-control = %q", response.Header.Get("Cache-Control"))
@@ -276,21 +287,142 @@ func TestPrivateMediaAndSigning(t *testing.T) {
 		t.Fatal("missing referrer policy")
 	}
 
-	tampered := strings.Replace(signedURL, "sig=", "sig=00", 1)
-	if response, _ := e.request(t, http.MethodGet, tampered, nil, nil); response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("tampered = %d", response.StatusCode)
+	// A file claim pins the derivative; a mismatch is a scope failure.
+	response, payload = e.request(t, http.MethodGet,
+		privatePath(hash, "original.pdf", e.readAssetToken(hash, "poster.webp")), nil, nil)
+	if response.StatusCode != http.StatusForbidden || decode(t, payload)["error"] != "capability_scope" {
+		t.Fatalf("file claim mismatch = %d %s", response.StatusCode, payload)
 	}
-	expired := signedURL[:strings.Index(signedURL, "exp=")] + "exp=1&sig=" + signedURL[strings.Index(signedURL, "sig=")+4:]
-	if response, _ := e.request(t, http.MethodGet, expired, nil, nil); response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expired = %d", response.StatusCode)
+	if response, _ := e.request(t, http.MethodGet,
+		privatePath(hash, "poster.webp", e.readAssetToken(hash, "poster.webp")), nil, nil); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("pinned nonexistent file = %d", response.StatusCode)
 	}
 
-	response, _ = e.api(t, http.MethodPost, "/media/api/v1/media/"+hash+"/sign", []byte(`{"file":"bogus.avif"}`))
-	if response.StatusCode != http.StatusBadRequest {
-		t.Fatalf("invalid file = %d", response.StatusCode)
+	// A valid token for another asset must not read this one.
+	otherToken := e.readAssetToken(other, "")
+	response, payload = e.request(t, http.MethodGet, privatePath(hash, "original.pdf", otherToken), nil, nil)
+	if response.StatusCode != http.StatusForbidden || decode(t, payload)["error"] != "capability_scope" {
+		t.Fatalf("wrong asset = %d %s", response.StatusCode, payload)
 	}
-	if response, _ := e.request(t, http.MethodGet, "/media/private/"+hash+"/original.pdf?exp=9999999999&sig=deadbeef", nil, nil); response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unsigned private read = %d", response.StatusCode)
+
+	// Tampered signatures and expired tokens are invalid capabilities.
+	tamperedBytes, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedBytes[0] ^= 0xff
+	parts := strings.Split(token, ".")
+	tampered := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(tamperedBytes)
+	if response, _ := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", tampered), nil, nil); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered = %d", response.StatusCode)
+	}
+	expired := e.auth.Sign("media_read_asset", map[string]any{"asset_id": hash}, func(claims *authkitjwt.Claims) {
+		now := time.Now()
+		claims.IssuedAt = now.Add(-2 * time.Minute).Unix()
+		claims.NotBefore = claims.IssuedAt
+		claims.ExpiresAt = now.Add(-time.Minute).Unix()
+	})
+	if response, _ := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", expired), nil, nil); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired = %d", response.StatusCode)
+	}
+	// The live media setting caps the claimed lifetime.
+	tooLong := e.auth.Sign("media_read_asset", map[string]any{"asset_id": hash}, func(claims *authkitjwt.Claims) {
+		now := time.Now()
+		claims.IssuedAt = now.Unix()
+		claims.NotBefore = now.Unix()
+		claims.ExpiresAt = now.Add(2 * time.Hour).Unix()
+	})
+	if response, _ := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", tooLong), nil, nil); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("lifetime cap = %d", response.StatusCode)
+	}
+
+	// Access tokens are not capabilities.
+	access := e.auth.SignWithHeader(authkitjwt.Header{Typ: "at+jwt"}, authkitjwt.Claims{
+		Subject: "user:test", Audience: "reports", ClientID: "test-client",
+		TokenUse: "access", Scope: "reports:read",
+	})
+	if response, _ := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", access), nil, nil); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("access token = %d", response.StatusCode)
+	}
+
+	// Reference scope follows the live reference, not a pinned key.
+	referenceToken := e.readReferenceToken("test", "background", "")
+	if response, _ := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", referenceToken), nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("reference read = %d", response.StatusCode)
+	}
+	response, payload = e.request(t, http.MethodGet, privatePath(other, "original.pdf", referenceToken), nil, nil)
+	if response.StatusCode != http.StatusForbidden || decode(t, payload)["error"] != "capability_scope" {
+		t.Fatalf("reference moved = %d %s", response.StatusCode, payload)
+	}
+	if response, _ := e.request(t, http.MethodGet,
+		privatePath(hash, "original.pdf", e.readReferenceToken("test", "missing", "")), nil, nil); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing reference = %d", response.StatusCode)
+	}
+
+	// Namespace scope is a namespace plus optional exact key prefix.
+	e.referenceAs(t, "library:first", hash)
+	namespaceToken := e.readNamespaceToken("test", "library:", "")
+	if response, _ := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", namespaceToken), nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("namespace read = %d", response.StatusCode)
+	}
+	response, payload = e.request(t, http.MethodGet, privatePath(other, "original.pdf", namespaceToken), nil, nil)
+	if response.StatusCode != http.StatusForbidden || decode(t, payload)["error"] != "capability_scope" {
+		t.Fatalf("namespace prefix = %d %s", response.StatusCode, payload)
+	}
+	if response, _ := e.request(t, http.MethodGet,
+		privatePath(hash, "original.pdf", e.readNamespaceToken("other_ns", "", "")), nil, nil); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong namespace = %d", response.StatusCode)
+	}
+	if response, _ := e.request(t, http.MethodGet,
+		privatePath(hash, "original.pdf", e.readNamespaceToken("test", "", "original.pdf")), nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("namespace file claim = %d", response.StatusCode)
+	}
+	if response, _ := e.request(t, http.MethodGet,
+		privatePath(hash, "original.pdf", e.readNamespaceToken("test", "", "poster.webp")), nil, nil); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("namespace file mismatch = %d", response.StatusCode)
+	}
+}
+
+func TestAuthOutageIsolation(t *testing.T) {
+	e := newEnv(t)
+	response, payload := e.upload(t, samplePDF, "application/pdf", "public.pdf", "public", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("upload = %d %s", response.StatusCode, payload)
+	}
+	hash := decode(t, payload)["id"].(string)
+	e.referenceAsset(t, hash)
+	token := e.readAssetToken(hash, "")
+
+	// Warm issuer and JWKS caches.
+	if response, _ := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", token), nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("warm read = %d", response.StatusCode)
+	}
+	e.auth.Server.Close()
+	if response, _ := e.request(t, http.MethodGet, "/media/public/"+hash+"/original.pdf", nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("public read during auth outage = %d", response.StatusCode)
+	}
+	if response, _ := e.request(t, http.MethodGet, privatePath(hash, "original.pdf", token), nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("warm capability read during auth outage = %d", response.StatusCode)
+	}
+}
+
+func TestAuthColdOutageFailsClosed(t *testing.T) {
+	e := newEnv(t)
+	e.auth.Server.Close()
+	response, payload := e.upload(t, samplePDF, "application/pdf", "public.pdf", "public", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("upload = %d %s", response.StatusCode, payload)
+	}
+	hash := decode(t, payload)["id"].(string)
+	e.referenceAsset(t, hash)
+
+	if response, _ := e.request(t, http.MethodGet, "/media/public/"+hash+"/original.pdf", nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("public read during cold auth outage = %d", response.StatusCode)
+	}
+	response, payload = e.request(t, http.MethodGet,
+		privatePath(hash, "original.pdf", e.readAssetToken(hash, "")), nil, nil)
+	if response.StatusCode != http.StatusServiceUnavailable || decode(t, payload)["error"] != "auth_unavailable" {
+		t.Fatalf("cold capability read = %d %s", response.StatusCode, payload)
 	}
 }
 
@@ -324,10 +456,9 @@ func TestSharedBlobKeepsPerAssetVisibility(t *testing.T) {
 		t.Fatalf("private asset must not be public = %d", response.StatusCode)
 	}
 
-	_, signedPayload := e.api(t, http.MethodPost, "/media/api/v1/media/"+privateID+"/sign", []byte(`{"file":"original.pdf"}`))
-	signedURL := decode(t, signedPayload)["url"].(string)
-	if response, body := e.request(t, http.MethodGet, signedURL, nil, nil); response.StatusCode != http.StatusOK || string(body) != string(samplePDF) {
-		t.Fatalf("private signed read = %d %q", response.StatusCode, body)
+	privateURL := privatePath(privateID, "original.pdf", e.readAssetToken(privateID, ""))
+	if response, body := e.request(t, http.MethodGet, privateURL, nil, nil); response.StatusCode != http.StatusOK || string(body) != string(samplePDF) {
+		t.Fatalf("private capability read = %d %q", response.StatusCode, body)
 	}
 
 	if response, _ := e.api(t, http.MethodDelete, "/media/api/v1/media/"+publicID, nil); response.StatusCode != http.StatusConflict {
@@ -341,7 +472,7 @@ func TestSharedBlobKeepsPerAssetVisibility(t *testing.T) {
 	if response, _ := e.request(t, http.MethodGet, "/media/public/"+publicID+"/original.pdf", nil, nil); response.StatusCode != http.StatusNotFound {
 		t.Fatalf("deleted public asset read = %d", response.StatusCode)
 	}
-	if response, _ := e.request(t, http.MethodGet, signedURL, nil, nil); response.StatusCode != http.StatusOK {
+	if response, _ := e.request(t, http.MethodGet, privateURL, nil, nil); response.StatusCode != http.StatusOK {
 		t.Fatalf("private asset should still read after the public asset is deleted: %d", response.StatusCode)
 	}
 
@@ -350,8 +481,8 @@ func TestSharedBlobKeepsPerAssetVisibility(t *testing.T) {
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"purged":true`) {
 		t.Fatalf("deleting the last asset should purge the blob: %d %s", response.StatusCode, payload)
 	}
-	if response, _ := e.request(t, http.MethodGet, signedURL, nil, nil); response.StatusCode != http.StatusNotFound {
-		t.Fatalf("signed read after last asset = %d", response.StatusCode)
+	if response, _ := e.request(t, http.MethodGet, privateURL, nil, nil); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("capability read after last asset = %d", response.StatusCode)
 	}
 }
 
@@ -363,22 +494,16 @@ func metadataHeader(values map[string]string) string {
 	return strings.Join(parts, ",")
 }
 
-func (e *env) createGrant(t *testing.T) string {
+func (e *env) tusCreate(t *testing.T, token string, length int, metadata map[string]string) (*http.Response, string) {
 	t.Helper()
-	response, payload := e.api(t, http.MethodPost, "/media/api/v1/upload-grants", []byte(`{"maxBytes":1048576,"ttl":300}`))
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("grant = %d %s", response.StatusCode, payload)
+	if metadata == nil {
+		metadata = map[string]string{"filename": "tus.pdf", "visibility": "public"}
 	}
-	return decode(t, payload)["token"].(string)
-}
-
-func (e *env) tusCreate(t *testing.T, grant string, length int) (*http.Response, string) {
-	t.Helper()
 	headers := map[string]string{
 		"Tus-Resumable":   "1.0.0",
 		"Upload-Length":   strconv.Itoa(length),
-		"Upload-Metadata": metadataHeader(map[string]string{"filename": "tus.pdf", "visibility": "public"}),
-		"Authorization":   "Upload " + grant,
+		"Upload-Metadata": metadataHeader(metadata),
+		"Authorization":   "Upload " + token,
 	}
 	response, _ := e.request(t, http.MethodPost, "/media/uploads", headers, nil)
 	return response, response.Header.Get("Location")
@@ -386,9 +511,9 @@ func (e *env) tusCreate(t *testing.T, grant string, length int) (*http.Response,
 
 func TestTusUploads(t *testing.T) {
 	e := newEnv(t)
-	grant := e.createGrant(t)
+	grant := e.uploadToken(1024*1024, "public", "")
 
-	response, location := e.tusCreate(t, grant, len(samplePDF))
+	response, location := e.tusCreate(t, grant, len(samplePDF), nil)
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("create = %d", response.StatusCode)
 	}
@@ -406,6 +531,14 @@ func TestTusUploads(t *testing.T) {
 	if response.StatusCode != http.StatusNoContent {
 		t.Fatalf("patch = %d %s", response.StatusCode, payload)
 	}
+	if assetID := response.Header.Get("X-Media-Asset-Id"); len(assetID) != 64 {
+		t.Fatalf("completion asset header = %q", assetID)
+	}
+	if response.Header.Get("X-Media-Kind") != "document" ||
+		response.Header.Get("X-Media-Mime") != "application/pdf" ||
+		response.Header.Get("X-Media-Ext") != "pdf" {
+		t.Fatalf("completion headers = %v", response.Header)
+	}
 	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id+".info")); !os.IsNotExist(err) {
 		t.Fatalf("tus metadata should be cleaned, err = %v", err)
 	}
@@ -421,14 +554,14 @@ func TestTusUploads(t *testing.T) {
 		t.Fatalf("unreferenced tus upload must not appear in the list: %v", items)
 	}
 
-	// The grant is bound to the first upload it created.
-	response, _ = e.tusCreate(t, grant, 4)
+	// The capability is bound to the first upload it created.
+	response, _ = e.tusCreate(t, grant, 4, nil)
 	if response.StatusCode != http.StatusForbidden {
 		t.Fatalf("grant reuse = %d", response.StatusCode)
 	}
 
-	// A different grant cannot touch an upload it did not create.
-	other := e.createGrant(t)
+	// A different capability cannot touch an upload it did not create.
+	other := e.uploadToken(1024*1024, "public", "")
 	response, _ = e.request(t, http.MethodHead, location, map[string]string{
 		"Tus-Resumable": "1.0.0",
 		"Authorization": "Upload " + other,
@@ -452,14 +585,65 @@ func TestTusUploads(t *testing.T) {
 	if response.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized = %d", response.StatusCode)
 	}
+
+	// Visibility must be present in metadata and match the claim.
+	privateGrant := e.uploadToken(1024*1024, "private", "")
+	response, _ = e.tusCreate(t, privateGrant, 4, map[string]string{"filename": "tus.pdf", "visibility": "public"})
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("visibility mismatch = %d", response.StatusCode)
+	}
+	response, _ = e.tusCreate(t, privateGrant, 4, map[string]string{"filename": "tus.pdf"})
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing visibility = %d", response.StatusCode)
+	}
+
+	// A kind claim must be declared and must match the sniffed kind.
+	imageGrant := e.uploadToken(1024*1024, "public", "image")
+	response, _ = e.tusCreate(t, imageGrant, 4, map[string]string{"filename": "tus.pdf", "visibility": "public"})
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing kind = %d", response.StatusCode)
+	}
+	response, imageLocation := e.tusCreate(t, imageGrant, len(samplePDF),
+		map[string]string{"filename": "tus.pdf", "visibility": "public", "kind": "image"})
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("kind create = %d", response.StatusCode)
+	}
+	response, _ = e.request(t, http.MethodPatch, imageLocation, map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+		"Authorization": "Upload " + imageGrant,
+	}, samplePDF)
+	if response.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("kind mismatch ingest = %d", response.StatusCode)
+	}
+
+	// Expired capabilities fail closed on every tus request.
+	expired := e.auth.Sign("media_upload", map[string]any{"max_bytes": float64(1024), "visibility": "public"}, func(claims *authkitjwt.Claims) {
+		now := time.Now()
+		claims.IssuedAt = now.Add(-2 * time.Minute).Unix()
+		claims.NotBefore = claims.IssuedAt
+		claims.ExpiresAt = now.Add(-time.Minute).Unix()
+	})
+	response, _ = e.tusCreate(t, expired, 4, nil)
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired capability = %d", response.StatusCode)
+	}
+
+	// The live upload size cap is lower than the claim and still wins.
+	large := e.uploadToken(2*1024*1024, "public", "")
+	response, _ = e.tusCreate(t, large, 1024*1024+1, nil)
+	if response.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("live size cap = %d", response.StatusCode)
+	}
 }
 
 func TestTusCleansInfoWhenIngestFails(t *testing.T) {
 	e := newEnv(t)
-	grant := e.createGrant(t)
+	grant := e.uploadToken(1024*1024, "public", "")
 	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>`)
 
-	response, location := e.tusCreate(t, grant, len(svg))
+	response, location := e.tusCreate(t, grant, len(svg), nil)
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("create = %d", response.StatusCode)
 	}
@@ -484,8 +668,8 @@ func TestTusCleansInfoWhenIngestFails(t *testing.T) {
 
 func TestTusExpirationSweep(t *testing.T) {
 	e := newEnv(t)
-	grant := e.createGrant(t)
-	response, location := e.tusCreate(t, grant, 4)
+	grant := e.uploadToken(1024*1024, "public", "")
+	response, location := e.tusCreate(t, grant, 4, nil)
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("create = %d", response.StatusCode)
 	}

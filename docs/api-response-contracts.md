@@ -72,7 +72,7 @@ rule, number type, nesting, or status code changed.
 | `passwordResetRequest` | `passwordResetRequestResponse` |
 | `listEvents` | `auditEventListResponse` |
 | `introspectAccessToken` | `accessIntrospectResponse` |
-| `introspectCapability` | `capabilityIntrospectResponse` |
+| `introspectCapability` | `capabilityIntrospectResponse` (includes `issuedAt` so verifiers can enforce lifetime caps) |
 | `getSettings` | `authSettingsResponse` |
 | `patchSettings` | `settingsUpdateResponse` |
 | `stats` | `authStatsResponse` (`countPair`, `authCounterSnapshot`) |
@@ -93,8 +93,8 @@ rule, number type, nesting, or status code changed.
 | `uploadMedia`, `getMedia` | `store.MediaRow` |
 | `listMedia` | `mediaListResponse` |
 | `deleteMedia` | `deleteMediaResponse` |
-| `signMedia` | `signMediaResponse` |
-| `createUploadGrant` | `uploadGrantResponse` |
+| `capabilityContract` | `contract.Contract` from `go-authkit/contract` |
+| `listReferences` | `referenceListResponse` (`store.ReferenceAsset`) |
 | `putReference`, `getReference` | `referenceResponse` |
 | `deleteReference` | `successResponse` |
 | `getSettings` | `mediaSettingsResponse` |
@@ -102,6 +102,11 @@ rule, number type, nesting, or status code changed.
 | `stats` | `mediaStatsResponse` (`storageStats`, `metrics.CounterSnapshot`, `maintenance.Status`) |
 | `maintenanceGC` (success) | `maintenance.GcResult` |
 | `maintenanceGC` (partial) | `gcPartialResponse` |
+
+Successful tus completion is not JSON: the final response carries
+`X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. These are
+metadata, not credentials; the asset remains unreferenced until the app writes a
+reference.
 
 ### Allowed dynamic maps
 

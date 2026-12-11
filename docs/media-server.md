@@ -4,7 +4,7 @@ The shared media service for every site deployed with `web-deploy-env`. One cont
 
 ## Quick start
 
-1. Bootstrap creates the deployment symlinks and data directories, and generates `MEDIA_API_TOKEN` in `.env` and `MEDIA_SIGNING_SECRET` in `.env.media` if they are missing:
+1. Bootstrap creates the deployment symlinks and data directories, and generates `MEDIA_API_TOKEN` in `.env` if it is missing:
 
    ```bash
    ./web-deploy-env/scripts/bootstrap.sh
@@ -16,14 +16,16 @@ The shared media service for every site deployed with `web-deploy-env`. One cont
    ./deploy.sh
    ```
 
-3. From the web app (server-side), create an upload grant and upload with a tus client:
+3. From the web app (server-side), ask auth for a capability, then use it directly:
 
    ```bash
-   curl -s -X POST http://media:${MEDIA_PORT:-8081}/media/api/v1/upload-grants \
-     -H "Authorization: Bearer $MEDIA_API_TOKEN" \
+   curl -s -X POST http://auth:${AUTH_PORT:-8082}/auth/api/v1/capabilities \
+     -H "Authorization: Bearer ${APP_SESSION_TOKEN}" \
      -H "Content-Type: application/json" \
-     -d '{"maxBytes":104857600}'
+     -d '{"purpose":"media_read_asset","claims":{"asset_id":"<64-hex>"}}'
    ```
+
+   The response `token` is a short-lived `cap+jwt` capability. Send it to media as `?cap=<token>` for a private read or as `Authorization: Upload <token>` for tus. The app never signs tokens and never stores media signing keys.
 
 The management API is only reachable from other containers on the `backend` network. It is deliberately not routed through Caddy.
 
@@ -36,8 +38,8 @@ It also accepts an optional `X-Allowed-Kinds` header (comma-separated `image,vid
 ```
 Caddy
   /media/public/*   -> media:${MEDIA_PORT:-8081}   (public reads, immutable cache)
-  /media/private/*  -> media:${MEDIA_PORT:-8081}   (signed URLs)
-  /media/uploads*   -> media:${MEDIA_PORT:-8081}   (tus, requires upload grant)
+  /media/private/*  -> media:${MEDIA_PORT:-8081}   (capability-gated reads)
+  /media/uploads*   -> media:${MEDIA_PORT:-8081}   (tus, requires upload capability)
   /media/api/*      -> 404         (internal only)
   everything else   -> app:${APP_PORT:-3000}   (APP_PORT from PORT)
 ```
@@ -81,6 +83,16 @@ The two settings are independent; the effective limit is the more restrictive of
 
 Two body limits apply inside the media service: JSON and form bodies are capped at 1 MiB, while file bytes stream through the upload routes and are bounded by the upload cap (`MEDIA_MAX_UPLOAD_MB` / `max_upload_mb`) and the Caddy edge cap. File bytes must go through the streamed/tus routes, never a JSON body.
 
+Capability verification configuration:
+
+- `AUTH_SERVICE_URL` is Compose-owned (default `http://auth:8082`). Media uses it to discover the issuer from `GET /config`; there is deliberately no `AUTH_ISSUER` override.
+- `AUTH_JWKS_URL` optionally overrides the internal JWKS URL. The default is `${AUTH_SERVICE_URL}/auth/api/v1/jwks.json`, not the issuer-derived `jwksUrl`.
+- `MEDIA_AUTH_CLOCK_SKEW_SECONDS` defaults to `60` (range 0–300).
+- `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. The current media contract verifies locally.
+- The read lifetime cap is the live `private_url_ttl` setting. The upload lifetime cap is `upload_grant_max_ttl`. `upload_grant_grace_hours` controls binding-row cleanup. Environment values seed these settings on first boot; the database wins afterwards.
+
+Media starts and serves public reads even when auth is down. Capability-protected operations fail closed with `503 auth_unavailable` until issuer/JWKS discovery succeeds; a warm JWKS cache continues to verify until it expires.
+
 ### Blobs, assets, and references
 
 The database separates immutable content from mutable usage:
@@ -95,7 +107,7 @@ The lifecycle invariant is **an asset is live only while at least one reference 
 
 References are generic, not background-specific. The service validates the namespace/key shape, that the target asset exists, and that the payload is valid JSON under 4 KiB. It never parses `file`, `kind`, `mime`, or any other application field. Multiple references may point at one asset (the asset stays live until the last one is removed), and moving a reference from asset A to asset B is one transaction: readers never see the key missing, and A becomes unreferenced only if nothing else uses it.
 
-Reads and mutations address the **asset id**. A public read requires a live reference and that asset's `visibility=public`; a private read uses the asset id plus a signature. Deleting an unreferenced asset never deletes a blob another asset still uses. GC reclaims a blob (and its variants and bytes) only when no asset rows remain.
+Reads and mutations address the **asset id**. A public read requires a live reference and that asset's `visibility=public`; a private read requires a live reference and a valid media capability whose scope covers the requested asset. Deleting an unreferenced asset never deletes a blob another asset still uses. GC reclaims a blob (and its variants and bytes) only when no asset rows remain.
 
 ## API
 
@@ -110,37 +122,60 @@ GET /media/public/:mediaId/:file
 ### Private reads
 
 ```
-GET /media/private/:mediaId/:file?exp=<unix>&sig=<hex>
+GET /media/private/:mediaId/:file?cap=<capability JWT>
 ```
 
-The signature is HMAC-SHA256 over `<path>\n<exp>` and is minted by the management API after the web app has authorized the user. Reads use the same `Range`/`If-Range`/`If-None-Match` handling as public reads. Responses are `Cache-Control: private, no-store`.
+A private read requires a `cap+jwt` capability issued by auth for the `media` audience. The media service verifies the signature with the auth JWKS (or introspection, when the purpose requires it), checks the lifetime against the live `private_url_ttl` setting, and enforces the grant's scope:
 
-> **Design decision:** private media uses signed URLs rather than Caddy `forward_auth`. Signed URLs keep the web app out of the data path, work for server-to-server fetches, and bound exposure with a short TTL (10 minutes by default, 60 s minimum). Immediate revocation is not a requirement of the projects using this toolkit; forward-auth can be added later if that changes.
+| Purpose | Claims | Scope check |
+|---|---|---|
+| `media_read_asset` | `asset_id`, optional `file` | The path asset equals `asset_id`. |
+| `media_read_reference` | `namespace`, `key`, optional `file` | `(namespace, key)` resolves to the path asset; a moved reference fails. |
+| `media_read_namespace` | `namespace`, optional `prefix`, optional `file` | The path asset has a live reference in `namespace` whose key starts with `prefix` (exact prefix, not a SQL pattern). |
+
+- An absent, empty, or duplicated `cap` is rejected; malformed or expired tokens return `401 invalid_capability`; a valid token that does not cover the resource returns `403 capability_scope`.
+- Visibility is not re-checked on the private route. A capability for a public asset can read it through `/media/private/*`; visibility controls anonymous access, while the capability controls named access.
+- Reads use the same `Range`/`If-Range`/`If-None-Match` handling as public reads. Responses are `Cache-Control: private, no-store`.
+- The app mints a capability only after its own authorization check. Media never uses app roles; it enforces the purpose contract and the live resource policy.
+
+> **Design decision:** private media uses short-lived bearer capabilities rather than Caddy `forward_auth` or media-signed URLs. The app stays out of the data path, auth remains the only signer, and exposure is bounded by TTL plus scope. Local JWKS verification is the default; a purpose can opt into introspection when immediate session/revocation checks matter.
 
 > **Expected log noise:** video clients routinely open a request and cancel it once they have enough data (preload, seeking, or navigation to another page). Reverse proxies then log `aborting with incomplete response` and `connection reset by peer`, and a tunnel logs `stream … canceled by remote with error code 0` (`error code 0` is a normal cancellation). These are client-side cancellations, not media failures. A genuine range problem looks different: the request completes with `200` and the full file is transferred again — which is why responses carry a strong ETag that `If-Range` can match.
 
 ### Uploads (tus 1.0)
 
 ```
-POST   /media/uploads        create      (Authorization: Upload <grant>)
-PATCH  /media/uploads/:id    append      (Authorization: Upload <grant>)
+POST   /media/uploads        create      (Authorization: Upload <capability>)
+PATCH  /media/uploads/:id    append      (Authorization: Upload <capability>)
 HEAD   /media/uploads/:id    offset
 DELETE /media/uploads/:id    abort
 ```
 
-Upload metadata (`Upload-Metadata`): `filename`, `visibility` (`public`/`private`). Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized, hashed, and stored; the upload grant is verified on every request and is **bound to one upload**: it is claimed by the first upload it creates (and reused across that upload's PATCH/HEAD requests), then rejected for any other upload. A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 24), measured from upload creation (the tus `.info` file's mtime), not from the last chunk; an upload paused or resumed across that window can be reaped. The maintenance sweep also removes orphan tus binaries without `.info`.
+The `Upload` scheme is unchanged for tus clients; its value is now a `media_upload` capability from auth. The capability carries `max_bytes`, a required `visibility` (`public`/`private`), and an optional `kind` (`image`, `video`, `audio`, `document`).
+
+Upload metadata (`Upload-Metadata`): `filename`, required `visibility`, and optional `kind`.
+
+- Media rejects a length above the lower of the claim's `max_bytes` and the live `max_upload_mb` setting (`413 upload_too_large`).
+- `visibility` must be present and must equal the claim; `kind`, when claimed, must be present and match. A mismatch returns `403 upload_claim_mismatch` before ingest. The claimed kind is also enforced against the sniffed type during ingest.
+- The capability is verified on every create/PATCH/HEAD/DELETE request. Its `jti` is claimed by the first upload it creates and bound to that upload; reuse returns `403 upload_grant_reused`, and a different `jti` on an existing upload returns `403 upload_grant_mismatch`.
+- A capability must cover the whole upload session. Resuming after expiry requires a fresh upload, not a silently extended token.
+- Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized, hashed, and stored.
+- Successful completion returns the created asset metadata as `X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. The asset is still unreferenced; the app publishes it by creating a reference through the management API.
+- A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 24), measured from upload creation (the tus `.info` file's mtime), not from the last chunk; an upload paused or resumed across that window can be reaped. The maintenance sweep also removes orphan tus binaries without `.info`.
 
 Video uploads are also validated by frame extraction: ingest decodes one frame with ffmpeg and stores it as `poster.webp` in the same transaction as the asset. A video whose frame cannot be decoded is rejected (`422 video_decode_failed`) and is not stored. If ffmpeg/ffprobe are missing, every video upload is rejected (`503 video_pipeline_unavailable`); audio, images, and documents are unaffected. Poster width, quality, and the preferred frame offset are configured by `MEDIA_POSTER_WIDTH`, `MEDIA_POSTER_QUALITY`, and `MEDIA_POSTER_SEEK_MS`. An offset at or past the video duration is clamped to the midpoint.
 
 ### References
 
 ```
+GET    /media/api/v1/refs?namespace=...&prefix=...&limit=&offset=  -> { items, total, limit, offset }
 GET    /media/api/v1/refs/:namespace/:key   -> { ref, asset }
 PUT    /media/api/v1/refs/:namespace/:key   -> { ref, asset }   { "assetId": "...", "payload": {...} }
 DELETE /media/api/v1/refs/:namespace/:key   -> { "success": true }
 ```
 
-- `namespace` matches `^[a-z0-9][a-z0-9_-]{0,63}$`; `key` matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
+- `namespace` matches `^[a-z0-9][a-z0-9_-]{0,63}$`; `key` matches `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. The colon supports app-owned library keys such as `library:<assetId>`.
+- `prefix` is optional and matches `^[A-Za-z0-9._:-]{0,127}$`; it is an exact string prefix, never a `LIKE` pattern. The list is ordered by key and returns live references only.
 - `assetId` is required and must be an existing asset id.
 - `payload` is optional opaque JSON up to 4 KiB; it defaults to `{}`.
 - `PUT` is an atomic create-or-move. It never leaves the key absent mid-replacement, and the previous asset becomes unreferenced only when no other reference uses it.
@@ -169,16 +204,54 @@ A reference response looks like:
 GET    /media/api/v1/media                 list live (referenced) assets (?limit=&offset=&kind=&visibility=)
 GET    /media/api/v1/media/:mediaId        metadata for any non-purged asset, including referenced/unreferencedAt
 DELETE /media/api/v1/media/:mediaId        hard-delete an unreferenced asset (409 asset_referenced otherwise)
-POST   /media/api/v1/media/:mediaId/sign   mint a private URL: { "file": "original.png" | "poster.webp", "ttl": 600 }
+GET    /media/api/v1/capability-contract   versioned media capability contract (no-store)
+GET    /media/api/v1/refs                  list references by namespace/prefix
 GET    /media/api/v1/refs/:namespace/:key  read a reference and its live asset
 PUT    /media/api/v1/refs/:namespace/:key  atomically create or move a reference
 DELETE /media/api/v1/refs/:namespace/:key  remove a reference (idempotent)
-POST   /media/api/v1/upload-grants         mint an upload grant: { "maxBytes": ..., "ttl": ... }
 GET    /media/api/v1/settings              effective settings + definitions + configured variants
 PATCH  /media/api/v1/settings              update limits (validated per definition)
 GET    /media/api/v1/stats                 counters, storage usage, maintenance status, pending deletions, references
 POST   /media/api/v1/maintenance/gc        run all maintenance tasks; partial failures are reported
 ```
+
+The old `POST /media/api/v1/media/:mediaId/sign` and `POST /media/api/v1/upload-grants` endpoints are removed; there is no alias or compatibility mode. Capabilities come from auth.
+
+### Capability contract
+
+`GET /media/api/v1/capability-contract` returns the media-owned, versioned
+contract the deployment seed copies into auth:
+
+```json
+{
+  "version": 1,
+  "audience": "media",
+  "purposes": [
+    {
+      "name": "media_read_asset",
+      "description": "Read one referenced asset and its derivatives.",
+      "audience": "media",
+      "defaultTtlSeconds": 600,
+      "maxTtlSeconds": 3600,
+      "claimSchema": { "required": ["asset_id"], "properties": { "...": {} } },
+      "revocable": false,
+      "requireIntrospection": false,
+      "maxMintsPerMinute": 6000
+    }
+  ]
+}
+```
+
+The contract defines `media_read_asset`, `media_read_reference`,
+`media_read_namespace`, and `media_upload`. Read purposes default to 600 s and
+cap at 3600 s; upload defaults to 900 s and caps at 3600 s. All purposes verify
+locally today; `requireIntrospection` is present so an operator can move a
+purpose to auth introspection with the verifier client secret.
+
+The seed registers the purposes through auth's management API, validates
+media-owned fields exactly, adds app minter IDs by union, and fails closed on
+drift. Media never reads the auth purpose registry at runtime and never knows
+minter identities.
 
 ### Health
 
@@ -204,7 +277,7 @@ The maintenance tasks are independent; one failure does not stop the others:
 | Drain file deletions | Retry durable unlinks with bounded backoff; cancel the unlink if the hash was re-ingested | outbox backoff |
 | Reconcile files | Walk originals and derivatives; remove files with no blob row older than the grace | `orphan_grace_hours` |
 | Sweep uploads | Expired tus uploads (measured from creation) and orphan tus binaries without `.info` | `tus_expiration_hours` |
-| Sweep grants | Stale single-upload grants | `upload_grant_grace_hours` |
+| Sweep grants | Stale single-upload capability bindings | `upload_grant_grace_hours` |
 | Sweep temp files | Abandoned non-tus temporary files | `temp_file_grace_hours` |
 | Diagnose missing files | Report live assets whose original is absent; never deletes metadata | — |
 
@@ -216,30 +289,35 @@ Files are written and fsynced before metadata commits; metadata deletes commit b
 
 ## Authentication Model
 
-Three credentials, each with a different holder and lifetime:
+Three credential classes, each with a different holder and lifetime:
 
 | Credential | Header / parameter | Holder | Lifetime | Reusable? |
 |---|---|---|---|---|
-| Service token | `Authorization: Bearer <MEDIA_API_TOKEN>` | Your app's server process | Deployment | Yes |
-| Upload grant | `Authorization: Upload <token>` | The uploading client | Minutes | No — bound to one upload |
-| Signed read URL | `?exp=<unix>&sig=<hmac>` | The viewing client | Minutes | Yes, until expiry |
+| Service token | `Authorization: Bearer <MEDIA_API_TOKEN>` | A trusted app/server process | Deployment | Yes |
+| Read capability | `?cap=<cap+jwt>` | The viewing client | Minutes | Yes, until expiry |
+| Upload capability | `Authorization: Upload <cap+jwt>` | The uploading client | Minutes | No — bound to one upload |
 
-- The **service token** authenticates your application to the management API. It is a deployment secret, not a user credential.
-- An **upload grant** is minted by your app after it has authorized a user. It is HMAC-signed, carries an expiry and a byte cap, and is consumed by the first upload it creates.
-- A **signed read URL** is minted by your app for a specific private file path. The media server validates the signature and expiry; it does not know which user requested it.
+- The **service token** authenticates a trusted backend to the management API, including contract registration and reference writes. It is a deployment secret, not a user credential, and must never reach a browser.
+- A **read capability** is issued by auth after the app authorizes the user. It is scoped to an asset, a reference, or a namespace/prefix, and media enforces that scope on every read.
+- An **upload capability** is issued by auth after the app authorizes an upload. It carries a byte cap, required visibility, and optional kind; media compares those claims with the tus metadata and binds its `jti` to one upload.
+
+Only auth holds signing keys. Media verifies JWTs through the auth JWKS (local
+mode) or auth capability introspection (per-purpose mode). The shared Go
+library `web-deploy-env/go-authkit` owns the JWT/JWKS/capability/contract
+primitives used by both services.
 
 ## Recommended Web App Integration
 
 1. **Keep the service token server-side.** Never ship `MEDIA_API_TOKEN` to the browser (no `NEXT_PUBLIC_`-style exposure, no client bundles, no logs). Treat it like a database password.
-2. **Authorize in your app first.** Every media mutation and every private read must pass your own session/role check before you call the media API or mint a credential. The media server enforces the credential, not your user model.
+2. **Authorize in your app first.** Every capability request and every media mutation must pass your own session/role check. The media server enforces the capability, not your user model.
 3. **Never expose the management API publicly.** Route only `/media/public/*`, `/media/private/*`, and (if needed) `/media/uploads*` through your reverse proxy; keep `/media/api/*` internal.
-4. **Choose visibility at ingest.** Upload public media for anything every visitor may see (logos, hero images) and private media for user-owned or restricted content. Visibility belongs to the asset/reference and is enforced on read; identical bytes can have both public and private references.
-5. **Serve public media by URL, private media by signed URL.** Public URLs are immutable and cacheable; private responses are `no-store`, so sign them just in time and keep the TTL short.
-6. **Do not proxy media bytes through your app** unless you need per-request authorization. Signed URLs keep large transfers out of your application server.
-7. **Use tus for uploads that may exceed the edge limit.** Request a grant, then let the client send chunks; this survives the common 100 MB request cap and network interruptions.
+4. **Choose visibility at ingest.** Upload public media for anything every visitor may see and private media for user-owned or restricted content. Visibility belongs to the asset and is enforced on the public read; the private route is capability-gated.
+5. **Serve public media by URL, private media by capability.** Public URLs are immutable and cacheable; private responses are `no-store`, so mint a short-lived capability just in time.
+6. **Do not proxy media bytes through your app** unless you need per-request authorization. Capabilities keep large transfers out of your application server.
+7. **Use tus for uploads that may exceed the edge limit.** Ask auth for a `media_upload` capability with the byte cap, visibility, and optional kind, then let the client send chunks.
 8. **Reference assets explicitly.** Persist an `asset_refs` key for every place the asset is used, with your own ownership/ACL fields in the opaque payload if useful. An upload without a reference is unpublished and expires. Replacing a reference is atomic; removing the last reference starts retention instead of deleting bytes immediately.
-9. **Handle backpressure explicitly.** `429` (rate limit), `503` (transform queue full), `507` (storage quota), and `413` (too large) are expected states; show a clear error and retry later rather than crashing the request.
-10. **Rate-limit per user, not only per IP.** The media server sees every request from your app as one IP, so per-IP limits there are a backstop. Apply per-user/per-account limits in your app before minting upload grants or signed URLs.
+9. **Handle backpressure explicitly.** `429` (rate limit), `503` (transform queue full or auth unavailable), `507` (storage quota), and `413` (too large) are expected states; show a clear error and retry later rather than crashing the request.
+10. **Rate-limit per user, not only per IP.** The media server sees every request from your app as one IP, so per-IP limits there are a backstop. Apply per-user/per-account limits in your app before requesting capabilities.
 
 A minimal server-side flow:
 
@@ -251,9 +329,14 @@ const media = await uploadMedia(stream, { filename, contentType, visibility: "pr
 //    media service; your app owns its shape.
 await putMediaReference("my-app", `avatar/${user.id}`, media.id, { alt: user.name });
 
-// 3. When that user asks to view it, re-check ownership and sign.
-const { url } = await signMediaUrl(media.id, `original.${media.ext}`, 600);
-return redirect(url);
+// 3. When that user asks to view it, re-check ownership and request a
+//    reference-scoped capability from auth.
+const cap = await mintMediaReadCapability(sessionToken, {
+  kind: "reference",
+  namespace: "my-app",
+  key: `avatar/${user.id}`,
+});
+return `/media/private/${media.id}/original.${media.ext}?cap=${encodeURIComponent(cap.token)}`;
 
 // 4. Removing the usage is a reference delete, not an asset delete.
 await deleteMediaReference("my-app", `avatar/${user.id}`);
@@ -268,9 +351,9 @@ await deleteMediaReference("my-app", `avatar/${user.id}`);
 | App | Per-IP fixed-window limits per route class (public/private/upload/api), keyed on the real client IP; tighter cost-based limits for settings writes and maintenance GC |
 | CPU/memory | Transform semaphore with a bounded queue; excess returns 503; decode pixel cap and timeout |
 | Disk | Configurable storage quota checked at upload creation and ingest; unreferenced-asset retention GC (single-flight: a concurrent run returns 409) |
-| Uploads | Short-lived single-upload grants bound to one tus upload; declared length required |
+| Uploads | Short-lived single-upload capabilities bound to one tus upload; declared length required |
 
-Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the app therefore share the app container's bucket, which is why the per-user grant limit in the app remains the meaningful per-user control (see Recommended integration).
+Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the app therefore share the app container's bucket, which is why the per-user capability-request limit in the app remains the meaningful per-user control (see Recommended integration).
 
 Tune against a load test representative of your deployment (recommended for
 parent projects) and watch `GET /media/api/v1/stats`. The toolkit does not ship
@@ -278,10 +361,11 @@ a load-test script.
 
 ## Security model
 
-- **Uploads are authenticated only.** The web app verifies its user session, then mints a short-lived upload grant. The media service never accepts anonymous writes.
-- **Private media is enforced at the storage boundary**, not only by app routing: the private namespace requires a valid HMAC signature, and the public namespace checks the resolved asset's visibility.
+- **Uploads and private reads are capability-authenticated.** The app authorizes its user, then asks auth for a scoped capability. The media service never accepts anonymous writes and never signs or mints a credential.
+- **Private media is enforced at the storage boundary**, not only by app routing: the private namespace requires a valid capability whose scope covers the asset/reference/namespace, and the public namespace checks the resolved asset's visibility.
 - **Untrusted content**: magic-byte sniffing, MIME allowlist, decode pixel cap and timeout, EXIF stripping, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` for documents, CSP sandbox for documents. SVG uploads are rejected (`415 unsupported_media_type`) because SVG can carry script; no SVG is ever stored or served. GIF uploads are likewise rejected as a legacy format with no advantage over modern image/video formats.
-- **Video decoding** runs ffmpeg under the same concurrency/queue semaphore as image transforms, with a hard timeout, a single thread, a minimal subprocess environment (no service tokens or signing secret), and a bounded stderr tail. The container already runs non-root with `cap_drop: ALL`, `no-new-privileges`, and a read-only root filesystem; extraction writes only to the media data directory.
+- **Video decoding** runs ffmpeg under the same concurrency/queue semaphore as image transforms, with a hard timeout, a single thread, a minimal subprocess environment (no service tokens or capability secrets), and a bounded stderr tail. The container already runs non-root with `cap_drop: ALL`, `no-new-privileges`, and a read-only root filesystem; extraction writes only to the media data directory.
+- **No media signing secret exists.** Media holds only public JWKS material (and an optional introspection client secret). Private keys stay in auth.
 - Paths are derived from validated ids only; there are no user-controlled path segments.
 
 ## Cloudflare limits
@@ -292,14 +376,30 @@ a load-test script.
 
 ## Breaking changes
 
-This revision replaces the soft-delete lifecycle with references. Existing databases are not migrated by the service; operators upgrading an existing deployment must wipe the media SQLite database and media data directory (or accept that old assets are unreferenced and will be reclaimed after the configured windows).
+This revision replaces HMAC credentials with auth-issued capabilities, and the
+media capability contract is deployed with fresh data. There is no HMAC
+fallback, alias, dual-read mode, or migration: media, auth, and app databases
+may be recreated and every client must deploy the new contract.
 
-- `assets.deleted_at` is gone; `referenced_at` / `unreferenced_at` replace it.
-- App-facing soft-delete and `DELETE ?purge=true` are gone. `DELETE /media/api/v1/media/:id` hard-deletes only an unreferenced asset and returns `409 asset_referenced` otherwise.
-- `deleted_retention_days` is replaced by `unreferenced_retention_days`; `orphan_file_grace_hours` is replaced by `orphan_grace_hours`.
-- Reads and signed URLs require at least one reference.
-- App integration must call the reference API. The service does not read or migrate application `site_config` rows.
-- `poster` is now a reserved variant name for video posters; remove it from a custom `MEDIA_VARIANTS` list. Existing videos keep working without a poster until their bytes are uploaded again.
+- `MEDIA_SIGNING_SECRET` is gone. Media no longer signs private URLs or upload
+  grants; remove the key from existing `.env.media` files.
+- `POST /media/api/v1/media/:mediaId/sign` and
+  `POST /media/api/v1/upload-grants` are removed.
+- Private reads use `?cap=<capability JWT>`; tus uses
+  `Authorization: Upload <capability JWT>`.
+- Upload metadata must include `visibility`, and a claimed `kind` must match.
+- The capability `jti` binding replaces the HMAC grant identity; the table
+  shape is unchanged internally but starts empty.
+- `private_url_ttl` is now **Max private capability lifetime**;
+  `upload_grant_max_ttl` is new; `upload_grant_grace_hours` is now **Upload
+  capability binding grace**.
+- References may include `:` in keys so library keys such as `library:<id>`
+  work; the reference list endpoint supports exact-prefix enumeration.
+
+The previous references cutover still applies: this service does not migrate
+older media schemas or data. Deploy the new media/auth/app release against
+fresh data, and treat rollback as restoring a pre-cutover backup plus the
+previous images.
 
 ## Development
 

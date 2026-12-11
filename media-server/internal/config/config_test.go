@@ -37,6 +37,44 @@ func TestEmptyValuesAreUnset(t *testing.T) {
 	if cfg.PosterWidth != 1280 || cfg.PosterQuality != 80 || cfg.PosterSeek != 0 {
 		t.Fatalf("poster defaults = width %d quality %d seek %v", cfg.PosterWidth, cfg.PosterQuality, cfg.PosterSeek)
 	}
+	if cfg.AuthServiceURL != "http://auth:8082" ||
+		cfg.AuthJWKSURL != "http://auth:8082/auth/api/v1/jwks.json" ||
+		cfg.AuthClockSkewSeconds != 60 {
+		t.Fatalf("auth defaults = %+v", cfg)
+	}
+}
+
+func TestAuthConfig(t *testing.T) {
+	cfg, err := Load(getenv(map[string]string{
+		"AUTH_SERVICE_URL":              " https://auth.internal/ ",
+		"AUTH_JWKS_URL":                 "https://auth.internal/auth/api/v1/jwks.json",
+		"MEDIA_AUTH_CLOCK_SKEW_SECONDS": "0",
+		"AUTH_VERIFIER_CLIENT_SECRET":   " verifier-secret ",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AuthServiceURL != "https://auth.internal" {
+		t.Fatalf("auth service URL = %q", cfg.AuthServiceURL)
+	}
+	if cfg.AuthJWKSURL != "https://auth.internal/auth/api/v1/jwks.json" {
+		t.Fatalf("jwks URL = %q", cfg.AuthJWKSURL)
+	}
+	if cfg.AuthClockSkewSeconds != 0 || cfg.AuthVerifierClientSecret != "verifier-secret" {
+		t.Fatalf("auth settings = %+v", cfg)
+	}
+
+	cfg, err = Load(getenv(map[string]string{
+		"AUTH_SERVICE_URL":              "http://auth:9000",
+		"MEDIA_AUTH_CLOCK_SKEW_SECONDS": "300",
+		"AUTH_JWKS_URL":                 "",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AuthJWKSURL != "http://auth:9000/auth/api/v1/jwks.json" || cfg.AuthClockSkewSeconds != 300 {
+		t.Fatalf("derived auth settings = %+v", cfg)
+	}
 }
 
 func TestExplicitValues(t *testing.T) {
@@ -71,14 +109,22 @@ func TestExplicitValues(t *testing.T) {
 
 func TestInvalidValues(t *testing.T) {
 	for name, values := range map[string]map[string]string{
-		"port":            {"MEDIA_PORT": "abc"},
-		"variants":        {"MEDIA_VARIANTS": "UPPER:100"},
-		"width":           {"MEDIA_VARIANTS": "sm:0"},
-		"reserved-poster": {"MEDIA_VARIANTS": "poster:100"},
-		"poster-width":    {"MEDIA_POSTER_WIDTH": "0"},
-		"poster-quality":  {"MEDIA_POSTER_QUALITY": "101"},
-		"poster-seek-neg": {"MEDIA_POSTER_SEEK_MS": "-1"},
-		"poster-seek-max": {"MEDIA_POSTER_SEEK_MS": "60001"},
+		"port":                  {"MEDIA_PORT": "abc"},
+		"variants":              {"MEDIA_VARIANTS": "UPPER:100"},
+		"width":                 {"MEDIA_VARIANTS": "sm:0"},
+		"reserved-poster":       {"MEDIA_VARIANTS": "poster:100"},
+		"poster-width":          {"MEDIA_POSTER_WIDTH": "0"},
+		"poster-quality":        {"MEDIA_POSTER_QUALITY": "101"},
+		"poster-seek-neg":       {"MEDIA_POSTER_SEEK_MS": "-1"},
+		"poster-seek-max":       {"MEDIA_POSTER_SEEK_MS": "60001"},
+		"auth-missing-scheme":   {"AUTH_SERVICE_URL": "auth:8082"},
+		"auth-with-path":        {"AUTH_SERVICE_URL": "http://auth:8082/auth"},
+		"auth-with-query":       {"AUTH_SERVICE_URL": "http://auth:8082?x=1"},
+		"jwks-relative":         {"AUTH_JWKS_URL": "/jwks.json"},
+		"jwks-with-query":       {"AUTH_JWKS_URL": "http://auth:8082/jwks.json?x=1"},
+		"jwks-with-credentials": {"AUTH_JWKS_URL": "http://user:pass@auth:8082/jwks.json"},
+		"skew-negative":         {"MEDIA_AUTH_CLOCK_SKEW_SECONDS": "-1"},
+		"skew-too-large":        {"MEDIA_AUTH_CLOCK_SKEW_SECONDS": "301"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Load(getenv(values)); err == nil {

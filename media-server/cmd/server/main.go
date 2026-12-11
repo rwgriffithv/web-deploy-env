@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/httpapi"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
@@ -54,8 +56,9 @@ func main() {
 	if cfg.APIToken == "" {
 		fmt.Fprintln(os.Stderr, "media-server: MEDIA_API_TOKEN is not set; management API is disabled")
 	}
-	if cfg.SigningSecret == "" {
-		fmt.Fprintln(os.Stderr, "media-server: MEDIA_SIGNING_SECRET is not set; private media and uploads are disabled")
+	if authcontract.RequiresIntrospection() && cfg.AuthVerifierClientSecret == "" {
+		fmt.Fprintln(os.Stderr, "media-server: AUTH_VERIFIER_CLIENT_SECRET is required when a capability purpose uses introspection")
+		os.Exit(1)
 	}
 	if !poster.Available() {
 		logger.Warn("ffmpeg/ffprobe not found; video uploads will be rejected with video_pipeline_unavailable")
@@ -64,7 +67,17 @@ func main() {
 	variants.Startup()
 	defer variants.Shutdown()
 
-	api, err := httpapi.New(cfg)
+	verifier, err := authcap.New(authcap.Options{
+		AuthServiceURL:      cfg.AuthServiceURL,
+		JWKSURL:             cfg.AuthJWKSURL,
+		ClockSkew:           time.Duration(cfg.AuthClockSkewSeconds) * time.Second,
+		IntrospectionSecret: cfg.AuthVerifierClientSecret,
+	})
+	if err != nil {
+		logger.Error("failed to build capability verifier", "err", err)
+		os.Exit(1)
+	}
+	api, err := httpapi.New(cfg, verifier)
 	if err != nil {
 		logger.Error("failed to start", "err", err)
 		os.Exit(1)

@@ -1,20 +1,18 @@
 package httpapi
 
 import (
-	"math"
 	"net/http"
 	"path/filepath"
 	"regexp"
-	"strconv"
-	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/serve"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/token"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
@@ -58,19 +56,36 @@ func parseReadFile(file string, cfg config.Config) (parsedFile, error) {
 	return parsedFile{variant: variant, format: variants.Format(format)}, nil
 }
 
-func (s *Server) authorizePrivate(r *http.Request, mediaID, file string) error {
-	query := r.URL.Query()
-	rawExp := query.Get("exp")
-	expValue, err := strconv.ParseFloat(rawExp, 64)
-	validExp := err == nil && !math.IsNaN(expValue) && !math.IsInf(expValue, 0) &&
-		expValue == math.Trunc(expValue) && expValue <= math.MaxInt64
-	sig := query.Get("sig")
-	if s.cfg.SigningSecret == "" || !validExp || sig == "" {
-		return apierr.New(401, "invalid_signature")
+func (s *Server) authorizeReadScope(r *http.Request, grant *authcap.ReadGrant, media *store.MediaRow, file string) error {
+	if grant.File != "" && grant.File != file {
+		return authcap.ErrScope
 	}
-	urlPath := "/media/private/" + mediaID + "/" + file
-	if !token.VerifySignedURL(s.cfg.SigningSecret, urlPath, int64(expValue), sig, time.Now()) {
-		return apierr.New(401, "invalid_signature")
+	switch grant.Purpose {
+	case authcontract.PurposeReadAsset:
+		if grant.AssetID != media.ID {
+			return authcap.ErrScope
+		}
+	case authcontract.PurposeReadReference:
+		if grant.Reference == nil {
+			return authcap.ErrInvalid
+		}
+		ref, _, err := s.db.GetReference(r.Context(), grant.Reference.Namespace, grant.Reference.Key)
+		if err != nil {
+			return err
+		}
+		if ref == nil || ref.AssetID != media.ID {
+			return authcap.ErrScope
+		}
+	case authcontract.PurposeReadNamespace:
+		ok, err := s.db.AssetHasReference(r.Context(), media.ID, grant.Namespace, grant.Prefix)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return authcap.ErrScope
+		}
+	default:
+		return authcap.ErrInvalid
 	}
 	return nil
 }
@@ -92,7 +107,18 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 		return apierr.New(404, "not_found")
 	}
 	if private {
-		if err := s.authorizePrivate(r, mediaID, file); err != nil {
+		token, err := authcap.CapabilityFromQuery(r)
+		if err != nil {
+			return err
+		}
+		grant, err := s.verifier.VerifyRead(r.Context(), token)
+		if err != nil {
+			return err
+		}
+		if grant.LifetimeSeconds() > int64(s.settings.Get("private_url_ttl")) {
+			return authcap.ErrInvalid
+		}
+		if err := s.authorizeReadScope(r, grant, media, file); err != nil {
 			return err
 		}
 	}

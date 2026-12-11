@@ -42,19 +42,6 @@ type deleteMediaResponse struct {
 	Purged  bool `json:"purged"`
 }
 
-type signMediaResponse struct {
-	URL string `json:"url"`
-	Exp int64  `json:"exp"`
-	TTL int    `json:"ttl"`
-}
-
-type uploadGrantResponse struct {
-	Token     string `json:"token"`
-	MaxBytes  int64  `json:"maxBytes"`
-	Exp       int64  `json:"exp"`
-	UploadURL string `json:"uploadUrl"`
-}
-
 type mediaSettingsResponse struct {
 	Settings    map[string]int         `json:"settings"`
 	Definitions []settings.Definition  `json:"definitions"`
@@ -95,4 +82,11 @@ type gcPartialResponse struct {
 type referenceResponse struct {
 	Ref   *store.Reference `json:"ref"`
 	Asset *store.MediaRow  `json:"asset"`
+}
+
+type referenceListResponse struct {
+	Items  []store.ReferenceAsset `json:"items"`
+	Total  int                    `json:"total"`
+	Limit  int                    `json:"limit"`
+	Offset int                    `json:"offset"`
 }

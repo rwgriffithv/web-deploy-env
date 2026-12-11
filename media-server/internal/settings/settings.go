@@ -34,14 +34,15 @@ var definitions = []Definition{
 	{Key: "rate_limit_max_entries", Label: "Rate limit tracked IPs", Default: 10000, Min: 100, Max: 1000000},
 	{Key: "max_upload_mb", Label: "Maximum upload size", Default: 100, Min: 1, Max: 10240, Unit: "MB"},
 	{Key: "max_total_gb", Label: "Total storage quota (0 = unlimited)", Default: 20, Min: 0, Max: 102400, Unit: "GB"},
-	{Key: "private_url_ttl", Label: "Signed URL lifetime", Default: 600, Min: 60, Max: 3600, Unit: "seconds"},
+	{Key: "private_url_ttl", Label: "Max private capability lifetime", Default: 600, Min: 60, Max: 3600, Unit: "seconds"},
+	{Key: "upload_grant_max_ttl", Label: "Max upload capability lifetime", Default: 3600, Min: 60, Max: 3600, Unit: "seconds"},
 	{Key: "transform_concurrency", Label: "Concurrent image transforms", Default: 2, Min: 1, Max: 32},
 	{Key: "transform_queue", Label: "Queued image transforms", Default: 32, Min: 0, Max: 1024},
 	{Key: "unreferenced_retention_days", Label: "Unreferenced asset retention", Default: 30, Min: 0, Max: 3650, Unit: "days"},
 	{Key: "tus_expiration_hours", Label: "Abandoned upload expiration", Default: 24, Min: 1, Max: 720, Unit: "hours"},
 	{Key: "orphan_grace_hours", Label: "Orphan upload grace", Default: 24, Min: 1, Max: 720, Unit: "hours"},
 	{Key: "temp_file_grace_hours", Label: "Temporary file grace", Default: 24, Min: 1, Max: 720, Unit: "hours"},
-	{Key: "upload_grant_grace_hours", Label: "Upload grant grace", Default: 168, Min: 1, Max: 8760, Unit: "hours"},
+	{Key: "upload_grant_grace_hours", Label: "Upload capability binding grace", Default: 168, Min: 1, Max: 8760, Unit: "hours"},
 	{Key: "gc_interval_hours", Label: "Maintenance GC interval (0 = off)", Default: 24, Min: 0, Max: 720, Unit: "hours"},
 }
 

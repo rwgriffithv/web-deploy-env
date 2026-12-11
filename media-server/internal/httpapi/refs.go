@@ -15,7 +15,8 @@ const maxReferencePayload = 4096
 
 var (
 	namespacePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
-	refKeyPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	refKeyPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	prefixPattern    = regexp.MustCompile(`^[A-Za-z0-9._:-]{0,127}$`)
 )
 
 func referenceParams(r *http.Request) (string, string, error) {
@@ -105,6 +106,30 @@ func (s *Server) getReference(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "reference_not_found")
 	}
 	s.writeJSON(w, http.StatusOK, referenceResponse{Ref: ref, Asset: asset})
+	return nil
+}
+
+// listReferences supports parent-owned library/collection pages. The prefix
+// is an exact string prefix, not a SQL LIKE pattern.
+func (s *Server) listReferences(w http.ResponseWriter, r *http.Request) error {
+	query := r.URL.Query()
+	namespace := query.Get("namespace")
+	if !namespacePattern.MatchString(namespace) {
+		return apierr.New(400, "invalid_namespace")
+	}
+	prefix := query.Get("prefix")
+	if !prefixPattern.MatchString(prefix) {
+		return apierr.New(400, "invalid_prefix")
+	}
+	limit := intQuery(query.Get("limit"), 50, 1, 200)
+	offset := intQuery(query.Get("offset"), 0, 0, maxPaginateOffset)
+	items, total, err := s.db.ListReferences(r.Context(), namespace, prefix, limit, offset)
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, http.StatusOK, referenceListResponse{
+		Items: items, Total: total, Limit: limit, Offset: offset,
+	})
 	return nil
 }
 

@@ -16,7 +16,7 @@ var posterBytes = []byte("RIFF0000WEBP")
 
 // insertVideoAsset writes a video asset directly. Poster generation itself is
 // covered by the ingest and poster package tests; these tests exercise serving
-// and signing an already-stored poster without requiring ffmpeg.
+// an already-stored poster without requiring ffmpeg.
 func (e *env) insertVideoAsset(t *testing.T, assetID, blobID string, visibility store.Visibility, withPoster bool) {
 	t.Helper()
 	var variant *store.VariantRow
@@ -119,7 +119,7 @@ func TestPosterOnlyExistsForVideo(t *testing.T) {
 	}
 }
 
-func TestVideoPosterPrivateSign(t *testing.T) {
+func TestVideoPosterPrivateCapability(t *testing.T) {
 	e := newEnv(t)
 	assetID := strings.Repeat("1", 64)
 	blobID := strings.Repeat("2", 64)
@@ -130,33 +130,34 @@ func TestVideoPosterPrivateSign(t *testing.T) {
 		t.Fatalf("public read of private poster = %d", response.StatusCode)
 	}
 
-	response, payload := e.api(t, http.MethodPost, "/media/api/v1/media/"+assetID+"/sign",
-		[]byte(`{"file":"poster.webp","ttl":300}`))
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("sign poster = %d %s", response.StatusCode, payload)
-	}
-	signedURL := decode(t, payload)["url"].(string)
-	if !strings.Contains(signedURL, "/poster.webp?exp=") {
-		t.Fatalf("signed poster url = %q", signedURL)
-	}
-	response, body := e.request(t, http.MethodGet, signedURL, nil, nil)
+	// One asset grant without a file claim covers the original and poster.
+	token := e.readAssetToken(assetID, "")
+	response, body := e.request(t, http.MethodGet, privatePath(assetID, "poster.webp", token), nil, nil)
 	if response.StatusCode != http.StatusOK || string(body) != string(posterBytes) {
-		t.Fatalf("signed poster read = %d %q", response.StatusCode, body)
+		t.Fatalf("poster read = %d %q", response.StatusCode, body)
 	}
 	if response.Header.Get("Cache-Control") != "private, no-store" {
 		t.Fatalf("cache-control = %q", response.Header.Get("Cache-Control"))
 	}
 
-	// Poster signing is video-only; a document cannot mint a poster URL.
+	if response, _ := e.request(t, http.MethodGet,
+		privatePath(assetID, "poster.webp", e.readAssetToken(assetID, "poster.webp")), nil, nil); response.StatusCode != http.StatusOK {
+		t.Fatalf("poster file claim = %d", response.StatusCode)
+	}
+	if response, _ := e.request(t, http.MethodGet,
+		privatePath(assetID, "poster.webp", e.readAssetToken(assetID, "original.mp4")), nil, nil); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("poster file mismatch = %d", response.StatusCode)
+	}
+
+	// A document cannot expose a poster even with a valid asset capability.
 	documentResponse, documentPayload := e.upload(t, privatePDF, "application/pdf", "secret.pdf", "private", "")
 	if documentResponse.StatusCode != http.StatusOK {
 		t.Fatalf("upload = %d %s", documentResponse.StatusCode, documentPayload)
 	}
 	documentID := decode(t, documentPayload)["id"].(string)
 	e.referenceAsset(t, documentID)
-	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media/"+documentID+"/sign",
-		[]byte(`{"file":"poster.webp"}`))
-	if response.StatusCode != http.StatusBadRequest || decode(t, payload)["error"] != "invalid_file" {
-		t.Fatalf("document poster sign = %d %s", response.StatusCode, payload)
+	if response, _ := e.request(t, http.MethodGet,
+		privatePath(documentID, "poster.webp", e.readAssetToken(documentID, "")), nil, nil); response.StatusCode != http.StatusNotFound {
+		t.Fatalf("document poster = %d", response.StatusCode)
 	}
 }

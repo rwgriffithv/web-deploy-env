@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -21,16 +22,19 @@ type VariantConfig struct {
 }
 
 type Config struct {
-	Host           string
-	Port           int
-	DataDir        string
-	DBPath         string
-	TusDir         string
-	APIToken       string
-	SigningSecret  string
-	MaxUploadBytes int64
-	MaxPixels      int
-	Variants       []VariantConfig
+	Host                     string
+	Port                     int
+	DataDir                  string
+	DBPath                   string
+	TusDir                   string
+	APIToken                 string
+	AuthServiceURL           string
+	AuthJWKSURL              string
+	AuthClockSkewSeconds     int
+	AuthVerifierClientSecret string
+	MaxUploadBytes           int64
+	MaxPixels                int
+	Variants                 []VariantConfig
 	// Poster* control the single still frame extracted from every video at
 	// ingest. Posters are not image variants; the name is reserved.
 	PosterWidth   int
@@ -109,6 +113,32 @@ func trimmedEnv(getenv func(string) string, name string) string {
 	return strings.TrimSpace(getenv(name))
 }
 
+// originEnv validates an absolute HTTP(S) origin with no path, query, or
+// fragment. Trailing slashes are removed so derived URLs stay canonical.
+func originEnv(name, raw string) (string, error) {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
+		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return "", fmt.Errorf("%s must be an absolute http(s) origin with no path, query, or fragment", name)
+	}
+	return raw, nil
+}
+
+// absoluteURLEnv validates an absolute HTTP(S) URL with no query, fragment, or
+// embedded credentials. Paths are allowed for JWKS endpoints.
+func absoluteURLEnv(name, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
+		parsed.Fragment != "" {
+		return "", fmt.Errorf("%s must be an absolute http(s) URL with no query, fragment, or credentials", name)
+	}
+	return raw, nil
+}
+
 func parseVariants(getenv func(string) string) ([]VariantConfig, error) {
 	raw := strings.TrimSpace(getenv("MEDIA_VARIANTS"))
 	if raw == "" {
@@ -177,6 +207,21 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	authServiceURL, err := originEnv("AUTH_SERVICE_URL", stringEnv(getenv, "AUTH_SERVICE_URL", "http://auth:8082"))
+	if err != nil {
+		return Config{}, err
+	}
+	authJWKSURL, err := absoluteURLEnv(
+		"AUTH_JWKS_URL",
+		stringEnv(getenv, "AUTH_JWKS_URL", authServiceURL+"/auth/api/v1/jwks.json"),
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	authClockSkew, err := intRangeEnv(getenv, "MEDIA_AUTH_CLOCK_SKEW_SECONDS", 60, 0, 300)
+	if err != nil {
+		return Config{}, err
+	}
 	allowed := []string{}
 	if raw := getenv("MEDIA_ALLOWED_MIME"); raw != "" {
 		for _, value := range strings.Split(raw, ",") {
@@ -186,22 +231,25 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 	return Config{
-		Host:           stringEnv(getenv, "MEDIA_HOST", "0.0.0.0"),
-		Port:           port,
-		DataDir:        dataDir,
-		DBPath:         dbPath,
-		TusDir:         tusDir,
-		APIToken:       strings.TrimSpace(getenv("MEDIA_API_TOKEN")),
-		SigningSecret:  strings.TrimSpace(getenv("MEDIA_SIGNING_SECRET")),
-		MaxUploadBytes: int64(maxUploadMB) * 1024 * 1024,
-		MaxPixels:      maxPixels,
-		Variants:       variants,
-		PosterWidth:    posterWidth,
-		PosterQuality:  posterQuality,
-		PosterSeek:     time.Duration(posterSeekMS) * time.Millisecond,
-		AllowedMime:    allowed,
-		StripMetadata:  boolEnv(getenv, "MEDIA_STRIP_METADATA", true),
-		LogLevel:       stringEnv(getenv, "LOG_LEVEL", "info"),
+		Host:                     stringEnv(getenv, "MEDIA_HOST", "0.0.0.0"),
+		Port:                     port,
+		DataDir:                  dataDir,
+		DBPath:                   dbPath,
+		TusDir:                   tusDir,
+		APIToken:                 strings.TrimSpace(getenv("MEDIA_API_TOKEN")),
+		AuthServiceURL:           authServiceURL,
+		AuthJWKSURL:              authJWKSURL,
+		AuthClockSkewSeconds:     authClockSkew,
+		AuthVerifierClientSecret: strings.TrimSpace(getenv("AUTH_VERIFIER_CLIENT_SECRET")),
+		MaxUploadBytes:           int64(maxUploadMB) * 1024 * 1024,
+		MaxPixels:                maxPixels,
+		Variants:                 variants,
+		PosterWidth:              posterWidth,
+		PosterQuality:            posterQuality,
+		PosterSeek:               time.Duration(posterSeekMS) * time.Millisecond,
+		AllowedMime:              allowed,
+		StripMetadata:            boolEnv(getenv, "MEDIA_STRIP_METADATA", true),
+		LogLevel:                 stringEnv(getenv, "LOG_LEVEL", "info"),
 		SettingsSeeds: map[string]string{
 			"rate_limit_public":           trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PUBLIC"),
 			"rate_limit_private":          trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PRIVATE"),
@@ -209,6 +257,7 @@ func Load(getenv func(string) string) (Config, error) {
 			"max_upload_mb":               trimmedEnv(getenv, "MEDIA_MAX_UPLOAD_MB"),
 			"max_total_gb":                trimmedEnv(getenv, "MEDIA_MAX_TOTAL_GB"),
 			"private_url_ttl":             trimmedEnv(getenv, "MEDIA_PRIVATE_URL_TTL"),
+			"upload_grant_max_ttl":        trimmedEnv(getenv, "MEDIA_UPLOAD_GRANT_MAX_TTL"),
 			"transform_concurrency":       trimmedEnv(getenv, "MEDIA_TRANSFORM_CONCURRENCY"),
 			"transform_queue":             trimmedEnv(getenv, "MEDIA_TRANSFORM_QUEUE"),
 			"unreferenced_retention_days": trimmedEnv(getenv, "MEDIA_UNREFERENCED_RETENTION_DAYS"),

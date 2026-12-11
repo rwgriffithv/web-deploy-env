@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ingest"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/maintenance"
@@ -32,6 +33,7 @@ import (
 
 type Server struct {
 	cfg      config.Config
+	verifier authcap.ServiceVerifier
 	db       *store.Store
 	storage  *storage.FileStorage
 	settings *settings.Store
@@ -48,7 +50,10 @@ type Server struct {
 	started  time.Time
 }
 
-func New(cfg config.Config) (*Server, error) {
+func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
+	if verifier == nil {
+		return nil, errors.New("capability verifier is required")
+	}
 	fileStorage := storage.New(cfg.DataDir)
 	if err := fileStorage.Init(); err != nil {
 		return nil, err
@@ -73,13 +78,14 @@ func New(cfg config.Config) (*Server, error) {
 	locks := storage.NewHashLocks()
 	ingestService := ingest.New(fileStorage, db, cfg, policy, sem, locks)
 	ingestService.SetLogger(logger)
-	tusService, err := tus.New(cfg, db, fileStorage, policy, ingestService, counters, logger)
+	tusService, err := tus.New(cfg, db, fileStorage, policy, ingestService, counters, verifier, logger)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	s := &Server{
 		cfg:      cfg,
+		verifier: verifier,
 		db:       db,
 		storage:  fileStorage,
 		settings: policy,
@@ -280,11 +286,11 @@ func (s *Server) routes() {
 		http.MethodGet:    s.mgmt(s.getMedia),
 		http.MethodDelete: s.mgmt(s.deleteMedia),
 	})
-	s.route("/media/api/v1/media/{mediaId}/sign", map[string]http.HandlerFunc{
-		http.MethodPost: s.mgmt(s.signMedia),
+	s.route("/media/api/v1/capability-contract", map[string]http.HandlerFunc{
+		http.MethodGet: s.mgmt(s.capabilityContract),
 	})
-	s.route("/media/api/v1/upload-grants", map[string]http.HandlerFunc{
-		http.MethodPost: s.mgmt(s.createUploadGrant),
+	s.route("/media/api/v1/refs", map[string]http.HandlerFunc{
+		http.MethodGet: s.mgmt(s.listReferences),
 	})
 	s.route("/media/api/v1/refs/{namespace}/{key}", map[string]http.HandlerFunc{
 		http.MethodGet:    s.mgmt(s.getReference),

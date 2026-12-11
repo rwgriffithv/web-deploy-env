@@ -23,13 +23,13 @@ import (
 	tusdhandler "github.com/tus/tusd/v2/pkg/handler"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ingest"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/token"
 )
 
 const basePath = "/media/uploads"
@@ -40,6 +40,7 @@ type Service struct {
 	settings *settings.Store
 	ingest   *ingest.Service
 	counters *metrics.Counters
+	verifier authcap.UploadVerifier
 	handler  *tusdhandler.UnroutedHandler
 	logger   *slog.Logger
 }
@@ -51,8 +52,12 @@ func New(
 	policy *settings.Store,
 	ingestService *ingest.Service,
 	counters *metrics.Counters,
+	verifier authcap.UploadVerifier,
 	logger *slog.Logger,
 ) (*Service, error) {
+	if verifier == nil {
+		return nil, errors.New("capability verifier is required")
+	}
 	if err := os.MkdirAll(cfg.TusDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create tus directory: %w", err)
 	}
@@ -62,6 +67,7 @@ func New(
 		settings: policy,
 		ingest:   ingestService,
 		counters: counters,
+		verifier: verifier,
 		logger:   logger,
 	}
 	composer := tusdhandler.NewStoreComposer()
@@ -95,17 +101,33 @@ func writeError(w http.ResponseWriter, err error) {
 	_, _ = w.Write(encoded)
 }
 
-func (s *Service) authorize(r *http.Request) error {
-	if s.cfg.SigningSecret == "" {
-		return apierr.New(503, "signing_secret_not_configured")
+func (s *Service) maxUploadBytes() int64 {
+	return int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
+}
+
+func (s *Service) uploadGrant(ctx context.Context, header string) (*authcap.UploadGrant, error) {
+	raw, err := authcap.UploadCapabilityFromHeader(header)
+	if err != nil {
+		return nil, err
 	}
-	grant, err := token.UploadGrantFromHeader(r.Header.Get("Authorization"), s.cfg.SigningSecret)
+	grant, err := s.verifier.VerifyUpload(ctx, raw)
+	if err != nil {
+		return nil, err
+	}
+	if grant.LifetimeSeconds() > int64(s.settings.Get("upload_grant_max_ttl")) {
+		return nil, authcap.ErrInvalid
+	}
+	return grant, nil
+}
+
+func (s *Service) authorize(r *http.Request) error {
+	grant, err := s.uploadGrant(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
 		return err
 	}
 	uploadID := strings.TrimPrefix(r.URL.Path, basePath+"/")
 	if uploadID != "" && uploadID != r.URL.Path {
-		bound, found, err := s.db.GetUploadGrant(r.Context(), grant.Jti)
+		bound, found, err := s.db.GetUploadGrant(r.Context(), grant.JTI)
 		if err != nil {
 			return err
 		}
@@ -114,12 +136,23 @@ func (s *Service) authorize(r *http.Request) error {
 		}
 		return nil
 	}
-	length, err := strconv.ParseFloat(r.Header.Get("Upload-Length"), 64)
+	length, err := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
 	if err != nil || length <= 0 {
 		return apierr.New(411, "upload_length_required")
 	}
-	if length > float64(grant.MaxBytes) {
+	if length > grant.MaxBytes || length > s.maxUploadBytes() {
 		return apierr.New(413, "upload_too_large")
+	}
+	return nil
+}
+
+func validateUploadMetadata(grant *authcap.UploadGrant, metadata tusdhandler.MetaData) error {
+	visibility := metadata["visibility"]
+	if visibility == "" || visibility != grant.Visibility {
+		return apierr.New(403, "upload_claim_mismatch")
+	}
+	if grant.Kind != "" && metadata["kind"] != grant.Kind {
+		return apierr.New(403, "upload_claim_mismatch")
 	}
 	return nil
 }
@@ -182,17 +215,24 @@ func toTusError(err error) error {
 }
 
 func (s *Service) onUploadCreate(hook tusdhandler.HookEvent) (tusdhandler.HTTPResponse, tusdhandler.FileInfoChanges, error) {
-	grant, err := token.UploadGrantFromHeader(hook.HTTPRequest.Header.Get("Authorization"), s.cfg.SigningSecret)
+	grant, err := s.uploadGrant(hook.Context, hook.HTTPRequest.Header.Get("Authorization"))
 	if err != nil {
 		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, toTusError(err)
 	}
+	if hook.Upload.Size <= 0 {
+		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{},
+			toTusError(apierr.New(411, "upload_length_required"))
+	}
+	if hook.Upload.Size > grant.MaxBytes || hook.Upload.Size > s.maxUploadBytes() {
+		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{},
+			toTusError(apierr.New(413, "upload_too_large"))
+	}
+	if err := validateUploadMetadata(grant, hook.Upload.MetaData); err != nil {
+		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, toTusError(err)
+	}
 	maxGB := s.settings.Get("max_total_gb")
-	// tusd's hook event does not carry the originating request context, so
-	// these two bookkeeping calls use a background context. They are the only
-	// store calls outside request/worker scope.
-	hookCtx := context.Background()
 	if maxGB > 0 {
-		usage, err := s.db.UsageBytes(hookCtx)
+		usage, err := s.db.UsageBytes(hook.Context)
 		if err != nil {
 			return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, err
 		}
@@ -202,12 +242,13 @@ func (s *Service) onUploadCreate(hook tusdhandler.HookEvent) (tusdhandler.HTTPRe
 		}
 	}
 	// The hook runs before the store assigns an ID, so choose one here and
-	// claim the grant against it (the TypeScript hook already had upload.id).
+	// claim the capability's jti against it (the TypeScript hook already had
+	// upload.id).
 	id, err := newUploadID()
 	if err != nil {
 		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, err
 	}
-	claimed, err := s.db.ClaimUploadGrant(hookCtx, grant.Jti, id)
+	claimed, err := s.db.ClaimUploadGrant(hook.Context, grant.JTI, id)
 	if err != nil {
 		return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, err
 	}
@@ -226,6 +267,17 @@ func newUploadID() (string, error) {
 	return hex.EncodeToString(buffer), nil
 }
 
+func (s *Service) discardUpload(hook tusdhandler.HookEvent, infoPath string) {
+	if storagePath := hook.Upload.Storage[tusdfilestore.StorageKeyPath]; storagePath != "" {
+		if err := os.Remove(storagePath); err != nil && !os.IsNotExist(err) {
+			s.logger.Warn("tus cleanup failed", "id", hook.Upload.ID, "err", err)
+		}
+	}
+	if err := os.Remove(infoPath); err != nil && !os.IsNotExist(err) {
+		s.logger.Warn("tus metadata cleanup failed", "id", hook.Upload.ID, "err", err)
+	}
+}
+
 func (s *Service) onUploadFinish(hook tusdhandler.HookEvent) (tusdhandler.HTTPResponse, error) {
 	infoPath := filepath.Join(s.cfg.TusDir, hook.Upload.ID+".info")
 
@@ -233,18 +285,30 @@ func (s *Service) onUploadFinish(hook tusdhandler.HookEvent) (tusdhandler.HTTPRe
 	if storagePath == "" {
 		return tusdhandler.HTTPResponse{}, errors.New("tus upload has no storage path")
 	}
+	grant, err := s.uploadGrant(hook.Context, hook.HTTPRequest.Header.Get("Authorization"))
+	if err != nil {
+		s.discardUpload(hook, infoPath)
+		s.logger.Warn("tus capability rejected at completion", "id", hook.Upload.ID, "err", err)
+		return tusdhandler.HTTPResponse{}, toTusError(err)
+	}
+	if err := validateUploadMetadata(grant, hook.Upload.MetaData); err != nil {
+		s.discardUpload(hook, infoPath)
+		s.logger.Warn("tus metadata mismatch at completion", "id", hook.Upload.ID, "err", err)
+		return tusdhandler.HTTPResponse{}, toTusError(err)
+	}
 	filename := hook.Upload.MetaData["filename"]
 	if filename == "" {
 		filename = hook.Upload.ID
 	}
-	visibility := store.VisibilityPublic
-	if hook.Upload.MetaData["visibility"] == "private" {
-		visibility = store.VisibilityPrivate
-	}
-	if _, err := s.ingest.Ingest(hook.Context, storagePath, ingest.Options{
+	options := ingest.Options{
 		OriginalName: filename,
-		Visibility:   visibility,
-	}); err != nil {
+		Visibility:   store.Visibility(grant.Visibility),
+	}
+	if grant.Kind != "" {
+		options.AllowedKinds = []store.MediaKind{store.MediaKind(grant.Kind)}
+	}
+	media, err := s.ingest.Ingest(hook.Context, storagePath, options)
+	if err != nil {
 		// Ingest removed the source bytes on every path. Remove the metadata
 		// too: there is no inspect/retry path, so retaining only .info would
 		// advertise a retention contract the service does not provide.
@@ -257,7 +321,12 @@ func (s *Service) onUploadFinish(hook tusdhandler.HookEvent) (tusdhandler.HTTPRe
 	// Ingest succeeded: the upload is complete and its bytes were consumed.
 	_ = os.Remove(infoPath)
 	s.counters.UploadsCompleted().Add(1)
-	return tusdhandler.HTTPResponse{}, nil
+	return tusdhandler.HTTPResponse{Header: tusdhandler.HTTPHeader{
+		"X-Media-Asset-Id": media.ID,
+		"X-Media-Kind":     string(media.Kind),
+		"X-Media-Mime":     media.Mime,
+		"X-Media-Ext":      media.Ext,
+	}}, nil
 }
 
 // CleanUpExpiredUploads removes incomplete uploads older than the configured

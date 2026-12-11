@@ -186,3 +186,61 @@ func TestReferenceDefaultsToEmptyPayload(t *testing.T) {
 		t.Fatalf("default payload = %v", payload)
 	}
 }
+
+func TestReferenceListingUsesExactPrefix(t *testing.T) {
+	e := newEnv(t)
+	first := uploadAsset(t, e, "first.pdf")
+	second := uploadAsset(t, e, "second.pdf")
+	e.referenceAs(t, "library:first", first)
+	e.referenceAs(t, "library:second", second)
+	e.referenceAs(t, "background", first)
+	e.referenceAs(t, "library_other", second)
+
+	response, payload := e.api(t, http.MethodGet, "/media/api/v1/refs?namespace=test&prefix=library:", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("list = %d %s", response.StatusCode, payload)
+	}
+	body := decode(t, payload)
+	items := body["items"].([]any)
+	if body["total"] != float64(2) || len(items) != 2 {
+		t.Fatalf("items = %v total = %v", items, body["total"])
+	}
+	if items[0].(map[string]any)["ref"].(map[string]any)["key"] != "library:first" ||
+		items[1].(map[string]any)["ref"].(map[string]any)["key"] != "library:second" {
+		t.Fatalf("items not ordered by key: %v", items)
+	}
+	if items[0].(map[string]any)["asset"].(map[string]any)["id"] != first {
+		t.Fatalf("asset shape = %v", items[0])
+	}
+
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/refs?namespace=test&prefix=library:&limit=1&offset=1", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("paged list = %d %s", response.StatusCode, payload)
+	}
+	paged := decode(t, payload)
+	if paged["total"] != float64(2) || paged["limit"] != float64(1) ||
+		paged["offset"] != float64(1) || len(paged["items"].([]any)) != 1 {
+		t.Fatalf("paged = %v", paged)
+	}
+
+	// An absent prefix lists the whole namespace. Prefix matching is exact:
+	// the underscore in library_other is not a LIKE wildcard.
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/refs?namespace=test&prefix=library_", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("underscore prefix = %d %s", response.StatusCode, payload)
+	}
+	if got := len(decode(t, payload)["items"].([]any)); got != 1 {
+		t.Fatalf("underscore prefix items = %d, want 1", got)
+	}
+
+	for _, path := range []string{
+		"/media/api/v1/refs",
+		"/media/api/v1/refs?namespace=Bad",
+		"/media/api/v1/refs?namespace=test&prefix=bad%20prefix",
+	} {
+		response, payload = e.api(t, http.MethodGet, path, nil)
+		if response.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid list %q = %d %s", path, response.StatusCode, payload)
+		}
+	}
+}
