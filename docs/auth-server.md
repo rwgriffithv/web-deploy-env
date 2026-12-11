@@ -205,12 +205,15 @@ Session behavior:
   extends `idle_expires_at`, capped at `absolute_expires_at`.
 - A session is live only while `revoked_at IS NULL` and both expiry instants
   are in the future. Validation also re-checks that the account is active,
-  not deleted, not banned, and the client is still enabled.
+  not deleted, not banned, and the client is still enabled and first-party.
 - Logout revokes one session. Password change/reset, deactivation, ban, and
   delete revoke all sessions in the same transaction as the state change.
   Restore/unban require a fresh login.
-- `GET /sessions` returns `{items: [...]}` with the public session id, client,
-  timestamps, current marker, and revoke metadata where applicable.
+- `GET /sessions` returns `{items, total, limit, offset}` with the public session
+  id, client, timestamps, current marker, and revoke metadata where applicable.
+  `limit` defaults to 50 (max 200) and `offset` pages through the result.
+- GC deletes a session only after its absolute expiry. A revoked session stays
+  visible through `?includeRevoked=true` until then.
 - `DELETE /sessions/{id}` revokes only a session owned by the caller; unknown
   or other-user ids return 404.
 
@@ -390,9 +393,11 @@ Authorization: Bearer <verifier service client secret>
 ```
 
 The verifier client must have `can_introspect`. The service validates the
-signature/issuer/audience/purpose/use/time window, the session when `sid` is
-present, and the revocation denylist. Invalid tokens return
-`{"active": false}`. Active responses include the claims payload.
+signature/issuer/audience/use/time window, the session when `sid` is present,
+and the revocation denylist. When `purpose` is supplied, the token's purpose
+must match; omit it only when any purpose for that audience is acceptable.
+Invalid tokens return `{"active": false}`. Active responses include the claims
+payload.
 
 Revocation: short TTL is the primary control. Revoked `jti` values are stored
 only for revocable purposes and checked on introspection:
@@ -433,7 +438,7 @@ all sessions atomically; unban does not restore them — sign in again.
 ### Sessions
 
 ```
-GET    /admin/users/{sub}/sessions                  active by default; ?includeRevoked=true
+GET    /admin/users/{sub}/sessions                  active by default; ?includeRevoked=true&limit=&offset=
 DELETE /admin/users/{sub}/sessions/{id}             revoke one
 POST   /admin/users/{sub}/sessions/revoke-all       revoke all
 ```
@@ -473,7 +478,9 @@ POST            /admin/keys/emergency-rotate
 tokens, or secret values. `/admin/stats` returns counters, user/session/client/
 purpose counts, and current settings. GC prunes expired/revoked sessions,
 expired account tokens, aged audit events, expired capability revocations, and
-retirable keys.
+retirable keys. It runs automatically every `gc_interval_hours` (default 24,
+`0` disables the periodic loop) after a short boot delay and with jitter; the
+endpoint remains available for manual runs.
 
 ## Key management
 
@@ -493,8 +500,10 @@ POST /auth/api/v1/admin/keys/rotate
 ```
 
 Generates a new key, adds it to JWKS, marks the previous active key `retiring`,
-and activates the new key. The retiring key remains in JWKS until
-`max(access_ttl, capability_max_ttl) + clock_skew + 300 s`, then GC removes it.
+and activates the new key. The retiring key remains in JWKS for a conservative
+window derived from the maximum permitted access, capability, and clock-skew
+settings, so lowering a TTL later can never retire a key before tokens issued
+under the old value expire. The next GC removes it after that window.
 Verifiers refresh on an unknown `kid`.
 
 Emergency rotation:
@@ -582,7 +591,7 @@ admin here?".
 | Login | Per-IP and per-identifier fixed-window limits; generic errors; dummy password verify for unknown identifiers |
 | Authenticated mutations | Per-IP/per-account limits; failed current-password proofs counted and cleared on success |
 | Tokens | Short access TTL; session revocation; capability TTL caps and per-client rate limits |
-| Passwords | Scrypt (`salt:hash`), configurable minimum, per-user salts |
+| Passwords | Argon2id (PHC string with per-hash parameters), configurable minimum, per-user salts; successful logins rehash if parameters change |
 | Storage | Session/account tokens and client secrets hashed at rest; JWTs asymmetric |
 | Recovery | Account tokens single-use, purpose-bound, superseded; reset revokes all sessions; requests rate-limited |
 
@@ -608,6 +617,9 @@ not trusted.
 - **Keys fail closed.** Corrupt metadata, missing keys, or open permissions stop
   startup rather than generating a replacement that invalidates outstanding
   tokens.
+- **Sensitive responses are not cacheable.** JSON responses default to
+  `Cache-Control: no-store`; only the public JWKS overrides it with a short
+  public cache lifetime.
 - **Auditability.** Mutations append events; events never contain passwords,
   raw tokens, secret values, or sensitive capability claims.
 - **Capability authority is bounded.** Per-client secrets, purpose/minter
