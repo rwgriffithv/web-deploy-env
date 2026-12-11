@@ -1,7 +1,6 @@
 package capability
 
 import (
-	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -181,7 +180,7 @@ func TestMintAndVerify(t *testing.T) {
 	manager := testManager(t)
 	now := time.Unix(1_700_000_000, 0)
 	purpose := testPurpose()
-	minted, err := Mint(context.Background(), nil, MintInput{
+	minted, err := Mint(MintInput{
 		Purpose: purpose, ClientID: "ingest", Subject: "client:ingest",
 		Claims: map[string]any{"bucket": "media-raw", "object_key": "a/b.wav", "max_bytes": float64(10)},
 		MaxTTL: 3600, Issuer: "https://auth.test", Manager: manager, Now: now,
@@ -263,7 +262,7 @@ func TestMintRejectsInvalidInputs(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Mint(context.Background(), nil, tc.input)
+			_, err := Mint(tc.input)
 			if err == nil {
 				t.Fatal("mint must fail")
 			}
@@ -274,7 +273,7 @@ func TestMintRejectsInvalidInputs(t *testing.T) {
 	}
 
 	ttl := 500
-	minted, err := Mint(context.Background(), nil, MintInput{
+	minted, err := Mint(MintInput{
 		Purpose: testPurpose(), Claims: claims, TTL: &ttl,
 		MaxTTL: 3600, Issuer: "https://auth.test", Manager: manager, Now: now,
 	})
@@ -291,7 +290,7 @@ func TestMintRequiresValidStoredSchema(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	purpose := testPurpose()
 	purpose.ClaimSchema = `{`
-	if _, err := Mint(context.Background(), nil, MintInput{
+	if _, err := Mint(MintInput{
 		Purpose: purpose, Claims: map[string]any{}, MaxTTL: 3600,
 		Issuer: "https://auth.test", Manager: manager, Now: now,
 	}); err == nil {

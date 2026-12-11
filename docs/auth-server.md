@@ -541,7 +541,8 @@ outstanding JWTs; existing sessions can mint new tokens once a key exists.
 
 `PRAGMA user_version = 1` records the current schema. Startup behavior:
 
-- version 0 with no user tables → create the current schema and set version 1;
+- version 0 with no user tables → create the current schema and set version 1
+  in one transaction;
 - version 0 with old tables → fail with a reset message;
 - version 1 → proceed;
 - any other version → fail with a reset message.

@@ -281,7 +281,7 @@ func (s *Server) mintCapability(w http.ResponseWriter, r *http.Request) error {
 	if !limited.Allowed {
 		return s.rateLimited(w, limited.ResetAt)
 	}
-	minted, err := capability.Mint(r.Context(), s.db, capability.MintInput{
+	minted, err := capability.Mint(capability.MintInput{
 		Purpose: purpose, ClientID: clientID, Subject: subject,
 		SessionID: sessionID, Claims: claims, TTL: ttl,
 		MaxTTL: s.settings.Get("capability_max_ttl_seconds"),

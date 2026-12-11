@@ -612,6 +612,23 @@ func TestSchemaGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("current tables without a version are rejected", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "auth.db")
+		db, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(schema); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "incompatible") {
+			t.Fatalf("unversioned current schema must be rejected, got %v", err)
+		}
+	})
+
 	t.Run("future version is rejected", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "auth.db")
 		db, err := sql.Open("sqlite", "file:"+path)

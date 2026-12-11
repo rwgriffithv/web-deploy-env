@@ -3,7 +3,6 @@
 package capability
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -57,7 +56,7 @@ type Minted struct {
 	Subject   string `json:"sub"`
 }
 
-func Mint(ctx context.Context, db *store.Store, input MintInput) (*Minted, error) {
+func Mint(input MintInput) (*Minted, error) {
 	if input.Purpose == nil || !input.Purpose.Enabled {
 		return nil, apierr.New(400, "unknown_purpose")
 	}
@@ -94,8 +93,6 @@ func Mint(ctx context.Context, db *store.Store, input MintInput) (*Minted, error
 	if err != nil {
 		return nil, err
 	}
-	_ = ctx
-	_ = db
 	return &Minted{
 		Token:     signed,
 		JTI:       claims.JTI,

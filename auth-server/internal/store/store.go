@@ -268,11 +268,21 @@ func initSchema(db *sql.DB) error {
 		return err
 	}
 	if version == 0 && tables == 0 {
-		if _, err := db.Exec(schema); err != nil {
+		// Create the schema and stamp the version in one transaction. A crash
+		// between the two statements would otherwise leave current tables with
+		// version 0, which the next startup must reject as an unknown shape.
+		tx, err := db.Begin()
+		if err != nil {
 			return err
 		}
-		_, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion))
-		return err
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.Exec(schema); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if version != SchemaVersion {
 		return fmt.Errorf(
@@ -467,7 +477,7 @@ func (s *Store) UpdateProfile(ctx context.Context, sub string, patch ProfilePatc
 		return nil, err
 	}
 	if patch.IsActive != nil && !*patch.IsActive {
-		if _, err := revokeAllSessionsTx(ctx, tx, sub, "deactivated", now); err != nil {
+		if _, err := revokeAllSessions(ctx, tx, sub, "deactivated", now); err != nil {
 			return nil, err
 		}
 	}
@@ -537,7 +547,7 @@ func setPasswordAndRevoke(ctx context.Context, tx *sql.Tx, sub, passwordHash str
 	); err != nil {
 		return err
 	}
-	if _, err := revokeAllSessionsTx(ctx, tx, sub, "password_change", now); err != nil {
+	if _, err := revokeAllSessions(ctx, tx, sub, "password_change", now); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -548,18 +558,6 @@ func setPasswordAndRevoke(ctx context.Context, tx *sql.Tx, sub, passwordHash str
 		return err
 	}
 	return nil
-}
-
-func revokeAllSessionsTx(ctx context.Context, tx *sql.Tx, sub, reason string, now int64) (int64, error) {
-	result, err := tx.ExecContext(ctx,
-		`UPDATE sessions SET revoked_at = ?, revoke_reason = ?
-		 WHERE sub = ? AND revoked_at IS NULL`,
-		now, reason, sub,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
 }
 
 func (s *Store) BanUser(ctx context.Context, sub string, bannedUntil int64, reason *string, now int64) (*UserRecord, error) {
@@ -574,7 +572,7 @@ func (s *Store) BanUser(ctx context.Context, sub string, bannedUntil int64, reas
 	); err != nil {
 		return nil, err
 	}
-	if _, err := revokeAllSessionsTx(ctx, tx, sub, "banned", now); err != nil {
+	if _, err := revokeAllSessions(ctx, tx, sub, "banned", now); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -612,7 +610,7 @@ func (s *Store) SoftDeleteUser(ctx context.Context, sub string, now int64) (bool
 		return false, err
 	}
 	if changed > 0 {
-		if _, err := revokeAllSessionsTx(ctx, tx, sub, "deleted", now); err != nil {
+		if _, err := revokeAllSessions(ctx, tx, sub, "deleted", now); err != nil {
 			return false, err
 		}
 	}

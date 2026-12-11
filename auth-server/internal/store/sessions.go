@@ -194,14 +194,14 @@ func (s *Store) RevokeSession(ctx context.Context, sub, id, reason string, now i
 }
 
 func (s *Store) RevokeAllSessions(ctx context.Context, sub, reason string, now int64) (int64, error) {
-	return revokeAllSessionsExec(ctx, s.db, sub, reason, now)
+	return revokeAllSessions(ctx, s.db, sub, reason, now)
 }
 
 type executor interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func revokeAllSessionsExec(ctx context.Context, db executor, sub, reason string, now int64) (int64, error) {
+func revokeAllSessions(ctx context.Context, db executor, sub, reason string, now int64) (int64, error) {
 	result, err := db.ExecContext(ctx,
 		`UPDATE sessions SET revoked_at = ?, revoke_reason = ?
 		 WHERE sub = ? AND revoked_at IS NULL`,
