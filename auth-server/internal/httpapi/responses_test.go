@@ -263,24 +263,59 @@ func TestWriteJSONRejectsMapLiterals(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			call, ok := node.(*ast.CallExpr)
-			if !ok || len(call.Args) != 3 {
-				return true
-			}
-			ident, ok := call.Fun.(*ast.Ident)
-			if !ok || ident.Name != "writeJSON" {
-				return true
-			}
-			lit, ok := call.Args[2].(*ast.CompositeLit)
-			if !ok {
-				return true
-			}
-			if _, isMap := lit.Type.(*ast.MapType); isMap {
-				t.Errorf("%s: writeJSON payload is a map literal; use a named response struct",
-					fset.Position(call.Pos()))
-			}
+		for _, pos := range mapWriteJSONCalls(file) {
+			t.Errorf("%s: writeJSON payload is a map literal; use a named response struct",
+				fset.Position(pos))
+		}
+	}
+}
+
+// mapWriteJSONCalls returns the positions of writeJSON and s.writeJSON calls
+// whose payload is a map composite literal. Both the free-function and method
+// forms are matched so the guard survives transport refactors.
+func mapWriteJSONCalls(file *ast.File) []token.Pos {
+	var found []token.Pos
+	ast.Inspect(file, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok || len(call.Args) != 3 {
 			return true
-		})
+		}
+		switch fn := call.Fun.(type) {
+		case *ast.Ident:
+			if fn.Name != "writeJSON" {
+				return true
+			}
+		case *ast.SelectorExpr:
+			if fn.Sel.Name != "writeJSON" {
+				return true
+			}
+		default:
+			return true
+		}
+		lit, ok := call.Args[2].(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		if _, isMap := lit.Type.(*ast.MapType); isMap {
+			found = append(found, call.Pos())
+		}
+		return true
+	})
+	return found
+}
+
+func TestMapWriteJSONScanner(t *testing.T) {
+	const src = `package p
+func f() {
+	s.writeJSON(w, 200, map[string]any{"ok": true})
+	writeJSON(w, 201, successResponse{Success: true})
+}`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "fixture.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(mapWriteJSONCalls(file)); got != 1 {
+		t.Fatalf("map literal findings = %d, want 1", got)
 	}
 }
