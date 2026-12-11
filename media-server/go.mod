@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/davidbyttow/govips/v2 v2.20.0
 	github.com/gabriel-vasile/mimetype v1.4.16
+	github.com/rwgriffithv/web-deploy-env/go-authkit v0.0.0
 	github.com/tus/tusd/v2 v2.10.4
 	golang.org/x/image v0.48.0
 	modernc.org/sqlite v1.64.0
@@ -24,3 +25,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+replace github.com/rwgriffithv/web-deploy-env/go-authkit => ../go-authkit
