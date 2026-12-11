@@ -53,13 +53,13 @@ func (s *Server) upsertClient(w http.ResponseWriter, r *http.Request) error {
 	if kind != "first_party" && kind != "service" {
 		return apierr.New(400, "invalid_kind")
 	}
-	enabled := false
-	if request.Enabled.Present() {
-		enabled = request.Enabled.Value()
+	enabled, err := validate.Boolean(request.Enabled, "enabled", false)
+	if err != nil {
+		return err
 	}
-	introspect := false
-	if request.CanIntrospect.Present() {
-		introspect = request.CanIntrospect.Value()
+	introspect, err := validate.Boolean(request.CanIntrospect, "can_introspect", false)
+	if err != nil {
+		return err
 	}
 	if introspect && kind != "service" {
 		return apierr.New(400, "introspection_requires_service_client")
@@ -99,13 +99,18 @@ func validateClientID(value string) error {
 		return apierr.New(400, "invalid_client_id")
 	}
 	for _, char := range value {
-		if !(char == '-' || char == '_' || char == '.' ||
-			(char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
-			(char >= '0' && char <= '9')) {
+		if !validClientIDChar(char) {
 			return apierr.New(400, "invalid_client_id")
 		}
 	}
 	return nil
+}
+
+func validClientIDChar(char rune) bool {
+	return char == '-' || char == '_' || char == '.' ||
+		(char >= 'a' && char <= 'z') ||
+		(char >= 'A' && char <= 'Z') ||
+		(char >= '0' && char <= '9')
 }
 
 func validateAudiences(values []string) ([]string, error) {

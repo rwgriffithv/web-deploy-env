@@ -489,6 +489,16 @@ func (s *Store) SetPasswordAndRevoke(ctx context.Context, sub, passwordHash stri
 	return tx.Commit()
 }
 
+// UpdatePasswordHash replaces a hash without revoking sessions. It is used to
+// upgrade hashing parameters after a successful login.
+func (s *Store) UpdatePasswordHash(ctx context.Context, sub, passwordHash string, now int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE users SET password_hash = ?, updated_at = ? WHERE sub = ?`,
+		passwordHash, now, sub,
+	)
+	return err
+}
+
 func (s *Store) SetPasswordWithResetToken(ctx context.Context, sub, jti, passwordHash string, now int64) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

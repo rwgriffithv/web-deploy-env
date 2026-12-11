@@ -66,34 +66,6 @@ func firstArrayObject(t testing.TB, label string, raw json.RawMessage) map[strin
 	return rawObject(t, label+"[0]", items[0])
 }
 
-func assertKind(t testing.TB, label string, raw json.RawMessage, kind string) {
-	t.Helper()
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		t.Fatalf("%s: %v", label, err)
-	}
-	switch kind {
-	case "number":
-		if _, ok := value.(float64); !ok {
-			t.Fatalf("%s = %T, want number", label, value)
-		}
-	case "string":
-		if _, ok := value.(string); !ok {
-			t.Fatalf("%s = %T, want string", label, value)
-		}
-	case "array":
-		if _, ok := value.([]any); !ok {
-			t.Fatalf("%s = %T, want array", label, value)
-		}
-	case "null":
-		if value != nil {
-			t.Fatalf("%s = %v, want null", label, value)
-		}
-	default:
-		t.Fatalf("unknown kind %q", kind)
-	}
-}
-
 func TestScalarResponseStructs(t *testing.T) {
 	identity := store.IdentityUser{
 		Sub: "sub", Username: "user", Name: "Name", IsActive: true,
@@ -121,7 +93,7 @@ func TestScalarResponseStructs(t *testing.T) {
 		{"authConfigResponse", authConfigResponse{PasswordMinLength: 8, SessionIdleTTLSeconds: 1, SessionAbsoluteTTLSeconds: 2, AccessTTLSeconds: 3, TokenTTLSeconds: 4, Issuer: "i", JWKSURL: "u"}, []string{"passwordMinLength", "sessionIdleTtlSeconds", "sessionAbsoluteTtlSeconds", "accessTtlSeconds", "tokenTtlSeconds", "issuer", "jwksUrl"}},
 		{"authCounterSnapshot", authCounterSnapshot{Requests: 1, Logins: 2, LoginFailures: 3, SessionLookups: 4, AccessTokens: 5, Capabilities: 6, RateLimited: 7}, []string{"requests", "logins", "loginFailures", "sessionLookups", "accessTokens", "capabilities", "rateLimited"}},
 		{"authMaintenanceGCResponse", authMaintenanceGCResponse{SessionsPruned: 1, AccountTokensPruned: 2, EventsPruned: 3, RevokedCapabilitiesPruned: 4, KeysPruned: 5}, []string{"sessionsPruned", "accountTokensPruned", "eventsPruned", "revokedCapabilitiesPruned", "keysPruned"}},
-		{"sessionListResponse", sessionListResponse{Items: []store.SessionSummary{session}}, []string{"items"}},
+		{"sessionListResponse", sessionListResponse{Items: []store.SessionSummary{session}, Total: 1, Limit: 50, Offset: 0}, []string{"items", "total", "limit", "offset"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

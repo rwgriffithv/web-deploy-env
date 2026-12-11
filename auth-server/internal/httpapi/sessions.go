@@ -92,6 +92,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		s.writeJSON(w, 403, bannedLoginResponse{Error: "account_banned", BannedUntil: user.BannedUntil})
 		return nil
 	}
+	if password.NeedsRehash(user.PasswordHash) {
+		if next, hashErr := password.Hash(submitted); hashErr != nil {
+			s.logger.Warn("password rehash failed", "err", hashErr)
+		} else if err := s.db.UpdatePasswordHash(r.Context(), user.Sub, next, now.Unix()); err != nil {
+			s.logger.Warn("password rehash write failed", "err", err)
+		}
+	}
 
 	userAgent := strings.TrimSpace(r.UserAgent())
 	if len(userAgent) > 512 {
@@ -153,14 +160,21 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	items, err := s.db.ListSessions(r.Context(), session.User.Sub, time.Now().Unix(), false)
+	limit := intQuery(r.URL.Query().Get("limit"), 50, 1, 200)
+	offset := intQuery(r.URL.Query().Get("offset"), 0, 0, maxPaginateOffset)
+	now := time.Now().Unix()
+	items, err := s.db.ListSessions(r.Context(), session.User.Sub, now, false, limit, offset)
 	if err != nil {
 		return err
 	}
 	for i := range items {
 		items[i].Current = items[i].ID == session.Record.ID
 	}
-	s.writeJSON(w, 200, sessionListResponse{Items: items})
+	total, err := s.db.CountSessionsForUser(r.Context(), session.User.Sub, now, false)
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, 200, sessionListResponse{Items: items, Total: total, Limit: limit, Offset: offset})
 	return nil
 }
 
@@ -431,11 +445,18 @@ func (s *Server) adminListSessions(w http.ResponseWriter, r *http.Request) error
 		return err
 	}
 	includeRevoked := r.URL.Query().Get("includeRevoked") == "true"
-	items, err := s.db.ListSessions(r.Context(), user.Sub, time.Now().Unix(), includeRevoked)
+	limit := intQuery(r.URL.Query().Get("limit"), 50, 1, 200)
+	offset := intQuery(r.URL.Query().Get("offset"), 0, 0, maxPaginateOffset)
+	now := time.Now().Unix()
+	items, err := s.db.ListSessions(r.Context(), user.Sub, now, includeRevoked, limit, offset)
 	if err != nil {
 		return err
 	}
-	s.writeJSON(w, 200, sessionListResponse{Items: items})
+	total, err := s.db.CountSessionsForUser(r.Context(), user.Sub, now, includeRevoked)
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, 200, sessionListResponse{Items: items, Total: total, Limit: limit, Offset: offset})
 	return nil
 }
 

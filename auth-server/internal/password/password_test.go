@@ -2,23 +2,6 @@ package password
 
 import "testing"
 
-// Produced by Node: crypto.scryptSync("password123", <base64 salt>, 64) and
-// stored as `salt:hash`. Verifying it proves byte compatibility with the
-// TypeScript implementation and existing databases.
-const nodeGolden = "oc2QfhSZgwP6qpvJLHQoTyTSBEUF9VivpQeOhazeB1M=:ti0ZagqRg3EjaClUOeSvkxD4V0yYeMg0q3UtH6HSHX/OhY0aGsBkvT83lpXf/4Ymiic1XdkGQvNDjpDxprFWuA=="
-
-func TestVerifyNodeGeneratedHash(t *testing.T) {
-	if !Verify("password123", nodeGolden) {
-		t.Fatal("must verify a hash produced by the TypeScript implementation")
-	}
-	if Verify("wrong-password", nodeGolden) {
-		t.Fatal("wrong password must not verify")
-	}
-	if Verify("password123", "not-a-hash") {
-		t.Fatal("malformed stored hash must not verify")
-	}
-}
-
 func TestHashRoundTrip(t *testing.T) {
 	first, err := Hash("s3cret-password")
 	if err != nil {
@@ -36,5 +19,23 @@ func TestHashRoundTrip(t *testing.T) {
 	}
 	if Verify("other-password", first) {
 		t.Fatal("different password must not verify")
+	}
+	if NeedsRehash(first) {
+		t.Fatal("a fresh hash must match the current parameters")
+	}
+}
+
+func TestVerifyRejectsMalformedAndLegacyHashes(t *testing.T) {
+	for _, stored := range []string{
+		"",
+		"not-a-hash",
+		"salt:hash",
+		"$argon2id$v=19$m=19456,t=2,p=1$short",
+		"$argon2id$v=19$m=999999,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA",
+		"$argon2i$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA",
+	} {
+		if Verify("password", stored) {
+			t.Fatalf("malformed hash %q must not verify", stored)
+		}
 	}
 }

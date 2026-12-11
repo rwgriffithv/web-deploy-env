@@ -234,7 +234,8 @@ func TestNewID(t *testing.T) {
 	if !pattern.MatchString(NewID()) {
 		t.Fatal("NewID must produce an RFC 4122 v4 UUID")
 	}
-	if NewID() == NewID() {
+	first, second := NewID(), NewID()
+	if first == second {
 		t.Fatal("NewID must be random")
 	}
 }

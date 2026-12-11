@@ -308,17 +308,23 @@ func TestSessions(t *testing.T) {
 	}
 
 	seedSession(t, s, user, client.ClientID, "sid-2", base+200, base+2_000, base+43_200)
-	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, false); len(items) != 2 {
+	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, false, 50, 0); len(items) != 2 {
 		t.Fatalf("active sessions = %d", len(items))
 	}
 	if count, err := s.RevokeOtherSessions(context.Background(), user.Sub, "sid-1", "logout", base+300); err != nil || count != 1 {
 		t.Fatalf("revoke others = %d %v", count, err)
 	}
-	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, false); len(items) != 1 || items[0].ID != "sid-1" {
+	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, false, 50, 0); len(items) != 1 || items[0].ID != "sid-1" {
 		t.Fatalf("after revoke others: %+v", items)
 	}
-	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, true); len(items) != 2 {
+	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, true, 50, 0); len(items) != 2 {
 		t.Fatalf("including revoked = %d", len(items))
+	}
+	if total, _ := s.CountSessionsForUser(context.Background(), user.Sub, base+300, true); total != 2 {
+		t.Fatalf("count including revoked = %d", total)
+	}
+	if items, _ := s.ListSessions(context.Background(), user.Sub, base+300, true, 1, 1); len(items) != 1 || items[0].ID != "sid-1" {
+		t.Fatalf("paginated revoked list: %+v", items)
 	}
 
 	if revoked, _ := s.RevokeSession(context.Background(), "other", "sid-1", "logout", base+400); revoked {
@@ -343,11 +349,17 @@ func TestSessions(t *testing.T) {
 		t.Fatalf("counts = %d/%d %v", total, active, err)
 	}
 	seedSession(t, s, user, client.ClientID, "sid-expired", base+800, base+900, base+901)
-	if pruned, _ := s.PruneSessions(context.Background(), base+1_000); pruned != 4 {
-		t.Fatalf("prune = %d", pruned)
+	if pruned, _ := s.PruneSessions(context.Background(), base+1_000); pruned != 1 {
+		t.Fatalf("prune = %d, want only the absolute-expired session", pruned)
 	}
-	if remaining, _ := s.ListSessions(context.Background(), user.Sub, base+1_000, true); len(remaining) != 0 {
-		t.Fatalf("after prune: %+v", remaining)
+	if remaining, _ := s.ListSessions(context.Background(), user.Sub, base+1_000, true, 50, 0); len(remaining) != 3 {
+		t.Fatalf("revoked history must survive until absolute expiry: %+v", remaining)
+	}
+	if pruned, _ := s.PruneSessions(context.Background(), base+50_000); pruned != 3 {
+		t.Fatalf("prune after absolute expiry = %d", pruned)
+	}
+	if remaining, _ := s.ListSessions(context.Background(), user.Sub, base+50_000, true, 50, 0); len(remaining) != 0 {
+		t.Fatalf("after absolute expiry: %+v", remaining)
 	}
 }
 

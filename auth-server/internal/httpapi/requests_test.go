@@ -154,6 +154,34 @@ func TestRequestFieldErrors(t *testing.T) {
 			headers: serviceHeaders(), status: 400, code: "introspection_requires_service_client",
 		},
 		{
+			name: "client enabled wrong type", method: "PUT", path: "/auth/api/v1/admin/clients/thing",
+			body:    map[string]any{"name": "Thing", "kind": "first_party", "enabled": "yes", "audiences": []string{"app"}},
+			headers: serviceHeaders(), status: 400, code: "invalid_enabled",
+		},
+		{
+			name: "client introspection wrong type", method: "PUT", path: "/auth/api/v1/admin/clients/thing",
+			body:    map[string]any{"name": "Thing", "kind": "service", "canIntrospect": "yes", "audiences": []string{"app"}},
+			headers: serviceHeaders(), status: 400, code: "invalid_can_introspect",
+		},
+		{
+			name: "purpose enabled wrong type", method: "PUT", path: "/auth/api/v1/admin/capability-purposes/raw_asset_fetch",
+			body: map[string]any{"audience": "storage-proxy", "enabled": "yes",
+				"claimSchema": map[string]any{"properties": map[string]any{"a": map[string]any{"type": "string"}}}},
+			headers: serviceHeaders(), status: 400, code: "invalid_enabled",
+		},
+		{
+			name: "purpose revocable wrong type", method: "PUT", path: "/auth/api/v1/admin/capability-purposes/raw_asset_fetch",
+			body: map[string]any{"audience": "storage-proxy", "revocable": "yes",
+				"claimSchema": map[string]any{"properties": map[string]any{"a": map[string]any{"type": "string"}}}},
+			headers: serviceHeaders(), status: 400, code: "invalid_revocable",
+		},
+		{
+			name: "purpose introspection wrong type", method: "PUT", path: "/auth/api/v1/admin/capability-purposes/raw_asset_fetch",
+			body: map[string]any{"audience": "storage-proxy", "requireIntrospection": "yes",
+				"claimSchema": map[string]any{"properties": map[string]any{"a": map[string]any{"type": "string"}}}},
+			headers: serviceHeaders(), status: 400, code: "invalid_require_introspection",
+		},
+		{
 			name: "purpose missing audience", method: "PUT", path: "/auth/api/v1/admin/capability-purposes/raw_asset_fetch",
 			body:    map[string]any{"claimSchema": map[string]any{"properties": map[string]any{"a": map[string]any{"type": "string"}}}},
 			headers: serviceHeaders(), status: 400, code: "audience_required",
@@ -195,8 +223,7 @@ func TestNullableRequestFields(t *testing.T) {
 	env := newTestEnv(t)
 	env.createClient(t, "app", "first_party", false, []string{"app"}, map[string][]string{"app": {"profile:read"}})
 	sub := env.createUser(t, "olive", "password123")
-	_, session := env.login(t, "olive", "password123", "app")
-	sessionToken := mustString(t, session, "sessionToken")
+	_, _ = env.login(t, "olive", "password123", "app")
 	adminUser := "/auth/api/v1/admin/users/" + sub
 
 	// A null reason means "no reason", not invalid_reason.
@@ -208,8 +235,8 @@ func TestNullableRequestFields(t *testing.T) {
 		t.Fatalf("unban = %d", status)
 	}
 	// Banning revoked the previous session; log in again for the self-service calls.
-	_, session = env.login(t, "olive", "password123", "app")
-	sessionToken = mustString(t, session, "sessionToken")
+	_, session := env.login(t, "olive", "password123", "app")
+	sessionToken := mustString(t, session, "sessionToken")
 
 	// Null ttlSeconds selects the default TTL rather than invalid_ttl.
 	if status, payload := env.do(t, "POST", adminUser+"/account-tokens",

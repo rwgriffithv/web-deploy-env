@@ -95,9 +95,17 @@ func (s *Server) upsertPurpose(w http.ResponseWriter, r *http.Request) error {
 		}
 		maxMints = int(value)
 	}
-	enabled := true
-	if request.Enabled.Present() {
-		enabled = request.Enabled.Value()
+	enabled, err := validate.Boolean(request.Enabled, "enabled", true)
+	if err != nil {
+		return err
+	}
+	revocable, err := validate.Boolean(request.Revocable, "revocable", false)
+	if err != nil {
+		return err
+	}
+	requireIntrospection, err := validate.Boolean(request.RequireIntrospection, "require_introspection", false)
+	if err != nil {
+		return err
 	}
 	if err := s.validateMinters(r, request.ServiceMinters, request.SessionMinters); err != nil {
 		return err
@@ -109,8 +117,8 @@ func (s *Server) upsertPurpose(w http.ResponseWriter, r *http.Request) error {
 		DefaultTTLSeconds:    defaultTTL,
 		MaxTTLSeconds:        maxTTL,
 		ClaimSchema:          string(canonical),
-		Revocable:            request.Revocable.Present() && request.Revocable.Value(),
-		RequireIntrospection: request.RequireIntrospection.Present() && request.RequireIntrospection.Value(),
+		Revocable:            revocable,
+		RequireIntrospection: requireIntrospection,
 		MaxMintsPerMinute:    maxMints,
 		Enabled:              enabled,
 		ServiceMinters:       request.ServiceMinters,

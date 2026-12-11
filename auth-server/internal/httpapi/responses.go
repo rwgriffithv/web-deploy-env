@@ -127,7 +127,10 @@ type authConfigResponse struct {
 }
 
 type sessionListResponse struct {
-	Items []store.SessionSummary `json:"items"`
+	Items  []store.SessionSummary `json:"items"`
+	Total  int                    `json:"total"`
+	Limit  int                    `json:"limit"`
+	Offset int                    `json:"offset"`
 }
 
 type sessionResponse struct {

@@ -120,14 +120,15 @@ func (s *Store) TouchSession(ctx context.Context, id string, now, idleTTL, touch
 	return err
 }
 
-func (s *Store) ListSessions(ctx context.Context, sub string, now int64, includeRevoked bool) ([]SessionSummary, error) {
+func (s *Store) ListSessions(ctx context.Context, sub string, now int64, includeRevoked bool, limit, offset int) ([]SessionSummary, error) {
 	query := `SELECT ` + sessionColumns + ` FROM sessions WHERE sub = ?`
 	args := []any{sub}
 	if !includeRevoked {
 		query += ` AND revoked_at IS NULL AND absolute_expires_at > ? AND idle_expires_at > ?`
 		args = append(args, now, now)
 	}
-	query += ` ORDER BY created_at DESC, id DESC`
+	query += ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -153,6 +154,22 @@ func (s *Store) ListSessions(ctx context.Context, sub string, now int64, include
 		})
 	}
 	return items, rows.Err()
+}
+
+// CountSessionsForUser returns the number of rows the matching list call can
+// page through.
+func (s *Store) CountSessionsForUser(ctx context.Context, sub string, now int64, includeRevoked bool) (int, error) {
+	query := `SELECT COUNT(*) FROM sessions WHERE sub = ?`
+	args := []any{sub}
+	if !includeRevoked {
+		query += ` AND revoked_at IS NULL AND absolute_expires_at > ? AND idle_expires_at > ?`
+		args = append(args, now, now)
+	}
+	var total int
+	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 func timestampPointer(value *int64) *string {
@@ -223,8 +240,10 @@ func (s *Store) RevokeOtherSessions(ctx context.Context, sub, currentID, reason 
 
 func (s *Store) PruneSessions(ctx context.Context, now int64) (int64, error) {
 	result, err := s.db.ExecContext(ctx,
-		`DELETE FROM sessions WHERE absolute_expires_at <= ? OR revoked_at IS NOT NULL`,
-		now,
+		`DELETE FROM sessions
+		 WHERE absolute_expires_at <= ?
+		    OR (revoked_at IS NULL AND idle_expires_at <= ?)`,
+		now, now,
 	)
 	if err != nil {
 		return 0, err

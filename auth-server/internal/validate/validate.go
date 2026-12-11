@@ -113,3 +113,15 @@ func Purpose(field Field[string]) (string, error) {
 	}
 	return purpose, nil
 }
+
+// Boolean accepts a missing field as fallback and rejects null or wrong-typed
+// values instead of silently treating them as false.
+func Boolean(field Field[bool], name string, fallback bool) (bool, error) {
+	if !field.Present() {
+		return fallback, nil
+	}
+	if !field.Valid() {
+		return false, apierr.New(400, "invalid_"+name)
+	}
+	return field.Value(), nil
+}
