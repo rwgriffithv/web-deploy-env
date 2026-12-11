@@ -44,9 +44,6 @@ func main() {
 	if cfg.APIToken == "" {
 		fmt.Fprintln(os.Stderr, "auth-server: AUTH_API_TOKEN is not set; management API is disabled")
 	}
-	if cfg.Issuer == "" {
-		fmt.Fprintln(os.Stderr, "auth-server: AUTH_ISSUER is not set; signed token verification will fail")
-	}
 
 	server, err := httpapi.New(cfg)
 	if err != nil {
@@ -55,6 +52,10 @@ func main() {
 	}
 	defer func() { _ = server.Close() }()
 	server.SetLogger(logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	server.StartMaintenance(ctx)
 
 	httpServer := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
@@ -76,8 +77,6 @@ func main() {
 		}
 	}()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	<-ctx.Done()
 
 	logger.Info("shutting down")

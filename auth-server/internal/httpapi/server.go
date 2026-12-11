@@ -4,14 +4,18 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -56,6 +60,7 @@ type Server struct {
 	mux      *http.ServeMux
 	logger   *slog.Logger
 	metrics  counters
+	gcMu     sync.Mutex
 	started  time.Time
 }
 
@@ -100,6 +105,54 @@ func (s *Server) Close() error {
 
 func (s *Server) Handler() http.Handler {
 	return s.mux
+}
+
+const gcStartupDelay = time.Minute
+
+// StartMaintenance runs the periodic GC loop until ctx is cancelled. The
+// manual endpoint stays available; gc_interval_hours=0 disables only the loop.
+func (s *Server) StartMaintenance(ctx context.Context) {
+	go s.gcLoop(ctx)
+}
+
+func (s *Server) gcLoop(ctx context.Context) {
+	timer := time.NewTimer(gcStartupDelay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		interval := time.Duration(s.settings.Get("gc_interval_hours")) * time.Hour
+		if interval <= 0 {
+			timer.Reset(time.Hour)
+			continue
+		}
+		if _, err := s.runGC(ctx); err != nil {
+			s.logger.Warn("maintenance gc failed", "err", err)
+			retry := interval / 4
+			if retry < 5*time.Minute {
+				retry = 5 * time.Minute
+			}
+			if retry > time.Hour {
+				retry = time.Hour
+			}
+			timer.Reset(retry)
+			continue
+		}
+		s.logger.Info("maintenance gc complete")
+		timer.Reset(gcJitter(interval))
+	}
+}
+
+func gcJitter(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return interval
+	}
+	delta := float64(interval) * 0.1
+	offset := (rand.Float64()*2 - 1) * delta
+	return time.Duration(float64(interval) + offset)
 }
 
 type handlerFunc func(http.ResponseWriter, *http.Request) error
@@ -170,6 +223,9 @@ func (s *Server) requireSession(r *http.Request) (*access.Session, error) {
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if payload == nil {
 		w.WriteHeader(status)
 		return
@@ -345,9 +401,20 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) getJWKS(w http.ResponseWriter, _ *http.Request) error {
+func (s *Server) getJWKS(w http.ResponseWriter, r *http.Request) error {
+	payload := jwksResponse{Keys: s.keys.JWKS()}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(encoded)
+	etag := `"` + hex.EncodeToString(sum[:]) + `"`
 	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.Header().Set("ETag", `"`+s.keys.ActiveKID()+`"`)
-	s.writeJSON(w, 200, jwksResponse{Keys: s.keys.JWKS()})
+	w.Header().Set("ETag", etag)
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+	s.writeJSON(w, 200, payload)
 	return nil
 }

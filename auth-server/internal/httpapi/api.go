@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"strconv"
@@ -512,38 +513,50 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) maintenanceGC(w http.ResponseWriter, r *http.Request) error {
-	now := time.Now().Unix()
-	sessionsPruned, err := s.db.PruneSessions(r.Context(), now)
+	result, err := s.runGC(r.Context())
 	if err != nil {
 		return err
 	}
-	accountTokens, err := s.db.PruneExpiredAccountTokens(r.Context(), now)
+	s.writeJSON(w, 200, result)
+	return nil
+}
+
+// runGC is the single GC path shared by the manual endpoint and the periodic
+// loop. Serializing it keeps SQLite maintenance from overlapping itself.
+func (s *Server) runGC(ctx context.Context) (authMaintenanceGCResponse, error) {
+	s.gcMu.Lock()
+	defer s.gcMu.Unlock()
+	now := time.Now().Unix()
+	sessionsPruned, err := s.db.PruneSessions(ctx, now)
 	if err != nil {
-		return err
+		return authMaintenanceGCResponse{}, err
+	}
+	accountTokens, err := s.db.PruneExpiredAccountTokens(ctx, now)
+	if err != nil {
+		return authMaintenanceGCResponse{}, err
 	}
 	events := int64(0)
 	if retention := s.settings.Get("audit_retention_days"); retention > 0 {
-		events, err = s.db.PruneEventsOlderThan(r.Context(), retention, now)
+		events, err = s.db.PruneEventsOlderThan(ctx, retention, now)
 		if err != nil {
-			return err
+			return authMaintenanceGCResponse{}, err
 		}
 	}
-	revokedCapabilities, err := s.db.PruneRevokedCapabilities(r.Context(), now)
+	revokedCapabilities, err := s.db.PruneRevokedCapabilities(ctx, now)
 	if err != nil {
-		return err
+		return authMaintenanceGCResponse{}, err
 	}
 	keysPruned, err := s.keys.Prune(now)
 	if err != nil {
-		return err
+		return authMaintenanceGCResponse{}, err
 	}
-	s.writeJSON(w, 200, authMaintenanceGCResponse{
+	return authMaintenanceGCResponse{
 		SessionsPruned:            sessionsPruned,
 		AccountTokensPruned:       accountTokens,
 		EventsPruned:              events,
 		RevokedCapabilitiesPruned: revokedCapabilities,
 		KeysPruned:                keysPruned,
-	})
-	return nil
+	}, nil
 }
 
 func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) error {

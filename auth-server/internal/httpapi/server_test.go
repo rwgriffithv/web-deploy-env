@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/config"
 )
@@ -250,6 +251,32 @@ func TestAccessTokenJWKSAndIntrospection(t *testing.T) {
 	if status, _ := env.do(t, "GET", "/.well-known/jwks.json", nil, nil); status != 200 {
 		t.Fatalf("public jwks = %d", status)
 	}
+	jwksRequest, err := http.NewRequest("GET", env.http.URL+"/.well-known/jwks.json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksResponse, err := http.DefaultClient.Do(jwksRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag := jwksResponse.Header.Get("ETag")
+	_ = jwksResponse.Body.Close()
+	if etag == "" || jwksResponse.Header.Get("Cache-Control") != "public, max-age=300" {
+		t.Fatalf("jwks headers = %q %q", etag, jwksResponse.Header.Get("Cache-Control"))
+	}
+	jwksRequest, err = http.NewRequest("GET", env.http.URL+"/.well-known/jwks.json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksRequest.Header.Set("If-None-Match", etag)
+	jwksResponse, err = http.DefaultClient.Do(jwksRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = jwksResponse.Body.Close()
+	if jwksResponse.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional jwks = %d", jwksResponse.StatusCode)
+	}
 
 	status, introspected := env.do(t, "POST", "/auth/api/v1/introspect", map[string]any{
 		"token": accessToken, "audience": "app",
@@ -387,6 +414,51 @@ func TestBannedLoginAndConfig(t *testing.T) {
 	status, cfg := env.do(t, "GET", "/config", nil, nil)
 	if status != 200 || cfg["issuer"] != "https://auth.test" || cfg["jwksUrl"] == "" {
 		t.Fatalf("config = %d %v", status, cfg)
+	}
+}
+
+func TestKeyRotationUsesConservativeRetirementWindow(t *testing.T) {
+	env := newTestEnv(t)
+	status, rotated := env.do(t, "POST", "/auth/api/v1/admin/keys/rotate", map[string]any{}, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("rotate = %d %v", status, rotated)
+	}
+	status, listed := env.do(t, "GET", "/auth/api/v1/admin/keys", nil, serviceHeaders())
+	if status != 200 {
+		t.Fatalf("list keys = %d %v", status, listed)
+	}
+	items, ok := listed["keys"].([]any)
+	if !ok {
+		t.Fatalf("keys payload = %v", listed)
+	}
+	var raw string
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok || entry["status"] != "retiring" {
+			continue
+		}
+		raw, _ = entry["retiresAt"].(string)
+	}
+	if raw == "" {
+		t.Fatalf("no retiring key with retiresAt in %v", listed)
+	}
+	retiresAt, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		t.Fatalf("retiresAt %q: %v", raw, err)
+	}
+	// Larger than the default capability max (1 h): the window uses the
+	// maximum permitted settings so a later TTL reduction cannot cut it short.
+	if !retiresAt.After(time.Now().Add(24 * time.Hour)) {
+		t.Fatalf("retiresAt = %s, want beyond 24h", retiresAt)
+	}
+}
+
+func TestWriteJSONDefaultsToNoStore(t *testing.T) {
+	env := newTestEnv(t)
+	recorder := httptest.NewRecorder()
+	env.server.writeJSON(recorder, 200, map[string]string{"ok": "yes"})
+	if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
 }
 

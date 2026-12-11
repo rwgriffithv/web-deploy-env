@@ -47,6 +47,7 @@ var definitions = []Definition{
 	{Key: "account_mutation_rate_limit_per_identifier", Label: "Account mutation requests per account", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "rate_limit_window_seconds", Label: "Rate limit window", Default: 60, Min: 1, Max: 3600, Unit: "seconds"},
 	{Key: "audit_retention_days", Label: "Audit event retention (0 = keep forever)", Default: 365, Min: 0, Max: 3650, Unit: "days"},
+	{Key: "gc_interval_hours", Label: "Maintenance GC interval (0 = off)", Default: 24, Min: 0, Max: 720, Unit: "hours"},
 }
 
 func definition(key string) (Definition, bool) {
@@ -126,6 +127,16 @@ func (s *Store) All() map[string]int {
 
 func (s *Store) Definitions() []Definition {
 	return append([]Definition(nil), definitions...)
+}
+
+// Maximum returns the largest value the settings table permits for key. It is
+// used where a conservative bound must outlive a later downward setting change.
+func Maximum(key string) int {
+	def, ok := definition(key)
+	if !ok {
+		panic("unknown setting: " + key)
+	}
+	return def.Max
 }
 
 // Patch is a dynamic settings update: setting names mapped to their raw JSON

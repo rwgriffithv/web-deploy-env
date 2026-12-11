@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/access"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/settings"
 )
 
 func (s *Server) listKeys(w http.ResponseWriter, _ *http.Request) error {
@@ -22,11 +23,14 @@ func (s *Server) rotateKey(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	now := time.Now()
-	retireAfter := int64(s.settings.Get("access_ttl_seconds"))
-	if capabilityTTL := int64(s.settings.Get("capability_max_ttl_seconds")); capabilityTTL > retireAfter {
+	// Use the maximum permitted settings, not the current values: lowering a
+	// TTL must never retire a key while tokens issued under the older value
+	// are still valid.
+	retireAfter := int64(settings.Maximum("access_ttl_seconds"))
+	if capabilityTTL := int64(settings.Maximum("capability_max_ttl_seconds")); capabilityTTL > retireAfter {
 		retireAfter = capabilityTTL
 	}
-	retireAfter += int64(s.settings.Get("clock_skew_seconds")) + 300
+	retireAfter += int64(settings.Maximum("clock_skew_seconds")) + 300
 	entry, err := s.keys.Rotate(now.Unix(), now.Unix()+retireAfter)
 	if err != nil {
 		return err
