@@ -391,12 +391,13 @@ func (s *Server) introspectCapability(w http.ResponseWriter, r *http.Request) er
 		s.writeJSON(w, 200, capabilityIntrospectResponse{Active: false})
 		return nil
 	}
+	issuedAt := claims.IssuedAt
 	expiresAt := claims.ExpiresAt
 	s.writeJSON(w, 200, capabilityIntrospectResponse{
 		Active: true, Sub: &claims.Subject, ClientID: &claims.ClientID,
 		Purpose: &claims.Purpose, Audience: &claims.Audience,
 		SessionID: stringPtrOrNil(claims.SessionID), JTI: &claims.JTI,
-		ExpiresAt: &expiresAt, Claims: claims.Claims,
+		IssuedAt: &issuedAt, ExpiresAt: &expiresAt, Claims: claims.Claims,
 	})
 	return nil
 }

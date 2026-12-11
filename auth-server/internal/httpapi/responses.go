@@ -195,6 +195,7 @@ type capabilityIntrospectResponse struct {
 	Audience  *string        `json:"audience,omitempty"`
 	SessionID *string        `json:"sessionId,omitempty"`
 	JTI       *string        `json:"jti,omitempty"`
+	IssuedAt  *int64         `json:"issuedAt,omitempty"`
 	ExpiresAt *int64         `json:"expiresAt,omitempty"`
 	Claims    map[string]any `json:"claims,omitempty"`
 }

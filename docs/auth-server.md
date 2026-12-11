@@ -151,10 +151,14 @@ aliases.
 | Service client secret | Capability minter, verifier | 256-bit random, SHA-256 at rest | `POST /capabilities`, introspection |
 | Session token | App/BFF/CLI server | Opaque 256-bit random, SHA-256 at rest | Session self-service, access-token minting |
 | Access token | Calling service | Ed25519 JWT (`typ=at+jwt`) | Resource-service calls; local JWKS verification |
-| Capability token | Bearer of a signed grant | Ed25519 JWT (`typ=cap+jwt`) | One purpose/audience operation |
+| Capability token | Service or browser holding one scoped grant | Ed25519 JWT (`typ=cap+jwt`) | One purpose/audience operation |
 
-- The browser never receives any auth credential. The BFF sets its own
-  `__Host-` session cookie; CSRF is the BFF's responsibility.
+- Session tokens never reach browser JavaScript; the BFF sets its own
+  `__Host-` session cookie, and CSRF is the BFF's responsibility. Access tokens
+  are server-to-server only. Capability tokens are deliberately different:
+  they are short-lived, purpose-bound bearer grants, and a browser may hold one
+  for a single read or upload. They are not interchangeable with sessions or
+  access tokens.
 - The auth service does not trust client-supplied identity headers.
   `X-Client-IP` is accepted only from a private peer; `X-Forwarded-For` is
   never trusted. See [client-ip.md](client-ip.md).
@@ -226,7 +230,7 @@ Access-token minting:
 
 ```
 POST /auth/api/v1/sessions/current/access-tokens
-{ "audience": "media", "scopes": ["media:read"], "ttlSeconds": 900 }
+{ "audience": "reports", "scopes": ["reports:read"], "ttlSeconds": 900 }
 ```
 
 The session's client must have every requested audience/scope registered. The
@@ -271,8 +275,8 @@ Access-token claims:
 {
   "iss": "https://example.com",
   "sub": "<user sub>",
-  "aud": "media",
-  "scope": "media:read media:write",
+  "aud": "reports",
+  "scope": "reports:read",
   "client_id": "app",
   "sid": "<session id>",
   "jti": "<uuid>",
@@ -311,7 +315,7 @@ Introspection is the revocation-sensitive path:
 
 ```
 POST /auth/api/v1/introspect
-{ "token": "<access token>", "audience": "media" }
+{ "token": "<access token>", "audience": "reports" }
 Authorization: Bearer <service client secret>
 ```
 
@@ -574,14 +578,21 @@ An identity-preserving migration is future operator tooling, not startup logic.
 7. **Seed the first-party client** from the app's one-shot seed:
    `PUT /admin/clients/{AUTH_CLIENT_ID}` with the app's audiences/scopes, then
    reconcile the configured admin. The seed is idempotent.
-8. **Access tokens** are for server-to-server calls. Mint with the session
-   token, send to the resource service, and let that service verify locally via
-   JWKS. Use `/introspect` for revocation-sensitive operations.
-9. **Capabilities** are for resource operations without a session (signed
-   download/upload links, webhooks). Mint from a service client or a permitted
-   session; verifiers check the purpose/audience and, when required, call
-   introspection.
-10. **Session UI:** list/revoke by public session id; show client, created,
+8. **Access tokens** are for server-to-server calls to a non-media resource
+   service. Mint with the session token, send to the resource service, and let
+   that service verify locally via JWKS. Use `/introspect` for
+   revocation-sensitive operations. Do not register a `media` access-token
+   audience/scope: media uses capabilities.
+9. **Capabilities** are scoped bearer grants for one resource operation. Mint
+   from a service client or a permitted session; verifiers check the
+   purpose/audience and, when required, call introspection. A browser may hold
+   one short-lived capability for a single media read or upload; it must never
+   receive a session or access token.
+10. **Register resource contracts in the seed.** A resource service owns its
+    purpose definitions and exposes them on a management endpoint. The seed
+    copies absent purposes through auth's management API, fails on drift, and
+    unions in each app's minter. Media's contract is the worked example.
+11. **Session UI:** list/revoke by public session id; show client, created,
     last seen, idle/absolute expiry, and the current marker. Admin routes can
     list/revoke another user's sessions.
 
@@ -661,8 +672,9 @@ policy is DB-backed.
   resource policy.
 - There is no migration path from the old HMAC/refresh schema. Use the
   destructive reset runbook above.
-- Media's existing HMAC links are not migrated by this redesign; capability
-  adoption is a separate consumer change.
-- Multi-replica coordination, OIDC/third-party clients, MFA/passkeys, and a
-  reusable verifier library are out of scope. Each consuming service owns its
-  verifier implementation.
+- Media's old HMAC grants and signed URLs are removed in the capability
+  cutover; they are not migrated or accepted alongside capabilities.
+- Multi-replica coordination, OIDC/third-party clients, and MFA/passkeys are out
+  of scope. Backend verification/client primitives live in
+  [`../go-authkit/`](../go-authkit/); a shared verification service is still
+  out of scope.

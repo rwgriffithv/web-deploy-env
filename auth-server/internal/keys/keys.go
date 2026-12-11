@@ -6,7 +6,6 @@ package keys
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	authkitjwks "github.com/rwgriffithv/web-deploy-env/go-authkit/jwks"
 )
 
 const metadataFile = "keys.json"
@@ -215,33 +216,10 @@ func (m *Manager) writeMetadata() error {
 
 // Thumbprint returns the RFC 7638 JWK thumbprint for an Ed25519 public key.
 func Thumbprint(public ed25519.PublicKey) (string, error) {
-	if len(public) != ed25519.PublicKeySize {
-		return "", errors.New("invalid Ed25519 public key")
-	}
-	canonical, err := json.Marshal(struct {
-		Crv string `json:"crv"`
-		Kty string `json:"kty"`
-		X   string `json:"x"`
-	}{
-		Crv: "Ed25519",
-		Kty: "OKP",
-		X:   base64.RawURLEncoding.EncodeToString(public),
-	})
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(canonical)
-	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
+	return authkitjwks.Thumbprint(public)
 }
 
-type JWK struct {
-	Kty string `json:"kty"`
-	Crv string `json:"crv"`
-	X   string `json:"x"`
-	KID string `json:"kid"`
-	Alg string `json:"alg"`
-	Use string `json:"use"`
-}
+type JWK = authkitjwks.JWK
 
 func (m *Manager) JWKS() []JWK {
 	m.mu.RLock()

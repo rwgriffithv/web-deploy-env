@@ -160,7 +160,7 @@ func TestVerifyRejectsMalformedAndTampered(t *testing.T) {
 		"tampered payload":   parts[0] + "." + tamperedPayload + "." + parts[2],
 		"tampered signature": parts[0] + "." + parts[1] + "." + tamperedSignature,
 		"unknown kid":        parts[0] + "." + parts[1] + "." + parts[2],
-		"none algorithm":     encode([]byte(`{"alg":"none","kid":"x","typ":"at+jwt"}`)) + "." + parts[1] + "." + parts[2],
+		"none algorithm":     base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","kid":"x","typ":"at+jwt"}`)) + "." + parts[1] + "." + parts[2],
 	}
 	for name, candidate := range cases {
 		t.Run(name, func(t *testing.T) {
