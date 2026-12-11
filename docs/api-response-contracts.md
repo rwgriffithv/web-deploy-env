@@ -4,9 +4,9 @@
 - **Status:** Active.
 - **Scope:** `auth-server/internal/httpapi` and `media-server/internal/httpapi`.
 - **Consumers:** `src/lib/auth-client.ts` and `src/lib/media-client.ts` (runtime
-  guards that validate the fields the app consumes), plus any backend caller of
-  the management APIs. Clients are expected to follow this contract; the guards
-  are not a full-schema assertion.
+  guards that validate the full envelope for every endpoint the app calls),
+  plus any backend caller of the management APIs. Endpoints with no app
+  consumer remain unguarded; the guards are not a generic JSON-schema engine.
 
 ## Context
 
@@ -141,8 +141,10 @@ Each service's `internal/httpapi/responses_test.go` contains:
 exercise the real handlers and store. When changing a response:
 
 1. Update the struct in `responses.go`.
-2. Update any web-app code that depends on the changed fields; the runtime
-   guards only cover the fields the app consumes.
+2. Update any web-app code that depends on the changed fields. The runtime
+   guards model the whole envelope for every endpoint the app calls, including
+   fields the UI does not render yet; endpoints with no client remain
+   unguarded.
 3. Update the unit and HTTP contract tests together.
 4. Run `gofmt -l .`, `go vet ./...`, `staticcheck ./...`, and
    `go test -race ./...` from the service module.

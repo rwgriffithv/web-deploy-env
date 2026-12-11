@@ -8,9 +8,11 @@ import (
 // Wire shapes for the auth API. Every fixed-shape response is a named type so
 // the compiler and the contract tests in responses_test.go pin the exact JSON
 // this service emits. Clients are expected to follow this contract; the runtime
-// guards in src/lib/auth-client.ts only validate the fields the web app
-// consumes. Fields that are always emitted never carry omitempty; optional
-// branches use pointers so a present zero value still marshals.
+// guards in src/lib/auth-client.ts model the full envelope for every endpoint
+// the web app calls, including fields the UI does not render yet. Endpoints
+// with no client remain unguarded. Fields that are always emitted never carry
+// omitempty; optional branches use pointers so a present zero value still
+// marshals.
 
 type errorResponse struct {
 	Error string `json:"error"`
