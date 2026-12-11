@@ -240,7 +240,7 @@ Configuration is split across five files, all created by `bootstrap.sh` (mode 60
 | `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values, host paths, and shared service tokens |
 | `.env.app` | `app` only | App runtime and application configuration |
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
-| `.env.media` | `media` only | Media runtime, signing, and tuning |
+| `.env.media` | `media` only | Media runtime and tuning |
 | `.env.auth` | `auth` only | Auth runtime, issuer, and tuning; signing keys self-generate under `data/auth/keys` |
 
 The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), and [`templates/.env.auth.example`](templates/.env.auth.example). This README describes ownership and precedence, not a second copy of that list.

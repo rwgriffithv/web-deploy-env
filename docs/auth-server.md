@@ -167,7 +167,10 @@ aliases.
 
 ## Sessions and self-service API
 
-All routes are prefixed with `/auth/api/v1`. Session endpoints take
+Session, self-service, capability, and management routes are prefixed with
+`/auth/api/v1`. Service discovery and health are root-level exceptions:
+`GET /config`, `GET /healthz`, and the public `GET /.well-known/jwks.json`
+(plus the internal `GET /auth/api/v1/jwks.json`). Session endpoints take
 `Authorization: Bearer <sessionToken>` unless noted. JSON request bodies are
 capped at 1 MiB; unknown fields and trailing JSON values are rejected.
 
@@ -409,7 +412,8 @@ only when any purpose for that audience is acceptable. Invalid tokens return
 `{"active": false}`. Active responses include the claims payload.
 
 Revocation: short TTL is the primary control. Revoked `jti` values are stored
-only for revocable purposes and checked on introspection:
+for every verified capability and checked on introspection; a row for a
+purpose that does not use introspection has no runtime effect:
 `POST /auth/api/v1/admin/capabilities/revoke {token, reason?}`. Purposes with
 `requireIntrospection` must not be validated locally. Local verification is
 bounded by TTL or the verifier's explicit cache policy.
