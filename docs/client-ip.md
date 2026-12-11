@@ -21,11 +21,13 @@ browser
 
 | Header | Set by | Trusted | Never trusted |
 |---|---|---|---|
-| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | app, media, auth — only from a private peer and only as a validated IP literal | any public peer |
+| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | app via Caddy-only exposure (no socket peer check); media and auth only from a private peer — always a validated IP literal | any public peer |
 | `X-Forwarded-For` | Proxies, append semantics | **nowhere** | everywhere |
 | `X-Client-IP` | The app (app tier) | auth only — from a private peer, validated | app, media, anything reaching Caddy |
 
 Why `X-Forwarded-For` is never used: Cloudflare preserves an incoming value and appends to it, so its leftmost entry is client-controlled and can rotate rate-limit buckets. Why `X-Client-IP` is not an edge header: Cloudflare does not set it and a browser can send it, so only a service with no edge route may accept it from the app tier.
+
+The app does not inspect the socket peer. Its trust in `CF-Connecting-IP` rests on the deployment boundary: the app port is not published, and Caddy is the only reachable client on the backend network. Do not expose the app port directly. If the topology changes, add an edge-injected assertion before relying on this header.
 
 ## Edge (Caddy)
 
@@ -40,7 +42,7 @@ Why `X-Forwarded-For` is never used: Cloudflare preserves an incoming value and 
 
 | Service | Exposure | Resolution (source) | Consequence |
 |---|---|---|---|
-| **app** | edge-facing | reads `CF-Connecting-IP` only, validates it as an IP, and asserts it as `X-Client-IP` for auth login/refresh and the verify confirm (`src/lib/auth.ts` `forwardedClientIp`) | never reads `X-Forwarded-For` or `X-Client-IP` |
+| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only, validates it as an IP, and asserts it as `X-Client-IP` for auth login/refresh and the verify confirm (`src/lib/auth.ts` `forwardedClientIp`); private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
 | **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
 | **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
 
