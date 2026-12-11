@@ -38,7 +38,7 @@ jobs:
       - name: Build development base
         run: docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f Dockerfile.dev-base .
       - name: Build media image
-        run: docker build -t local/media:trixie-ci -f media-server/Dockerfile media-server
+        run: docker build -t local/media:trixie-ci -f web-deploy-env/media-server/Dockerfile web-deploy-env
       - name: Verify the Node runtime in the bases
         run: |
           node_version="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' Dockerfile.ts-base)"
