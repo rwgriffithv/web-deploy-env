@@ -215,6 +215,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | **Templates** | Standardized `Caddyfile`, `docker-compose.yml`, `Dockerfile.ts` (app), `Dockerfile.go-service` (Go services), and `.dockerignore`. |
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
+| **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
@@ -488,6 +489,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.
 * **`docs/media-server.md`**: Media service API, storage layout, uploads, and private-media access.
 * **`docs/auth-server.md`**: Auth service API, session/JWKS/capability model, key management, revocation, identity-vs-roles boundary, and app integration.
+* **`docs/go-authkit.md`**: Shared Go backend library for services consuming `auth-server`: packages, public options/accessors, JWKS cache behavior, and backend-only scope.
 * **`docs/cloudflare-setup.md`**: Step-by-step Cloudflare configuration guide.
 * **`docs/deploy-script.md`**: Detailed walkthrough of the `deploy.sh` script stages, exit codes, and troubleshooting.
 * **`docs/backup-restore.md`**: Creating backups, listing snapshots, verifying integrity, and restoring from a backup.

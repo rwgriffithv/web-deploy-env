@@ -305,8 +305,8 @@ Three credential classes, each with a different holder and lifetime:
 
 Only auth holds signing keys. Media verifies JWTs through the auth JWKS (local
 mode) or auth capability introspection (per-purpose mode). The shared Go
-library `web-deploy-env/go-authkit` owns the JWT/JWKS/capability/contract
-primitives used by both services.
+library [`web-deploy-env/go-authkit`](go-authkit.md) owns the
+JWT/JWKS/capability/contract primitives used by both services.
 
 ## Recommended Web App Integration
 

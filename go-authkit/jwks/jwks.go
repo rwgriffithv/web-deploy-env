@@ -51,6 +51,8 @@ type document struct {
 	Keys []json.RawMessage `json:"keys"`
 }
 
+// Parse validates and loads a JWKS document. Only Ed25519 signing keys whose
+// kid is the RFC 7638 thumbprint are accepted; private key material is rejected.
 func Parse(raw []byte) (*Set, error) {
 	var doc document
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -142,8 +144,10 @@ func Thumbprint(public ed25519.PublicKey) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
 }
 
+// Option configures a Cache.
 type Option func(*Cache)
 
+// WithHTTPClient replaces the default HTTP client used for JWKS fetches.
 func WithHTTPClient(client *http.Client) Option {
 	return func(cache *Cache) {
 		if client != nil {
@@ -152,6 +156,9 @@ func WithHTTPClient(client *http.Client) Option {
 	}
 }
 
+// WithMaxAge sets the fallback cache lifetime used when a response has no
+// usable Cache-Control max-age. Values are capped at 300s; non-positive values
+// are ignored.
 func WithMaxAge(maxAge time.Duration) Option {
 	return func(cache *Cache) {
 		if maxAge > 0 {
@@ -160,6 +167,8 @@ func WithMaxAge(maxAge time.Duration) Option {
 	}
 }
 
+// WithCooldown sets the minimum interval between forced refreshes.
+// Non-positive values are ignored.
 func WithCooldown(cooldown time.Duration) Option {
 	return func(cache *Cache) {
 		if cooldown > 0 {
@@ -183,6 +192,7 @@ type Cache struct {
 	cooldown  time.Duration
 }
 
+// NewCache returns a cache for the JWKS document at url.
 func NewCache(url string, opts ...Option) *Cache {
 	cache := &Cache{
 		url:      url,
@@ -207,6 +217,9 @@ func (cache *Cache) Ensure(ctx context.Context) error {
 	return cache.Refresh(ctx, false)
 }
 
+// Refresh reloads the key set. A forced refresh returns ErrRefreshCooldown
+// inside the cooldown interval; a non-forced refresh returns nil while the
+// cache is still fresh.
 func (cache *Cache) Refresh(ctx context.Context, force bool) error {
 	cache.refreshMu.Lock()
 	defer cache.refreshMu.Unlock()
@@ -301,6 +314,7 @@ func (cache *Cache) cacheLifetime(header string) time.Duration {
 	return lifetime
 }
 
+// PublicKey returns the key for kid, if it has been loaded.
 func (cache *Cache) PublicKey(kid string) (ed25519.PublicKey, bool) {
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()
@@ -311,12 +325,16 @@ func (cache *Cache) PublicKey(kid string) (ed25519.PublicKey, bool) {
 	return key, ok
 }
 
+// FetchedAt reports when the key set was last successfully fetched or
+// revalidated. It is zero before the first successful fetch.
 func (cache *Cache) FetchedAt() time.Time {
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()
 	return cache.fetchedAt
 }
 
+// ExpiresAt reports when the current key set stops being fresh. It is zero
+// before the first successful fetch.
 func (cache *Cache) ExpiresAt() time.Time {
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()

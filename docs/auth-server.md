@@ -686,5 +686,5 @@ policy is DB-backed.
   cutover; they are not migrated or accepted alongside capabilities.
 - Multi-replica coordination, OIDC/third-party clients, and MFA/passkeys are out
   of scope. Backend verification/client primitives live in
-  [`../go-authkit/`](../go-authkit/); a shared verification service is still
-  out of scope.
+  [`go-authkit`](go-authkit.md); a shared verification service is still out of
+  scope.
