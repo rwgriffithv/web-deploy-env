@@ -2,7 +2,6 @@ package token
 
 import (
 	"regexp"
-	"strings"
 	"testing"
 )
 
@@ -21,22 +20,6 @@ func TestOpaqueTokens(t *testing.T) {
 	}
 	if digest != HashOpaque(first) || digest == HashOpaque(second) {
 		t.Fatal("digest must be deterministic and token-dependent")
-	}
-}
-
-func TestJTIAndHex(t *testing.T) {
-	jti := NewJTI()
-	if len(jti) != 32 {
-		t.Fatalf("JTI = %d chars, want 32", len(jti))
-	}
-	if strings.ToLower(jti) != jti {
-		t.Fatalf("JTI must be lowercase hex: %q", jti)
-	}
-	if NewJTI() == jti {
-		t.Fatal("JTIs must be unique")
-	}
-	if got := RandomHex(8); len(got) != 16 {
-		t.Fatalf("RandomHex(8) = %d chars", len(got))
 	}
 }
 

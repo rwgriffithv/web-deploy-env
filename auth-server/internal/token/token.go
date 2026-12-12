@@ -24,19 +24,6 @@ func SafeEqual(a, b string) bool {
 	return hmac.Equal([]byte(a), []byte(b))
 }
 
-func NewJTI() string {
-	return RandomHex(16)
-}
-
-// RandomHex returns n random bytes as lowercase hex.
-func RandomHex(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		panic(err) // the OS CSPRNG is required for every credential here
-	}
-	return hex.EncodeToString(buf)
-}
-
 // NewUUID returns a random RFC 4122 v4 UUID.
 func NewUUID() string {
 	buf := make([]byte, 16)
