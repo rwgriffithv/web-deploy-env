@@ -69,12 +69,6 @@ func (l *Limiter) Reset(key string) {
 	delete(l.buckets, key)
 }
 
-func (l *Limiter) Size() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.buckets)
-}
-
 func (l *Limiter) evict(now time.Time, keep string) {
 	for key, entry := range l.buckets {
 		if !entry.resetAt.After(now) {

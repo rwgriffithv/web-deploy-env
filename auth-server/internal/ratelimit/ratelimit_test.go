@@ -41,15 +41,22 @@ func TestReset(t *testing.T) {
 func TestEvictionNeverDropsTheCaller(t *testing.T) {
 	limiter := New(2)
 	start := time.Unix(1_000_000, 0)
-	limiter.Hit("a", 5, time.Minute, start)
-	limiter.Hit("b", 5, time.Minute, start)
-	// At capacity: inserting c evicts another key but not c's own bucket.
-	limiter.Hit("c", 5, time.Minute, start)
-	if limiter.Size() > 2 {
-		t.Fatalf("size = %d", limiter.Size())
-	}
-	result := limiter.Hit("c", 1, time.Minute, start)
-	if result.Allowed {
+	limiter.Hit("a", 1, time.Minute, start)
+	limiter.Hit("b", 1, time.Minute, start)
+	// At capacity: inserting c evicts one old key but not c's own bucket.
+	limiter.Hit("c", 1, time.Minute, start)
+	if limiter.Hit("c", 1, time.Minute, start).Allowed {
 		t.Fatal("caller's bucket must survive eviction")
+	}
+	// A fresh bucket allows its second hit; a surviving one is already at
+	// the limit. At least one of the two old keys must have been dropped.
+	aReset := limiter.Hit("a", 1, time.Minute, start).Allowed
+	bReset := false
+	if !aReset {
+		// a survived, so b must be the key that made room for c.
+		bReset = limiter.Hit("b", 1, time.Minute, start).Allowed
+	}
+	if !aReset && !bReset {
+		t.Fatal("no old bucket was evicted at capacity")
 	}
 }

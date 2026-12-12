@@ -40,11 +40,11 @@ func TestResetsAfterWindowAndIsolatesKeys(t *testing.T) {
 func TestCapsTrackedKeys(t *testing.T) {
 	limiter := New()
 	now := time.Unix(1_000_000, 0)
-	for i := 0; i < 10; i++ {
-		limiter.Hit("k"+string(rune('0'+i)), 1, time.Minute, 3, now)
-	}
-	if limiter.Size() > 3 {
-		t.Fatalf("size = %d", limiter.Size())
+	limiter.Hit("k0", 1, time.Minute, 1, now)
+	// Inserting k1 at capacity evicts k0, so k0's next hit starts fresh.
+	limiter.Hit("k1", 1, time.Minute, 1, now)
+	if !limiter.Hit("k0", 1, time.Minute, 1, now).Allowed {
+		t.Fatal("k0 should have been evicted at capacity")
 	}
 }
 
