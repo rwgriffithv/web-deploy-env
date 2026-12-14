@@ -40,5 +40,5 @@ var (
 	ErrInvalidPCM16Frame = errors.New("invalid pcm16 frame")
 	// ErrOpusUnavailable is returned by builds without cgo or without the
 	// nolibopusfile tag. Production builds use both.
-	ErrOpusUnavailable = errors.New("opus decoding unavailable: build with cgo and -tags nolibopusfile")
+	ErrOpusUnavailable = errors.New("opus codec unavailable: build with cgo and -tags nolibopusfile")
 )

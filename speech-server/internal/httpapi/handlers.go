@@ -11,7 +11,11 @@ import (
 )
 
 func (s *Server) capabilityContract(w http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(w, http.StatusOK, authcontract.Phase1Contract())
+	contract := authcontract.Phase1Contract()
+	if s.tts != nil {
+		contract = authcontract.ReleaseContract()
+	}
+	s.writeJSON(w, http.StatusOK, contract)
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) {

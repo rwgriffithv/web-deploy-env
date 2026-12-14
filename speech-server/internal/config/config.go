@@ -42,6 +42,7 @@ type Config struct {
 	TTSVoiceID          string
 	TTSThreads          int
 	TTSMaxConcurrency   int
+	TTSQueueDepth       int
 	TTSSentenceMaxChars int
 	TTSRequestTimeout   time.Duration
 	TTSWriteIdleTimeout time.Duration
@@ -215,6 +216,10 @@ func Load(env Env) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	ttsQueueDepth, err := intRangeEnv(env, "SPEECH_TTS_QUEUE_DEPTH", 2, 0, 16)
+	if err != nil {
+		return Config{}, err
+	}
 	ttsSentenceMaxChars, err := intRangeEnv(env, "SPEECH_TTS_SENTENCE_MAX_CHARS", 300, 1, 4000)
 	if err != nil {
 		return Config{}, err
@@ -277,9 +282,10 @@ func Load(env Env) (Config, error) {
 		KWSModelDir:         filepath.Clean(stringEnv(env, "SPEECH_KWS_MODEL_DIR", "/app/models/kws")),
 		ASRModelDir:         filepath.Clean(stringEnv(env, "SPEECH_ASR_MODEL_DIR", "/app/models/asr")),
 		TTSModelDir:         filepath.Clean(stringEnv(env, "SPEECH_TTS_MODEL_DIR", "/app/models/tts")),
-		TTSVoiceID:          stringEnv(env, "SPEECH_TTS_VOICE_ID", "en_US-lessac-medium"),
+		TTSVoiceID:          stringEnv(env, "SPEECH_TTS_VOICE_ID", "en_US-ljspeech-medium"),
 		TTSThreads:          ttsThreads,
 		TTSMaxConcurrency:   ttsMaxConcurrency,
+		TTSQueueDepth:       ttsQueueDepth,
 		TTSSentenceMaxChars: ttsSentenceMaxChars,
 		TTSRequestTimeout:   ttsRequestTimeout,
 		TTSWriteIdleTimeout: ttsWriteIdleTimeout,

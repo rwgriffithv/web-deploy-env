@@ -3,12 +3,14 @@ package httpapi_test
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/httpapi"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
@@ -40,15 +42,35 @@ type testAPI struct {
 
 func newTestAPI(t *testing.T, apiToken string) *testAPI {
 	t.Helper()
+	return newTestAPIWith(t, config.Config{
+		APIToken:      apiToken,
+		SettingsSeeds: map[string]string{},
+	}, nil, nil)
+}
+
+// newTestAPIWith builds a management-only or synthesis-enabled server. The
+// synthesizer and verifier are optional so most tests stay engine-free.
+func newTestAPIWith(t *testing.T, cfg config.Config, synth httpapi.Synthesizer, verifier *authcap.Verifier) *testAPI {
+	t.Helper()
+	return newTestAPIWithLogger(t, cfg, synth, verifier, nil)
+}
+
+func newTestAPIWithLogger(
+	t *testing.T,
+	cfg config.Config,
+	synth httpapi.Synthesizer,
+	verifier *authcap.Verifier,
+	logger *slog.Logger,
+) *testAPI {
+	t.Helper()
 	ctx := context.Background()
 	db, err := store.Open(filepath.Join(t.TempDir(), "db", "speech.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	cfg := config.Config{
-		APIToken:      apiToken,
-		SettingsSeeds: map[string]string{},
+	if cfg.SettingsSeeds == nil {
+		cfg.SettingsSeeds = map[string]string{}
 	}
 	policy, err := settings.New(ctx, db, cfg)
 	if err != nil {
@@ -73,6 +95,9 @@ func newTestAPI(t *testing.T, apiToken string) *testAPI {
 		Store:    db,
 		Settings: policy,
 		Profiles: profileService,
+		Logger:   logger,
+		Verifier: verifier,
+		TTS:      synth,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -409,13 +434,16 @@ func TestNotFoundAndMethodNotAllowed(t *testing.T) {
 		t.Fatal("missing Allow header")
 	}
 
-	// Recognition is wired but unavailable without its runtime dependencies;
-	// synthesis belongs to a later increment.
+	// Recognition and synthesis are wired but unavailable without their
+	// runtime dependencies.
 	if recorder := api.do(t, http.MethodGet, "/speech/recognition", "", ""); recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("/speech/recognition = %d", recorder.Code)
 	}
-	if recorder := api.do(t, http.MethodGet, "/speech/synthesis", "", ""); recorder.Code != http.StatusNotFound {
-		t.Fatalf("/speech/synthesis = %d", recorder.Code)
+	if recorder := api.do(t, http.MethodGet, "/speech/synthesis", "", ""); recorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /speech/synthesis = %d", recorder.Code)
+	}
+	if recorder := api.do(t, http.MethodPost, "/speech/synthesis", "", `{"text":"hello"}`); recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /speech/synthesis = %d", recorder.Code)
 	}
 }
 

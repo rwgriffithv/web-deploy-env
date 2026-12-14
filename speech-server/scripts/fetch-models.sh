@@ -59,6 +59,18 @@ lookup_archive() {
     return 1
 }
 
+# copy_notice installs the checked-in notice for the role. It runs for reused
+# archives too, so a cached model directory cannot silently lose attribution.
+copy_notice() {
+    local role="$1" notice_path notice_dest
+    notice_path="${SPEECH_DIR}/${ARCHIVE_NOTICE}"
+    notice_dest="${MODELS_DIR}/NOTICE-${role}.txt"
+    [[ -f "$notice_path" ]] || fail "missing notice for ${role}: ${notice_path}"
+    if [[ "$(realpath -m "$notice_path")" != "$(realpath -m "$notice_dest")" ]]; then
+        cp "$notice_path" "$notice_dest"
+    fi
+}
+
 verify_archive_paths() {
     local archive="$1" entry
     while IFS= read -r entry; do
@@ -77,6 +89,7 @@ for role in "${requested[@]}"; do
 
     destination="${MODELS_DIR}/${role}"
     marker="${destination}/.archive.sha256"
+    copy_notice "$role"
     if [[ -f "$marker" && "$(cat "$marker")" == "$ARCHIVE_SHA" ]]; then
         log "reusing ${role} (${ARCHIVE_NAME})"
         continue
@@ -100,25 +113,18 @@ for role in "${requested[@]}"; do
     cp -a "${extract_dir}/." "$destination/"
     printf '%s\n' "$ARCHIVE_SHA" > "$marker"
     log "installed ${role} at ${destination} (${ARCHIVE_LICENSE})"
-
-    notice_path="${SPEECH_DIR}/${ARCHIVE_NOTICE}"
-    notice_dest="${MODELS_DIR}/NOTICE-${role}.txt"
-    if [[ ! -f "$notice_path" ]]; then
-        fail "missing notice for ${role}: ${notice_path}"
-    fi
-    if [[ "$(realpath -m "$notice_path")" != "$(realpath -m "$notice_dest")" ]]; then
-        cp "$notice_path" "$notice_dest"
-    fi
 done
 
-# The notices reference this checked-in Apache-2.0 text; ship it beside the
+# The notices reference these checked-in license texts; ship them beside the
 # extracted models so the image contains the complete attribution.
-license_path="${SPEECH_DIR}/models/LICENSE-APACHE-2.0.txt"
-license_dest="${MODELS_DIR}/LICENSE-APACHE-2.0.txt"
-[[ -f "$license_path" ]] || fail "missing model license: $license_path"
-if [[ "$(realpath -m "$license_path")" != "$(realpath -m "$license_dest")" ]]; then
-    cp "$license_path" "$license_dest"
-fi
+for license in LICENSE-APACHE-2.0.txt LICENSE-MIT-PIPER.txt LICENSE-GPL-3.0.txt; do
+    license_path="${SPEECH_DIR}/models/${license}"
+    license_dest="${MODELS_DIR}/${license}"
+    [[ -f "$license_path" ]] || fail "missing model license: $license_path"
+    if [[ "$(realpath -m "$license_path")" != "$(realpath -m "$license_dest")" ]]; then
+        cp "$license_path" "$license_dest"
+    fi
+done
 
 cp "$LOCK_FILE" "${MODELS_DIR}/models.lock"
 log "models ready in ${MODELS_DIR}"

@@ -25,6 +25,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/session"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/store"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/tts"
 )
 
 const (
@@ -136,6 +137,17 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		return fmt.Errorf("build capability verifier: %w", err)
 	}
 
+	ttsEngine, err := tts.New(tts.Config{
+		ModelDir:         cfg.TTSModelDir,
+		VoiceID:          cfg.TTSVoiceID,
+		Threads:          cfg.TTSThreads,
+		SentenceMaxChars: cfg.TTSSentenceMaxChars,
+	})
+	if err != nil {
+		return fmt.Errorf("load TTS model: %w", err)
+	}
+	defer ttsEngine.Close()
+
 	api, err := httpapi.New(httpapi.Deps{
 		Config:   cfg,
 		Store:    db,
@@ -146,6 +158,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		Engine:   engine,
 		Manager:  manager,
 		Registry: registry,
+		TTS:      ttsEngine,
 	})
 	if err != nil {
 		return err
@@ -175,6 +188,9 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	}
 
 	logger.Info("shutting down")
+	// Cancel long-lived recognition connections and in-flight synthesis
+	// before draining the HTTP server, so neither can pin shutdown.
+	api.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {

@@ -36,8 +36,9 @@ func TestDefaults(t *testing.T) {
 		cfg.TTSModelDir != "/app/models/tts" {
 		t.Fatalf("model dirs = %q %q %q", cfg.KWSModelDir, cfg.ASRModelDir, cfg.TTSModelDir)
 	}
-	if cfg.TTSVoiceID != "en_US-lessac-medium" || cfg.TTSThreads != 1 ||
-		cfg.TTSMaxConcurrency != 1 || cfg.TTSSentenceMaxChars != 300 ||
+	if cfg.TTSVoiceID != "en_US-ljspeech-medium" || cfg.TTSThreads != 1 ||
+		cfg.TTSMaxConcurrency != 1 || cfg.TTSQueueDepth != 2 ||
+		cfg.TTSSentenceMaxChars != 300 ||
 		cfg.TTSRequestTimeout != 120*time.Second ||
 		cfg.TTSWriteIdleTimeout != 30*time.Second || cfg.TTSMaxBodyBytes != 32768 {
 		t.Fatalf("tts = %+v", cfg)
@@ -172,6 +173,8 @@ func TestInvalidValues(t *testing.T) {
 		"tts-concurrency-two":   {"SPEECH_TTS_MAX_CONCURRENCY": "2"},
 		"tts-concurrency-zero":  {"SPEECH_TTS_MAX_CONCURRENCY": "0"},
 		"tts-threads-zero":      {"SPEECH_TTS_THREADS": "0"},
+		"tts-queue-negative":    {"SPEECH_TTS_QUEUE_DEPTH": "-1"},
+		"tts-queue-too-large":   {"SPEECH_TTS_QUEUE_DEPTH": "17"},
 		"tts-sentence-zero":     {"SPEECH_TTS_SENTENCE_MAX_CHARS": "0"},
 		"tts-timeout-zero":      {"SPEECH_TTS_REQUEST_TIMEOUT_SECONDS": "0"},
 		"tts-write-idle-zero":   {"SPEECH_TTS_WRITE_IDLE_TIMEOUT_SECONDS": "0"},
@@ -278,6 +281,7 @@ func TestExplicitValues(t *testing.T) {
 		"SPEECH_TTS_VOICE_ID":        "voice-x",
 		"SPEECH_TTS_THREADS":         "2",
 		"SPEECH_TTS_MAX_CONCURRENCY": "1",
+		"SPEECH_TTS_QUEUE_DEPTH":     "0",
 		"SPEECH_LOG_LEVEL":           "DEBUG",
 	}))
 	if err != nil {
@@ -285,7 +289,7 @@ func TestExplicitValues(t *testing.T) {
 	}
 	if cfg.Host != "127.0.0.1" || cfg.Port != 9091 || cfg.APIToken != "token" ||
 		cfg.AuthAudience != "speech-custom" || cfg.TTSVoiceID != "voice-x" ||
-		cfg.TTSThreads != 2 || cfg.LogLevel != "debug" {
+		cfg.TTSThreads != 2 || cfg.TTSQueueDepth != 0 || cfg.LogLevel != "debug" {
 		t.Fatalf("explicit config = %+v", cfg)
 	}
 }

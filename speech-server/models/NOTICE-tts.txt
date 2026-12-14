@@ -1,0 +1,28 @@
+vits-piper-en_US-ljspeech-medium
+
+Source: https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models
+Archive: vits-piper-en_US-ljspeech-medium.tar.bz2
+Archive URL: https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-ljspeech-medium.tar.bz2
+Archive SHA-256: 3dfb4b759d8be032a4903a9538d128b0fda2a06ab1de6cbc2d93a97e2dd83dba
+ONNX SHA-256: 8ceba58a4b540d4e7e7e24ad079cf0d92762a4fd334e059f12940787c6c37b3d
+Tokens SHA-256: ef3a7e4a8d1af0c9d4dc45aaae1a6242ebe24a7ed6f3d025a49eb29682784c6d
+Voice: English (US), single speaker, Piper medium, 22,050 Hz mono
+
+Licenses:
+- Piper voice distribution and Piper software: MIT (see LICENSE-MIT-PIPER.txt).
+- LJSpeech dataset: public domain. Source: https://keithito.com/LJ-Speech-Dataset/
+- sherpa-onnx runtime and model conversion: Apache License 2.0
+  (see LICENSE-APACHE-2.0.txt).
+- piper-phonemize and the Linux binding module
+  github.com/csukuangfj/piper-phonemize-go-linux v1.5.2: MIT. Upstream:
+  https://github.com/rhasspy/piper-phonemize. The binding module ships no
+  top-level license file; it is a thin binding to the MIT-licensed upstream
+  project.
+- espeak-ng, including the bundled espeak-ng-data used by the phonemizer:
+  GPL-3.0 (see LICENSE-GPL-3.0.txt). Upstream:
+  https://github.com/espeak-ng/espeak-ng. This project is GPL-3.0, so the
+  combination is compatible.
+
+The archive's MODEL_CARD is included unmodified in the model directory. The
+model is fetched and checksum-verified only at image build time; the running
+service never downloads it.

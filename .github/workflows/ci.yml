@@ -145,7 +145,7 @@ jobs:
           path: speech-server/models
           key: speech-models-${{ hashFiles('speech-server/models.lock') }}
       - name: Fetch pinned models
-        run: bash scripts/fetch-models.sh kws asr
+        run: bash scripts/fetch-models.sh kws asr tts
       - name: Format
         run: test -z "$(gofmt -l .)"
       - run: go vet -tags nolibopusfile ./...
@@ -157,6 +157,7 @@ jobs:
         env:
           SPEECH_KWS_MODEL_DIR: ${{ github.workspace }}/speech-server/models/kws
           SPEECH_ASR_MODEL_DIR: ${{ github.workspace }}/speech-server/models/asr
+          SPEECH_TTS_MODEL_DIR: ${{ github.workspace }}/speech-server/models/tts
         run: |
           go test -race ./...
           go test -tags nolibopusfile ./...

@@ -1,8 +1,9 @@
-// Package httpapi serves the speech management API, readiness endpoint, and
-// the recognition WebSocket. It owns no speech engines: management handlers
-// read the settings store and recompile keyword profiles, readiness reports
-// their health, and the recognition endpoint bridges one connection to an
-// internal/session session. Synthesis is added by a later increment.
+// Package httpapi serves the speech management API, readiness endpoint, the
+// recognition WebSocket, and the synthesis stream. It owns no speech engines:
+// management handlers read the settings store and recompile keyword profiles,
+// readiness reports their health, the recognition endpoint bridges one
+// connection to an internal/session session, and the synthesis handler frames
+// one tts.Engine request.
 package httpapi
 
 import (
@@ -44,12 +45,17 @@ type Deps struct {
 	Logger   *slog.Logger
 
 	// Recognition dependencies. They are unused by the management handlers
-	// but wired now so the next increment's WebSocket handler does not change
-	// startup wiring. They may be nil in management-only tests.
+	// but wired here so startup wiring stays in one place. They may be nil
+	// in management-only tests.
 	Verifier *authcap.Verifier
 	Engine   *recognizer.Engine
 	Manager  *session.Manager
 	Registry *authcap.Registry
+
+	// TTS is the loaded synthesis engine. It is nil in management-only tests
+	// and in builds that omit the engine; when present the capability
+	// contract exposes speech_tts and POST /speech/synthesis is available.
+	TTS Synthesizer
 }
 
 // Server is the speech HTTP surface.
@@ -65,6 +71,9 @@ type Server struct {
 	engine   *recognizer.Engine
 	manager  *session.Manager
 	registry *authcap.Registry
+	tts      Synthesizer
+
+	synthesisGate *synthesisGate
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -100,10 +109,12 @@ func New(deps Deps) (*Server, error) {
 		engine:     deps.Engine,
 		manager:    deps.Manager,
 		registry:   deps.Registry,
+		tts:        deps.TTS,
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
 		conns:      make(map[*websocket.Conn]struct{}),
 	}
+	s.synthesisGate = newSynthesisGate(deps.Config.TTSQueueDepth)
 	s.routes()
 	return s, nil
 }
@@ -179,6 +190,9 @@ func (s *Server) routes() {
 	})
 	s.route("/speech/recognition", map[string]http.HandlerFunc{
 		http.MethodGet: s.recognition,
+	})
+	s.route("/speech/synthesis", map[string]http.HandlerFunc{
+		http.MethodPost: s.synthesize,
 	})
 	s.route("/speech/api/v1/capability-contract", map[string]http.HandlerFunc{
 		http.MethodGet: s.mgmt(s.capabilityContract),

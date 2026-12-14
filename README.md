@@ -226,9 +226,9 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 
 Because these components live in a shared repository, improvements can be rolled out across multiple projects simply by updating the Git submodule.
 
-Speech is delivered in phases: Phase 1 development images include KWS/ASR only
-and are not production images; the release image adds TTS and the
-`speech_tts` purpose. The phase gates (G1–G4) and the host smoke are in
+Speech is delivered in phases: Phase 1 delivered KWS/ASR and the G1 host
+smoke; Phase 2 adds the Piper/VITS TTS engine, the `speech_tts` purpose, and
+the release image. The phase gates (G1–G4) and the host smoke are in
 [`docs/speech-server.md`](docs/speech-server.md).
 
 ---

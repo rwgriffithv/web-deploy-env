@@ -15,7 +15,7 @@ only supported language.
 | Route | Purpose | Exposure |
 |---|---|---|
 | `GET /speech/recognition` | WebSocket recognition session (STT or KWS) | Public through Caddy |
-| `POST /speech/synthesis` | Streaming TTS (release image; Phase 2) | Public through Caddy |
+| `POST /speech/synthesis` | Streaming TTS (release image) | Public through Caddy |
 | `/speech/client/*` | Shared browser client assets (Phase 3) | Public through Caddy |
 | `/speech/api/*` | Management API | Hidden by Caddy; backend only |
 | `/speech/healthz` | Readiness | Hidden by Caddy; backend only |
@@ -37,13 +37,15 @@ the parent app's one-shot seed.
 
 All purposes use audience `speech`, a default TTL of 600 seconds, a maximum TTL
 of 3600 seconds, `revocable: false`, `requireIntrospection: false`, and a
-120-mints-per-minute bound. Phase 1 development images expose only
+120-mints-per-minute bound. A build without the TTS engine exposes only
 `speech_stt` and `speech_kws`; the release image exposes all three.
 
 Recognition capabilities are session-minted: they must carry a non-empty `sid`
 and a `user:` subject. Service-minted capabilities (empty `sid`, `client:`
-subject) are rejected in v1. The browser presents one or two capabilities in
-the WebSocket subprotocol:
+subject) are rejected in v1. `speech_tts` is also session-minted and is
+presented as an HTTP bearer token, independent of any recognition connection.
+The browser presents one or two recognition capabilities in the WebSocket
+subprotocol:
 
 ```text
 Sec-WebSocket-Protocol: speech.v1, bearer.<speech_stt-jwt>, bearer.<speech_kws-jwt>
@@ -231,10 +233,16 @@ the speech service, and the browser never receives the token.
 ## Synthesis (release image)
 
 The release image loads a single English Piper/VITS voice and exposes
-`POST /speech/synthesis` with a `speech_tts` capability. Phase 1 development
-images omit TTS; `/speech/synthesis` returns 404 and `speech_tts` is not in the
-contract. The TTS model, voice, license, and resampler are pinned before the
-release image is built (Phase 2).
+`POST /speech/synthesis` with a `speech_tts` capability. A build without the
+TTS engine (management-only tests) returns `503 synthesis_unavailable` and
+omits `speech_tts` from the contract. The release voice is
+`vits-piper-en_US-ljspeech-medium` (22,050 Hz mono; MIT voice distribution,
+public-domain LJSpeech dataset), pinned in `models.lock` and warmed up at
+startup. A model load or warm-up failure is fatal to startup. The old
+provisional `en_US-lessac-medium` default was removed; an existing
+`.env.speech` that explicitly sets `SPEECH_TTS_VOICE_ID=en_US-lessac-medium`
+must update or remove that line, because `bootstrap.sh` never rewrites an
+existing env file.
 
 ### TTS limits (release / Phase 2)
 
@@ -242,20 +250,27 @@ release image is built (Phase 2).
   character limit, or contains NUL/control characters. The per-request limit is
   `min(claim.max_chars, settings.tts_max_chars)`; both default to 1000 and the
   absolute ceiling is 4000 characters.
-- The request body is capped at 32 KiB. A `speech_tts` capability also carries
-  `max_requests` (1–1000); an in-memory per-JTI counter enforces it and resets
-  on restart. Per-JTI and per-subject request rates default to 30/minute.
+- The request body defaults to a 32 KiB cap
+  (`SPEECH_TTS_MAX_BODY_BYTES`, 1 KiB–1 MiB). A `speech_tts` capability also
+  carries `max_requests` (1–1000); an in-memory per-JTI counter enforces it and
+  resets on restart. Per-JTI and per-subject request rates default to 30/minute.
 - Synthesis concurrency is one (`SPEECH_TTS_MAX_CONCURRENCY=1`) with a bounded
-  wait queue; a busy service returns `tts_busy`. The generation timeout is
-  120 seconds after admission, and a stalled client is aborted by a 30-second
+  wait queue (`SPEECH_TTS_QUEUE_DEPTH`, default 2, range 0–16); a request that
+  finds the queue full returns `tts_busy`. The generation timeout is 120
+  seconds after admission, and a stalled client is aborted by a 30-second
   write-idle timeout.
-- The response streams framed Opus (48 kHz mono) by default, with a framed
-  PCM16 24 kHz fallback. Each frame has a one-byte type, a three-byte
-  big-endian length, and a payload; `0x02` is the required success sentinel and
-  `0x03` is an error frame.
+- The response streams framed Opus (20 ms, 48 kHz mono, 24 kbps, complexity 5,
+  voice signal). Opus is the only synthesis transport; there is no PCM16
+  fallback. Each frame has a one-byte type, a three-byte big-endian length, and
+  a payload; `0x02` is the required success sentinel and `0x03` is an error
+  frame.
 - There is no cache, ETag, pre-synthesis, or browser `speechSynthesis` fallback.
   Input text and audio are never logged or persisted; errors carry a stable
   code and never echo the text.
+- Pre-header synthesis errors use `invalid_text`, `too_large`, `unauthorized`,
+  `forbidden`, `tts_busy`, `tts_request_limit`, and `rate_limited` (plus
+  `auth_unavailable` when the verifier is down). A failure after the headers is
+  a `0x03` frame with `synthesis_failed`; a client abort is not an error.
 
 ## Phase gates
 
@@ -266,8 +281,11 @@ release image is built (Phase 2).
 | G3 | Phase 3 remote-dev integration passes on Android Chrome and desktop Chrome; AEC/interrupt behavior is accepted. |
 | G4 | Phase 4 has its own design and operator approval. |
 
-Phase 1 implementation is complete; G1 remains pending until the host smoke in
-this document runs on the target host.
+Phase 1 is complete and G1 passed on the host. Phase 2 is complete and G2
+passed on the host on 2026-12-14 with Opus-only synthesis, including a
+backup/restore and post-restore synthesis on the rebuilt image. The original
+run also exercised a PCM16 synthesis fallback; it was removed afterward to keep
+one transport. Recognition's separate PCM16 input fallback is unchanged.
 
 ## Configuration and data
 
@@ -285,13 +303,14 @@ counters are in memory and reset on restart. `SPEECH_DB_PATH` must be inside
 `SPEECH_DATA_DIR`; the data directory is writable only for the config volume.
 
 Models are baked into the image at build time from pinned URLs and SHA-256
-values in `models.lock`. The running service never downloads models. The
-Phase 1 development image fetches KWS and ASR; the release image adds TTS.
+values in `models.lock`. The image fetches KWS, ASR, and TTS; the running
+service never downloads models.
 
 | Role | Model | Archive SHA-256 |
 |---|---|---|
 | KWS | `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` | `f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a` |
 | ASR | `sherpa-onnx-streaming-zipformer-en-2023-06-21` | `455f40e556aa2b20ac9d3bffd603b58002075c1193b4070938540c11efe0a4da` |
+| TTS | `vits-piper-en_US-ljspeech-medium` | `3dfb4b759d8be032a4903a9538d128b0fda2a06ab1de6cbc2d93a97e2dd83dba` |
 
 `speech-server/scripts/fetch-models.sh` verifies each archive before extraction
 and reuses a matching `.archive.sha256` marker. `internal/models` validates the
@@ -484,6 +503,31 @@ full procedure, including the pre-speech archive check, is in
 A pre-speech archive without `data/speech` must still restore the three
 existing directories and print the speech skip warning; see
 [Backup and restore](backup-restore.md).
+
+## Host smoke (Phase 2 / G2)
+
+G2 passes only if every row passes on the target host. Build and deploy from
+the deployment root after the Phase 2 image is available, then record the
+output in the Phase 2 audit report.
+
+| # | Check | Pass condition |
+|---|---|---|
+| 1 | `docker compose build speech` and `docker compose up -d` | The build fetches the TTS archive and its SHA matches; the image contains `models/tts`, `NOTICE-tts.txt`, `LICENSE-MIT-PIPER.txt`, `LICENSE-GPL-3.0.txt`, `MODEL_CARD`, and both piper `.so` files; all services are healthy. |
+| 2 | `GET /speech/healthz` on the backend network | `{"status":"ok"}`; TTS is loaded before readiness; a restart becomes healthy within the 90 s start period. |
+| 3 | Mint `speech_tts` through the app seed and call `POST /speech/synthesis` with a short sentence | `200`, `application/vnd.speech.opus-frames`, `Cache-Control: no-store`, 20 ms frames, terminal `0x02`, first audio <= 3 s, audible playback. |
+| 4 | 1000- and 4000-character requests | Generation completes within 120 s; full playback matches the decoded duration; the last frame is not truncated; the operator listens to the 1000-character case. |
+| 5 | Cancel mid-stream, then retry | The server stops generation, no text appears in logs, no partial file exists, and the retry succeeds. |
+| 6 | Three concurrent requests, then a fourth; exceed the per-minute rate | First admitted, second and third queued, fourth `tts_busy`; the rate limit returns `rate_limited`; no overlapping synthesis. |
+| 7 | Four separate recognition sessions plus a 1000-character TTS request | All sessions stay open with no close error codes; CPU <= 2.0 cores; memory <= 2 GiB; TTS and recognition remain responsive. |
+| 8 | Stream through Caddy and Cloudflare | First audio is not buffered until completion; compression is off for `/speech/*`; `no-store` survives the edge. |
+| 9 | No persistence | `data/speech` contains only the config DB plus WAL/SHM; no audio, transcript, or TTS text in the volume or logs. |
+| 10 | Backup/restore and redeploy | The config DB integrity check passes; contracts remain compatible; TTS health and a post-restore synthesis succeed. |
+| 11 | License inspection | `models.lock` matches the image; no lessac/Blizzard asset is present; notices and the model card are present. |
+
+If the host cannot complete a legal 4000-character request inside 120 s, lower
+`tts_max_chars` or raise the timeout with operator approval. Do not remove TTS
+or add a cache. "Concurrent recognition" means separate sessions, never STT+KWS
+on one connection.
 
 ## Security boundaries
 

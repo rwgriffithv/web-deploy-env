@@ -1,9 +1,6 @@
 // Package models validates the required speech-server model files for the
-// KWS and ASR model sets. It never loads models; model loading belongs to the
-// recognizer and keyword packages.
-//
-// There is deliberately no TTS model validation: TTS names are pinned in the
-// Phase 2/B13 addendum.
+// KWS, ASR, and TTS model sets. It never loads models; model loading belongs
+// to the recognizer, keyword, and TTS packages.
 package models
 
 import (
@@ -43,7 +40,7 @@ type Paths struct {
 // ModelFileError reports a required model file that is missing, is not a
 // regular file, or is empty.
 type ModelFileError struct {
-	// Role is the model set the file belongs to: "kws" or "asr".
+	// Role is the model set the file belongs to: "kws", "asr", or "tts".
 	Role string
 	// Dir is the absolute model directory containing the file.
 	Dir string

@@ -1,4 +1,5 @@
-# Speech service image: sherpa-onnx (KWS/ASR), Opus decode, and DB-backed config.
+# Speech service image: sherpa-onnx (KWS/ASR/TTS), Opus decode/encode,
+# piper-phonemize, and DB-backed config.
 #
 # Build context is web-deploy-env/ so the sibling go-authkit replace directive
 # resolves. Models are fetched and checksum-verified at build time; the running
@@ -34,7 +35,19 @@ RUN SHERPA_DIR="$(GOWORK=off go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-o
     && cp -a "$SHERPA_DIR"/lib/x86_64-unknown-linux-gnu/*.so /src/out/lib/ \
     && cp "$SHERPA_DIR/LICENSE" /src/out/lib/LICENSE-sherpa-onnx-go-linux.txt
 
-RUN SPEECH_MODELS_DIR=/src/out/models bash ./scripts/fetch-models.sh kws asr
+# piper-phonemize ships prebuilt libraries per architecture; the Go linker's
+# rpath points into the module cache, so copy them beside the sherpa libraries
+# and let the runtime image resolve them through LD_LIBRARY_PATH.
+RUN set -eux; \
+    piper_dir="$(GOWORK=off go list -m -f '{{.Dir}}' github.com/csukuangfj/piper-phonemize-go-linux)"; \
+    case "$(GOWORK=off go env GOARCH)" in \
+        amd64) piper_arch=x86_64-unknown-linux-gnu ;; \
+        arm64) piper_arch=aarch64-unknown-linux-gnu ;; \
+        *) echo "unsupported piper-phonemize architecture" >&2; exit 1 ;; \
+    esac; \
+    cp -a "$piper_dir/lib/$piper_arch"/*.so /src/out/lib/
+
+RUN SPEECH_MODELS_DIR=/src/out/models bash ./scripts/fetch-models.sh kws asr tts
 
 FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest
 
