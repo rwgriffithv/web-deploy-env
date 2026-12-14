@@ -313,7 +313,11 @@ test('stop during start lets the next start use a fresh attempt', async () => {
   globalObject.AudioWorkletNode = function () {};
   globalObject.AudioEncoder = function () {};
   globalObject.AudioEncoder.isConfigSupported = () => {
-    const gate = Promise.withResolvers();
+    const gate = {};
+    gate.promise = new Promise((resolve, reject) => {
+      gate.resolve = resolve;
+      gate.reject = reject;
+    });
     gates.push(gate);
     return gate.promise;
   };
