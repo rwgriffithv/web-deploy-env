@@ -299,3 +299,56 @@ test('unsupported Opus disables all speech with notices and no fallback', async 
   ]);
   controller.stop();
 });
+
+test('stop during start lets the next start use a fresh attempt', async () => {
+  const globalObject = globalThis;
+  const names = ['AudioContext', 'AudioEncoder', 'AudioData', 'AudioWorkletNode', 'navigator'];
+  const saved = {};
+  for (const name of names) {
+    saved[name] = Object.getOwnPropertyDescriptor(globalObject, name);
+  }
+  const gates = [];
+  globalObject.AudioContext = function () {};
+  globalObject.AudioData = function () {};
+  globalObject.AudioWorkletNode = function () {};
+  globalObject.AudioEncoder = function () {};
+  globalObject.AudioEncoder.isConfigSupported = () => {
+    const gate = Promise.withResolvers();
+    gates.push(gate);
+    return gate.promise;
+  };
+  Object.defineProperty(globalObject, 'navigator', {
+    value: { mediaDevices: { getUserMedia() {} } },
+    configurable: true,
+    writable: true
+  });
+
+  const controller = SpeechClient.createSpeechController({
+    capabilityUrl: '/api/speech/capability',
+    stt: { enabled: true }
+  });
+  try {
+    const first = controller.start();
+    controller.stop();
+    const second = controller.start();
+    assert.notEqual(first, second, 'stop must not leave the aborted start reused');
+    assert.equal(gates.length, 2);
+
+    gates[1].resolve({ supported: false });
+    const status = await second;
+    assert.equal(status.speech, false);
+
+    gates[0].resolve({ supported: false });
+    await assert.rejects(first, (error) => error.code === 'aborted');
+  } finally {
+    controller.stop();
+    for (const name of names) {
+      const descriptor = saved[name];
+      if (descriptor) {
+        Object.defineProperty(globalObject, name, descriptor);
+      } else {
+        delete globalObject[name];
+      }
+    }
+  }
+});

@@ -1680,15 +1680,22 @@
         return Promise.resolve(status());
       }
       cleanupAll();
-      starting = startInternal().finally(function () {
-        starting = null;
+      // A stop() while startInternal is still awaiting must not make the next
+      // start() reuse the aborted promise. Keep the finally scoped to this
+      // attempt so it cannot clear a newer in-flight start.
+      var attempt = startInternal().finally(function () {
+        if (starting === attempt) {
+          starting = null;
+        }
       });
+      starting = attempt;
       return starting;
     }
 
     function stop() {
       lifecycle += 1;
       started = false;
+      starting = null;
       cleanupAll();
       feature = { stt: false, kws: false, tts: false };
     }
