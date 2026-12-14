@@ -89,3 +89,8 @@ This table is the requirement set, not a description of the demo app: the demo f
 - Bans in the auth service are **account-level** (`banned_until` on an identity), not IP-level. Any app that adds an IP-based block list must key it on the IP resolved here, never on a raw header.
 - Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Outside the deployed trust boundary, a local proxy may set forwarded headers; the services still only honor them from a private peer.
 - The resolution is pinned by unit tests in all three client-IP consumers: `src/lib/auth.test.ts`, `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`).
+
+## Related
+
+- [Service Exposure Model](service-exposure.md) — network reachability and
+  credential classes; client-IP trust follows the route's exposure class.

@@ -77,6 +77,10 @@ The **frontend** network has external access (for tunnel outbound). The **backen
 
 Caddy publishes **no host ports**: the Cloudflare Tunnel is the sole ingress. For local development, run your application's dev server outside the Dockerized deployment; the Dockerized deployment is reached through the tunnel hostname.
 
+Which routes are edge-public, capability-gated, or backend-only — and why — is
+documented once in [Service Exposure Model](docs/service-exposure.md). The
+service docs link to it instead of restating the taxonomy.
+
 ### Multiple Deployments on One Host
 
 Each project directory is one deployment. `deploy.sh` derives a
@@ -220,7 +224,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
-| **Speech service** | Shared speech server (`speech-server/`): streaming STT and KWS over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated, backend-only. |
+| **Speech service** | Shared speech server (`speech-server/`): streaming STT and KWS over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
@@ -494,6 +498,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 ## Documentation
 
 * **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across app, media, auth, and Caddy).
+* **`docs/service-exposure.md`**: The deployment's service-exposure model (single source of truth for public, capability-gated, and backend-only APIs, their credentials, per-service rationale, and the review checklist).
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
 * **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes, library layering, Compose identity, env initialization, and copy-vs-symlink.
 * **`docs/deployment-identity.md`**: Deployment name derivation, `.env` persistence, namespacing, assumptions, and direct Compose commands.

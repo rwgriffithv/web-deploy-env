@@ -2,23 +2,42 @@
 
 `speech-server/` is the shared, self-hosted speech service for web projects in
 this toolkit. It provides streaming speech-to-text (STT) and keyword spotting
-(KWS) in Phase 1; the release image adds Piper/VITS text-to-speech (TTS). It is
-backend-only and capability-gated: Caddy is the only ingress, and the browser
-never receives the management token.
+(KWS) in Phase 1; the release image adds Piper/VITS text-to-speech (TTS). Its
+recognition, synthesis, and client-asset routes are edge-public through Caddy
+(recognition and synthesis capability-gated; assets anonymous), while its
+management API and readiness endpoint are backend-only. Caddy is the only
+ingress, no host port is published, and the browser never receives the
+management token.
 
 The service is generic per deployment. It has no public multi-tenant API, no
 per-user data store, and no speech processor from a third party. English is the
 only supported language.
 
+## Exposure
+
+**Classes:** `edge-capability` for `/speech/recognition` and
+`/speech/synthesis`; `edge-anonymous` for versioned `/speech/client/v1/*`
+assets; `backend-only` for `/speech/api/*` and `/speech/healthz`. See the
+[Service Exposure Model](service-exposure.md).
+
+Browser audio needs a direct WebSocket/streaming path: proxying every audio
+frame through the app would add a media proxy, latency, and scaling work. The
+service therefore verifies short-lived, session-bound capabilities itself and
+serves its versioned browser client from the same service. Management and
+health stay internal. The trade-off is an edge-public WebSocket/POST and asset
+surface; origin checks, capability TTL/scope, size/duration/rate limits, no
+content retention, and hidden management paths bound it. This is a generic,
+single-deployment service, not a multi-tenant public API.
+
 ## Routes
 
 | Route | Purpose | Exposure |
 |---|---|---|
-| `GET /speech/recognition` | WebSocket recognition session (STT or KWS) | Public through Caddy |
-| `POST /speech/synthesis` | Streaming TTS (release image) | Public through Caddy |
-| `/speech/client/v1/*` | Shared browser client assets | Public through Caddy |
-| `/speech/api/*` | Management API | Hidden by Caddy; backend only |
-| `/speech/healthz` | Readiness | Hidden by Caddy; backend only |
+| `GET /speech/recognition` | WebSocket recognition session (STT or KWS) | `edge-capability` (edge-public, capability-gated) |
+| `POST /speech/synthesis` | Streaming TTS (release image) | `edge-capability` (edge-public, capability-gated) |
+| `/speech/client/v1/*` | Shared browser client assets | `edge-anonymous` (edge-public, versioned assets) |
+| `/speech/api/*` | Management API | `backend-only` (hidden by Caddy) |
+| `/speech/healthz` | Readiness | `backend-only` (hidden by Caddy) |
 
 Caddy forwards `/speech/*` to `speech:${SPEECH_PORT:-8083}` with streaming
 flushing and gzip disabled. No host port is published.
@@ -339,7 +358,7 @@ existing env file.
 |---|---|
 | G1 | Phase 1 host smoke passes; STT/KWS latency and resource limits are acceptable; no persistence verified. |
 | G2 | Phase 2 TTS model/license is approved; the complete release image passes TTS and resource smoke: time-to-first-audio, full playback, cancellation, and four separate recognition sessions plus TTS within the accepted profile. “Concurrent recognition” means separate sessions, never STT+KWS on one connection. |
-| G3 | Phase 3 remote-dev integration passes on Android Chrome and desktop Chrome; AEC/interrupt behavior is accepted. |
+| G3 | Phase 3 browser-client integration passes on Android Chrome and desktop Chrome; AEC/interrupt behavior is accepted. |
 | G4 | Phase 4 has its own design and operator approval. |
 
 Phase 1 is complete and G1 passed on the host. Phase 2 is complete and G2
@@ -592,16 +611,18 @@ on one connection.
 
 ## Security boundaries
 
-- The service is backend-only; Caddy is the only ingress and hides management
-  and health paths.
+- Management and health are backend-only; recognition and synthesis are
+  edge-public and capability-gated, and the client assets are edge-public and
+  anonymous. Caddy is the only ingress and hides management and health paths.
+  See the [Service Exposure Model](service-exposure.md).
 - `Origin`, when present on the recognition handshake, must exactly equal
   `SPEECH_PUBLIC_ORIGIN`; an absent origin is accepted for non-browser scripted
   clients (browsers always send one). On synthesis, a present `Origin` must
   match; a missing origin is accepted for direct backend callers.
 - Capabilities are bearer tokens for a trusted same-origin browser. Apps mint
-  them through an authenticated server BFF (for remote-dev,
-  `POST /api/speech/capability` with session, Origin, and CSRF checks); the
-  browser never receives the auth session token or the speech management token.
+  them through an authenticated server BFF endpoint with session, Origin, and
+  CSRF checks; the browser never receives the auth session token or the speech
+  management token.
   The service prevents concurrent JTI use but does not revoke already-minted
   capabilities on logout; short TTLs, TLS, origin checks, and per-JTI limits
   bound exposure.
@@ -613,9 +634,9 @@ on one connection.
 ## Related documents
 
 - [Deployment README](../README.md) — service topology, env ownership, backup.
+- [Service Exposure Model](service-exposure.md) — edge-public,
+  capability-gated, and backend-only classes and rationale.
 - [Deploy script](deploy-script.md) — seed and health stages.
 - [Auth server](auth-server.md) — capability/JWKS model.
 - [Browser client](../speech-server/clientassets/README.md) — controller
   API, notices, Opus policy, and tests.
-- [`agent-dev-env/rules/seeding-standards.md`](../../agent-dev-env/rules/seeding-standards.md)
-  — one-shot initialization rules.

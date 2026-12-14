@@ -54,9 +54,23 @@ The current design is session-rooted and asymmetric:
      -H "Authorization: Bearer <sessionToken>"
    ```
 
-The auth service is **backend-only**: Caddy answers 404 for every public
-`/auth/*` path except the exact public JWKS route. The app proxies login and
-session handling from its own server actions/route handlers.
+The auth service is a **backend-only control plane**: Caddy answers 404 for
+every public `/auth/*` path except the exact public JWKS route. The app proxies
+login and session handling from its own server actions/route handlers.
+
+## Exposure
+
+**Class:** `backend-only` control plane, plus `edge-public-key` for
+`/.well-known/jwks.json`. See the
+[Service Exposure Model](service-exposure.md).
+
+Auth owns credentials, sessions, management, and signing keys, so browsers
+must never call it directly. The app proxies login, session, logout, and
+capability minting over the backend network; only the public key document is
+edge-readable, because every verifier needs it to validate tokens locally.
+The trade-off is an app hop for session actions and coupling to app
+availability, in exchange for no public auth API, no CORS surface, and one
+browser cookie owned by the app.
 
 ## Architecture
 

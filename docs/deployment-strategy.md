@@ -98,6 +98,10 @@ User (203.0.113.42)
 
 Client-IP handling (which headers are trusted, and by which service) is documented in [client-ip.md](client-ip.md). The app sees the real client IP from `CF-Connecting-IP`; `X-Forwarded-For` is never trusted.
 
+Which routes are edge-public, capability-gated, or backend-only — and why — is
+owned by the [Service Exposure Model](service-exposure.md). Network topology
+and routing here; exposure decisions there.
+
 ## 5. Deployment Interface
 
 The `web-deploy-env` submodule acts as a toolkit for your project:

@@ -35,6 +35,22 @@ It also accepts an optional `X-Allowed-Kinds` header (comma-separated `image,vid
 
 `X-Visibility` sets the stored asset visibility: `public` (the default when absent) or `private`. Any other value returns `400 invalid_visibility`; the endpoint does not fall back to public.
 
+## Exposure
+
+**Classes:** `edge-anonymous` for public reads, `edge-capability` for private
+reads and uploads, and `backend-only` for the management API and health. See
+the [Service Exposure Model](service-exposure.md).
+
+The split follows the data. Public media needs an immutable, cacheable URL and
+browser-native `Range`/`HEAD` behavior, so the app must not proxy it. Private
+media needs named access without a public URL, so auth issues a short-lived
+capability and the service enforces its scope at the storage boundary.
+Management, references, settings, and health stay on the backend network.
+The trade-off is a deliberately public namespace and a larger edge surface;
+visibility checks, capability TTL/scope, `no-store` on private responses, and
+rate/upload limits bound it. Auth remains the only signer, and the app stays
+out of the media byte path.
+
 ## Architecture
 
 ```
