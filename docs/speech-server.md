@@ -141,8 +141,9 @@ controller.stop();
 - While TTS plays, the client switches to KWS and suppresses STT when KWS and
   echo cancellation are available. If AEC is unavailable or reports false,
   interruption is disabled with an `aec_unavailable` notice and recognition is
-  half-duplex. The spoken-window echo guard ignores keyword events derived from
-  the text being spoken, so synthesis cannot interrupt itself.
+  half-duplex. Echo cancellation is the only echo defense; keyword events are
+  never filtered by the text being spoken, so a genuine `stop` or `cancel`
+  interrupts even when the reply says the same word.
 - Capabilities are fetched with `POST`, `credentials: "same-origin"`, and
   `cache: "no-store"`. The client never receives an auth session token or the
   speech management token.

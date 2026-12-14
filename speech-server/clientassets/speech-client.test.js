@@ -209,11 +209,74 @@ test('error frames surface their stable code', () => {
   assert.equal(JSON.parse(new TextDecoder().decode(frames[0].payload)).error, 'synthesis_failed');
 });
 
-test('spoken-window echo guard matches only words in the spoken text', () => {
-  assert.equal(helpers.matchesSpokenText('stop', 'stop', 'Please stop the music.'), true);
-  assert.equal(helpers.matchesSpokenText('cancel', 'cancel', 'Please stop the music.'), false);
-  assert.equal(helpers.matchesSpokenText('stop', 'stop the music', 'Please stop the music.'), true);
-  assert.equal(helpers.matchesSpokenText('stop', 'stop', 'Stopwatch is ready.'), false);
+test('keyword events are not filtered by the text being spoken', async () => {
+  const keywords = [];
+  const env = installFakeEnvironment({
+    fetch: async (call) => {
+      if (call === 1) {
+        const caps = validCapabilities();
+        const farFuture = Math.floor(Date.now() / 1000) + 3600;
+        caps.stt.expiresAt = farFuture;
+        caps.kws.expiresAt = farFuture;
+        caps.tts.expiresAt = farFuture;
+        return { ok: true, status: 200, json: async () => caps };
+      }
+      const stream = concat([frame(0x01, new Uint8Array([1, 2, 3])), frame(0x02)]);
+      let sent = false;
+      return {
+        ok: true,
+        status: 200,
+        headers: {
+          get(name) {
+            if (name === 'Content-Type') return 'application/vnd.speech.opus-frames';
+            if (name === 'X-Speech-Sample-Rate') return '48000';
+            return null;
+          }
+        },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (sent) return { done: true };
+                sent = true;
+                return { done: false, value: stream };
+              },
+              async cancel() {}
+            };
+          }
+        }
+      };
+    }
+  });
+  const controller = SpeechClient.createSpeechController({
+    capabilityUrl: '/api/speech/capability',
+    stt: { enabled: true },
+    kws: { profile: 'interrupt', onKeyword: (keyword) => keywords.push(keyword) },
+    tts: { enabled: true, interrupt: true }
+  });
+  try {
+    const started = controller.start();
+    await env.settle();
+    const socket = env.websockets[0];
+    socket.emitOpen();
+    socket.emitMessage({ type: 'ready', mode: 'stt' });
+    assert.equal((await started).started, true);
+
+    const speaking = controller.speak('Please stop the music.');
+    speaking.catch(() => {});
+    await env.settle();
+    socket.emitMessage({ type: 'ready', mode: 'kws' });
+    await env.settle();
+
+    socket.emitMessage({ type: 'keyword', profile: 'interrupt', id: 'stop', phrase: 'stop' });
+    await env.settle();
+
+    assert.deepEqual(keywords, [{ profile: 'interrupt', id: 'stop' }]);
+    await assert.rejects(speaking, (error) => error.code === 'interrupted');
+  } finally {
+    controller.stop();
+    env.restore();
+  }
 });
 
 function loadWorklet(sampleRate) {
@@ -491,7 +554,9 @@ function installFakeEnvironment(options) {
   const names = [
     'AudioContext',
     'AudioEncoder',
+    'AudioDecoder',
     'AudioData',
+    'EncodedAudioChunk',
     'AudioWorkletNode',
     'WebSocket',
     'fetch',
@@ -586,6 +651,17 @@ function installFakeEnvironment(options) {
     this.close = () => { this.state = 'closed'; };
     this.createMediaStreamSource = () => ({ connect() {}, disconnect() {} });
     this.createGain = () => ({ gain: { value: 1 }, connect() {}, disconnect() {} });
+    this.createBuffer = (channels, length) => ({
+      getChannelData: () => new Float32Array(length)
+    });
+    this.createBufferSource = () => ({
+      buffer: null,
+      onended: null,
+      connect() {},
+      disconnect() {},
+      start() {},
+      stop() {}
+    });
   }
 
   function FakeAudioWorkletNode() {
@@ -595,6 +671,42 @@ function installFakeEnvironment(options) {
   }
 
   function FakeAudioData() {}
+
+  class FakeEncodedAudioChunk {
+    constructor(init) {
+      this.type = init.type;
+      this.timestamp = init.timestamp;
+      this.duration = init.duration;
+      this.data = init.data;
+    }
+  }
+
+  class FakeAudioDecoder {
+    static isConfigSupported() {
+      return Promise.resolve({ supported: true });
+    }
+    constructor(handlers) {
+      this.handlers = handlers || {};
+      this.state = 'unconfigured';
+    }
+    configure() {
+      this.state = 'configured';
+    }
+    decode() {
+      if (this.handlers.output) {
+        this.handlers.output({
+          numberOfChannels: 1,
+          numberOfFrames: 960,
+          copyTo(target) { target.fill(0.1); },
+          close() {}
+        });
+      }
+    }
+    async flush() {}
+    close() {
+      this.state = 'closed';
+    }
+  }
 
   function makeTrack() {
     const track = {
@@ -623,7 +735,9 @@ function installFakeEnvironment(options) {
 
   globalObject.AudioContext = FakeAudioContext;
   globalObject.AudioEncoder = FakeAudioEncoder;
+  globalObject.AudioDecoder = FakeAudioDecoder;
   globalObject.AudioData = FakeAudioData;
+  globalObject.EncodedAudioChunk = FakeEncodedAudioChunk;
   globalObject.AudioWorkletNode = FakeAudioWorkletNode;
   globalObject.WebSocket = FakeWebSocket;
   globalObject.fetch = fakeFetch;

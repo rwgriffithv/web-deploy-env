@@ -82,10 +82,9 @@ with a `keyword_profile_mismatch` notice.
   AEC are available. Keyword events can interrupt playback when
   `tts.interrupt` is enabled; the client stops playback and aborts synthesis
   before invoking `onKeyword`. After drain it returns to STT.
-- The spoken-window echo guard ignores keyword events whose ID or phrase also
-  appears in the text currently being spoken (and for a short tail after
-  playback), so synthesis audio cannot interrupt itself. AEC remains the
-  primary echo defense.
+- Echo cancellation is the only echo defense. Keyword events are never
+  filtered by the text being spoken, so a spoken `stop` or `cancel` interrupts
+  playback even when the reply contains the same word.
 - If `getSettings().echoCancellation` is not `true`, interruption is disabled
   with an `aec_unavailable` notice and recognition is half-duplex: capture
   frames and callbacks are suppressed while TTS plays.

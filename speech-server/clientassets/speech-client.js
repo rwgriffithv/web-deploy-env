@@ -34,7 +34,6 @@
   var RECONNECT_BASE_MS = 500;
   var RECONNECT_MAX_MS = 10000;
   var START_TIMEOUT_MS = 15000;
-  var ECHO_GUARD_TAIL_MS = 500;
   var PLAYBACK_JITTER_SECONDS = 0.05;
   var TTS_BUSY_RETRIES = 2;
   var TTS_BUSY_DELAY_MS = 750;
@@ -413,25 +412,6 @@
     }
   }
 
-  function normalizeSpokenText(value) {
-    return String(value || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9']+/g, ' ')
-      .replace(/^ +| +$/g, '');
-  }
-
-  function matchesSpokenText(id, phrase, spokenText) {
-    var haystack = ' ' + normalizeSpokenText(spokenText) + ' ';
-    var candidates = [id, phrase];
-    for (var i = 0; i < candidates.length; i += 1) {
-      var needle = normalizeSpokenText(candidates[i]);
-      if (needle !== '' && haystack.indexOf(' ' + needle + ' ') !== -1) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   function createSynthesisParser() {
     var buffer = new Uint8Array(0);
     var complete = false;
@@ -530,9 +510,6 @@
     };
 
     var ttsActive = false;
-    var ttsAudible = false;
-    var echoGuardUntil = 0;
-    var echoGuardText = '';
     var activePlayback = null;
 
     function emitNotice(notice) {
@@ -939,15 +916,6 @@
         if (typeof event.profile !== 'string' || typeof event.id !== 'string') {
           return;
         }
-        // Spoken-window echo guard: ignore a keyword that is also present in
-        // the text currently being spoken. AEC is the primary defense; this
-        // guard only prevents the synthesis audio from interrupting itself.
-        if ((ttsAudible || Date.now() < echoGuardUntil) && echoGuardText !== '') {
-          var phrase = typeof event.phrase === 'string' ? event.phrase : '';
-          if (matchesSpokenText(event.id, phrase, echoGuardText)) {
-            return;
-          }
-        }
         if (ttsActive && monitorDuringTts && config.tts.interrupt) {
           stopSpeaking('interrupted');
         }
@@ -1209,8 +1177,6 @@
 
     function startTtsMode() {
       ttsActive = true;
-      ttsAudible = false;
-      echoGuardUntil = 0;
       monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
       syncMode();
     }
@@ -1220,10 +1186,6 @@
         return;
       }
       ttsActive = false;
-      if (ttsAudible) {
-        echoGuardUntil = Date.now() + ECHO_GUARD_TAIL_MS;
-      }
-      ttsAudible = false;
       syncMode();
     }
 
@@ -1262,7 +1224,6 @@
       playback.abortController.abort();
       stopPlaybackSources(playback);
       endTtsMode();
-      echoGuardText = '';
       var error = speechError(reason || 'interrupted', 'Speech playback was interrupted.');
       if (playback.reject) {
         playback.reject(error);
@@ -1451,7 +1412,6 @@
         playback.reject = reject;
       });
       result.catch(function () {});
-      echoGuardText = normalizeSpokenText(text);
       startTtsMode();
       try {
         var response = await Promise.race([
@@ -1488,7 +1448,6 @@
                 }
               };
               source.start(startAt);
-              ttsAudible = true;
             } catch (error) {
               if (!playback.aborted && activePlayback === playback && playback.reject) {
                 playback.reject(error);
@@ -1628,9 +1587,6 @@
         audioCtx = null;
       }
       ttsActive = false;
-      ttsAudible = false;
-      echoGuardUntil = 0;
-      echoGuardText = '';
       monitorDuringTts = false;
       encoderFailed = false;
       droppedMs = 0;
@@ -1802,8 +1758,7 @@
       buildRecognitionUrl: buildRecognitionUrl,
       normalizeConfig: normalizeConfig,
       captureEncoderConfig: captureEncoderConfig,
-      decoderConfig: decoderConfig,
-      matchesSpokenText: matchesSpokenText
+      decoderConfig: decoderConfig
     }
   };
 
