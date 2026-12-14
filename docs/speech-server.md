@@ -16,7 +16,7 @@ only supported language.
 |---|---|---|
 | `GET /speech/recognition` | WebSocket recognition session (STT or KWS) | Public through Caddy |
 | `POST /speech/synthesis` | Streaming TTS (release image) | Public through Caddy |
-| `/speech/client/*` | Shared browser client assets (Phase 3) | Public through Caddy |
+| `/speech/client/v1/*` | Shared browser client assets | Public through Caddy |
 | `/speech/api/*` | Management API | Hidden by Caddy; backend only |
 | `/speech/healthz` | Readiness | Hidden by Caddy; backend only |
 
@@ -69,6 +69,67 @@ non-browser scripted clients (browsers always send one).
 
 The session cap is
 `min(presented max_session_seconds, token expiries, settings.max_session_seconds)`.
+
+## Browser client (Phase 3)
+
+The speech image owns the shared browser client and serves it from the
+versioned public route. Consumers load it through the same-origin reverse
+proxy; they do not vendor, fork, or re-bundle it.
+
+| Asset | Purpose |
+|---|---|
+| `/speech/client/v1/speech-client.js` | Strict-mode IIFE exposing `window.SpeechClient` |
+| `/speech/client/v1/capture-worklet.js` | 48 kHz capture/resample worklet loaded by the client |
+
+Both are embedded in the binary, served with JavaScript MIME types, immutable
+caching, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy:
+default-src 'none'`. No authentication or CORS headers are added; the browser
+loads them from the deployment's own origin.
+
+`SpeechClient.createSpeechController(options)` accepts a capability endpoint
+and independent `stt`, `kws`, and `tts` blocks:
+
+```js
+const controller = window.SpeechClient.createSpeechController({
+  capabilityUrl: "/api/speech/capability",
+  capabilityHeaders: { "X-CSRF-Token": csrf }, // optional
+  stt: { enabled: true, onPartial, onFinal },
+  kws: { profile: "interrupt", duringTts: true, onKeyword },
+  tts: { enabled: true, interrupt: true, onError },
+  onNotice(notice) {}
+});
+await controller.start();
+await controller.speak("Answer text.");
+controller.stopSpeaking();
+controller.stop();
+```
+
+- `start()` fetches `{ stt, kws, tts, modes }` from the capability endpoint and
+  validates it strictly. Missing capabilities disable the affected feature with
+  a `capability_missing` notice; a KWS profile mismatch disables KWS.
+- The client has one codec: Opus. Capture uses WebCodecs `AudioEncoder` at
+  48 kHz through the AudioWorklet; playback uses `AudioDecoder` and an
+  `AudioContext`. There is no PCM16 path, no browser
+  `SpeechRecognition`/`speechSynthesis` fallback, and no silent codec change.
+- Before starting an enabled feature the controller checks WebCodecs Opus
+  support. Unsupported capture disables STT and KWS; unsupported playback
+  disables TTS. If nothing remains enabled, `start()` resolves with
+  `speech: false` and starts no microphone, socket, or audio resource.
+- `onPartial`/`onFinal` receive raw `speech.v1` text; `onKeyword` receives
+  `{ profile, id }`. `speak()` resolves after the `0x02` complete frame and
+  playback drain; `0x03`, truncated streams, and decode failures reject.
+  `stopSpeaking()` aborts synthesis and returns recognition to STT.
+- While TTS plays, the client switches to KWS and suppresses STT when KWS and
+  echo cancellation are available. If AEC is unavailable or reports false,
+  interruption is disabled with an `aec_unavailable` notice and recognition is
+  half-duplex. The spoken-window echo guard ignores keyword events derived from
+  the text being spoken, so synthesis cannot interrupt itself.
+- Capabilities are fetched with `POST`, `credentials: "same-origin"`, and
+  `cache: "no-store"`. The client never receives an auth session token or the
+  speech management token.
+
+The full controller, notice, and test contract is in
+[`clientassets/README.md`](../speech-server/clientassets/README.md).
 
 ## Recognition protocol (v1)
 
@@ -537,9 +598,13 @@ on one connection.
   `SPEECH_PUBLIC_ORIGIN`; an absent origin is accepted for non-browser scripted
   clients (browsers always send one). On synthesis, a present `Origin` must
   match; a missing origin is accepted for direct backend callers.
-- Capabilities are bearer tokens for a trusted same-origin browser. The service
-  prevents concurrent JTI use but does not revoke already-minted capabilities
-  on logout; short TTLs, TLS, origin checks, and per-JTI limits bound exposure.
+- Capabilities are bearer tokens for a trusted same-origin browser. Apps mint
+  them through an authenticated server BFF (for remote-dev,
+  `POST /api/speech/capability` with session, Origin, and CSRF checks); the
+  browser never receives the auth session token or the speech management token.
+  The service prevents concurrent JTI use but does not revoke already-minted
+  capabilities on logout; short TTLs, TLS, origin checks, and per-JTI limits
+  bound exposure.
 - `CF-Connecting-IP` is not used for identity. Client-supplied identity headers
   are never trusted.
 - No audio, transcript, detected phrase, confirmation text, or TTS input text is
@@ -550,5 +615,7 @@ on one connection.
 - [Deployment README](../README.md) — service topology, env ownership, backup.
 - [Deploy script](deploy-script.md) — seed and health stages.
 - [Auth server](auth-server.md) — capability/JWKS model.
+- [Browser client](../speech-server/clientassets/README.md) — controller
+  API, notices, Opus policy, and tests.
 - [`agent-dev-env/rules/seeding-standards.md`](../../agent-dev-env/rules/seeding-standards.md)
   — one-shot initialization rules.
