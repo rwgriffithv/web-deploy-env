@@ -1,0 +1,322 @@
+// Package config loads deployment configuration from the environment.
+// Runtime-tunable policy lives in the database-backed settings store, seeded
+// from these values on first boot.
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Env is an environment lookup. The boolean reports whether the variable is
+// present, so an explicitly empty value can differ from an unset one where the
+// plan gives that meaning (the keyword-profile seed).
+type Env func(string) (string, bool)
+
+// Config is the process-level configuration. These values belong to the
+// process or deployment and cannot change without a restart or rebuild; live
+// policy lives in the settings store.
+type Config struct {
+	Host         string
+	Port         int
+	PublicOrigin string
+
+	AuthServiceURL string
+	AuthJWKSURL    string
+	AuthAudience   string
+
+	APIToken string
+
+	DataDir string
+	DBPath  string
+
+	KWSModelDir string
+	ASRModelDir string
+	TTSModelDir string
+
+	TTSVoiceID          string
+	TTSThreads          int
+	TTSMaxConcurrency   int
+	TTSSentenceMaxChars int
+	TTSRequestTimeout   time.Duration
+	TTSWriteIdleTimeout time.Duration
+	TTSMaxBodyBytes     int
+	KWSMaxActivePaths   int
+	ASREndpointRule1    time.Duration
+	ASREndpointRule2    time.Duration
+	ASREndpointRule3    time.Duration
+	ModelThreads        int
+	LogLevel            string
+	SettingsSeeds       map[string]string
+	ProfileSeed         ProfileSeed
+}
+
+// ProfileSeed is the raw first-boot keyword-profile configuration. The
+// settings package validates it and creates the profile only when Keywords is
+// non-empty.
+type ProfileSeed struct {
+	ID       string
+	Label    string
+	Purpose  string
+	Keywords string
+	Match    string
+	Confirm  string
+}
+
+var audiencePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+var logLevels = map[string]struct{}{
+	"debug": {}, "info": {}, "warn": {}, "error": {},
+}
+
+func stringEnv(env Env, name, fallback string) string {
+	if raw, ok := env(name); ok {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			return trimmed
+		}
+	}
+	return fallback
+}
+
+func intEnv(env Env, name string, fallback int) (int, error) {
+	raw, ok := env(name)
+	raw = strings.TrimSpace(raw)
+	if !ok || raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return value, nil
+}
+
+// intRangeEnv parses an optional integer and rejects values outside an
+// explicit inclusive range.
+func intRangeEnv(env Env, name string, fallback, minValue, maxValue int) (int, error) {
+	raw, ok := env(name)
+	raw = strings.TrimSpace(raw)
+	if !ok || raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < minValue || value > maxValue {
+		return 0, fmt.Errorf("%s must be an integer between %d and %d", name, minValue, maxValue)
+	}
+	return value, nil
+}
+
+// secondsEnv parses an optional positive duration expressed in seconds.
+func secondsEnv(env Env, name string, fallback, minValue, maxValue int) (time.Duration, error) {
+	value, err := intRangeEnv(env, name, fallback, minValue, maxValue)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(value) * time.Second, nil
+}
+
+// originEnv validates an absolute HTTP(S) origin with no path, query, or
+// fragment. Trailing slashes are removed so derived URLs stay canonical.
+func originEnv(name, raw string) (string, error) {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		return "", fmt.Errorf("%s is required", name)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
+		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return "", fmt.Errorf("%s must be an absolute http(s) origin with no path, query, or fragment", name)
+	}
+	return raw, nil
+}
+
+// absoluteURLEnv validates an absolute HTTP(S) URL with no query, fragment, or
+// embedded credentials. Paths are allowed for JWKS endpoints.
+func absoluteURLEnv(name, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
+		parsed.Fragment != "" {
+		return "", fmt.Errorf("%s must be an absolute http(s) URL with no query, fragment, or credentials", name)
+	}
+	return raw, nil
+}
+
+// insideDir reports whether path is strictly inside dir. The backup volume and
+// the no-persistence assertion cover dir, so the database must live under it.
+func insideDir(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+// trimmedEnv normalizes a raw setting seed at the environment boundary, so the
+// settings store can parse `SPEECH_KWS_SCORE=" 3.0 "` like `3.0`.
+func trimmedEnv(env Env, name string) string {
+	raw, _ := env(name)
+	return strings.TrimSpace(raw)
+}
+
+func Load(env Env) (Config, error) {
+	port, err := intRangeEnv(env, "SPEECH_PORT", 8083, 1, 65535)
+	if err != nil {
+		return Config{}, err
+	}
+	publicOrigin, err := originEnv("SPEECH_PUBLIC_ORIGIN", stringEnv(env, "SPEECH_PUBLIC_ORIGIN", ""))
+	if err != nil {
+		return Config{}, err
+	}
+	authServiceURL, err := originEnv("SPEECH_AUTH_SERVICE_URL", stringEnv(env, "SPEECH_AUTH_SERVICE_URL", "http://auth:8082"))
+	if err != nil {
+		return Config{}, err
+	}
+	authJWKSURL, err := absoluteURLEnv(
+		"SPEECH_AUTH_JWKS_URL",
+		stringEnv(env, "SPEECH_AUTH_JWKS_URL", authServiceURL+"/auth/api/v1/jwks.json"),
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	authAudience := stringEnv(env, "SPEECH_AUTH_AUDIENCE", "speech")
+	if !audiencePattern.MatchString(authAudience) {
+		return Config{}, fmt.Errorf("SPEECH_AUTH_AUDIENCE must match %s", audiencePattern)
+	}
+
+	dataDir, err := filepath.Abs(stringEnv(env, "SPEECH_DATA_DIR", "/app/data/speech"))
+	if err != nil {
+		return Config{}, err
+	}
+	dbPath, err := filepath.Abs(stringEnv(env, "SPEECH_DB_PATH", "/app/data/speech/db/speech.db"))
+	if err != nil {
+		return Config{}, err
+	}
+	if !insideDir(dataDir, dbPath) {
+		return Config{}, fmt.Errorf("SPEECH_DB_PATH %q must be inside SPEECH_DATA_DIR %q", dbPath, dataDir)
+	}
+
+	ttsMaxConcurrency, err := intEnv(env, "SPEECH_TTS_MAX_CONCURRENCY", 1)
+	if err != nil {
+		return Config{}, err
+	}
+	if ttsMaxConcurrency != 1 {
+		return Config{}, fmt.Errorf("SPEECH_TTS_MAX_CONCURRENCY must be 1 in v1")
+	}
+	ttsThreads, err := intRangeEnv(env, "SPEECH_TTS_THREADS", 1, 1, 64)
+	if err != nil {
+		return Config{}, err
+	}
+	ttsSentenceMaxChars, err := intRangeEnv(env, "SPEECH_TTS_SENTENCE_MAX_CHARS", 300, 1, 4000)
+	if err != nil {
+		return Config{}, err
+	}
+	ttsRequestTimeout, err := secondsEnv(env, "SPEECH_TTS_REQUEST_TIMEOUT_SECONDS", 120, 1, 600)
+	if err != nil {
+		return Config{}, err
+	}
+	ttsWriteIdleTimeout, err := secondsEnv(env, "SPEECH_TTS_WRITE_IDLE_TIMEOUT_SECONDS", 30, 1, 300)
+	if err != nil {
+		return Config{}, err
+	}
+	ttsMaxBodyBytes, err := intRangeEnv(env, "SPEECH_TTS_MAX_BODY_BYTES", 32768, 1024, 1024*1024)
+	if err != nil {
+		return Config{}, err
+	}
+	kwsMaxActivePaths, err := intRangeEnv(env, "SPEECH_KWS_MAX_ACTIVE_PATHS", 4, 1, 32)
+	if err != nil {
+		return Config{}, err
+	}
+	asrRule1, err := intRangeEnv(env, "SPEECH_ASR_ENDPOINT_RULE1_MS", 2400, 0, 60000)
+	if err != nil {
+		return Config{}, err
+	}
+	asrRule2, err := intRangeEnv(env, "SPEECH_ASR_ENDPOINT_RULE2_MS", 1200, 0, 60000)
+	if err != nil {
+		return Config{}, err
+	}
+	asrRule3, err := intRangeEnv(env, "SPEECH_ASR_ENDPOINT_RULE3_S", 20, 0, 600)
+	if err != nil {
+		return Config{}, err
+	}
+	modelThreads, err := intRangeEnv(env, "SPEECH_MODEL_THREADS", 1, 1, 64)
+	if err != nil {
+		return Config{}, err
+	}
+	logLevel := strings.ToLower(stringEnv(env, "SPEECH_LOG_LEVEL", "info"))
+	if _, ok := logLevels[logLevel]; !ok {
+		return Config{}, fmt.Errorf("SPEECH_LOG_LEVEL must be one of debug, info, warn, error")
+	}
+
+	// The documented default profile is used only when the variable is
+	// absent. An explicitly empty value ships no profile.
+	profileKeywords := "stop,cancel"
+	if raw, ok := env("SPEECH_KWS_SEED_KEYWORDS"); ok {
+		profileKeywords = strings.TrimSpace(raw)
+	}
+	apiToken, _ := env("SPEECH_API_TOKEN")
+
+	return Config{
+		Host:                stringEnv(env, "SPEECH_HOST", "0.0.0.0"),
+		Port:                port,
+		PublicOrigin:        publicOrigin,
+		AuthServiceURL:      authServiceURL,
+		AuthJWKSURL:         authJWKSURL,
+		AuthAudience:        authAudience,
+		APIToken:            strings.TrimSpace(apiToken),
+		DataDir:             dataDir,
+		DBPath:              dbPath,
+		KWSModelDir:         filepath.Clean(stringEnv(env, "SPEECH_KWS_MODEL_DIR", "/app/models/kws")),
+		ASRModelDir:         filepath.Clean(stringEnv(env, "SPEECH_ASR_MODEL_DIR", "/app/models/asr")),
+		TTSModelDir:         filepath.Clean(stringEnv(env, "SPEECH_TTS_MODEL_DIR", "/app/models/tts")),
+		TTSVoiceID:          stringEnv(env, "SPEECH_TTS_VOICE_ID", "en_US-lessac-medium"),
+		TTSThreads:          ttsThreads,
+		TTSMaxConcurrency:   ttsMaxConcurrency,
+		TTSSentenceMaxChars: ttsSentenceMaxChars,
+		TTSRequestTimeout:   ttsRequestTimeout,
+		TTSWriteIdleTimeout: ttsWriteIdleTimeout,
+		TTSMaxBodyBytes:     ttsMaxBodyBytes,
+		KWSMaxActivePaths:   kwsMaxActivePaths,
+		ASREndpointRule1:    time.Duration(asrRule1) * time.Millisecond,
+		ASREndpointRule2:    time.Duration(asrRule2) * time.Millisecond,
+		ASREndpointRule3:    time.Duration(asrRule3) * time.Second,
+		ModelThreads:        modelThreads,
+		LogLevel:            logLevel,
+		SettingsSeeds: map[string]string{
+			"kws_score":                  trimmedEnv(env, "SPEECH_KWS_SCORE"),
+			"kws_threshold":              trimmedEnv(env, "SPEECH_KWS_THRESHOLD"),
+			"kws_confirm_timeout_ms":     trimmedEnv(env, "SPEECH_KWS_CONFIRM_TIMEOUT_MS"),
+			"kws_confirm_window_ms":      trimmedEnv(env, "SPEECH_KWS_CONFIRM_WINDOW_MS"),
+			"kws_confirm_silence_ms":     trimmedEnv(env, "SPEECH_KWS_CONFIRM_SILENCE_MS"),
+			"kws_confirm_budget_per_10s": trimmedEnv(env, "SPEECH_KWS_CONFIRM_BUDGET_PER_10S"),
+			"kws_ring_buffer_ms":         trimmedEnv(env, "SPEECH_KWS_RING_BUFFER_MS"),
+			"asr_partial_interval_ms":    trimmedEnv(env, "SPEECH_ASR_PARTIAL_INTERVAL_MS"),
+			"max_sessions":               trimmedEnv(env, "SPEECH_MAX_SESSIONS"),
+			"max_sessions_per_subject":   trimmedEnv(env, "SPEECH_MAX_SESSIONS_PER_SUBJECT"),
+			"max_session_seconds":        trimmedEnv(env, "SPEECH_MAX_SESSION_SECONDS"),
+			"max_frame_bytes":            trimmedEnv(env, "SPEECH_MAX_FRAME_BYTES"),
+			"max_queued_audio_ms":        trimmedEnv(env, "SPEECH_MAX_QUEUED_AUDIO_MS"),
+			"idle_timeout_seconds":       trimmedEnv(env, "SPEECH_IDLE_TIMEOUT_SECONDS"),
+			"mode_switches_per_minute":   trimmedEnv(env, "SPEECH_MODE_SWITCHES_PER_MINUTE"),
+			"tts_speed":                  trimmedEnv(env, "SPEECH_TTS_SPEED"),
+			"tts_max_chars":              trimmedEnv(env, "SPEECH_TTS_MAX_CHARS"),
+			"tts_requests_per_minute":    trimmedEnv(env, "SPEECH_TTS_REQUESTS_PER_MINUTE"),
+		},
+		ProfileSeed: ProfileSeed{
+			ID:       stringEnv(env, "SPEECH_KWS_SEED_PROFILE_ID", "interrupt"),
+			Label:    stringEnv(env, "SPEECH_KWS_SEED_PROFILE_LABEL", "Interrupt"),
+			Purpose:  stringEnv(env, "SPEECH_KWS_SEED_PROFILE_PURPOSE", "interrupt"),
+			Keywords: profileKeywords,
+			Match:    stringEnv(env, "SPEECH_KWS_SEED_MATCH", "standalone"),
+			Confirm:  stringEnv(env, "SPEECH_KWS_SEED_CONFIRM", "asr"),
+		},
+	}, nil
+}

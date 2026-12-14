@@ -4,4 +4,5 @@ use (
 	./auth-server
 	./go-authkit
 	./media-server
+	./speech-server
 )

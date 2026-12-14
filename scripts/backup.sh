@@ -43,6 +43,7 @@ BACKUP_DIR="${BACKUP_DIR:-./backups}"
 HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data/app}"
 HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
 HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
+HOST_SPEECH_DATA_DIR="${HOST_SPEECH_DATA_DIR:-./data/speech}"
 ROTATION_KEEP="${BACKUP_ROTATION_KEEP:-7}"
 DRY_RUN="${BACKUP_DRY_RUN:-false}"
 
@@ -96,9 +97,12 @@ fi
 if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"; then
     fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
 fi
+if ! HOST_SPEECH_DATA_DIR="$(validate_or_fail HOST_SPEECH_DATA_DIR "$HOST_SPEECH_DATA_DIR")"; then
+    fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
+fi
 
-if [[ ! -d "$HOST_APP_DATA_DIR" && ! -d "$HOST_MEDIA_DATA_DIR" && ! -d "$HOST_AUTH_DATA_DIR" ]]; then
-    fail "None of '$HOST_APP_DATA_DIR', '$HOST_MEDIA_DATA_DIR', or '$HOST_AUTH_DATA_DIR' exists. Nothing to back up."
+if [[ ! -d "$HOST_APP_DATA_DIR" && ! -d "$HOST_MEDIA_DATA_DIR" && ! -d "$HOST_AUTH_DATA_DIR" && ! -d "$HOST_SPEECH_DATA_DIR" ]]; then
+    fail "None of '$HOST_APP_DATA_DIR', '$HOST_MEDIA_DATA_DIR', '$HOST_AUTH_DATA_DIR', or '$HOST_SPEECH_DATA_DIR' exists. Nothing to back up."
 fi
 
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S_%N")
@@ -122,6 +126,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
     log "[DRY-RUN] App data dir: $HOST_APP_DATA_DIR"
     log "[DRY-RUN] Media storage dir: $HOST_MEDIA_DATA_DIR"
     log "[DRY-RUN] Auth storage dir: $HOST_AUTH_DATA_DIR"
+    log "[DRY-RUN] Speech config dir: $HOST_SPEECH_DATA_DIR"
     log "[DRY-RUN] Would rotate backups older than $ROTATION_KEEP days"
     exit 0
 fi
@@ -134,6 +139,9 @@ mkdir -p "$BACKUP_DIR"
 
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/app-backup.XXXXXX")"
 mkdir -p "$STAGING_DIR/data/app/sqlite" "$STAGING_DIR/data/media" "$STAGING_DIR/data/auth"
+if [[ -d "$HOST_SPEECH_DATA_DIR" ]]; then
+    mkdir -p "$STAGING_DIR/data/speech"
+fi
 
 backup_sqlite_db() {
     local db_file="$1" dest_dir="$2" db_name dest_sql
@@ -212,6 +220,18 @@ if [[ -d "$HOST_AUTH_DATA_DIR" ]]; then
     done
 else
     warn "Auth storage dir '$HOST_AUTH_DATA_DIR' not found; skipping auth."
+fi
+
+# Speech config state: one settings/profile DB, no audio or transcripts.
+if [[ -d "$HOST_SPEECH_DATA_DIR" ]]; then
+    shopt -s nullglob
+    speech_dbs=("$HOST_SPEECH_DATA_DIR"/db/*.db)
+    shopt -u nullglob
+    for db_file in "${speech_dbs[@]}"; do
+        backup_sqlite_db "$db_file" "$STAGING_DIR/data/speech/db"
+    done
+else
+    warn "Speech config dir '$HOST_SPEECH_DATA_DIR' not found; skipping speech."
 fi
 
 ########################################

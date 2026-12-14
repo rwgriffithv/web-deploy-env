@@ -12,6 +12,7 @@ browser
   → Cloudflare Tunnel (cloudflared)
   → Caddy :80
       ├─ /media/*  → media:${MEDIA_PORT:-8081}   (edge-facing, backend network)
+      ├─ /speech/* → speech:${SPEECH_PORT:-8083} (edge-facing, backend network)
       ├─ /auth/*   → 404         (backend-only; no public route)
       └─ /*        → app:${APP_PORT:-3000}   (APP_PORT from PORT)
                        └─ X-Client-IP ─→ auth:${AUTH_PORT:-8082}  (backend-only)
@@ -21,7 +22,7 @@ browser
 
 | Header | Set by | Trusted | Never trusted |
 |---|---|---|---|
-| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | app via Caddy-only exposure (no socket peer check); media and auth only from a private peer — always a validated IP literal | any public peer |
+| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | app via Caddy-only exposure (no socket peer check); media and auth only from a private peer — always a validated IP literal; speech does not use it for identity | any public peer |
 | `X-Forwarded-For` | Proxies, append semantics | **nowhere** | everywhere |
 | `X-Client-IP` | The app (app tier) | auth only — from a private peer, validated | app, media, anything reaching Caddy |
 
@@ -87,4 +88,4 @@ This table is the requirement set, not a description of the demo app: the demo f
 
 - Bans in the auth service are **account-level** (`banned_until` on an identity), not IP-level. Any app that adds an IP-based block list must key it on the IP resolved here, never on a raw header.
 - Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Outside the deployed trust boundary, a local proxy may set forwarded headers; the services still only honor them from a private peer.
-- The resolution is pinned by unit tests in all three services: `src/lib/auth.test.ts`, `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`).
+- The resolution is pinned by unit tests in all three client-IP consumers: `src/lib/auth.test.ts`, `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`).

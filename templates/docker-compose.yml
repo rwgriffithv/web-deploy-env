@@ -59,14 +59,18 @@ services:
       - PORT=${PORT:-3000}
       - MEDIA_SERVICE_URL=http://media:${MEDIA_PORT:-8081}
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
+      - SPEECH_SERVICE_URL=http://speech:${SPEECH_PORT:-8083}
       # Shared service tokens: forwarded explicitly instead of loading .env
-      # into every container. The app calls both services, so it needs both.
+      # into every container. The app calls all three services, so it needs all three.
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
+      - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
+      - SPEECH_KWS_PROFILE=${SPEECH_KWS_PROFILE:-}
     networks:
       - backend
-    # deploy.sh runs the seed job after auth is healthy and before the new app
-    # release starts, so the app can boot with only its runtime configuration.
+    # deploy.sh runs the seed job after the backend services are healthy and
+    # before the new app release starts, so the app can boot with only its
+    # runtime configuration.
     depends_on:
       auth:
         condition: service_healthy
@@ -117,14 +121,19 @@ services:
       - DATABASE_URL=file:/app/data/app/sqlite/prod.db
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
       - MEDIA_SERVICE_URL=http://media:${MEDIA_PORT:-8081}
+      - SPEECH_SERVICE_URL=http://speech:${SPEECH_PORT:-8083}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
+      - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
+      - SPEECH_KWS_PROFILE=${SPEECH_KWS_PROFILE:-}
     networks:
       - backend
     depends_on:
       auth:
         condition: service_healthy
       media:
+        condition: service_healthy
+      speech:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
@@ -180,6 +189,56 @@ services:
       timeout: 10s
       retries: 3
       start_period: 15s
+
+  # The Speech Server (STT/KWS/TTS; backend-only, config-only volume)
+  speech:
+    build:
+      context: ./web-deploy-env
+      dockerfile: speech-server/Dockerfile
+      args:
+        - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
+    image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-speech:latest"
+    restart: unless-stopped
+    logging: *default-logging
+    labels:
+      <<: *deployment-labels
+      com.web-deploy-env.role: "speech"
+    volumes:
+      # Configuration only: settings and keyword profiles. No audio,
+      # transcripts, or TTS output are ever written here.
+      - ${HOST_SPEECH_DATA_DIR:-./data/speech}:/app/data/speech
+    env_file:
+      - .env.speech
+    environment:
+      - SPEECH_PORT=${SPEECH_PORT:-8083}
+      - SPEECH_PUBLIC_ORIGIN=https://${DOMAIN}
+      - SPEECH_AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
+      - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
+      - SPEECH_DATA_DIR=/app/data/speech
+      - SPEECH_DB_PATH=/app/data/speech/db/speech.db
+    networks:
+      - backend
+    depends_on:
+      auth:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/app/server", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # Native model load/warm-up is slower than the Go-only services.
+      start_period: 90s
+    # Provisional complete-service profile from the speech blueprint; tune
+    # with the host smoke (G1) and the TTS release smoke (G2).
+    mem_limit: 2g
+    cpus: 2.0
 
   # The Auth Server (identity only; apps own roles/permissions)
   auth:
@@ -239,6 +298,7 @@ services:
       - MEDIA_PORT=${MEDIA_PORT:-8081}
       - APP_PORT=${PORT:-3000}
       - AUTH_PORT=${AUTH_PORT:-8082}
+      - SPEECH_PORT=${SPEECH_PORT:-8083}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile
     depends_on:
@@ -247,6 +307,8 @@ services:
       media:
         condition: service_started
       auth:
+        condition: service_started
+      speech:
         condition: service_started
     networks:
       - frontend

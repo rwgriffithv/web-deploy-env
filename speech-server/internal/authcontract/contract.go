@@ -1,0 +1,138 @@
+// Package authcontract owns the speech service's capability contract. The
+// deployment seed copies the exposed purposes into auth; speech never reads the
+// auth purpose registry at runtime. The contract is code, so changing it is a
+// deploy rather than a runtime setting.
+package authcontract
+
+import (
+	"encoding/json"
+
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
+)
+
+const (
+	// Version is the wire version of the speech capability contract.
+	Version = 1
+	// Audience is the JWT audience for every speech capability.
+	Audience = "speech"
+
+	PurposeSTT = "speech_stt"
+	PurposeKWS = "speech_kws"
+	PurposeTTS = "speech_tts"
+
+	// DefaultTTLSeconds and MaxTTLSeconds bound every speech capability.
+	DefaultTTLSeconds = 600
+	MaxTTLSeconds     = 3600
+	// MaxMintsPerMinute bounds minting of each purpose.
+	MaxMintsPerMinute = 120
+)
+
+const (
+	sttSchema = `{
+		"required": ["max_session_seconds"],
+		"properties": {
+			"max_session_seconds": {"type": "integer", "minimum": 60, "maximum": 3600}
+		}
+	}`
+
+	kwsSchema = `{
+		"required": ["kws_profile", "max_session_seconds"],
+		"properties": {
+			"kws_profile": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
+			"max_session_seconds": {"type": "integer", "minimum": 60, "maximum": 3600}
+		}
+	}`
+
+	ttsSchema = `{
+		"required": ["max_chars", "max_requests"],
+		"properties": {
+			"max_chars": {"type": "integer", "minimum": 1, "maximum": 4000},
+			"max_requests": {"type": "integer", "minimum": 1, "maximum": 1000}
+		}
+	}`
+)
+
+var purposes = map[string]contract.Purpose{
+	PurposeSTT: {
+		Name:                 PurposeSTT,
+		Description:          "Stream one recognition session for STT.",
+		Audience:             Audience,
+		DefaultTTLSeconds:    DefaultTTLSeconds,
+		MaxTTLSeconds:        MaxTTLSeconds,
+		ClaimSchema:          json.RawMessage(sttSchema),
+		Revocable:            false,
+		RequireIntrospection: false,
+		MaxMintsPerMinute:    MaxMintsPerMinute,
+	},
+	PurposeKWS: {
+		Name:                 PurposeKWS,
+		Description:          "Stream one recognition session for keyword spotting with one profile.",
+		Audience:             Audience,
+		DefaultTTLSeconds:    DefaultTTLSeconds,
+		MaxTTLSeconds:        MaxTTLSeconds,
+		ClaimSchema:          json.RawMessage(kwsSchema),
+		Revocable:            false,
+		RequireIntrospection: false,
+		MaxMintsPerMinute:    MaxMintsPerMinute,
+	},
+	PurposeTTS: {
+		Name:                 PurposeTTS,
+		Description:          "Synthesize bounded text to streaming audio.",
+		Audience:             Audience,
+		DefaultTTLSeconds:    DefaultTTLSeconds,
+		MaxTTLSeconds:        MaxTTLSeconds,
+		ClaimSchema:          json.RawMessage(ttsSchema),
+		Revocable:            false,
+		RequireIntrospection: false,
+		MaxMintsPerMinute:    MaxMintsPerMinute,
+	},
+}
+
+// ReleasePurposes returns the three release purposes in contract order.
+func ReleasePurposes() []string {
+	return []string{PurposeSTT, PurposeKWS, PurposeTTS}
+}
+
+// Phase1Purposes returns the two purposes exposed by Phase 1 development
+// images. TTS is added to the contract in Phase 2.
+func Phase1Purposes() []string {
+	return []string{PurposeSTT, PurposeKWS}
+}
+
+func build(names []string) contract.Contract {
+	exposed := make([]contract.Purpose, 0, len(names))
+	for _, name := range names {
+		exposed = append(exposed, purposes[name])
+	}
+	return contract.Contract{Version: Version, Audience: Audience, Purposes: exposed}
+}
+
+// ReleaseContract is the full three-purpose contract implemented by the
+// release image.
+func ReleaseContract() contract.Contract {
+	return build(ReleasePurposes())
+}
+
+// Phase1Contract is the two-purpose contract exposed by Phase 1 development
+// images: speech_stt and speech_kws only.
+func Phase1Contract() contract.Contract {
+	return build(Phase1Purposes())
+}
+
+// Purpose returns one purpose definition by name.
+func Purpose(name string) (contract.Purpose, bool) {
+	purpose, ok := purposes[name]
+	return purpose, ok
+}
+
+// IsStreamPurpose reports whether name may be presented on the recognition
+// endpoint.
+func IsStreamPurpose(name string) bool {
+	return name == PurposeSTT || name == PurposeKWS
+}
+
+// IsSynthesisPurpose reports whether name may be presented on the synthesis
+// endpoint.
+func IsSynthesisPurpose(name string) bool {
+	return name == PurposeTTS
+}

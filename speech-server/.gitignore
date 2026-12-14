@@ -1,0 +1,7 @@
+# Model archives are fetched and extracted at image build time.
+/models/*
+!/models/LICENSE-*.txt
+!/models/NOTICE-*.txt
+
+# Local build artifact from `go build ./cmd/server`.
+/server

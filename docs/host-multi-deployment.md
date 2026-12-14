@@ -27,8 +27,8 @@ cd ../my-app-dup
 git submodule update --init --recursive
 
 # 2. Copy and edit the env files
-cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth .
-chmod 600 .env .env.app .env.seed .env.media .env.auth
+cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth ../my-app/.env.speech .
+chmod 600 .env .env.app .env.seed .env.media .env.auth .env.speech
 sed -i '/^DEPLOYMENT_NAME=/d' .env
 ${EDITOR:-vi} .env    # set DOMAIN and TUNNEL_TOKEN
 
@@ -84,8 +84,8 @@ creates missing env files from the examples with required values blank; the copy
 procedure below remains the way to inherit the primary's settings.)
 
 ```bash
-cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth .
-chmod 600 .env .env.app .env.seed .env.media .env.auth
+cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth ../my-app/.env.speech .
+chmod 600 .env .env.app .env.seed .env.media .env.auth .env.speech
 sed -i '/^DEPLOYMENT_NAME=/d' .env
 ```
 
@@ -109,7 +109,7 @@ variable names and defaults live in the `.env*.example` templates; see
 Check for absolute host paths that would make the deployments share storage:
 
 ```bash
-grep -nE '^(HOST_(APP|MEDIA|AUTH)_DATA_DIR|BACKUP_DIR)=' .env
+grep -nE '^(HOST_(APP|MEDIA|AUTH|SPEECH)_DATA_DIR|BACKUP_DIR)=' .env
 ```
 
 If any are set to absolute paths, point them inside the new directory or comment
@@ -172,7 +172,7 @@ See [Deployment strategy](deployment-strategy.md) for the image lineage.
 ./deploy.sh
 ```
 
-Bootstrap creates `./data/{app,media,auth}`, generates missing secrets, builds
+Bootstrap creates `./data/{app,media,auth,speech}`, generates missing secrets, builds
 the base images under `IMAGE_REGISTRY`, and links the infrastructure templates;
 see [Setup and bootstrap](../README.md#3-setup-and-bootstrap) for the details and
 for `--copy` versus symlinks.
@@ -199,7 +199,7 @@ grep '^DEPLOYMENT_NAME=' .env
 Expected:
 
 - Two Compose projects with distinct names.
-- Five containers per deployment, each labelled with its own deployment name.
+- Six containers per deployment, each labelled with its own deployment name.
 - Four networks total (two per deployment: `_frontend`, `_backend`).
 - Distinct `DEPLOYMENT_NAME` values.
 

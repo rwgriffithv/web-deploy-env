@@ -69,6 +69,24 @@ http://{$DOMAIN} {
 		}
 	}
 
+	# The management API and readiness endpoint are internal-only.
+	handle /speech/api* {
+		respond "not found" 404
+	}
+	handle /speech/healthz {
+		respond "not found" 404
+	}
+
+	# Speech recognition/synthesis and the public client assets. No host ports;
+	# Caddy is the only ingress. Streaming must not be buffered.
+	handle /speech/* {
+		reverse_proxy speech:{$SPEECH_PORT:8083} {
+			flush_interval -1
+			header_up -X-Client-IP
+			header_up -X-Forwarded-For
+		}
+	}
+
 	# The auth service is backend-only: browsers never talk to it directly.
 	# The app proxies login/session/logout over the backend network.
 	handle /auth/* {
@@ -89,8 +107,8 @@ http://{$DOMAIN} {
 		}
 	}
 
-	# Compression (skip already-compressed media)
-	@compressible not path /media/*
+	# Compression (skip already-compressed media and speech streaming)
+	@compressible not path /media/* /speech/*
 	encode @compressible gzip
 
 	# Security headers — HSTS is safe here because Cloudflare
@@ -102,7 +120,7 @@ http://{$DOMAIN} {
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
-		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Permissions-Policy "camera=(), microphone=(self), geolocation=()"
 		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https://images.unsplash.com https:; font-src 'self' https://fonts.gstatic.com; media-src 'self' https:; connect-src 'self'"
 	}
 }

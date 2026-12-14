@@ -46,6 +46,7 @@ BACKUP_DIR="${BACKUP_DIR:-./backups}"
 HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data/app}"
 HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
 HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
+HOST_SPEECH_DATA_DIR="${HOST_SPEECH_DATA_DIR:-./data/speech}"
 ASSUME_YES=false
 
 ########################################
@@ -172,6 +173,9 @@ fi
 if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"; then
     fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
 fi
+if ! HOST_SPEECH_DATA_DIR="$(validate_or_fail HOST_SPEECH_DATA_DIR "$HOST_SPEECH_DATA_DIR")"; then
+    fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
+fi
 check_empty "$HOST_APP_DATA_DIR" "HOST_APP_DATA_DIR"
 check_empty "$HOST_MEDIA_DATA_DIR" "HOST_MEDIA_DATA_DIR"
 check_empty "$HOST_AUTH_DATA_DIR" "HOST_AUTH_DATA_DIR"
@@ -202,10 +206,21 @@ tar -xzf "$BACKUP_FILE" -C "$STAGING_DIR"
 for path in data/app data/media data/auth; do
     [[ -d "$STAGING_DIR/$path" ]] || fail "Backup is missing '$path'."
 done
+HAS_SPEECH=false
+if [[ -d "$STAGING_DIR/data/speech" ]]; then
+    HAS_SPEECH=true
+    check_empty "$HOST_SPEECH_DATA_DIR" "HOST_SPEECH_DATA_DIR"
+else
+    warn "Backup has no data/speech; skipping speech config restore."
+fi
 
 if [[ "$ASSUME_YES" != true ]]; then
-    printf 'Restore %s into:\n  %s\n  %s\n  %s\nContinue? [y/N] ' \
+    printf 'Restore %s into:\n  %s\n  %s\n  %s\n' \
         "$BACKUP_FILE" "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR"
+    if [[ "$HAS_SPEECH" == true ]]; then
+        printf '  %s\n' "$HOST_SPEECH_DATA_DIR"
+    fi
+    printf 'Continue? [y/N] '
     read -r reply || fail "No confirmation received; use --yes to run non-interactively."
     if [[ ! "$reply" =~ ^[Yy]$ ]]; then
         log "Aborted."
@@ -246,6 +261,9 @@ secure_auth_keys() {
 restore_dir "$STAGING_DIR/data/app" "$HOST_APP_DATA_DIR" "app data"
 restore_dir "$STAGING_DIR/data/media" "$HOST_MEDIA_DATA_DIR" "media data"
 restore_dir "$STAGING_DIR/data/auth" "$HOST_AUTH_DATA_DIR" "auth data"
+if [[ "$HAS_SPEECH" == true ]]; then
+    restore_dir "$STAGING_DIR/data/speech" "$HOST_SPEECH_DATA_DIR" "speech config"
+fi
 secure_auth_keys
 
 integrity_check() {
@@ -268,6 +286,7 @@ restored_dbs=(
     "$HOST_APP_DATA_DIR"/sqlite/*.db
     "$HOST_MEDIA_DATA_DIR"/db/*.db
     "$HOST_AUTH_DATA_DIR"/db/*.db
+    "$HOST_SPEECH_DATA_DIR"/db/*.db
 )
 shopt -u nullglob
 if (( ${#restored_dbs[@]} > 0 )); then

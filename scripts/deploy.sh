@@ -150,6 +150,11 @@ if [[ -z "${AUTH_API_TOKEN:-}" || -z "${AUTH_API_TOKEN//[[:space:]]/}" ]]; then
 Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
 fi
 
+if [[ -z "${SPEECH_API_TOKEN:-}" || -z "${SPEECH_API_TOKEN//[[:space:]]/}" ]]; then
+    warn "SPEECH_API_TOKEN is not set; the web app/seed cannot register the speech capability contract or manage settings until it is set.
+Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
+fi
+
 # Persist the derived name so `docker compose` in any host shell targets this
 # deployment. deploy.sh is the only writer; repeated runs replace the same
 # value idempotently. The shared helper creates .env if the values came only
@@ -228,14 +233,14 @@ if grep -qx seed <<<"$seed_services"; then
 fi
 
 if [[ "$SEED_SERVICE" == true ]]; then
-    info "Starting auth and media and waiting for both to become healthy..."
-    if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 180 auth media; then
-        fail "Auth or media did not become healthy; the seed job was not run."
+    info "Starting auth, media, and speech and waiting for them to become healthy..."
+    if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 300 auth media speech; then
+        fail "Auth, media, or speech did not become healthy; the seed job was not run."
     fi
 
-    info "Initializing the configured account and media capability contract..."
+    info "Initializing the configured account and capability contracts..."
     if ! "${compose_cmd[@]}" --profile seed run --rm seed; then
-        fail "Account or media contract initialization failed; the new app release was not started. A previously running release, if any, is still serving. Inspect the seed output above, fix .env.seed or service state, then rerun ./deploy.sh."
+        fail "Account or capability-contract initialization failed; the new app release was not started. A previously running release, if any, is still serving. Inspect the seed output above, fix .env.seed or service state, then rerun ./deploy.sh."
     fi
 fi
 
@@ -247,8 +252,8 @@ success "Services started."
 # Health Check
 ########################################
 
-info "Waiting for services to become healthy (up to 90s)..."
-if wait_for_services 90 "${compose_cmd[@]}"; then
+info "Waiting for services to become healthy (up to 300s)..."
+if wait_for_services 300 "${compose_cmd[@]}"; then
     success "All services are ready."
     HEALTHY=true
 else

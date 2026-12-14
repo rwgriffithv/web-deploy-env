@@ -1,0 +1,223 @@
+package authcap_test
+
+import (
+	"context"
+	"encoding/base64"
+	"testing"
+	"time"
+
+	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
+
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcaptest"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
+)
+
+func TestVerifyStream(t *testing.T) {
+	h := authcaptest.New(t)
+	ctx := context.Background()
+
+	stt := h.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(600)}, nil)
+	grant, err := h.Verifier.VerifyStream(ctx, stt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.Purpose != authcontract.PurposeSTT || grant.MaxSessionSeconds != 600 ||
+		grant.KWSProfile != "" || !grant.SessionMinted() {
+		t.Fatalf("stt grant = %+v", grant)
+	}
+	if grant.ExpiresAt-grant.IssuedAt != 600 {
+		t.Fatalf("lifetime = %d", grant.ExpiresAt-grant.IssuedAt)
+	}
+
+	kws := h.Sign(authcontract.PurposeKWS, map[string]any{
+		"kws_profile": "interrupt", "max_session_seconds": float64(300),
+	}, nil)
+	grant, err = h.Verifier.VerifyStream(ctx, kws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.Purpose != authcontract.PurposeKWS || grant.MaxSessionSeconds != 300 ||
+		grant.KWSProfile != "interrupt" || grant.JTI == "" || grant.Subject != "user:test" ||
+		grant.ClientID != "test-client" || grant.SessionID != "test-session" {
+		t.Fatalf("kws grant = %+v", grant)
+	}
+}
+
+func TestVerifySynthesis(t *testing.T) {
+	h := authcaptest.New(t)
+	token := h.Sign(authcontract.PurposeTTS, map[string]any{
+		"max_chars": float64(1000), "max_requests": float64(100),
+	}, nil)
+	grant, err := h.Verifier.VerifySynthesis(context.Background(), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.MaxChars != 1000 || grant.MaxRequests != 100 || !grant.SessionMinted() {
+		t.Fatalf("tts grant = %+v", grant)
+	}
+}
+
+func TestSessionMintedDistinguishesMintPrincipal(t *testing.T) {
+	h := authcaptest.New(t)
+	ctx := context.Background()
+	claims := map[string]any{"max_session_seconds": float64(600)}
+
+	session := h.Sign(authcontract.PurposeSTT, claims, nil)
+	grant, err := h.Verifier.VerifyStream(ctx, session)
+	if err != nil || !grant.SessionMinted() {
+		t.Fatalf("session token = %+v, %v", grant, err)
+	}
+
+	service := h.SignServiceMinted(authcontract.PurposeSTT, claims)
+	grant, err = h.Verifier.VerifyStream(ctx, service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.SessionMinted() {
+		t.Fatal("service-minted token reported as session-minted")
+	}
+	if grant.Subject != "client:service" || grant.SessionID != "" {
+		t.Fatalf("service grant = %+v", grant)
+	}
+
+	// The mint-principal invariant is enforced: a user: subject without a
+	// session and a client: subject with a session are both rejected.
+	for name, token := range map[string]string{
+		"user-without-session": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.SessionID = ""
+		}),
+		"client-with-session": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.Subject = "client:service"
+		}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := h.Verifier.VerifyStream(ctx, token); err != authcap.ErrInvalid {
+				t.Fatalf("err = %v, want invalid", err)
+			}
+		})
+	}
+}
+
+func TestVerifyRejectsWrongPurpose(t *testing.T) {
+	h := authcaptest.New(t)
+	ctx := context.Background()
+
+	tts := h.Sign(authcontract.PurposeTTS, map[string]any{"max_chars": float64(1), "max_requests": float64(1)}, nil)
+	if _, err := h.Verifier.VerifyStream(ctx, tts); err != authcap.ErrInvalid {
+		t.Fatalf("tts as stream = %v", err)
+	}
+	stt := h.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(60)}, nil)
+	if _, err := h.Verifier.VerifySynthesis(ctx, stt); err != authcap.ErrInvalid {
+		t.Fatalf("stt as synthesis = %v", err)
+	}
+	unknown := h.Sign("speech_unknown", map[string]any{"max_session_seconds": float64(60)}, nil)
+	if _, err := h.Verifier.VerifyStream(ctx, unknown); err != authcap.ErrInvalid {
+		t.Fatalf("unknown purpose = %v", err)
+	}
+}
+
+func TestVerifyRejectsJOSEAndTimingFailures(t *testing.T) {
+	h := authcaptest.New(t)
+	ctx := context.Background()
+	claims := map[string]any{"max_session_seconds": float64(600)}
+
+	cases := map[string]string{
+		"wrong signature": h.SignWithKey(authcontract.PurposeSTT, claims),
+		"unknown kid":     h.SignUnknownKID(authcontract.PurposeSTT, claims),
+		"wrong issuer": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.Issuer = "https://wrong.invalid"
+		}),
+		"wrong audience": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.Audience = "other"
+		}),
+		"wrong token use": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.TokenUse = "access"
+		}),
+		"expired": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			now := time.Now()
+			c.IssuedAt = now.Add(-2 * time.Minute).Unix()
+			c.NotBefore = c.IssuedAt
+			c.ExpiresAt = now.Add(-time.Minute).Unix()
+		}),
+		"future nbf": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.NotBefore = time.Now().Add(2 * time.Minute).Unix()
+		}),
+		"exp before iat": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.ExpiresAt = c.IssuedAt
+		}),
+		"missing subject": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.Subject = ""
+		}),
+		"missing client": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.ClientID = ""
+		}),
+		"missing jti": h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+			c.JTI = ""
+		}),
+	}
+	for name, token := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := h.Verifier.VerifyStream(ctx, token); err != authcap.ErrInvalid {
+				t.Fatalf("err = %v, want invalid", err)
+			}
+		})
+	}
+
+	// An access token is not a capability even with a valid signature.
+	access := h.SignWithHeader(authkitjwt.Header{Typ: "at+jwt"}, authkitjwt.Claims{
+		Subject: "user:test", Audience: authcaptest.Audience, ClientID: "test-client",
+		SessionID: "test-session", TokenUse: "access",
+	})
+	if _, err := h.Verifier.VerifyStream(ctx, access); err != authcap.ErrInvalid {
+		t.Fatalf("access token = %v", err)
+	}
+}
+
+func TestVerifyRejectsBadClaims(t *testing.T) {
+	h := authcaptest.New(t)
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		token     string
+		synthesis bool
+	}{
+		{name: "stt missing max session", token: h.Sign(authcontract.PurposeSTT, nil, nil)},
+		{name: "stt max session low", token: h.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(59)}, nil)},
+		{name: "stt max session high", token: h.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(3601)}, nil)},
+		{name: "stt unknown claim", token: h.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(600), "extra": true}, nil)},
+		{name: "kws missing profile", token: h.Sign(authcontract.PurposeKWS, map[string]any{"max_session_seconds": float64(600)}, nil)},
+		{name: "kws bad profile", token: h.Sign(authcontract.PurposeKWS, map[string]any{"kws_profile": "Interrupt", "max_session_seconds": float64(600)}, nil)},
+		{name: "tts missing chars", token: h.Sign(authcontract.PurposeTTS, map[string]any{"max_requests": float64(1)}, nil), synthesis: true},
+		{name: "tts missing requests", token: h.Sign(authcontract.PurposeTTS, map[string]any{"max_chars": float64(1)}, nil), synthesis: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.synthesis {
+				_, err = h.Verifier.VerifySynthesis(ctx, tc.token)
+			} else {
+				_, err = h.Verifier.VerifyStream(ctx, tc.token)
+			}
+			if err != authcap.ErrInvalid {
+				t.Fatalf("err = %v, want invalid", err)
+			}
+		})
+	}
+}
+
+func TestVerifyAuthUnavailable(t *testing.T) {
+	verifier, err := authcap.New(authcap.Options{
+		AuthServiceURL: "http://127.0.0.1:1",
+		JWKSURL:        "http://127.0.0.1:1/jwks.json",
+		Audience:       authcaptest.Audience,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"purpose":"speech_stt"}`))
+	token := "e30." + payload + ".c2ln"
+	if _, err := verifier.VerifyStream(context.Background(), token); err != authcap.ErrUnavailable {
+		t.Fatalf("err = %v, want unavailable", err)
+	}
+}

@@ -32,7 +32,7 @@ Four shapes replace the old "everything is an idempotent stage" assumption:
 
 Backup/restore keep their semantics and prefixed cron loggers. The orchestrator
 keeps a minimal local logger because it runs before submodules are available.
-`deploy.sh` starts auth and media and runs the optional one-shot `seed` service
+`deploy.sh` starts auth, media, and speech and runs the optional one-shot `seed` service
 before starting the rest of the new stack; on a redeploy, the previous release
 keeps serving until then, and a seed failure leaves it serving.
 

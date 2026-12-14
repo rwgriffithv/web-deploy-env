@@ -1,0 +1,12 @@
+# Pinned model archives for the speech service image.
+#
+# Columns are tab-separated: role, archive name, URL, SHA-256, license, notice.
+# The fetch script extracts each archive into /app/models/<role> with the
+# archive's single top-level directory stripped. Archives are fetched only at
+# image build time; the running service never downloads models.
+#
+# TTS is pinned in the Phase 2 model addendum (B13). Do not add a release TTS
+# entry before that approval.
+
+kws	sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01	https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2	f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a	Apache-2.0	models/NOTICE-kws.txt
+asr	sherpa-onnx-streaming-zipformer-en-2023-06-21	https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-21.tar.bz2	455f40e556aa2b20ac9d3bffd603b58002075c1193b4070938540c11efe0a4da	Apache-2.0	models/NOTICE-asr.txt

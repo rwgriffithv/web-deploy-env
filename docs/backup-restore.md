@@ -6,7 +6,7 @@
 ./backup.sh
 ```
 
-`backup.sh` resolves the parent project root, so it can be run from any directory (including cron). This creates a compressed tarball of the app data, media storage, and auth storage at `./backups/` with a timestamped filename:
+`backup.sh` resolves the parent project root, so it can be run from any directory (including cron). This creates a compressed tarball of the app data, media storage, auth storage, and speech config at `./backups/` with a timestamped filename:
 
 ```
 backups/
@@ -22,6 +22,7 @@ The archive mirrors the host layout:
 - `data/app/` → `HOST_APP_DATA_DIR` (SQLite databases under `sqlite/`, plus any other app files)
 - `data/media/` → `HOST_MEDIA_DATA_DIR` (media files plus a consistent `db/media.db`; `tmp/` excluded)
 - `data/auth/` → `HOST_AUTH_DATA_DIR` (a consistent `db/auth.db` plus the `keys/` signing-key directory)
+- `data/speech/` → `HOST_SPEECH_DATA_DIR` (a consistent `db/speech.db` holding only settings and keyword-profile configuration; no audio, transcripts, or TTS text is stored). Included only when the directory exists, so backups from deployments without the speech service still restore.
 
 Auth signing keys are credentials material: losing them invalidates outstanding access and capability tokens, and leaking them lets an attacker mint tokens. They are included in the archive and restored with the key directory at mode `0700` and private files at `0600`; the auth service refuses to start if those permissions are wrong.
 
@@ -29,7 +30,7 @@ Each backup is accompanied by a SHA-256 checksum for integrity verification. Bac
 
 ### Configuration
 
-`backup.sh` reads the host data paths and backup settings from `.env` using the same keys as `bootstrap.sh`, `deploy.sh`, and `restore.sh`. The authoritative names, defaults, and comments live in [`templates/.env.example`](../templates/.env.example); this runbook does not keep a second table. The settings cover the three host data roots, the backup directory, rotation retention, and the dry-run switch.
+`backup.sh` reads the host data paths and backup settings from `.env` using the same keys as `bootstrap.sh`, `deploy.sh`, and `restore.sh`. The authoritative names, defaults, and comments live in [`templates/.env.example`](../templates/.env.example); this runbook does not keep a second table. The settings cover the host data roots, the backup directory, rotation retention, and the dry-run switch.
 
 ### Dry Run
 
@@ -72,16 +73,19 @@ to `.env` by `deploy.sh`; run them from the project root.
    ```
 
 2. **Move or empty the configured data directories**. `restore.sh` refuses to
-   run if `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, or `HOST_AUTH_DATA_DIR`
-   exists and is non-empty, so keep the old data until the restore is verified.
+   run if `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`, or
+   `HOST_SPEECH_DATA_DIR` exists and is non-empty, so keep the old data until
+   the restore is verified. A backup that contains no `data/speech` skips the
+   speech directory check and leaves it untouched.
    With the default layout:
 
    ```bash
    mv ./data ./data.before-restore
    ```
 
-   If you overrode `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, or
-   `HOST_AUTH_DATA_DIR`, move those directories instead.
+   If you overrode `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`,
+   `HOST_AUTH_DATA_DIR`, or `HOST_SPEECH_DATA_DIR`, move those directories
+   instead.
 
 3. **Restore** the newest backup, or pass a specific file. A relative path is
    resolved against the directory you run the command from:
@@ -95,8 +99,8 @@ to `.env` by `deploy.sh`; run them from the project root.
    The script requires Docker and fails if the daemon is unavailable, requires
    and verifies the `.sha256` checksum (a backup without one cannot be
    verified), checks that no containers for `DEPLOYMENT_NAME` are running, and
-   extracts `data/{app,media,auth}` into the configured `HOST_*_DATA_DIR`
-   paths. When `sqlite3` is available, it also runs `PRAGMA integrity_check` on
+   extracts `data/{app,media,auth}` (plus `data/speech` when present) into the
+   configured `HOST_*_DATA_DIR` paths. When `sqlite3` is available, it also runs `PRAGMA integrity_check` on
    every restored database and fails on anything other than `ok`.
 
    If the script cannot chown the restored files to UID 1000, run
@@ -121,6 +125,7 @@ to `.env` by `deploy.sh`; run them from the project root.
    sqlite3 ./data/app/sqlite/prod.db "PRAGMA integrity_check;"
    sqlite3 ./data/media/db/media.db "PRAGMA integrity_check;"
    sqlite3 ./data/auth/db/auth.db "PRAGMA integrity_check;"
+   sqlite3 ./data/speech/db/speech.db "PRAGMA integrity_check;"
    ```
 
    Each must print `ok`.
@@ -133,7 +138,7 @@ to `.env` by `deploy.sh`; run them from the project root.
 
 ## Notes
 
-- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR/db`, and `HOST_AUTH_DATA_DIR/db` using `sqlite3 .backup` when available, plus media files and other app data.
+- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR/db`, `HOST_AUTH_DATA_DIR/db`, and `HOST_SPEECH_DATA_DIR/db` using `sqlite3 .backup` when available, plus media files and other app data. The speech database holds configuration only; no audio, transcript, or TTS text is persisted.
 - `HOST_MEDIA_DATA_DIR/tmp` (in-progress uploads) is intentionally excluded.
 - Store `./backups/` off-host (encrypted) for disaster recovery.
 - Test restore periodically; a backup that has never been restored is untrusted.

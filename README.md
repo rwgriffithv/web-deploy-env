@@ -25,7 +25,7 @@ From the project root, with this repository present as `web-deploy-env/`:
 ```bash
 ./web-deploy-env/scripts/setup-host.sh
 ./web-deploy-env/scripts/bootstrap.sh
-# bootstrap created .env, .env.app, .env.seed, .env.media, and .env.auth from the examples.
+# bootstrap created .env, .env.app, .env.seed, .env.media, .env.auth, and .env.speech from the examples.
 # Set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
 ./deploy.sh   # starts auth, runs the one-shot seed job, then starts the stack
 ```
@@ -41,7 +41,7 @@ deployments on one host.
 
 ### Service Architecture
 
-Five long-running Docker services plus a one-shot seed job, connected over two isolated networks:
+Six long-running Docker services plus a one-shot seed job, connected over two isolated networks:
 
 ```
                     Cloudflare Edge
@@ -55,10 +55,10 @@ Five long-running Docker services plus a one-shot seed job, connected over two i
                     |
               [backend network] (internal, no internet)
                     |
-     ┌─────────┬─────────┬─────────┐
-     app (:3000)  media (:8081)  auth (:8082)
-          |              |              |
-   SQLite (prod.db)  SQLite (media.db) + media files   SQLite (auth.db)
+     ┌─────────┬─────────┬─────────┬─────────┐
+     app (:3000)  media (:8081)  auth (:8082)  speech (:8083)
+          |              |              |              |
+   SQLite (prod.db)  SQLite (media.db) + media files   SQLite (auth.db)  SQLite (speech.db)
 ```
 
 | Service | Image | Networks | Purpose |
@@ -68,11 +68,12 @@ Five long-running Docker services plus a one-shot seed job, connected over two i
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, capability-gated private reads |
 | **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
-| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration + first-account initialization; run by `deploy.sh` after auth health and before the app is (re)started |
+| **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition (STT), keyword spotting (KWS), and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
+| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration + first-account initialization; run by `deploy.sh` after auth, media, and speech health and before the app is (re)started |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
 
-The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the app, media, and auth services have no internet connectivity, only caddy can reach them.
+The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the app, media, auth, and speech services have no internet connectivity, only caddy can reach them.
 
 Caddy publishes **no host ports**: the Cloudflare Tunnel is the sole ingress. For local development, run your application's dev server outside the Dockerized deployment; the Dockerized deployment is reached through the tunnel hostname.
 
@@ -93,21 +94,21 @@ Every service in the compose template runs with:
 
 - `no-new-privileges` and `cap_drop: ALL` (`caddy` keeps only `NET_BIND_SERVICE` to bind :80)
 - no published host ports (tunnel-only ingress)
-- `app`, `media`, `auth`, `seed`, `caddy`, and `tunnel` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/config` + `/data` for Caddy, plus `/app/.next/cache` and `/app/.next/server/route-cache` for the app)
+- `app`, `media`, `auth`, `speech`, `seed`, `caddy`, and `tunnel` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/config` + `/data` for Caddy, plus `/app/.next/cache` and `/app/.next/server/route-cache` for the app)
 
-Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data/app}` (app), `${HOST_MEDIA_DATA_DIR:-./data/media}` (media service), and `${HOST_AUTH_DATA_DIR:-./data/auth}` (auth service), owned by UID/GID 1000, with directories created mode `0770` and files `0660`. The auth signing key directory is the exception: it is `0700` with `0600` key files, because the service fails closed otherwise. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run. **Each service mounts only its own directory** (`/app/data/app`, `/app/data/media`, `/app/data/auth` respectively) — there is no shared data volume: the app cannot see media/auth files, and neither service container can see the app's or each other's data. Services reach each other over the backend network only.
+Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data/app}` (app), `${HOST_MEDIA_DATA_DIR:-./data/media}` (media service), `${HOST_AUTH_DATA_DIR:-./data/auth}` (auth service), and `${HOST_SPEECH_DATA_DIR:-./data/speech}` (speech service), owned by UID/GID 1000, with directories created mode `0770` and files `0660`. The auth signing key directory is the exception: it is `0700` with `0600` key files, because the service fails closed otherwise. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run. **Each service mounts only its own directory** (`/app/data/app`, `/app/data/media`, `/app/data/auth`, `/app/data/speech` respectively) — there is no shared data volume: the app cannot see media/auth/speech files, and no service container can see the app's or another service's data. Services reach each other over the backend network only.
 
-Keep the three host data directories distinct. Each service expects its own directory; pointing two services at the same path (or at the `./data` root) is unsupported and can corrupt or overwrite another service's data. The data-directory validator refuses a project-local path outside a `./data/<service>` subdirectory, but it cannot detect collisions between separate absolute paths — keep those separate too.
+Keep the four host data directories distinct. Each service expects its own directory; pointing two services at the same path (or at the `./data` root) is unsupported and can corrupt or overwrite another service's data. The data-directory validator refuses a project-local path outside a `./data/<service>` subdirectory, but it cannot detect collisions between separate absolute paths — keep those separate too.
 
 ### Data Initialization (Three Tiers)
 
-Every service — auth, media, and the parent app alike — initializes its data in the same three layers:
+Every service — auth, media, speech, and the parent app alike — initializes its data in the same three layers:
 
 | Tier | Owner | What happens |
 |---|---|---|
-| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.seed`, `.env.media`, and `.env.auth` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
+| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, and `.env.speech` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
-| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by a one-shot seed job from `.env.seed` credentials. `deploy.sh` runs it after auth health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by a one-shot seed job from `.env.seed` credentials. `deploy.sh` runs it after auth, media, and speech health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
 
 The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
 
@@ -132,10 +133,12 @@ parent-project/
 │   │   ├── db/             # Media metadata SQLite database
 │   │   ├── originals/      # Uploaded originals
 │   │   └── derivatives/    # Generated image variants
-│   └── auth/               # HOST_AUTH_DATA_DIR: auth volume (./data/auth:/app/data/auth)
-│       └── db/             # Auth accounts SQLite database
+│   ├── auth/               # HOST_AUTH_DATA_DIR: auth volume (./data/auth:/app/data/auth)
+│   │   └── db/             # Auth accounts SQLite database
+│   └── speech/             # HOST_SPEECH_DATA_DIR: speech volume (./data/speech:/app/data/speech)
+│       └── db/             # Speech settings and keyword-profile config SQLite database
 ├── backups/                # Backup snapshots (outside Docker volume)
-├── .env                    # Compose interpolation + service env files (.env.app, .env.seed, .env.media, .env.auth)
+├── .env                    # Compose interpolation + service env files (.env.app, .env.seed, .env.media, .env.auth, .env.speech)
 ├── docker-compose.yml      # Synced from submodule (symlink or --copy)
 ├── Caddyfile               # Synced from submodule (symlink or --copy)
 ├── deploy.sh               # Symlinked utility
@@ -156,14 +159,14 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 | Setting | Value |
 |---------|-------|
 | TLS | None — Cloudflare terminates TLS at the edge. Traffic arrives at Caddy over HTTP through the tunnel. |
-| Reverse proxy | `app:${APP_PORT:-3000}` (`APP_PORT` is mapped from `PORT`); `/media/*` routes to `media:${MEDIA_PORT:-8081}` (see [docs/media-server.md](docs/media-server.md)) |
+| Reverse proxy | `app:${APP_PORT:-3000}` (`APP_PORT` is mapped from `PORT`); `/media/*` routes to `media:${MEDIA_PORT:-8081}` (see [docs/media-server.md](docs/media-server.md)); `/speech/*` routes to `speech:${SPEECH_PORT:-8083}` (see [docs/speech-server.md](docs/speech-server.md)) |
 | Client IP forwarding | Preserves `CF-Connecting-IP`, strips `X-Client-IP` and `X-Forwarded-For` (see [docs/client-ip.md](docs/client-ip.md)) |
-| Compression | `gzip` (skipped for media responses) |
+| Compression | `gzip` (skipped for media responses and speech management/audio responses) |
 | HSTS | `max-age=31536000; includeSubDomains; preload` |
 | X-Content-Type-Options | `nosniff` |
 | X-Frame-Options | `DENY` |
 | Referrer-Policy | `strict-origin-when-cross-origin` |
-| Permissions-Policy | `camera=(), microphone=(), geolocation=()` |
+| Permissions-Policy | `camera=(), microphone=(self), geolocation=()` |
 | CSP | See `templates/Caddyfile` (allows required Google Fonts/image/media sources used by starter apps; tighten per app) |
 
 ### Client IP Forwarding
@@ -185,6 +188,7 @@ Each service has a Docker health check configured in `docker-compose.yml`:
 | **app** | Node check: `GET http://localhost:${PORT:-3000}/api/health` → expect 200 | 30s | 3 | 15s |
 | **media** | Binary check: `/app/server healthcheck` → probes the configured `MEDIA_PORT` (default 8081) | 30s | 3 | 15s |
 | **auth** | Binary check: `/app/server healthcheck` → probes the configured `AUTH_PORT` (default 8082) | 30s | 3 | 15s |
+| **speech** | Binary check: `/app/server healthcheck` → probes the configured `SPEECH_PORT` (default 8083) | 30s | 3 | 90s |
 | **caddy** | `wget --spider http://localhost:80/healthz` (Caddy local health endpoint) | 30s | 3 | 10s |
 
 Check health status at any time (these commands require `DEPLOYMENT_NAME` in
@@ -196,7 +200,7 @@ docker inspect --format='{{json .State.Health}}' $(docker compose ps -q app)  # 
 docker compose logs app                                                      # Review application logs
 ```
 
-The deploy script polls `docker compose ps --all` for up to 90 seconds;
+The deploy script polls `docker compose ps --all` for up to 300 seconds;
 healthchecked services must be `healthy` and services without a healthcheck must
 be `running`. `--all` includes stopped containers, so a service that exited
 immediately is reported instead of being omitted. Anything still not ready is
@@ -216,10 +220,16 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
+| **Speech service** | Shared speech server (`speech-server/`): streaming STT and KWS over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated, backend-only. |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
 Because these components live in a shared repository, improvements can be rolled out across multiple projects simply by updating the Git submodule.
+
+Speech is delivered in phases: Phase 1 development images include KWS/ASR only
+and are not production images; the release image adds TTS and the
+`speech_tts` purpose. The phase gates (G1–G4) and the host smoke are in
+[`docs/speech-server.md`](docs/speech-server.md).
 
 ---
 
@@ -234,7 +244,7 @@ git submodule update --init --recursive
 
 ### 1. Configuration
 
-Configuration is split across five files, all created by `bootstrap.sh` (mode 600):
+Configuration is split across six files, all created by `bootstrap.sh` (mode 600):
 
 | File | Loaded by | Ownership |
 |---|---|---|
@@ -243,8 +253,9 @@ Configuration is split across five files, all created by `bootstrap.sh` (mode 60
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
 | `.env.media` | `media` only | Media runtime and tuning |
 | `.env.auth` | `auth` only | Auth runtime, issuer, and tuning; signing keys self-generate under `data/auth/keys` |
+| `.env.speech` | `speech` only | Speech runtime, tuning, recognition/persona limits, and keyword-profile policy |
 
-The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), and [`templates/.env.auth.example`](templates/.env.auth.example). This README describes ownership and precedence, not a second copy of that list.
+The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), [`templates/.env.auth.example`](templates/.env.auth.example), and [`templates/.env.speech.example`](templates/.env.speech.example). This README describes ownership and precedence, not a second copy of that list.
 
 The shared configuration model and format-selection rules are in [`agent-dev-env/rules/config-standards.md`](../agent-dev-env/rules/config-standards.md). It explains when a value belongs in an env file, Compose, service code, or the database settings store.
 
@@ -261,7 +272,7 @@ TUNNEL_TOKEN=
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
-`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media management token and auth management token). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the auth service generates and persists an Ed25519 key set under `AUTH_KEY_DIR` on first boot. The deployment seed registers media's contract in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration).
+`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media, auth, and speech management tokens). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the auth service generates and persists an Ed25519 key set under `AUTH_KEY_DIR` on first boot. The deployment seed registers the media and speech contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, keyword profiles, limits).
 
 Application variables can be added to the owning service file and reach the container through `env_file` without touching `docker-compose.yml`.
 
@@ -288,8 +299,8 @@ Run these two scripts in order **on the host machine** (not inside a devcontaine
 ```
 
 Both scripts are idempotent — running them multiple times is safe. On first run
-`bootstrap.sh` creates `.env`, `.env.app`, `.env.seed`, `.env.media`, and
-`.env.auth` from the matching `templates/.env*.example` files, with required
+`bootstrap.sh` creates `.env`, `.env.app`, `.env.seed`, `.env.media`,
+`.env.auth`, and `.env.speech` from the matching `templates/.env*.example` files, with required
 values left empty and generated secrets filled in. Existing env files are never
 overwritten, blanked, merged, or migrated; `--force` may replace project-owned
 templates and rebuild images, but never touches an env file. Edit the real files
@@ -321,9 +332,9 @@ symlinked; never copy them.
 | 1 | **Project-root resolution** — Resolves the project root from the invocation path; running from the submodule or a subdirectory is supported |
 | 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `Dockerfile.ts-base` on Node 26 / Debian 13 (skips if already exists; use `--force` after Dockerfile changes) |
 | 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
-| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media builder and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
-| 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`, and the empty mode-`0700` auth key directory exist and are owned by UID/GID 1000 |
-| 6 | **Create env files** — Copies `templates/.env*.example` to `.env`, `.env.app`, `.env.seed`, `.env.media`, and `.env.auth` when absent, blanks required values, sets mode 600, and never rewrites an existing file |
+| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media and speech builders and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
+| 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`, `HOST_SPEECH_DATA_DIR`, and the empty mode-`0700` auth key directory exist and are owned by UID/GID 1000 |
+| 6 | **Create env files** — Copies `templates/.env*.example` to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, and `.env.speech` when absent, blanks required values, sets mode 600, and never rewrites an existing file |
 | 7 | **Generate secrets** — Creates any missing shared or service secret in the file that owns it (idempotent) |
 | 8 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root |
 | 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
@@ -452,6 +463,7 @@ Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific
 - `templates/Caddyfile` ↔ this README's **Caddy Configuration** table (CSP, security headers)
 - `templates/Dockerfile.ts` / `templates/.dockerignore` ↔ deployment architecture docs
 - `media-server/` changes ↔ `docs/media-server.md` and the media env vars in `templates/.env.example`
+- `speech-server/` changes ↔ `docs/speech-server.md` and the speech env vars in `templates/.env.speech.example` / `templates/.env.example`
 - `auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `templates/.env.auth.example` / `templates/.env.example`
 - New/changed runtime behavior ↔ `docs/` runbooks and the parent app's maintenance notes
 
@@ -463,7 +475,7 @@ The toolkit exposes standard commands to the project root:
 
 * **Deploy:** `./deploy.sh` (Builds the app, runs the one-shot seed job, and starts the containers)
 * **Down:** `./down.sh` (Stops the containers)
-* **Backup:** `./backup.sh` (Snapshots the app, media, and auth data directories to `./backups/`)
+* **Backup:** `./backup.sh` (Snapshots the app, media, auth, and speech data directories to `./backups/`)
 * **Restore:** `./restore.sh` (Restores the newest backup, or a given file, into the configured data directories; see [docs/backup-restore.md](docs/backup-restore.md))
 
 ---
@@ -488,6 +500,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.
 * **`docs/media-server.md`**: Media service API, storage layout, uploads, and private-media access.
+* **`docs/speech-server.md`**: Speech service API, recognition and synthesis protocols, keyword profiles, and limits.
 * **`docs/auth-server.md`**: Auth service API, session/JWKS/capability model, key management, revocation, identity-vs-roles boundary, and app integration.
 * **`docs/go-authkit.md`**: Shared Go backend library for services consuming `auth-server`: packages, public options/accessors, JWKS cache behavior, and backend-only scope.
 * **`docs/cloudflare-setup.md`**: Step-by-step Cloudflare configuration guide.

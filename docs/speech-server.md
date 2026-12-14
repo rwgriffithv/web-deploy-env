@@ -1,0 +1,510 @@
+# Speech Server
+
+`speech-server/` is the shared, self-hosted speech service for web projects in
+this toolkit. It provides streaming speech-to-text (STT) and keyword spotting
+(KWS) in Phase 1; the release image adds Piper/VITS text-to-speech (TTS). It is
+backend-only and capability-gated: Caddy is the only ingress, and the browser
+never receives the management token.
+
+The service is generic per deployment. It has no public multi-tenant API, no
+per-user data store, and no speech processor from a third party. English is the
+only supported language.
+
+## Routes
+
+| Route | Purpose | Exposure |
+|---|---|---|
+| `GET /speech/recognition` | WebSocket recognition session (STT or KWS) | Public through Caddy |
+| `POST /speech/synthesis` | Streaming TTS (release image; Phase 2) | Public through Caddy |
+| `/speech/client/*` | Shared browser client assets (Phase 3) | Public through Caddy |
+| `/speech/api/*` | Management API | Hidden by Caddy; backend only |
+| `/speech/healthz` | Readiness | Hidden by Caddy; backend only |
+
+Caddy forwards `/speech/*` to `speech:${SPEECH_PORT:-8083}` with streaming
+flushing and gzip disabled. No host port is published.
+
+## Capability contract
+
+Auth owns identities and signing keys; this service verifies auth-issued
+capabilities through JWKS. The contract is code-owned and registered in auth by
+the parent app's one-shot seed.
+
+| Purpose | Use | Claims |
+|---|---|---|
+| `speech_stt` | One recognition session in STT mode | `max_session_seconds` |
+| `speech_kws` | One recognition session in KWS mode | `kws_profile`, `max_session_seconds` |
+| `speech_tts` | Bounded text synthesis (release) | `max_chars`, `max_requests` |
+
+All purposes use audience `speech`, a default TTL of 600 seconds, a maximum TTL
+of 3600 seconds, `revocable: false`, `requireIntrospection: false`, and a
+120-mints-per-minute bound. Phase 1 development images expose only
+`speech_stt` and `speech_kws`; the release image exposes all three.
+
+Recognition capabilities are session-minted: they must carry a non-empty `sid`
+and a `user:` subject. Service-minted capabilities (empty `sid`, `client:`
+subject) are rejected in v1. The browser presents one or two capabilities in
+the WebSocket subprotocol:
+
+```text
+Sec-WebSocket-Protocol: speech.v1, bearer.<speech_stt-jwt>, bearer.<speech_kws-jwt>
+```
+
+The server echoes only `speech.v1`. Capabilities are reusable while active but
+not concurrently: the server atomically claims every presented JTI and returns
+`capability_in_use` if another connection holds one. Release on close, idle
+timeout, or duration expiry; reconnect-after-close is allowed until expiry. A
+restart clears the in-memory registry.
+
+The handshake fails before the upgrade with a JSON error: a missing `speech.v1`
+or bearer entry is `400 invalid_subprotocol`; an invalid, expired, duplicated,
+or wrong-purpose capability is `401 invalid_capability` (or
+`400 invalid_capability` for conflicting grants); unreachable auth is
+`503 auth_unavailable`; a mismatched origin is `403 forbidden_origin`; and a
+server without its recognition dependencies is `503 recognition_unavailable`.
+Unsupported methods return `405 method_not_allowed`. `Origin`, when present,
+must exactly equal `SPEECH_PUBLIC_ORIGIN`; an absent header is accepted for
+non-browser scripted clients (browsers always send one).
+
+The session cap is
+`min(presented max_session_seconds, token expiries, settings.max_session_seconds)`.
+
+## Recognition protocol (v1)
+
+### Handshake and start
+
+The first client message must be `start`:
+
+```json
+{"v":1,"type":"start","mode":"kws","keywordProfile":"interrupt","codec":"opus","sampleRate":48000,"frameMs":20}
+{"v":1,"type":"start","mode":"stt","keywordProfile":"interrupt","codec":"opus","sampleRate":48000,"frameMs":20}
+```
+
+- `mode` is `stt` or `kws`; one mode is active at a time.
+- `keywordProfile` is required when a `speech_kws` capability is present, even
+  when the initial mode is `stt`. It must equal the capability's `kws_profile`.
+  A `speech_stt`-only connection omits it.
+- `codec` is `opus` or `pcm16`. Opus accepts 48 kHz mono packets from 10 to
+  120 ms. PCM16 accepts exactly 20 ms frames (640 bytes) at 16 kHz mono.
+- `frameMs` is advisory for the client encoder.
+
+The server replies with `ready`:
+
+```json
+{"type":"ready","session":"...","mode":"kws","modes":["stt","kws"],"keywordProfile":"interrupt","codec":"opus","sampleRate":48000}
+```
+
+A mode without its capability is rejected. A mode switch destroys the old
+engine stream before creating the new one; audio is never decoded by both
+engines.
+
+### Controls
+
+| Message | Meaning |
+|---|---|
+| `{"type":"mode","mode":"stt"}` | Switch mode; the old stream is destroyed and `ready` is sent |
+| `{"type":"reset"}` | Start a new empty STT segment; no `final` is emitted |
+| `{"type":"gap","droppedMs":120}` | The client dropped audio; reset the active stream, reply `ready`, continue |
+| `{"type":"ping","id":42}` | Application heartbeat; server replies `pong` with `serverMs` |
+
+The server sends a WebSocket ping every 30 seconds. The idle timer resets on
+any client text or binary frame, including `ping`. A half-open session is
+released within 75 seconds (2.5 ping intervals) by the ping-death path, before
+the idle timeout.
+
+### Events
+
+```json
+{"type":"partial","text":"LIST FI","audioMs":1200}
+{"type":"final","text":"LIST FILES","audioMs":1980}
+{"type":"keyword","profile":"interrupt","id":"stop","phrase":"stop","audioMs":4300}
+{"type":"pong","id":42,"serverMs":3}
+{"type":"error","code":"unknown_keyword_profile","message":"..."}
+```
+
+`keyword` is detection-only. It carries the profile ID, token-safe keyword ID,
+and configured phrase; it never carries replacement text, an action, or a
+formatting rule. The app maps the ID to behavior.
+
+Stable error codes: `bad_message`, `unsupported_codec`, `mode_not_allowed`,
+`purpose_not_allowed`, `keyword_profile_required`,
+`keyword_profile_not_allowed`, `no_keyword_profile`,
+`unknown_keyword_profile`, `profile_disabled`, `profile_mismatch`,
+`capability_expired`, `capability_in_use`, `frame_too_large`,
+`queue_overflow`, `idle_timeout`, `session_limit`, `duration_limit`, and
+`rate_limited`. Error messages never echo audio, transcripts, tokens, or TTS
+input text.
+
+After the upgrade, a protocol or session failure sends a final `error` event
+with a stable code and then closes with policy-violation status. The close
+reason never contains audio, transcript, token, or confirmation text. A client
+close is normal and releases the claimed JTIs and the session slot.
+
+### STT text contract
+
+`partial` and `final` always carry a plain UTF-8 JSON string. The server applies
+transport hygiene only: trim outer whitespace, collapse internal Unicode
+whitespace runs to one ASCII space, and emit no tabs, newlines, or control
+characters. It preserves the engine's letters and punctuation, performs no ITN
+or replacement, and never HTML-escapes or emits markup.
+
+`partial` is a replaceable snapshot of the active segment; it may grow, shrink,
+or change. `final` is emitted once for a non-empty endpointed segment, may
+differ from the last `partial`, and is the only text suitable for app
+formatting or insertion. `reset`, `gap`, a mode switch, and close discard the
+pending hypothesis without a `final`.
+
+The pinned ASR model's output is uppercase without sentence punctuation.
+Clients must not assume casing or punctuation. Spoken punctuation, editing
+commands, and replacements are app policy, not server behavior.
+
+## Keyword profiles
+
+A profile is a named, enabled set of plain phrases:
+
+```json
+{
+  "id": "interrupt",
+  "label": "Interrupt",
+  "purpose": "interrupt",
+  "match": "standalone",
+  "confirm": "asr",
+  "enabled": true,
+  "keywords": ["stop", "cancel"]
+}
+```
+
+- `purpose` is `interrupt`, `command`, or `wake`; it is client metadata and does
+  not route actions.
+- `match` is `standalone` or `contains`; `confirm` is `asr` or `none`.
+- `keywords` are 1–32 plain phrases, at most 64 characters each, containing
+  letters, digits, spaces, apostrophes, and hyphens. Duplicate normalized
+  phrases and duplicate keyword IDs are rejected. `/ : # @` and commas are
+  rejected.
+- The keyword ID is the lowercased normalized phrase with runs of other
+  characters replaced by `_` (for example `next song` → `next_song`).
+- Profiles are stored in SQLite and compiled against the loaded KWS model at
+  startup and on every write. A profile that no longer compiles disables KWS
+  and makes health degraded, but does not kill the process or affect STT/TTS.
+
+One profile is active per connection, pinned for the session. Changing profiles
+requires a new capability and a new session. A profile update applies only to
+new sessions.
+
+The first boot seeds one profile from `.env.speech`. An unset
+`SPEECH_KWS_SEED_KEYWORDS` uses the `stop,cancel` default; set it explicitly
+empty to ship no profile. After the one-time seed gate, the management API is
+authoritative; editing `.env.speech` does not resurrect a deleted profile.
+
+### Confirmation
+
+For `confirm: asr`, each KWS hit captures a pre-hit ring buffer plus a bounded
+post-hit window (up to 800 ms, ending after 300 ms of silence), then resets the
+KWS stream and runs one short ASR decode. The transcript is normalized and must
+equal the phrase (`standalone`) or contain it as a whole-word sequence
+(`contains`). `stopwatch` and continuous `stop the music` do not satisfy a
+standalone `stop`. Confirmation is fail-closed on timeout or ASR error, and a
+per-session budget suppresses repeated hits. The confirmation transcript is
+never logged, stored, or sent.
+
+`confirm: none` emits immediately on the KWS hit and skips the match check.
+
+## Management API
+
+All management endpoints require `Authorization: Bearer $SPEECH_API_TOKEN`
+(constant-time compare). If the token is unset, they return 503.
+
+| Method | Path |
+|---|---|
+| `GET` | `/speech/api/v1/capability-contract` |
+| `GET`, `PATCH` | `/speech/api/v1/settings` |
+| `GET` | `/speech/api/v1/keyword-profiles` |
+| `GET`, `PUT`, `DELETE` | `/speech/api/v1/keyword-profiles/{id}` |
+
+Settings are typed (`int`/`float`) with code-defined ranges and defaults.
+Unknown keys, wrong types, out-of-range values, and cross-field violations
+return `400` and apply nothing. The response includes effective `settings` and
+`definitions`.
+
+The management API is for backend administration only. There is no admin UI in
+the speech service, and the browser never receives the token.
+
+## Synthesis (release image)
+
+The release image loads a single English Piper/VITS voice and exposes
+`POST /speech/synthesis` with a `speech_tts` capability. Phase 1 development
+images omit TTS; `/speech/synthesis` returns 404 and `speech_tts` is not in the
+contract. The TTS model, voice, license, and resampler are pinned before the
+release image is built (Phase 2).
+
+### TTS limits (release / Phase 2)
+
+- Request text is UTF-8, trimmed, and rejected if empty, over the effective
+  character limit, or contains NUL/control characters. The per-request limit is
+  `min(claim.max_chars, settings.tts_max_chars)`; both default to 1000 and the
+  absolute ceiling is 4000 characters.
+- The request body is capped at 32 KiB. A `speech_tts` capability also carries
+  `max_requests` (1–1000); an in-memory per-JTI counter enforces it and resets
+  on restart. Per-JTI and per-subject request rates default to 30/minute.
+- Synthesis concurrency is one (`SPEECH_TTS_MAX_CONCURRENCY=1`) with a bounded
+  wait queue; a busy service returns `tts_busy`. The generation timeout is
+  120 seconds after admission, and a stalled client is aborted by a 30-second
+  write-idle timeout.
+- The response streams framed Opus (48 kHz mono) by default, with a framed
+  PCM16 24 kHz fallback. Each frame has a one-byte type, a three-byte
+  big-endian length, and a payload; `0x02` is the required success sentinel and
+  `0x03` is an error frame.
+- There is no cache, ETag, pre-synthesis, or browser `speechSynthesis` fallback.
+  Input text and audio are never logged or persisted; errors carry a stable
+  code and never echo the text.
+
+## Phase gates
+
+| Gate | Requirement |
+|---|---|
+| G1 | Phase 1 host smoke passes; STT/KWS latency and resource limits are acceptable; no persistence verified. |
+| G2 | Phase 2 TTS model/license is approved; the complete release image passes TTS and resource smoke: time-to-first-audio, full playback, cancellation, and four separate recognition sessions plus TTS within the accepted profile. “Concurrent recognition” means separate sessions, never STT+KWS on one connection. |
+| G3 | Phase 3 remote-dev integration passes on Android Chrome and desktop Chrome; AEC/interrupt behavior is accepted. |
+| G4 | Phase 4 has its own design and operator approval. |
+
+Phase 1 implementation is complete; G1 remains pending until the host smoke in
+this document runs on the target host.
+
+## Configuration and data
+
+Runtime configuration is environment-only and split by ownership:
+
+- `.env` supplies `SPEECH_PORT`, `SPEECH_API_TOKEN`, and `SPEECH_KWS_PROFILE`.
+- `.env.speech` is loaded only by the speech container and supplies model
+  paths, auth/JWKS, first-boot settings seeds, and the optional profile seed.
+- Compose supplies the public origin, backend auth URL, data paths, and the
+  database path.
+
+The database at `SPEECH_DB_PATH` stores settings and keyword profiles only. It
+contains no audio, transcripts, TTS input text, sessions, or users. Speech
+counters are in memory and reset on restart. `SPEECH_DB_PATH` must be inside
+`SPEECH_DATA_DIR`; the data directory is writable only for the config volume.
+
+Models are baked into the image at build time from pinned URLs and SHA-256
+values in `models.lock`. The running service never downloads models. The
+Phase 1 development image fetches KWS and ASR; the release image adds TTS.
+
+| Role | Model | Archive SHA-256 |
+|---|---|---|
+| KWS | `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` | `f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a` |
+| ASR | `sherpa-onnx-streaming-zipformer-en-2023-06-21` | `455f40e556aa2b20ac9d3bffd603b58002075c1193b4070938540c11efe0a4da` |
+
+`speech-server/scripts/fetch-models.sh` verifies each archive before extraction
+and reuses a matching `.archive.sha256` marker. `internal/models` validates the
+required files; `internal/keywords` loads the KWS `bpe.model` for profile
+compilation. Licenses and notices are in `speech-server/models/`.
+
+## Health and limits
+
+`GET /speech/healthz` returns `200 ok` only when the database, every engine
+required by the image, and every enabled keyword profile are ready. It is
+unauthenticated but reachable only on the backend network; the container
+healthcheck uses it. A bad stored profile returns `503` with
+`kws_profile_invalid` and the profile ID.
+
+Global and per-subject session limits, session duration, frame size, queued
+audio, idle timeout, mode-switch rate, KWS score/threshold, confirmation
+timing/budget, and TTS limits are typed settings with first-boot env seeds.
+The defaults are documented in `.env.speech.example`. The event channel is
+bounded; a full queue closes with `queue_overflow` rather than growing without
+limit. One reader parses frames and pushes ordered events; one decoder consumes
+them, so mode changes and audio stay ordered.
+
+The Compose template applies the provisional complete-service resource profile
+(`mem_limit: 2g`, `cpus: 2.0`); the host smoke records the peak and G1/G2 accept
+or retune it.
+
+## Host smoke (Phase 1 / G1)
+
+G1 remains pending until these checks run on the target host. The smoke client
+is a backend-tooling command, not part of the release image. It mints fresh
+capabilities per session, streams the checked-in Opus fixtures, exercises mode
+switches and `gap`, and never prints transcript text or tokens.
+
+Build it from this repository:
+
+```bash
+cd web-deploy-env/speech-server
+go build -o /tmp/speech-smoke ./cmd/smoke
+```
+
+Run the build in the devcontainer or another environment with the pinned Go
+toolchain; the target host itself only needs Docker and the built binary. On a
+Docker-only host, build the static client with the toolkit dev base instead:
+
+```bash
+docker run --rm \
+  -e CGO_ENABLED=0 -e GOFLAGS=-mod=readonly \
+  -v "$PWD/..:/src:ro" \
+  -v /tmp:/out \
+  -w /src/speech-server \
+  "${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest" \
+  go build -o /out/speech-smoke ./cmd/smoke
+```
+
+Run the client in a one-off container attached to both the backend and frontend
+networks, so it can mint capabilities from `auth`, reach `speech`, and connect
+through Caddy/Cloudflare. Load the first-party account credentials from
+`.env.seed`: the auth service matches usernames only (not email addresses), and
+the seed job enforces the configured admin password on each deploy.
+
+```bash
+cd ../..   # project root
+# The toolkit loader handles quoting and does not override values already set
+# in the shell. AUTH_CLIENT_ID lives in .env.app; the admin credentials live in
+# .env.seed.
+# shellcheck disable=SC1091
+source ./web-deploy-env/scripts/lib/env.sh
+load_env .env
+load_env .env.app
+load_env .env.seed
+export SPEECH_SMOKE_IDENTIFIER="${ADMIN_USERNAME:?ADMIN_USERNAME is missing from .env.seed}"
+export SPEECH_SMOKE_PASSWORD="${ADMIN_PASSWORD:?ADMIN_PASSWORD is missing from .env.seed}"
+
+docker run --rm \
+  --network "${DEPLOYMENT_NAME}_backend" \
+  --network "${DEPLOYMENT_NAME}_frontend" \
+  --env-file .env \
+  -e SPEECH_SMOKE_IDENTIFIER -e SPEECH_SMOKE_PASSWORD \
+  -v /tmp/speech-smoke:/smoke:ro \
+  -v "$PWD/web-deploy-env/speech-server/testdata:/fixtures:ro" \
+  "${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest" /smoke \
+  -auth-url http://auth:8082 \
+  -client-id "${AUTH_CLIENT_ID:-app}" \
+  -speech-url "wss://${DOMAIN}" \
+  -origin "https://${DOMAIN}" \
+  -stt-fixture /fixtures/audio/asr_sentence_48k_mono_stream.opus \
+  -kws-fixture /fixtures/audio/kws_stop_48k_mono_stream.opus \
+  -profile "${SPEECH_KWS_PROFILE:-interrupt}" \
+  -sessions 1
+```
+
+A pass prints one `session` line and `PASS`. Add `-json` for a machine-readable
+summary. The same command with `-sessions 4` is the four-session load check.
+With `SPEECH_API_TOKEN` from `.env`, the client temporarily raises
+`max_sessions`/`max_sessions_per_subject` through the management API and
+restores them afterwards; without a token, adjust those settings first because
+the default per-subject cap is 2.
+
+Useful variants:
+
+- Direct backend check (bypass Caddy):
+  `-speech-url ws://speech:8083 -origin ""`.
+- Caddy routing check from the backend network:
+  `-speech-url ws://caddy:80 -host "${DOMAIN}" -origin "https://${DOMAIN}"`.
+- Cloudflare idle check: add `-hold 10m -timeout 15m`. The client requests a
+  capability lifetime covering the hold plus processing (bounded by the auth
+  purpose's 3600-second maximum), sends an application `ping` every 30 seconds,
+  and awaits `pong`. Restart the tunnel during the hold to confirm the edge
+  recovers, then rerun the command for a fresh session.
+
+### Health, route, and hidden-path checks
+
+```bash
+docker compose exec -T caddy wget -qO- http://speech:8083/speech/healthz
+# {"status":"ok"}
+
+curl -sS -o /dev/null -w '%{http_code}\n' "https://${DOMAIN}/speech/healthz"      # 404
+curl -sS "https://${DOMAIN}/speech/healthz"                                       # not found
+curl -sS -o /dev/null -w '%{http_code}\n' "https://${DOMAIN}/speech/api/v1/settings" # 404
+```
+
+The recognition route reaches the speech service (not the app or Caddy's
+fallback) when an unauthenticated handshake returns the speech service's
+`401 invalid_capability`:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+  -H 'Sec-WebSocket-Protocol: speech.v1, bearer.invalid' \
+  -H "Origin: https://${DOMAIN}" \
+  "https://${DOMAIN}/speech/recognition"
+# 401
+```
+
+The smoke client's `PASS` through `wss://${DOMAIN}` is the real upgrade check.
+
+### Resource and no-persistence checks
+
+Record CPU, memory, and network before and during the four-session run:
+
+```bash
+speech_container="$(docker compose ps -q speech)"
+docker stats --no-stream --format \
+  '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}} net={{.NetIO}}' \
+  "$speech_container"
+# while the four-session client runs, sample every 5 s:
+for _ in $(seq 1 6); do
+  docker stats --no-stream --format \
+    '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}} net={{.NetIO}}' \
+    "$speech_container"
+  sleep 5
+done
+```
+
+The provisional accepted profile is 2 GB memory and 2 CPU for the complete
+service; record the peak and compare it with G1. The smoke client's
+`bytesOut`/`bytesIn` supply the per-session bandwidth baseline.
+
+The speech data directory must contain only the config database and its SQLite
+sidecars, and logs must contain no transcript, keyword phrase, confirmation
+text, or token:
+
+```bash
+find "${HOST_SPEECH_DATA_DIR:-./data/speech}" -maxdepth 3 -type f -printf '%p %s\n'
+# db/speech.db and optional -wal/-shm only
+
+docker compose logs --no-color speech | grep -E 'LIST FILES|LIST FI|STOP|CANCEL|LIGHT UP'
+docker compose logs --no-color speech | grep -E 'eyJ|bearer\.'
+# both greps must print nothing
+```
+
+Run the documented backup/restore procedure and verify the speech config
+database:
+
+```bash
+./backup.sh
+./down.sh
+mv ./data ./data.before-restore
+./restore.sh --yes
+sqlite3 ./data/speech/db/speech.db 'PRAGMA integrity_check;'
+# ok
+```
+
+`restore.sh` refuses non-empty data directories, so the move is required; the
+full procedure, including the pre-speech archive check, is in
+[Backup and restore](backup-restore.md).
+
+A pre-speech archive without `data/speech` must still restore the three
+existing directories and print the speech skip warning; see
+[Backup and restore](backup-restore.md).
+
+## Security boundaries
+
+- The service is backend-only; Caddy is the only ingress and hides management
+  and health paths.
+- `Origin`, when present on the recognition handshake, must exactly equal
+  `SPEECH_PUBLIC_ORIGIN`; an absent origin is accepted for non-browser scripted
+  clients (browsers always send one). On synthesis, a present `Origin` must
+  match; a missing origin is accepted for direct backend callers.
+- Capabilities are bearer tokens for a trusted same-origin browser. The service
+  prevents concurrent JTI use but does not revoke already-minted capabilities
+  on logout; short TTLs, TLS, origin checks, and per-JTI limits bound exposure.
+- `CF-Connecting-IP` is not used for identity. Client-supplied identity headers
+  are never trusted.
+- No audio, transcript, detected phrase, confirmation text, or TTS input text is
+  written to disk or logs.
+
+## Related documents
+
+- [Deployment README](../README.md) — service topology, env ownership, backup.
+- [Deploy script](deploy-script.md) — seed and health stages.
+- [Auth server](auth-server.md) — capability/JWKS model.
+- [`agent-dev-env/rules/seeding-standards.md`](../../agent-dev-env/rules/seeding-standards.md)
+  — one-shot initialization rules.

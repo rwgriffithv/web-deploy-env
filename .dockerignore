@@ -1,0 +1,23 @@
+# Build context for the Go service and base images is the toolkit root.
+# Keep repository metadata, runtime data, and fetched model archives out of it.
+.git
+**/.git
+**/node_modules
+**/data
+backups
+.env
+.env.*
+.npmrc
+# Local `go build -o server` artifacts at each service root. Do not match
+# `cmd/server`, which is source.
+media-server/server
+auth-server/server
+speech-server/server
+
+# Models are downloaded inside the speech image build. Keep the checked-in
+# license/notice files so the fetch script can copy them into the image. Scope
+# this to the fetched model directory so source packages under `internal/models`
+# stay in the build context.
+speech-server/models/*
+!speech-server/models/LICENSE-*.txt
+!speech-server/models/NOTICE-*.txt

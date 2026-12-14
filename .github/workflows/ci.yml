@@ -38,7 +38,9 @@ jobs:
       - name: Build development base
         run: docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f Dockerfile.dev-base .
       - name: Build media image
-        run: docker build -t local/media:trixie-ci -f web-deploy-env/media-server/Dockerfile web-deploy-env
+        run: docker build -t local/media:trixie-ci -f media-server/Dockerfile .
+      - name: Build Phase 1 speech image
+        run: docker build -t local/speech:trixie-ci -f speech-server/Dockerfile .
       - name: Verify the Node runtime in the bases
         run: |
           node_version="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' Dockerfile.ts-base)"
@@ -56,6 +58,7 @@ jobs:
     outputs:
       media: ${{ steps.filter.outputs.media }}
       auth: ${{ steps.filter.outputs.auth }}
+      speech: ${{ steps.filter.outputs.speech }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -66,6 +69,8 @@ jobs:
               - 'media-server/**'
             auth:
               - 'auth-server/**'
+            speech:
+              - 'speech-server/**'
 
   media-server:
     needs: changes
@@ -116,3 +121,43 @@ jobs:
           staticcheck ./...
       - run: go test -race ./...
       - run: go build ./...
+
+  speech-server:
+    needs: changes
+    if: needs.changes.outputs.speech == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: speech-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: speech-server/go.sum
+      # Opus decode and TTS encode use cgo; sherpa-onnx ships prebuilt
+      # libraries through its Go module.
+      - run: sudo apt-get update && sudo apt-get install -y libopus-dev
+      - name: Cache pinned models
+        uses: actions/cache@v4
+        with:
+          path: speech-server/models
+          key: speech-models-${{ hashFiles('speech-server/models.lock') }}
+      - name: Fetch pinned models
+        run: bash scripts/fetch-models.sh kws asr
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - run: go vet -tags nolibopusfile ./...
+      - name: Static analysis
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          staticcheck -tags nolibopusfile ./...
+      - name: Tests with model fixtures
+        env:
+          SPEECH_KWS_MODEL_DIR: ${{ github.workspace }}/speech-server/models/kws
+          SPEECH_ASR_MODEL_DIR: ${{ github.workspace }}/speech-server/models/asr
+        run: |
+          go test -race ./...
+          go test -tags nolibopusfile ./...
+      - run: go build -tags nolibopusfile ./...

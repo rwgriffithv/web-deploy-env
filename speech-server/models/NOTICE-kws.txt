@@ -1,0 +1,14 @@
+sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
+
+Source: https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models
+Archive: sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2
+SHA-256: f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a
+License: Apache License 2.0 (see LICENSE-APACHE-2.0.txt)
+
+The model card at https://www.modelscope.cn/pkufool/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
+states the license as Apache License 2.0. The model was trained with icefall on
+GigaSpeech XL data and converted to ONNX for sherpa-onnx.
+
+The checked-in test fixture under testdata/kws (bpe.model, tokens.txt,
+keywords_raw.txt, keywords.txt, README.md) comes from the same archive and is
+covered by the same license.
