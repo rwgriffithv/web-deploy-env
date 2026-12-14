@@ -352,3 +352,332 @@ test('stop during start lets the next start use a fresh attempt', async () => {
     }
   }
 });
+
+test('stop and restart ignore late events from the previous connection and capture', async () => {
+  const env = installFakeEnvironment();
+  const notices = [];
+  const finals = [];
+  const keywords = [];
+  const controller = SpeechClient.createSpeechController({
+    capabilityUrl: '/api/speech/capability',
+    stt: { enabled: true, onFinal: (text) => finals.push(text) },
+    kws: { profile: 'interrupt', onKeyword: (keyword) => keywords.push(keyword) },
+    onNotice: (notice) => notices.push(notice)
+  });
+  try {
+    let started = controller.start();
+    await env.settle();
+    assert.equal(env.websockets.length, 1);
+    const oldSocket = env.websockets[0];
+    const oldMessage = oldSocket.handlers.message;
+    const oldClose = oldSocket.handlers.close;
+    const oldEncoder = env.encoders[0];
+    const oldTrack = env.tracks[0];
+    const oldEnded = oldTrack.handlers.ended[0];
+    oldSocket.emitOpen();
+    oldSocket.emitMessage({ type: 'ready', mode: 'stt' });
+    assert.equal((await started).started, true);
+    assert.equal(typeof oldMessage, 'function');
+    assert.equal(typeof oldClose, 'function');
+    assert.equal(typeof oldEnded, 'function');
+
+    controller.stop();
+    started = controller.start();
+    await env.settle();
+    assert.equal(env.websockets.length, 2);
+    const newSocket = env.websockets[1];
+    newSocket.emitOpen();
+    newSocket.emitMessage({ type: 'ready', mode: 'stt' });
+    assert.equal((await started).started, true);
+    const binaryBefore = newSocket.sent.filter((data) => data instanceof Uint8Array).length;
+
+    // Each callback below belongs to the stopped lifecycle. A late delivery
+    // must not fire callbacks, halt the new capture, or send old audio.
+    oldMessage({ data: JSON.stringify({ type: 'final', text: 'stale final' }) });
+    oldMessage({ data: JSON.stringify({ type: 'keyword', profile: 'interrupt', id: 'stop' }) });
+    oldClose({});
+    oldEnded();
+    oldEncoder.handlers.output({
+      byteLength: 5,
+      duration: 20000,
+      copyTo(target) {
+        target.set([1, 2, 3, 4, 5]);
+      }
+    });
+
+    assert.deepEqual(finals, []);
+    assert.deepEqual(keywords, []);
+    assert.equal(newSocket.sent.filter((data) => data instanceof Uint8Array).length, binaryBefore);
+    assert.equal(notices.some((notice) => notice.code === 'capture_ended'), false);
+    assert.equal(controller.status().started, true);
+    assert.equal(controller.status().stt, true);
+    assert.equal(env.pending(500), 0);
+  } finally {
+    controller.stop();
+    env.restore();
+  }
+});
+
+test('a reconnect started before stop cannot mutate the next session', async () => {
+  const capabilityResponse = () => ({
+    ok: true,
+    status: 200,
+    json: async () => validCapabilities()
+  });
+  let reconnectResolve = null;
+  let fetchCalls = 0;
+  const env = installFakeEnvironment({
+    fetch: () => {
+      fetchCalls += 1;
+      if (fetchCalls === 2) {
+        return new Promise((resolve) => {
+          reconnectResolve = () => resolve(capabilityResponse());
+        });
+      }
+      return Promise.resolve(capabilityResponse());
+    }
+  });
+  const notices = [];
+  const controller = SpeechClient.createSpeechController({
+    capabilityUrl: '/api/speech/capability',
+    stt: { enabled: true },
+    onNotice: (notice) => notices.push(notice)
+  });
+  try {
+    let started = controller.start();
+    await env.settle();
+    const oldSocket = env.websockets[0];
+    oldSocket.emitOpen();
+    oldSocket.emitMessage({ type: 'ready', mode: 'stt' });
+    assert.equal((await started).started, true);
+
+    oldSocket.emitClose();
+    assert.equal(env.pending(500), 1);
+    env.flush(500);
+    await env.settle();
+    assert.equal(fetchCalls, 2);
+    assert.equal(typeof reconnectResolve, 'function');
+
+    controller.stop();
+    started = controller.start();
+    await env.settle();
+    assert.equal(env.websockets.length, 2);
+    const newSocket = env.websockets[1];
+    newSocket.emitOpen();
+    newSocket.emitMessage({ type: 'ready', mode: 'stt' });
+    assert.equal((await started).started, true);
+
+    reconnectResolve();
+    await env.settle();
+    assert.equal(env.websockets.length, 2, 'the stale reconnect must not open another socket');
+    assert.equal(controller.status().started, true);
+    assert.equal(controller.status().stt, true);
+    assert.equal(controller.status().mode, 'stt');
+    assert.equal(notices.some((notice) => notice.code === 'recognition_reconnected'), false);
+    assert.equal(env.pending(500), 0);
+  } finally {
+    controller.stop();
+    env.restore();
+  }
+});
+
+function installFakeEnvironment(options) {
+  const settings = options || {};
+  const globalObject = globalThis;
+  const names = [
+    'AudioContext',
+    'AudioEncoder',
+    'AudioData',
+    'AudioWorkletNode',
+    'WebSocket',
+    'fetch',
+    'setTimeout',
+    'clearTimeout',
+    'location',
+    'navigator'
+  ];
+  const saved = {};
+  for (const name of names) {
+    saved[name] = Object.getOwnPropertyDescriptor(globalObject, name);
+  }
+  const originalSetImmediate = globalObject.setImmediate;
+  const timers = new Map();
+  let timerId = 0;
+  const websockets = [];
+  const encoders = [];
+  const tracks = [];
+  let fetchCalls = 0;
+
+  class FakeWebSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.protocol = '';
+      this.binaryType = '';
+      this.sent = [];
+      this.handlers = { open: null, message: null, error: null, close: null };
+      websockets.push(this);
+    }
+    set onopen(handler) { this.handlers.open = handler; }
+    get onopen() { return this.handlers.open; }
+    set onmessage(handler) { this.handlers.message = handler; }
+    get onmessage() { return this.handlers.message; }
+    set onerror(handler) { this.handlers.error = handler; }
+    get onerror() { return this.handlers.error; }
+    set onclose(handler) { this.handlers.close = handler; }
+    get onclose() { return this.handlers.close; }
+    send(data) { this.sent.push(data); }
+    close() {
+      this.readyState = 3;
+      if (this.handlers.close) {
+        this.handlers.close({});
+      }
+    }
+    emitOpen() {
+      this.readyState = 1;
+      this.protocol = 'speech.v1';
+      if (this.handlers.open) {
+        this.handlers.open();
+      }
+    }
+    emitMessage(message) {
+      if (this.handlers.message) {
+        this.handlers.message({ data: JSON.stringify(message) });
+      }
+    }
+    emitClose() {
+      if (this.handlers.close) {
+        this.handlers.close({});
+      }
+    }
+  }
+
+  class FakeAudioEncoder {
+    static isConfigSupported() {
+      return Promise.resolve({ supported: true });
+    }
+    constructor(handlers) {
+      this.handlers = handlers || {};
+      this.state = 'unconfigured';
+      this.encodeQueueSize = 0;
+      encoders.push(this);
+    }
+    configure() {
+      this.state = 'configured';
+    }
+    encode() {}
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  function FakeAudioContext() {
+    this.state = 'running';
+    this.currentTime = 0;
+    this.sampleRate = 48000;
+    this.destination = {};
+    this.audioWorklet = { addModule: () => Promise.resolve() };
+    this.resume = () => Promise.resolve();
+    this.close = () => { this.state = 'closed'; };
+    this.createMediaStreamSource = () => ({ connect() {}, disconnect() {} });
+    this.createGain = () => ({ gain: { value: 1 }, connect() {}, disconnect() {} });
+  }
+
+  function FakeAudioWorkletNode() {
+    this.port = { onmessage: null };
+    this.connect = () => {};
+    this.disconnect = () => {};
+  }
+
+  function FakeAudioData() {}
+
+  function makeTrack() {
+    const track = {
+      handlers: {},
+      getSettings: () => ({ echoCancellation: true }),
+      addEventListener(type, handler) {
+        (track.handlers[type] = track.handlers[type] || []).push(handler);
+      },
+      stop() {
+        track.stopped = true;
+      }
+    };
+    tracks.push(track);
+    return track;
+  }
+
+  function fakeFetch() {
+    fetchCalls += 1;
+    const implementation = settings.fetch || (() => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => validCapabilities()
+    }));
+    return implementation(fetchCalls);
+  }
+
+  globalObject.AudioContext = FakeAudioContext;
+  globalObject.AudioEncoder = FakeAudioEncoder;
+  globalObject.AudioData = FakeAudioData;
+  globalObject.AudioWorkletNode = FakeAudioWorkletNode;
+  globalObject.WebSocket = FakeWebSocket;
+  globalObject.fetch = fakeFetch;
+  globalObject.setTimeout = (callback, delay) => {
+    timerId += 1;
+    timers.set(timerId, { callback, delay });
+    return timerId;
+  };
+  globalObject.clearTimeout = (id) => {
+    timers.delete(id);
+  };
+  Object.defineProperty(globalObject, 'location', {
+    value: { href: 'https://dev.example/terminal' },
+    configurable: true,
+    writable: true
+  });
+  Object.defineProperty(globalObject, 'navigator', {
+    value: { mediaDevices: { getUserMedia: async () => {
+      const track = makeTrack();
+      return {
+        getTracks: () => [track],
+        getAudioTracks: () => [track]
+      };
+    } } },
+    configurable: true,
+    writable: true
+  });
+
+  return {
+    websockets,
+    encoders,
+    tracks,
+    get fetchCalls() { return fetchCalls; },
+    settle() {
+      return new Promise((resolve) => originalSetImmediate(resolve));
+    },
+    pending(delay) {
+      return [...timers.values()].filter((timer) => timer.delay === delay).length;
+    },
+    flush(delay) {
+      for (const [id, timer] of [...timers]) {
+        if (timer.delay !== delay) {
+          continue;
+        }
+        timers.delete(id);
+        timer.callback();
+      }
+    },
+    restore() {
+      timers.clear();
+      for (const name of names) {
+        const descriptor = saved[name];
+        if (descriptor) {
+          Object.defineProperty(globalObject, name, descriptor);
+        } else {
+          delete globalObject[name];
+        }
+      }
+    }
+  };
+}

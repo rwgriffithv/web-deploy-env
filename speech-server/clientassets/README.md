@@ -97,8 +97,8 @@ with a `keyword_profile_mismatch` notice.
 ## Notice codes
 
 `onNotice` receives `{ code, feature, message }` (recognition server errors also
-include `serverCode`). Feature values are `stt`, `kws`, `tts`, `recognition`,
-`speech`, or `recognition`.
+include `serverCode`). Feature values are `stt`, `kws`, `tts`, `recognition`, or
+`speech`.
 
 - `opus_capture_unsupported`, `opus_playback_unsupported`
 - `capability_missing`, `keyword_profile_mismatch`
