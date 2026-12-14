@@ -1,0 +1,1725 @@
+/*
+ * speech.v1 shared browser client.
+ *
+ * Plain strict-mode IIFE with no build step. The speech service owns this
+ * source, embeds it, and serves it at /speech/client/v1/. Consumers load that
+ * versioned route; they do not vendor or re-bundle a copy.
+ *
+ * One codec: Opus. Capture uses AudioEncoder at 48 kHz mono; playback uses
+ * AudioDecoder at 48 kHz mono. There is no PCM16 path and no browser speech
+ * fallback. When required WebCodecs Opus support is unavailable, the affected
+ * speech feature is disabled with a notice.
+ */
+(function (global) {
+  'use strict';
+
+  var CURRENT_SCRIPT_SRC = '';
+  if (typeof document !== 'undefined' && document.currentScript && document.currentScript.src) {
+    CURRENT_SCRIPT_SRC = document.currentScript.src;
+  }
+
+  var PROTOCOL_VERSION = 1;
+  var OPUS_SAMPLE_RATE = 48000;
+  var CAPTURE_FRAME_SAMPLES = 960;
+  var CAPTURE_FRAME_MS = 20;
+  var CAPTURE_BITRATE = 24000;
+  var SYNTHESIS_CONTENT_TYPE = 'application/vnd.speech.opus-frames';
+  var SYNTHESIS_FRAME_BYTES = 4;
+  var SYNTHESIS_MAX_FRAME_BYTES = 16 * 1024 * 1024 - 1;
+  var MAX_WS_BUFFERED_BYTES = 64 * 1024;
+  var MAX_ENCODER_QUEUE = 8;
+  var MAX_GAP_DROPPED_MS = 3600 * 1000;
+  var PING_INTERVAL_MS = 30000;
+  var MAX_MISSED_PONGS = 2;
+  var RECONNECT_BASE_MS = 500;
+  var RECONNECT_MAX_MS = 10000;
+  var START_TIMEOUT_MS = 15000;
+  var ECHO_GUARD_TAIL_MS = 500;
+  var PLAYBACK_JITTER_SECONDS = 0.05;
+  var TTS_BUSY_RETRIES = 2;
+  var TTS_BUSY_DELAY_MS = 750;
+  var MAX_TTS_ERROR_BODY_BYTES = 64 * 1024;
+  var KEYWORD_PROFILE_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+  var DEFAULT_WORKLET_URL = '/speech/client/v1/capture-worklet.js';
+
+  function speechError(code, message, extra) {
+    var error = new Error(message || code);
+    error.code = code;
+    error.name = code === 'aborted' || code === 'interrupted' ? 'AbortError' : 'SpeechClientError';
+    if (extra) {
+      Object.keys(extra).forEach(function (key) {
+        error[key] = extra[key];
+      });
+    }
+    return error;
+  }
+
+  function isObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function isPositiveNumber(value) {
+    return typeof value === 'number' && isFinite(value) && value > 0;
+  }
+
+  function isPositiveInteger(value) {
+    return typeof value === 'number' && isFinite(value) && value > 0 && Math.floor(value) === value;
+  }
+
+  function assertKnownKeys(value, allowed, where) {
+    Object.keys(value).forEach(function (key) {
+      if (allowed.indexOf(key) === -1) {
+        throw speechError('invalid_capability_response', where + ' has an unknown field.');
+      }
+    });
+  }
+
+  function invoke(callback, value) {
+    if (typeof callback !== 'function') {
+      return;
+    }
+    try {
+      callback(value);
+    } catch (error) {
+      // Application callbacks must not tear down the transport state machine.
+    }
+  }
+
+  function parseCapabilityResponse(raw) {
+    if (!isObject(raw)) {
+      throw speechError('invalid_capability_response', 'Capability response must be an object.');
+    }
+    assertKnownKeys(raw, ['stt', 'kws', 'tts', 'modes'], 'Capability response');
+    if (!Array.isArray(raw.modes)) {
+      throw speechError('invalid_capability_response', 'Capability response modes must be an array.');
+    }
+    var modes = [];
+    raw.modes.forEach(function (mode) {
+      if (mode !== 'stt' && mode !== 'kws') {
+        throw speechError('invalid_capability_response', 'Capability response has an invalid mode.');
+      }
+      if (modes.indexOf(mode) !== -1) {
+        throw speechError('invalid_capability_response', 'Capability response repeats a mode.');
+      }
+      modes.push(mode);
+    });
+
+    var parsed = { modes: modes };
+    if (raw.stt !== undefined) {
+      if (!isObject(raw.stt)) {
+        throw speechError('invalid_capability_response', 'Capability response stt must be an object.');
+      }
+      assertKnownKeys(raw.stt, ['token', 'expiresAt', 'maxSessionSeconds'], 'Capability response stt');
+      if (typeof raw.stt.token !== 'string' || raw.stt.token === '' ||
+          !isPositiveNumber(raw.stt.expiresAt) || !isPositiveNumber(raw.stt.maxSessionSeconds)) {
+        throw speechError('invalid_capability_response', 'Capability response stt is invalid.');
+      }
+      parsed.stt = {
+        token: raw.stt.token,
+        expiresAt: raw.stt.expiresAt,
+        maxSessionSeconds: raw.stt.maxSessionSeconds
+      };
+    }
+    if (raw.kws !== undefined) {
+      if (!isObject(raw.kws)) {
+        throw speechError('invalid_capability_response', 'Capability response kws must be an object.');
+      }
+      assertKnownKeys(raw.kws, ['token', 'expiresAt', 'keywordProfile', 'maxSessionSeconds'], 'Capability response kws');
+      if (typeof raw.kws.token !== 'string' || raw.kws.token === '' ||
+          !isPositiveNumber(raw.kws.expiresAt) || !isPositiveNumber(raw.kws.maxSessionSeconds) ||
+          typeof raw.kws.keywordProfile !== 'string' ||
+          !KEYWORD_PROFILE_PATTERN.test(raw.kws.keywordProfile)) {
+        throw speechError('invalid_capability_response', 'Capability response kws is invalid.');
+      }
+      parsed.kws = {
+        token: raw.kws.token,
+        expiresAt: raw.kws.expiresAt,
+        keywordProfile: raw.kws.keywordProfile,
+        maxSessionSeconds: raw.kws.maxSessionSeconds
+      };
+    }
+    if (raw.tts !== undefined) {
+      if (!isObject(raw.tts)) {
+        throw speechError('invalid_capability_response', 'Capability response tts must be an object.');
+      }
+      assertKnownKeys(raw.tts, ['token', 'expiresAt', 'maxChars', 'maxRequests'], 'Capability response tts');
+      if (typeof raw.tts.token !== 'string' || raw.tts.token === '' ||
+          !isPositiveNumber(raw.tts.expiresAt) ||
+          !isPositiveInteger(raw.tts.maxChars) || !isPositiveInteger(raw.tts.maxRequests)) {
+        throw speechError('invalid_capability_response', 'Capability response tts is invalid.');
+      }
+      parsed.tts = {
+        token: raw.tts.token,
+        expiresAt: raw.tts.expiresAt,
+        maxChars: raw.tts.maxChars,
+        maxRequests: raw.tts.maxRequests
+      };
+    }
+
+    // The modes array is authoritative: a recognition capability without its
+    // mode, or a mode without its capability, is drift and fails closed.
+    if (!!parsed.stt !== (modes.indexOf('stt') !== -1) ||
+        !!parsed.kws !== (modes.indexOf('kws') !== -1)) {
+      throw speechError('invalid_capability_response', 'Capability response modes do not match its capabilities.');
+    }
+    return parsed;
+  }
+
+  function decideFeatureSupport(enabled, support) {
+    var result = {
+      stt: !!enabled.stt,
+      kws: !!enabled.kws,
+      tts: !!enabled.tts,
+      notices: []
+    };
+    if (!support.capture) {
+      if (result.stt) {
+        result.stt = false;
+        result.notices.push({
+          code: 'opus_capture_unsupported',
+          feature: 'stt',
+          message: 'Speech recognition requires Opus audio capture, which this browser does not support.'
+        });
+      }
+      if (result.kws) {
+        result.kws = false;
+        result.notices.push({
+          code: 'opus_capture_unsupported',
+          feature: 'kws',
+          message: 'Keyword detection requires Opus audio capture, which this browser does not support.'
+        });
+      }
+    }
+    if (!support.playback && result.tts) {
+      result.tts = false;
+      result.notices.push({
+        code: 'opus_playback_unsupported',
+        feature: 'tts',
+        message: 'Reading replies requires Opus playback, which this browser does not support.'
+      });
+    }
+    return result;
+  }
+
+  function applyCapabilities(enabled, config, capabilities) {
+    var result = {
+      stt: false,
+      kws: false,
+      tts: false,
+      sttCapability: null,
+      kwsCapability: null,
+      ttsCapability: null,
+      keywordProfile: '',
+      notices: []
+    };
+    if (enabled.stt) {
+      if (capabilities.stt && capabilities.modes.indexOf('stt') !== -1) {
+        result.stt = true;
+        result.sttCapability = capabilities.stt;
+      } else {
+        result.notices.push({
+          code: 'capability_missing',
+          feature: 'stt',
+          message: 'Speech recognition is not available for this deployment.'
+        });
+      }
+    }
+    if (enabled.kws) {
+      if (!capabilities.kws || capabilities.modes.indexOf('kws') === -1) {
+        result.notices.push({
+          code: 'capability_missing',
+          feature: 'kws',
+          message: 'Keyword detection is not available for this deployment.'
+        });
+      } else if (config.kws.profile && config.kws.profile !== capabilities.kws.keywordProfile) {
+        result.notices.push({
+          code: 'keyword_profile_mismatch',
+          feature: 'kws',
+          message: 'Keyword detection was disabled because the configured profile does not match the deployment.'
+        });
+      } else {
+        result.kws = true;
+        result.kwsCapability = capabilities.kws;
+        result.keywordProfile = capabilities.kws.keywordProfile;
+      }
+    }
+    if (enabled.tts) {
+      if (capabilities.tts) {
+        result.tts = true;
+        result.ttsCapability = capabilities.tts;
+      } else {
+        result.notices.push({
+          code: 'capability_missing',
+          feature: 'tts',
+          message: 'Reading replies is not available for this deployment.'
+        });
+      }
+    }
+    return result;
+  }
+
+  function normalizeConfig(options) {
+    if (!isObject(options)) {
+      throw speechError('invalid_config', 'Speech controller options must be an object.');
+    }
+    if (typeof options.capabilityUrl !== 'string' || options.capabilityUrl === '') {
+      throw speechError('invalid_config', 'Speech controller requires a capabilityUrl.');
+    }
+    var config = {
+      capabilityUrl: options.capabilityUrl,
+      capabilityHeaders: {},
+      workletUrl: typeof options.workletUrl === 'string' ? options.workletUrl : '',
+      onNotice: options.onNotice,
+      stt: { enabled: false, onPartial: null, onFinal: null },
+      kws: { enabled: false, profile: '', duringTts: true, onKeyword: null },
+      tts: { enabled: false, interrupt: true, onError: null }
+    };
+    if (options.capabilityHeaders !== undefined) {
+      if (!isObject(options.capabilityHeaders)) {
+        throw speechError('invalid_config', 'capabilityHeaders must be an object.');
+      }
+      Object.keys(options.capabilityHeaders).forEach(function (name) {
+        if (typeof options.capabilityHeaders[name] !== 'string') {
+          throw speechError('invalid_config', 'capabilityHeaders values must be strings.');
+        }
+        config.capabilityHeaders[name] = options.capabilityHeaders[name];
+      });
+    }
+    if (options.onNotice !== undefined && typeof options.onNotice !== 'function') {
+      throw speechError('invalid_config', 'onNotice must be a function.');
+    }
+    if (options.stt !== undefined) {
+      if (!isObject(options.stt)) {
+        throw speechError('invalid_config', 'stt must be an object.');
+      }
+      if (options.stt.onPartial !== undefined && typeof options.stt.onPartial !== 'function') {
+        throw speechError('invalid_config', 'stt.onPartial must be a function.');
+      }
+      if (options.stt.onFinal !== undefined && typeof options.stt.onFinal !== 'function') {
+        throw speechError('invalid_config', 'stt.onFinal must be a function.');
+      }
+      config.stt.enabled = options.stt.enabled !== false;
+      config.stt.onPartial = options.stt.onPartial || null;
+      config.stt.onFinal = options.stt.onFinal || null;
+    }
+    if (options.kws !== undefined) {
+      if (!isObject(options.kws)) {
+        throw speechError('invalid_config', 'kws must be an object.');
+      }
+      if (options.kws.profile !== undefined &&
+          (typeof options.kws.profile !== 'string' || !KEYWORD_PROFILE_PATTERN.test(options.kws.profile))) {
+        throw speechError('invalid_config', 'kws.profile is invalid.');
+      }
+      if (options.kws.onKeyword !== undefined && typeof options.kws.onKeyword !== 'function') {
+        throw speechError('invalid_config', 'kws.onKeyword must be a function.');
+      }
+      config.kws.enabled = options.kws.enabled !== false;
+      config.kws.profile = options.kws.profile || '';
+      config.kws.duringTts = options.kws.duringTts !== false;
+      config.kws.onKeyword = options.kws.onKeyword || null;
+    }
+    if (options.tts !== undefined) {
+      if (!isObject(options.tts)) {
+        throw speechError('invalid_config', 'tts must be an object.');
+      }
+      if (options.tts.onError !== undefined && typeof options.tts.onError !== 'function') {
+        throw speechError('invalid_config', 'tts.onError must be a function.');
+      }
+      config.tts.enabled = options.tts.enabled !== false;
+      config.tts.interrupt = options.tts.interrupt !== false;
+      config.tts.onError = options.tts.onError || null;
+    }
+    return config;
+  }
+
+  function buildRecognitionUrl(locationHref) {
+    if (typeof locationHref !== 'string' || locationHref === '') {
+      throw speechError('invalid_location', 'Speech recognition requires a page URL.');
+    }
+    var url = new URL('/speech/recognition', locationHref);
+    if (url.protocol === 'https:') {
+      url.protocol = 'wss:';
+    } else if (url.protocol === 'http:') {
+      url.protocol = 'ws:';
+    } else {
+      throw speechError('invalid_location', 'Speech recognition requires an http or https page.');
+    }
+    return url.toString();
+  }
+
+  function resolveWorkletUrl(override, locationHref) {
+    if (override) {
+      return new URL(override, locationHref || 'https://localhost/').toString();
+    }
+    if (CURRENT_SCRIPT_SRC) {
+      return new URL('capture-worklet.js', CURRENT_SCRIPT_SRC).toString();
+    }
+    return DEFAULT_WORKLET_URL;
+  }
+
+  function captureEncoderConfig() {
+    return {
+      codec: 'opus',
+      sampleRate: OPUS_SAMPLE_RATE,
+      numberOfChannels: 1,
+      bitrate: CAPTURE_BITRATE,
+      opus: { frameDuration: CAPTURE_FRAME_MS * 1000 }
+    };
+  }
+
+  function decoderConfig() {
+    return { codec: 'opus', sampleRate: OPUS_SAMPLE_RATE, numberOfChannels: 1 };
+  }
+
+  async function detectCaptureSupport(env) {
+    if (typeof env.AudioContext !== 'function' && typeof env.webkitAudioContext !== 'function') {
+      return false;
+    }
+    if (typeof env.AudioEncoder !== 'function' || typeof env.AudioData !== 'function' ||
+        typeof env.AudioWorkletNode !== 'function') {
+      return false;
+    }
+    if (!env.navigator || !env.navigator.mediaDevices ||
+        typeof env.navigator.mediaDevices.getUserMedia !== 'function') {
+      return false;
+    }
+    if (typeof env.AudioEncoder.isConfigSupported !== 'function') {
+      return false;
+    }
+    try {
+      var supported = await env.AudioEncoder.isConfigSupported(captureEncoderConfig());
+      return !!(supported && supported.supported);
+    } catch (error) {
+      return false;
+    }
+  }
+
+  async function detectPlaybackSupport(env) {
+    if (typeof env.AudioContext !== 'function' && typeof env.webkitAudioContext !== 'function') {
+      return false;
+    }
+    if (typeof env.AudioDecoder !== 'function' || typeof env.AudioData !== 'function' ||
+        typeof env.EncodedAudioChunk !== 'function') {
+      return false;
+    }
+    if (typeof env.AudioDecoder.isConfigSupported !== 'function') {
+      return false;
+    }
+    try {
+      var supported = await env.AudioDecoder.isConfigSupported(decoderConfig());
+      return !!(supported && supported.supported);
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function normalizeSpokenText(value) {
+    return String(value || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9']+/g, ' ')
+      .replace(/^ +| +$/g, '');
+  }
+
+  function matchesSpokenText(id, phrase, spokenText) {
+    var haystack = ' ' + normalizeSpokenText(spokenText) + ' ';
+    var candidates = [id, phrase];
+    for (var i = 0; i < candidates.length; i += 1) {
+      var needle = normalizeSpokenText(candidates[i]);
+      if (needle !== '' && haystack.indexOf(' ' + needle + ' ') !== -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function createSynthesisParser() {
+    var buffer = new Uint8Array(0);
+    var complete = false;
+
+    function append(chunk) {
+      if (!(chunk instanceof Uint8Array)) {
+        chunk = new Uint8Array(chunk);
+      }
+      if (chunk.length === 0) {
+        return;
+      }
+      var merged = new Uint8Array(buffer.length + chunk.length);
+      merged.set(buffer, 0);
+      merged.set(chunk, buffer.length);
+      buffer = merged;
+    }
+
+    function push(chunk) {
+      append(chunk);
+      var frames = [];
+      while (buffer.length >= SYNTHESIS_FRAME_BYTES) {
+        if (complete) {
+          throw speechError('invalid_synthesis_frame', 'Synthesis stream continued after its complete frame.');
+        }
+        var kind = buffer[0];
+        var length = (buffer[1] << 16) | (buffer[2] << 8) | buffer[3];
+        if (length > SYNTHESIS_MAX_FRAME_BYTES) {
+          throw speechError('invalid_synthesis_frame', 'Synthesis frame is too large.');
+        }
+        if (buffer.length < SYNTHESIS_FRAME_BYTES + length) {
+          break;
+        }
+        var payload = buffer.slice(SYNTHESIS_FRAME_BYTES, SYNTHESIS_FRAME_BYTES + length);
+        buffer = buffer.slice(SYNTHESIS_FRAME_BYTES + length);
+        if (kind === 0x01) {
+          if (length === 0) {
+            throw speechError('invalid_synthesis_frame', 'Synthesis audio frame is empty.');
+          }
+          frames.push({ type: 'audio', payload: payload });
+        } else if (kind === 0x02) {
+          if (length !== 0) {
+            throw speechError('invalid_synthesis_frame', 'Synthesis complete frame has a payload.');
+          }
+          complete = true;
+          frames.push({ type: 'complete', payload: payload });
+        } else if (kind === 0x03) {
+          frames.push({ type: 'error', payload: payload });
+        } else {
+          throw speechError('invalid_synthesis_frame', 'Synthesis frame type is invalid.');
+        }
+      }
+      return frames;
+    }
+
+    function finish() {
+      if (buffer.length !== 0) {
+        throw speechError('truncated_stream', 'Synthesis stream ended inside a frame.');
+      }
+      if (!complete) {
+        throw speechError('truncated_stream', 'Synthesis stream ended before its complete frame.');
+      }
+    }
+
+    return { push: push, finish: finish };
+  }
+
+  function createSpeechController(options) {
+    var config = normalizeConfig(options);
+    var lifecycle = 0;
+    var starting = null;
+    var started = false;
+    var capabilities = null;
+    var feature = { stt: false, kws: false, tts: false };
+    var selected = { stt: null, kws: null, tts: null };
+    var keywordProfile = '';
+    var notices = [];
+    var aecOk = false;
+    var monitorDuringTts = false;
+
+    var audioCtx = null;
+    var mediaStream = null;
+    var micSource = null;
+    var captureNode = null;
+    var silentGain = null;
+    var micTrack = null;
+    var encoder = null;
+    var encoderFailed = false;
+    var sampleClockUs = 0;
+    var droppedMs = 0;
+
+    var recognition = {
+      connection: null,
+      reconnectTimer: 0,
+      reconnectAttempt: 0,
+      halted: false,
+      disconnectNotice: false
+    };
+
+    var ttsActive = false;
+    var ttsAudible = false;
+    var echoGuardUntil = 0;
+    var echoGuardText = '';
+    var activePlayback = null;
+    var playbackSequence = 0;
+
+    function emitNotice(notice) {
+      notices.push(notice);
+      invoke(config.onNotice, notice);
+    }
+
+    function getAudioContext() {
+      if (audioCtx && audioCtx.state !== 'closed') {
+        return audioCtx;
+      }
+      var Ctor = global.AudioContext || global.webkitAudioContext;
+      if (typeof Ctor !== 'function') {
+        throw speechError('audio_unavailable', 'Web Audio is not available.');
+      }
+      try {
+        audioCtx = new Ctor({ latencyHint: 'interactive', sampleRate: OPUS_SAMPLE_RATE });
+      } catch (error) {
+        audioCtx = new Ctor({ latencyHint: 'interactive' });
+      }
+      return audioCtx;
+    }
+
+    async function ensureAudioRunning() {
+      var ctx = getAudioContext();
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try {
+          await ctx.resume();
+        } catch (error) {
+          // Playback or capture will surface its own failure.
+        }
+      }
+      return ctx;
+    }
+
+    function computeDesiredMode() {
+      if (!feature.stt && !feature.kws) {
+        return null;
+      }
+      if (ttsActive && monitorDuringTts && feature.kws) {
+        return 'kws';
+      }
+      if (feature.stt) {
+        return 'stt';
+      }
+      return 'kws';
+    }
+
+    function shouldSendAudio() {
+      return started && !encoderFailed && !(ttsActive && !monitorDuringTts) &&
+        recognition.connection !== null && recognition.connection.ready &&
+        !recognition.connection.switching &&
+        recognition.connection.ws.readyState === 1;
+    }
+
+    function sendControl(connection, message) {
+      if (!connection || connection.ws.readyState !== 1) {
+        return;
+      }
+      try {
+        connection.ws.send(JSON.stringify(message));
+      } catch (error) {
+        // The close handler drives reconnection.
+      }
+    }
+
+    function syncMode() {
+      var desired = computeDesiredMode();
+      var connection = recognition.connection;
+      if (!desired || !connection || connection.ws.readyState !== 1 ||
+          !connection.ready || connection.switching) {
+        return;
+      }
+      if (connection.mode === desired) {
+        return;
+      }
+      connection.switching = true;
+      sendControl(connection, { type: 'mode', mode: desired });
+    }
+
+    function startPing(connection) {
+      if (connection.pingTimer) {
+        return;
+      }
+      connection.pingTimer = global.setInterval(function () {
+        if (recognition.connection !== connection || connection.ws.readyState !== 1) {
+          return;
+        }
+        if (connection.awaitingPongId !== null) {
+          connection.missedPongs += 1;
+          if (connection.missedPongs >= MAX_MISSED_PONGS) {
+            try {
+              connection.ws.close(4000, 'pong timeout');
+            } catch (error) {
+              handleSocketClose(connection);
+            }
+            return;
+          }
+        }
+        connection.pingSequence += 1;
+        connection.awaitingPongId = connection.pingSequence;
+        sendControl(connection, { type: 'ping', id: connection.pingSequence });
+      }, PING_INTERVAL_MS);
+    }
+
+    function stopPing(connection) {
+      if (connection && connection.pingTimer) {
+        global.clearInterval(connection.pingTimer);
+        connection.pingTimer = 0;
+      }
+    }
+
+    function handleEncodedChunk(chunk) {
+      if (!started || !shouldSendAudio() || chunk.byteLength === 0) {
+        return;
+      }
+      var connection = recognition.connection;
+      var durationMs = chunk.duration && chunk.duration > 0
+        ? Math.max(1, Math.round(chunk.duration / 1000))
+        : CAPTURE_FRAME_MS;
+      if (connection.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+        droppedMs = Math.min(MAX_GAP_DROPPED_MS, droppedMs + durationMs);
+        return;
+      }
+      if (droppedMs > 0) {
+        var dropped = Math.min(droppedMs, MAX_GAP_DROPPED_MS);
+        droppedMs = 0;
+        sendControl(connection, { type: 'gap', droppedMs: dropped });
+      }
+      try {
+        var bytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(bytes);
+        connection.ws.send(bytes);
+      } catch (error) {
+        // A send failure is followed by close; reconnection owns recovery.
+      }
+    }
+
+    function handleEncoderError() {
+      if (encoderFailed) {
+        return;
+      }
+      encoderFailed = true;
+      emitNotice({
+        code: 'capture_failed',
+        feature: 'recognition',
+        message: 'Speech capture failed; dictation is unavailable.'
+      });
+      recognition.halted = true;
+      if (recognition.connection) {
+        try {
+          recognition.connection.ws.close(1011, 'capture failed');
+        } catch (error) {
+          handleSocketClose(recognition.connection);
+        }
+      }
+    }
+
+    function handleCaptureFrame(samples) {
+      if (!started || encoderFailed || !(samples instanceof Float32Array) ||
+          samples.length !== CAPTURE_FRAME_SAMPLES || !shouldSendAudio()) {
+        return;
+      }
+      if (!encoder || encoder.state !== 'configured') {
+        return;
+      }
+      if (encoder.encodeQueueSize > MAX_ENCODER_QUEUE) {
+        droppedMs = Math.min(MAX_GAP_DROPPED_MS, droppedMs + CAPTURE_FRAME_MS);
+        return;
+      }
+      var timestamp = sampleClockUs;
+      sampleClockUs += Math.round(samples.length * 1000000 / OPUS_SAMPLE_RATE);
+      var audioData;
+      try {
+        audioData = new global.AudioData({
+          format: 'f32-planar',
+          sampleRate: OPUS_SAMPLE_RATE,
+          numberOfFrames: samples.length,
+          numberOfChannels: 1,
+          timestamp: timestamp,
+          data: samples
+        });
+        encoder.encode(audioData);
+      } catch (error) {
+        handleEncoderError();
+      } finally {
+        if (audioData) {
+          try {
+            audioData.close();
+          } catch (error) {
+            // Already closed or unsupported; encoder failure owns the state.
+          }
+        }
+      }
+    }
+
+    async function startCapture(gen) {
+      var stream;
+      try {
+        stream = await global.navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1
+          },
+          video: false
+        });
+      } catch (error) {
+        throw speechError('microphone_unavailable', 'Microphone access is unavailable.');
+      }
+      if (gen !== lifecycle) {
+        stream.getTracks().forEach(function (track) { track.stop(); });
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      mediaStream = stream;
+      micTrack = stream.getAudioTracks()[0];
+      if (!micTrack) {
+        throw speechError('microphone_unavailable', 'No microphone track is available.');
+      }
+      var settings = typeof micTrack.getSettings === 'function' ? micTrack.getSettings() : {};
+      aecOk = !!(settings && settings.echoCancellation === true);
+      if (!aecOk && feature.kws && feature.tts) {
+        emitNotice({
+          code: 'aec_unavailable',
+          feature: 'kws',
+          message: 'Interruption is disabled because echo cancellation is unavailable; dictation remains half-duplex.'
+        });
+      }
+      monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
+
+      micTrack.addEventListener('ended', function () {
+        emitNotice({
+          code: 'capture_ended',
+          feature: 'recognition',
+          message: 'The microphone stopped; speech recognition is unavailable.'
+        });
+        recognition.halted = true;
+        stopCapture();
+        if (recognition.connection) {
+          try {
+            recognition.connection.ws.close(1000, 'capture ended');
+          } catch (error) {
+            handleSocketClose(recognition.connection);
+          }
+        }
+      });
+
+      var ctx = await ensureAudioRunning();
+      try {
+        await ctx.audioWorklet.addModule(resolveWorkletUrl(config.workletUrl, global.location && global.location.href));
+      } catch (error) {
+        throw speechError('capture_unavailable', 'Speech capture could not be started.');
+      }
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      micSource = ctx.createMediaStreamSource(stream);
+      captureNode = new global.AudioWorkletNode(ctx, 'speech-capture', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+        channelCount: 1,
+        channelCountMode: 'explicit',
+        processorOptions: {
+          frameSamples: CAPTURE_FRAME_SAMPLES,
+          targetRate: OPUS_SAMPLE_RATE
+        }
+      });
+      captureNode.port.onmessage = function (event) {
+        handleCaptureFrame(event.data);
+      };
+      silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      micSource.connect(captureNode);
+      captureNode.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      encoder = new global.AudioEncoder({
+        output: handleEncodedChunk,
+        error: handleEncoderError
+      });
+      encoder.configure(captureEncoderConfig());
+      sampleClockUs = 0;
+      droppedMs = 0;
+      encoderFailed = false;
+    }
+
+    function stopCapture() {
+      if (captureNode) {
+        try {
+          captureNode.port.onmessage = null;
+          captureNode.disconnect();
+        } catch (error) {
+          // Already disconnected.
+        }
+      }
+      if (micSource) {
+        try { micSource.disconnect(); } catch (error) { /* already disconnected */ }
+      }
+      if (silentGain) {
+        try { silentGain.disconnect(); } catch (error) { /* already disconnected */ }
+      }
+      if (encoder) {
+        try {
+          if (encoder.state !== 'closed') {
+            encoder.close();
+          }
+        } catch (error) {
+          // Already closed.
+        }
+      }
+      if (mediaStream) {
+        mediaStream.getTracks().forEach(function (track) { track.stop(); });
+      }
+      captureNode = null;
+      micSource = null;
+      silentGain = null;
+      micTrack = null;
+      mediaStream = null;
+      encoder = null;
+    }
+
+    function handleServerMessage(connection, raw) {
+      if (typeof raw !== 'string') {
+        return;
+      }
+      var event;
+      try {
+        event = JSON.parse(raw);
+      } catch (error) {
+        return;
+      }
+      if (!isObject(event) || typeof event.type !== 'string') {
+        return;
+      }
+      if (event.type === 'ready') {
+        if (event.mode !== 'stt' && event.mode !== 'kws') {
+          return;
+        }
+        connection.mode = event.mode;
+        connection.ready = true;
+        connection.switching = false;
+        connection.established = true;
+        if (connection.startTimer) {
+          global.clearTimeout(connection.startTimer);
+          connection.startTimer = 0;
+        }
+        if (connection.resolveReady) {
+          connection.resolveReady();
+          connection.resolveReady = null;
+          connection.rejectReady = null;
+        }
+        startPing(connection);
+        syncMode();
+        return;
+      }
+      if (event.type === 'partial') {
+        if (connection.mode === 'stt' && connection.ready && !ttsActive &&
+            typeof event.text === 'string') {
+          invoke(config.stt.onPartial, event.text);
+        }
+        return;
+      }
+      if (event.type === 'final') {
+        if (connection.mode === 'stt' && connection.ready && !ttsActive &&
+            typeof event.text === 'string') {
+          invoke(config.stt.onFinal, event.text);
+        }
+        return;
+      }
+      if (event.type === 'keyword') {
+        if (connection.mode !== 'kws' || !connection.ready) {
+          return;
+        }
+        if (ttsActive && !monitorDuringTts) {
+          return;
+        }
+        if (typeof event.profile !== 'string' || typeof event.id !== 'string') {
+          return;
+        }
+        // Spoken-window echo guard: ignore a keyword that is also present in
+        // the text currently being spoken. AEC is the primary defense; this
+        // guard only prevents the synthesis audio from interrupting itself.
+        if ((ttsAudible || Date.now() < echoGuardUntil) && echoGuardText !== '') {
+          var phrase = typeof event.phrase === 'string' ? event.phrase : '';
+          if (matchesSpokenText(event.id, phrase, echoGuardText)) {
+            return;
+          }
+        }
+        if (ttsActive && monitorDuringTts && config.tts.interrupt) {
+          stopSpeaking('interrupted');
+        }
+        invoke(config.kws.onKeyword, { profile: event.profile, id: event.id });
+        return;
+      }
+      if (event.type === 'pong') {
+        if (event.id === connection.awaitingPongId) {
+          connection.awaitingPongId = null;
+          connection.missedPongs = 0;
+        }
+        return;
+      }
+      if (event.type === 'error') {
+        emitNotice({
+          code: 'recognition_error',
+          feature: 'recognition',
+          serverCode: typeof event.code === 'string' ? event.code : 'unknown',
+          message: typeof event.message === 'string' && event.message !== ''
+            ? event.message
+            : 'Speech recognition reported an error.'
+        });
+      }
+    }
+
+    function handleSocketClose(connection) {
+      if (connection.closed) {
+        return;
+      }
+      connection.closed = true;
+      stopPing(connection);
+      if (connection.startTimer) {
+        global.clearTimeout(connection.startTimer);
+        connection.startTimer = 0;
+      }
+      if (connection.rejectReady) {
+        connection.rejectReady(speechError('recognition_unavailable', 'Speech recognition connection closed before it was ready.'));
+        connection.resolveReady = null;
+        connection.rejectReady = null;
+      }
+      if (recognition.connection === connection) {
+        recognition.connection = null;
+      }
+      if (connection.established && started && !recognition.halted) {
+        scheduleReconnect();
+      }
+    }
+
+    async function fetchCapabilities(gen) {
+      var headers = { Accept: 'application/json' };
+      Object.keys(config.capabilityHeaders).forEach(function (name) {
+        headers[name] = config.capabilityHeaders[name];
+      });
+      var response;
+      try {
+        response = await global.fetch(config.capabilityUrl, {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: headers
+        });
+      } catch (error) {
+        throw speechError('capability_unavailable', 'Speech capabilities could not be fetched.');
+      }
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      if (!response.ok) {
+        throw speechError('capability_unavailable', 'Speech capabilities could not be fetched.', {
+          status: response.status
+        });
+      }
+      var payload;
+      try {
+        payload = await response.json();
+      } catch (error) {
+        throw speechError('invalid_capability_response', 'Speech capability response is not valid JSON.');
+      }
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      return parseCapabilityResponse(payload);
+    }
+
+    function connectRecognition() {
+      return new Promise(function (resolve, reject) {
+        var protocols = ['speech.v1'];
+        if (feature.stt && selected.stt) {
+          protocols.push('bearer.' + selected.stt.token);
+        }
+        if (feature.kws && selected.kws) {
+          protocols.push('bearer.' + selected.kws.token);
+        }
+        var desired = computeDesiredMode();
+        if (!desired) {
+          reject(speechError('recognition_unavailable', 'No recognition mode is enabled.'));
+          return;
+        }
+        var ws;
+        try {
+          ws = new global.WebSocket(buildRecognitionUrl(global.location.href), protocols);
+        } catch (error) {
+          reject(speechError('recognition_unavailable', 'Speech recognition could not connect.'));
+          return;
+        }
+        var connection = {
+          ws: ws,
+          established: false,
+          ready: false,
+          switching: false,
+          mode: null,
+          pingTimer: 0,
+          pingSequence: 0,
+          awaitingPongId: null,
+          missedPongs: 0,
+          closed: false,
+          startTimer: 0,
+          resolveReady: resolve,
+          rejectReady: reject
+        };
+        recognition.connection = connection;
+        ws.binaryType = 'arraybuffer';
+        connection.startTimer = global.setTimeout(function () {
+          if (!connection.established) {
+            try { ws.close(4000, 'start timeout'); } catch (error) { handleSocketClose(connection); }
+            handleSocketClose(connection);
+          }
+        }, START_TIMEOUT_MS);
+        ws.onopen = function () {
+          if (ws.protocol !== 'speech.v1') {
+            try { ws.close(4000, 'subprotocol mismatch'); } catch (error) { handleSocketClose(connection); }
+            handleSocketClose(connection);
+            return;
+          }
+          var start = {
+            type: 'start',
+            v: PROTOCOL_VERSION,
+            mode: desired,
+            codec: 'opus',
+            sampleRate: OPUS_SAMPLE_RATE,
+            frameMs: CAPTURE_FRAME_MS
+          };
+          if (feature.kws) {
+            start.keywordProfile = keywordProfile;
+          }
+          sendControl(connection, start);
+        };
+        ws.onmessage = function (event) {
+          handleServerMessage(connection, event.data);
+        };
+        ws.onerror = function () {};
+        ws.onclose = function () {
+          handleSocketClose(connection);
+        };
+      });
+    }
+
+    function scheduleReconnect(immediate) {
+      if (!started || recognition.halted || recognition.reconnectTimer || !feature.stt && !feature.kws) {
+        return;
+      }
+      if (!recognition.disconnectNotice) {
+        recognition.disconnectNotice = true;
+        emitNotice({
+          code: 'recognition_disconnected',
+          feature: 'recognition',
+          message: 'Speech recognition connection was lost; reconnecting.'
+        });
+      }
+      var delay = immediate ? 0 : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, recognition.reconnectAttempt));
+      recognition.reconnectAttempt += 1;
+      recognition.reconnectTimer = global.setTimeout(async function () {
+        recognition.reconnectTimer = 0;
+        if (!started || recognition.halted || (!feature.stt && !feature.kws)) {
+          return;
+        }
+        try {
+          var refreshed = await fetchCapabilities(lifecycle);
+          var applied = applyCapabilities({ stt: feature.stt, kws: feature.kws, tts: feature.tts }, config, refreshed);
+          if (applied.notices.length > 0) {
+            applied.notices.forEach(emitNotice);
+          }
+          if (!applied.stt && !applied.kws) {
+            feature.stt = false;
+            feature.kws = false;
+            recognition.halted = true;
+            stopCapture();
+            return;
+          }
+          feature.stt = applied.stt;
+          feature.kws = applied.kws;
+          feature.tts = applied.tts;
+          selected = {
+            stt: applied.sttCapability,
+            kws: applied.kwsCapability,
+            tts: applied.ttsCapability
+          };
+          keywordProfile = applied.keywordProfile;
+          monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
+          await connectRecognition();
+          recognition.reconnectAttempt = 0;
+          if (recognition.disconnectNotice) {
+            recognition.disconnectNotice = false;
+            emitNotice({
+              code: 'recognition_reconnected',
+              feature: 'recognition',
+              message: 'Speech recognition reconnected.'
+            });
+          }
+        } catch (error) {
+          scheduleReconnect(false);
+        }
+      }, delay);
+    }
+
+    function disableRecognition(code, message) {
+      if (!feature.stt && !feature.kws) {
+        return;
+      }
+      feature.stt = false;
+      feature.kws = false;
+      recognition.halted = true;
+      stopCapture();
+      if (feature.tts) {
+        emitNotice({ code: code, feature: 'recognition', message: message });
+        started = true;
+      } else {
+        emitNotice({ code: code, feature: 'speech', message: message });
+        started = false;
+      }
+    }
+
+    function startTtsMode() {
+      ttsActive = true;
+      ttsAudible = false;
+      echoGuardUntil = 0;
+      monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
+      syncMode();
+    }
+
+    function endTtsMode() {
+      if (!ttsActive) {
+        return;
+      }
+      ttsActive = false;
+      if (ttsAudible) {
+        echoGuardUntil = Date.now() + ECHO_GUARD_TAIL_MS;
+      }
+      ttsAudible = false;
+      syncMode();
+    }
+
+    function stopPlaybackSources(playback) {
+      if (!playback) {
+        return;
+      }
+      playback.sources.forEach(function (source) {
+        try { source.stop(); } catch (error) { /* already stopped */ }
+        try { source.disconnect(); } catch (error) { /* already disconnected */ }
+      });
+      playback.sources.clear();
+      if (playback.reader) {
+        var reader = playback.reader;
+        playback.reader = null;
+        try { reader.cancel().catch(function () {}); } catch (error) { /* already closed */ }
+      }
+      if (playback.decoder) {
+        try {
+          if (playback.decoder.state !== 'closed') {
+            playback.decoder.close();
+          }
+        } catch (error) {
+          // Already closed.
+        }
+      }
+    }
+
+    function stopSpeaking(reason) {
+      var playback = activePlayback;
+      if (!playback) {
+        return;
+      }
+      activePlayback = null;
+      playback.aborted = true;
+      playback.abortController.abort();
+      stopPlaybackSources(playback);
+      endTtsMode();
+      echoGuardText = '';
+      var error = speechError(reason || 'interrupted', 'Speech playback was interrupted.');
+      if (playback.reject) {
+        playback.reject(error);
+        playback.reject = null;
+        playback.resolve = null;
+      }
+    }
+
+    function waitForAbort(signal) {
+      return new Promise(function (resolve, reject) {
+        if (signal.aborted) {
+          reject(speechError('aborted', 'Speech playback was aborted.'));
+          return;
+        }
+        signal.addEventListener('abort', function () {
+          reject(speechError('aborted', 'Speech playback was aborted.'));
+        }, { once: true });
+      });
+    }
+
+    function delay(ms, signal) {
+      return new Promise(function (resolve, reject) {
+        var timer = global.setTimeout(resolve, ms);
+        signal.addEventListener('abort', function () {
+          global.clearTimeout(timer);
+          reject(speechError('aborted', 'Speech playback was aborted.'));
+        }, { once: true });
+      });
+    }
+
+    function parseErrorPayload(payload) {
+      try {
+        var decoded = JSON.parse(new TextDecoder().decode(payload));
+        if (isObject(decoded) && typeof decoded.error === 'string' && decoded.error !== '') {
+          return decoded.error;
+        }
+      } catch (error) {
+        // Fall through to the generic code.
+      }
+      return 'synthesis_failed';
+    }
+
+    async function readTtsError(response) {
+      try {
+        var body = '';
+        if (response.body && typeof response.body.getReader === 'function') {
+          var reader = response.body.getReader();
+          var decoder = new TextDecoder();
+          var total = 0;
+          for (;;) {
+            var read = await reader.read();
+            if (read.done) {
+              break;
+            }
+            total += read.value.length;
+            if (total > MAX_TTS_ERROR_BODY_BYTES) {
+              try { reader.cancel().catch(function () {}); } catch (error) { /* already closed */ }
+              break;
+            }
+            body += decoder.decode(read.value, { stream: true });
+          }
+          body += decoder.decode();
+        }
+        var decoded = JSON.parse(body);
+        if (isObject(decoded) && typeof decoded.error === 'string' && decoded.error !== '') {
+          return decoded.error;
+        }
+      } catch (error) {
+        // The status code is enough when the body is not the JSON contract.
+      }
+      return 'synthesis_http_error';
+    }
+
+    async function fetchSynthesis(text, signal) {
+      var attempt = 0;
+      for (;;) {
+        if (selected.tts.expiresAt <= Date.now() / 1000) {
+          var refreshed = await fetchCapabilities(lifecycle);
+          if (refreshed.tts) {
+            selected.tts = refreshed.tts;
+          }
+        }
+        var response;
+        try {
+          response = await global.fetch('/speech/synthesis', {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: {
+              Authorization: 'Bearer ' + selected.tts.token,
+              'Content-Type': 'application/json',
+              Accept: SYNTHESIS_CONTENT_TYPE
+            },
+            body: JSON.stringify({ text: text }),
+            signal: signal
+          });
+        } catch (error) {
+          if (signal.aborted) {
+            throw speechError('aborted', 'Speech playback was aborted.');
+          }
+          throw speechError('synthesis_unavailable', 'Speech synthesis could not be reached.');
+        }
+        if (response.ok) {
+          var contentType = response.headers.get('Content-Type') || '';
+          if (contentType.indexOf(SYNTHESIS_CONTENT_TYPE) !== 0) {
+            throw speechError('invalid_synthesis_response', 'Speech synthesis returned an unexpected content type.');
+          }
+          var rate = response.headers.get('X-Speech-Sample-Rate');
+          if (rate !== null && rate !== String(OPUS_SAMPLE_RATE)) {
+            throw speechError('unsupported_codec', 'Speech synthesis returned an unsupported sample rate.');
+          }
+          return response;
+        }
+        var code = await readTtsError(response);
+        if (response.status === 503 && code === 'tts_busy' && attempt < TTS_BUSY_RETRIES) {
+          attempt += 1;
+          await delay(TTS_BUSY_DELAY_MS * attempt, signal);
+          continue;
+        }
+        throw speechError(code, 'Speech synthesis failed.', { status: response.status });
+      }
+    }
+
+    async function speak(text, options) {
+      if (!started || !feature.tts || !selected.tts) {
+        throw speechError('tts_unavailable', 'Speech synthesis is not available.');
+      }
+      if (typeof text !== 'string' || text.trim() === '') {
+        throw speechError('invalid_text', 'Speech synthesis text is empty.');
+      }
+      if (Array.from(text).length > selected.tts.maxChars) {
+        throw speechError('too_large', 'Speech synthesis text exceeds the character limit.');
+      }
+      var signal = options && options.signal ? options.signal : null;
+      if (signal && signal.aborted) {
+        throw speechError('aborted', 'Speech playback was aborted.');
+      }
+      if (activePlayback) {
+        stopSpeaking('interrupted');
+      }
+      await ensureAudioRunning();
+      if (!started || !feature.tts || !selected.tts) {
+        throw speechError('aborted', 'Speech playback was aborted.');
+      }
+      var ctx = audioCtx;
+      var playback = {
+        id: ++playbackSequence,
+        aborted: false,
+        abortController: new global.AbortController(),
+        decoder: null,
+        reader: null,
+        sources: new Set(),
+        nextStart: 0,
+        complete: false,
+        decodeDone: false,
+        resolve: null,
+        reject: null
+      };
+      activePlayback = playback;
+      if (signal) {
+        signal.addEventListener('abort', function () {
+          if (activePlayback === playback) {
+            stopSpeaking('aborted');
+          }
+        }, { once: true });
+      }
+      var stopForward = function () {
+        playback.abortController.abort();
+      };
+      if (signal) {
+        signal.addEventListener('abort', stopForward, { once: true });
+      }
+      var aborted = waitForAbort(playback.abortController.signal);
+      aborted.catch(function () {});
+      var result = new Promise(function (resolve, reject) {
+        playback.resolve = resolve;
+        playback.reject = reject;
+      });
+      result.catch(function () {});
+      echoGuardText = normalizeSpokenText(text);
+      startTtsMode();
+      try {
+        var response = await Promise.race([
+          fetchSynthesis(text, playback.abortController.signal),
+          aborted
+        ]);
+        playback.decoder = new global.AudioDecoder({
+          output: function (audioData) {
+            try {
+              if (playback.aborted || activePlayback !== playback) {
+                return;
+              }
+              if (audioData.numberOfChannels !== 1) {
+                throw speechError('invalid_synthesis_audio', 'Synthesis audio is not mono.');
+              }
+              var samples = new Float32Array(audioData.numberOfFrames);
+              audioData.copyTo(samples, { planeIndex: 0, format: 'f32-planar' });
+              var buffer = ctx.createBuffer(1, samples.length, OPUS_SAMPLE_RATE);
+              buffer.getChannelData(0).set(samples);
+              var source = ctx.createBufferSource();
+              source.buffer = buffer;
+              source.connect(ctx.destination);
+              var startAt = Math.max(ctx.currentTime + PLAYBACK_JITTER_SECONDS, playback.nextStart);
+              playback.nextStart = startAt + samples.length / OPUS_SAMPLE_RATE;
+              playback.sources.add(source);
+              source.onended = function () {
+                playback.sources.delete(source);
+                try { source.disconnect(); } catch (error) { /* already disconnected */ }
+                if (playback.decodeDone && playback.sources.size === 0) {
+                  playback.resolve && playback.resolve();
+                }
+              };
+              source.start(startAt);
+              ttsAudible = true;
+            } catch (error) {
+              playback.reject && playback.reject(error);
+            } finally {
+              try { audioData.close(); } catch (error) { /* already closed */ }
+            }
+          },
+          error: function () {
+            if (!playback.aborted) {
+              playback.reject && playback.reject(speechError('synthesis_decode_failed', 'Synthesis audio could not be decoded.'));
+            }
+          }
+        });
+        playback.decoder.configure(decoderConfig());
+        var reader = response.body.getReader();
+        playback.reader = reader;
+        var parser = createSynthesisParser();
+        var timestamp = 0;
+        var pendingDecode = Promise.resolve();
+        var decode = function (payload) {
+          return pendingDecode.then(function () {
+            if (playback.aborted) {
+              throw speechError('aborted', 'Speech playback was aborted.');
+            }
+            var chunk = new global.EncodedAudioChunk({
+              type: 'key',
+              timestamp: timestamp,
+              duration: CAPTURE_FRAME_MS * 1000,
+              data: payload
+            });
+            timestamp += CAPTURE_FRAME_MS * 1000;
+            playback.decoder.decode(chunk);
+          });
+        };
+        for (;;) {
+          var read = await Promise.race([reader.read(), aborted]);
+          if (read.done) {
+            break;
+          }
+          var frames = parser.push(read.value);
+          for (var i = 0; i < frames.length; i += 1) {
+            if (frames[i].type === 'audio') {
+              pendingDecode = decode(frames[i].payload);
+            } else if (frames[i].type === 'error') {
+              var code = parseErrorPayload(frames[i].payload);
+              throw speechError(code, 'Speech synthesis failed.');
+            } else if (frames[i].type === 'complete') {
+              playback.complete = true;
+              break;
+            }
+          }
+          if (playback.complete) {
+            break;
+          }
+        }
+        await pendingDecode;
+        if (!playback.complete) {
+          parser.finish();
+          throw speechError('truncated_stream', 'Synthesis stream ended before its complete frame.');
+        }
+        playback.reader = null;
+        try { await reader.cancel(); } catch (error) { /* stream already closed */ }
+        await playback.decoder.flush();
+        playback.decodeDone = true;
+        if (playback.sources.size === 0) {
+          playback.resolve && playback.resolve();
+        }
+        await result;
+      } catch (error) {
+        if (activePlayback === playback) {
+          stopPlaybackSources(playback);
+        }
+        if (error && (error.code === 'aborted' || error.code === 'interrupted')) {
+          throw error;
+        }
+        if (activePlayback === playback) {
+          invoke(config.tts.onError, error);
+        }
+        throw error;
+      } finally {
+        if (signal) {
+          signal.removeEventListener('abort', stopForward);
+        }
+        if (activePlayback === playback) {
+          activePlayback = null;
+          stopPlaybackSources(playback);
+          endTtsMode();
+        }
+      }
+    }
+
+    function cleanupAll() {
+      if (recognition.connection) {
+        var connection = recognition.connection;
+        recognition.connection = null;
+        stopPing(connection);
+        try {
+          connection.ws.close(1000, 'stopped');
+        } catch (error) {
+          // Already closed.
+        }
+      }
+      if (recognition.reconnectTimer) {
+        global.clearTimeout(recognition.reconnectTimer);
+        recognition.reconnectTimer = 0;
+      }
+      if (activePlayback) {
+        var playback = activePlayback;
+        activePlayback = null;
+        playback.aborted = true;
+        playback.abortController.abort();
+        stopPlaybackSources(playback);
+        if (playback.reject) {
+          playback.reject(speechError('aborted', 'Speech playback was aborted.'));
+          playback.reject = null;
+          playback.resolve = null;
+        }
+      }
+      stopCapture();
+      if (audioCtx) {
+        try { audioCtx.close(); } catch (error) { /* already closed */ }
+        audioCtx = null;
+      }
+      ttsActive = false;
+      ttsAudible = false;
+      echoGuardUntil = 0;
+      echoGuardText = '';
+      monitorDuringTts = false;
+      encoderFailed = false;
+      droppedMs = 0;
+      sampleClockUs = 0;
+      recognition.halted = false;
+      recognition.disconnectNotice = false;
+      recognition.reconnectAttempt = 0;
+      notices = [];
+      capabilities = null;
+      selected = { stt: null, kws: null, tts: null };
+      keywordProfile = '';
+      aecOk = false;
+    }
+
+    function status() {
+      return {
+        started: started,
+        stt: feature.stt,
+        kws: feature.kws,
+        tts: feature.tts,
+        speech: feature.stt || feature.kws || feature.tts,
+        mode: recognition.connection ? recognition.connection.mode : null,
+        speaking: ttsActive,
+        aec: aecOk,
+        notices: notices.slice()
+      };
+    }
+
+    async function startInternal() {
+      var gen = ++lifecycle;
+      started = false;
+      var configured = {
+        stt: config.stt.enabled,
+        kws: config.kws.enabled,
+        tts: config.tts.enabled
+      };
+      var captureSupported = false;
+      if (configured.stt || configured.kws) {
+        captureSupported = await detectCaptureSupport(global);
+      }
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      var playbackSupported = false;
+      if (configured.tts) {
+        playbackSupported = await detectPlaybackSupport(global);
+      }
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      var gated = decideFeatureSupport(configured, {
+        capture: captureSupported,
+        playback: playbackSupported
+      });
+      gated.notices.forEach(emitNotice);
+      if (!gated.stt && !gated.kws && !gated.tts) {
+        return status();
+      }
+      capabilities = await fetchCapabilities(gen);
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      var applied = applyCapabilities({
+        stt: gated.stt,
+        kws: gated.kws,
+        tts: gated.tts
+      }, config, capabilities);
+      applied.notices.forEach(emitNotice);
+      feature = { stt: applied.stt, kws: applied.kws, tts: applied.tts };
+      selected = {
+        stt: applied.sttCapability,
+        kws: applied.kwsCapability,
+        tts: applied.ttsCapability
+      };
+      keywordProfile = applied.keywordProfile;
+      if (!feature.stt && !feature.kws && !feature.tts) {
+        return status();
+      }
+      started = true;
+      if (feature.stt || feature.kws) {
+        try {
+          await startCapture(gen);
+        } catch (error) {
+          if (gen !== lifecycle) {
+            throw speechError('aborted', 'Speech start was cancelled.');
+          }
+          if (error.code === 'aborted') {
+            throw error;
+          }
+          var message = error.code === 'microphone_unavailable'
+            ? 'Microphone access is unavailable; dictation is disabled.'
+            : 'Speech capture could not be started; dictation is disabled.';
+          feature.stt = false;
+          feature.kws = false;
+          stopCapture();
+          emitNotice({
+            code: error.code === 'microphone_unavailable' ? 'microphone_unavailable' : 'capture_unavailable',
+            feature: 'recognition',
+            message: message
+          });
+        }
+      }
+      if (feature.stt || feature.kws) {
+        monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
+        try {
+          await connectRecognition();
+        } catch (error) {
+          if (gen !== lifecycle) {
+            throw speechError('aborted', 'Speech start was cancelled.');
+          }
+          disableRecognition('recognition_unavailable', 'Speech recognition is unavailable; dictation is disabled.');
+        }
+      }
+      if (!feature.stt && !feature.kws && !feature.tts) {
+        started = false;
+        stopCapture();
+      }
+      return status();
+    }
+
+    function start() {
+      if (starting) {
+        return starting;
+      }
+      if (started) {
+        return Promise.resolve(status());
+      }
+      cleanupAll();
+      starting = startInternal().finally(function () {
+        starting = null;
+      });
+      return starting;
+    }
+
+    function stop() {
+      lifecycle += 1;
+      started = false;
+      cleanupAll();
+      feature = { stt: false, kws: false, tts: false };
+    }
+
+    return {
+      start: start,
+      stop: stop,
+      speak: speak,
+      stopSpeaking: function () { stopSpeaking('interrupted'); },
+      status: status
+    };
+  }
+
+  var SpeechClient = {
+    version: '1',
+    createSpeechController: createSpeechController,
+    __test: {
+      createSynthesisParser: createSynthesisParser,
+      parseCapabilityResponse: parseCapabilityResponse,
+      decideFeatureSupport: decideFeatureSupport,
+      applyCapabilities: applyCapabilities,
+      buildRecognitionUrl: buildRecognitionUrl,
+      normalizeConfig: normalizeConfig,
+      captureEncoderConfig: captureEncoderConfig,
+      decoderConfig: decoderConfig,
+      matchesSpokenText: matchesSpokenText
+    }
+  };
+
+  global.SpeechClient = SpeechClient;
+  if (typeof module === 'object' && module && module.exports) {
+    module.exports = SpeechClient;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this);

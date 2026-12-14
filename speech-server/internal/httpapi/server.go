@@ -194,6 +194,9 @@ func (s *Server) routes() {
 	s.route("/speech/synthesis", map[string]http.HandlerFunc{
 		http.MethodPost: s.synthesize,
 	})
+	s.route(clientAssetPrefix, map[string]http.HandlerFunc{
+		http.MethodGet: s.clientAsset,
+	})
 	s.route("/speech/api/v1/capability-contract", map[string]http.HandlerFunc{
 		http.MethodGet: s.mgmt(s.capabilityContract),
 	})
