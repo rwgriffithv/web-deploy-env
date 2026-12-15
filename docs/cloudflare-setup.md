@@ -125,6 +125,15 @@ These are dashboard settings (they cannot live in the repo). The media service a
 - Public media is immutable and already sends long-lived cache headers, so this only matters for forcing caching of extensionless paths or overriding the TTL. Never include `/media/private/` or `/media/uploads`.
 - Verify the default first: `curl -sI https://<domain>/media/public/<mediaId>/<file> | grep -i cf-cache-status`.
 
+### Never Cache Everything
+
+Do not add a “Cache Everything” or broad edge-cache rule for `/api/*`,
+`/login`, `/admin/*`, `/auth/*`, `/speech/*`, `/ws`, or `/`. These routes carry
+session cookies, CSRF state, capabilities, or per-request identity. The app and
+services send `private`/`no-store` headers, but an explicit edge rule can
+override them and serve one user's response to another. Keep any cache rule
+scoped to the public media namespace.
+
 ### Rate Limiting Rule (optional)
 
 - The Free plan includes one rule. If you use it, target `/media/private/*`.
