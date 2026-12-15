@@ -29,7 +29,9 @@
   var MAX_WS_BUFFERED_BYTES = 64 * 1024;
   var MAX_ENCODER_QUEUE = 8;
   var MAX_GAP_DROPPED_MS = 3600 * 1000;
-  var PING_INTERVAL_MS = 30000;
+  // Keep the application heartbeat below short proxy idle timers. Cloudflare
+  // WARP proxy mode closes an idle connection after roughly 10 seconds.
+  var PING_INTERVAL_MS = 5000;
   var MAX_MISSED_PONGS = 2;
   var RECONNECT_BASE_MS = 500;
   var RECONNECT_MAX_MS = 10000;

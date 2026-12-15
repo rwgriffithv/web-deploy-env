@@ -197,10 +197,12 @@ streams.
 | `{"type":"gap","droppedMs":120}` | The client dropped audio; reset the active stream, reply `ready`, continue |
 | `{"type":"ping","id":42}` | Application heartbeat; server replies `pong` with `serverMs` |
 
-The server sends a WebSocket ping every 30 seconds. The idle timer resets on
+The server sends a WebSocket ping every 5 seconds. The idle timer resets on
 any client text or binary frame, including `ping`. A half-open session is
-released within 75 seconds (2.5 ping intervals) by the ping-death path, before
-the idle timeout.
+released within roughly 20 seconds (one interval plus the 15-second ping
+timeout) by the ping-death path, before the idle timeout. The 5-second cadence
+also keeps the socket alive through Cloudflare WARP proxy mode, which closes
+idle connections after roughly 10 seconds.
 
 ### Events
 
@@ -509,7 +511,7 @@ Useful variants:
   `-speech-url ws://caddy:80 -host "${DOMAIN}" -origin "https://${DOMAIN}"`.
 - Cloudflare idle check: add `-hold 10m -timeout 15m`. The client requests a
   capability lifetime covering the hold plus processing (bounded by the auth
-  purpose's 3600-second maximum), sends an application `ping` every 30 seconds,
+  purpose's 3600-second maximum), sends an application `ping` every 5 seconds,
   and awaits `pong`. Restart the tunnel during the hold to confirm the edge
   recovers, then rerun the command for a fresh session.
 

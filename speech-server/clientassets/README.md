@@ -103,10 +103,11 @@ otherwise interruption is disabled with a `phrase_profile_mismatch` notice.
 - If `getSettings().echoCancellation` is not `true`, interruption is disabled
   with an `aec_unavailable` notice and recognition is half-duplex: capture
   frames and callbacks are suppressed while TTS plays.
-- The client pings every 30 seconds, reconnects after two missed pongs, and
-  fetches fresh capabilities on reconnect. It retries `tts_busy` responses with
-  bounded backoff. No transcript, synthesis text, or audio is persisted or
-  logged.
+- The client pings every 5 seconds, reconnects after two missed pongs, and
+  fetches fresh capabilities on reconnect. The short cadence keeps recognition
+  sockets alive through Cloudflare WARP proxy mode's roughly 10-second idle
+  timeout. It retries `tts_busy` responses with bounded backoff. No transcript,
+  synthesis text, or audio is persisted or logged.
 
 ## Notice codes
 

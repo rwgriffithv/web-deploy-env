@@ -203,7 +203,7 @@ func parseFlags(args []string, lookupEnv func(string) (string, bool)) (config, e
 	fs.StringVar(&cfg.sttFixture, "stt-fixture", cfg.sttFixture, "length-prefixed Opus stream fixture for STT")
 	fs.StringVar(&cfg.interruptFixture, "interrupt-fixture", cfg.interruptFixture, "length-prefixed Opus stream fixture for interrupt")
 	fs.IntVar(&cfg.gapMs, "gap-ms", cfg.gapMs, "dropped-audio report sent during the STT phase")
-	fs.DurationVar(&cfg.hold, "hold", 0, "after recognition, hold the session open with an application ping every 30s (for a Cloudflare idle check; max 58m)")
+	fs.DurationVar(&cfg.hold, "hold", 0, "after recognition, hold the session open with an application ping every 5s (for Cloudflare and WARP idle checks; max 58m)")
 	fs.DurationVar(&cfg.timeout, "timeout", cfg.timeout, "overall smoke timeout")
 	fs.BoolVar(&cfg.jsonOutput, "json", cfg.jsonOutput, "emit a JSON summary after the human-readable lines")
 	fs.Usage = func() {}
@@ -724,7 +724,7 @@ func runSession(ctx context.Context, cfg config, index int, tokens capabilityTok
 				return result, fmt.Errorf("hold ping: %w", err)
 			}
 			result.HoldPings++
-			sleep := 30 * time.Second
+			sleep := 5 * time.Second
 			if remaining := time.Until(holdDeadline); remaining < sleep {
 				sleep = remaining
 			}

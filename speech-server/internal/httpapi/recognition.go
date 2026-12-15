@@ -26,11 +26,13 @@ const (
 	// recognitionWriteTimeout bounds one server frame write.
 	recognitionWriteTimeout = 10 * time.Second
 	// recognitionPingInterval is the WebSocket control-ping cadence. It is
-	// separate from the application ping/pong heartbeat.
-	recognitionPingInterval = 30 * time.Second
-	// recognitionPingTimeout bounds one WebSocket control ping. With the
-	// 30-second interval, a half-open socket is released within 75 seconds
-	// (2.5 intervals) of its last pong and well before the idle timeout.
+	// separate from the application ping/pong heartbeat. Cloudflare WARP
+	// proxy mode closes idle connections after roughly 10 seconds, so the old
+	// 30-second interval left an idle recognition socket dead.
+	recognitionPingInterval = 5 * time.Second
+	// recognitionPingTimeout bounds one WebSocket control ping. A half-open
+	// socket is released within roughly 20 seconds (one interval plus the
+	// timeout) of its last pong and well before the idle timeout.
 	recognitionPingTimeout = 15 * time.Second
 	// maxStreamCapabilities is the recognition endpoint's bearer cap: one
 	// speech_stt and/or one speech_interrupt.
