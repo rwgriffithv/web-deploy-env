@@ -255,7 +255,8 @@ A profile is a named, enabled set of plain phrases:
 ```
 
 - `phrases` are 1–32 entries, at most 64 characters each after normalization.
-  Each entry is one ordered, adjacent multi-word phrase. Hyphens are separators,
+  Each entry is one ordered, adjacent phrase; a multi-word phrase is never
+  split. Hyphens are separators,
   typographic apostrophes are canonicalized to ASCII, whitespace runs collapse
   to one space, and configuration must be ASCII letters, digits, spaces, and
   apostrophes. Duplicate normalized phrases and duplicate phrase IDs are
