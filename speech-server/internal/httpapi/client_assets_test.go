@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -22,8 +23,11 @@ func TestClientAssets(t *testing.T) {
 			if got := recorder.Header().Get("Content-Type"); got != "text/javascript; charset=utf-8" {
 				t.Fatalf("Content-Type = %q", got)
 			}
-			if got := recorder.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+			if got := recorder.Header().Get("Cache-Control"); got != "public, no-cache" {
 				t.Fatalf("Cache-Control = %q", got)
+			}
+			if got := recorder.Header().Get("ETag"); got == "" {
+				t.Fatal("missing ETag")
 			}
 			if got := recorder.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 				t.Fatalf("X-Content-Type-Options = %q", got)
@@ -52,6 +56,31 @@ func TestClientAssetHead(t *testing.T) {
 	}
 	if recorder.Header().Get("Content-Length") == "" {
 		t.Fatal("missing Content-Length")
+	}
+}
+
+func TestClientAssetRevalidation(t *testing.T) {
+	api := newTestAPI(t, testToken)
+	path := "/speech/client/v1/speech-client.js"
+	first := api.do(t, http.MethodGet, path, "", "")
+	etag := first.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag")
+	}
+
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	request.Header.Set("If-None-Match", etag)
+	recorder := httptest.NewRecorder()
+	api.server.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusNotModified {
+		t.Fatalf("conditional status = %d, want %d", recorder.Code, http.StatusNotModified)
+	}
+	if recorder.Body.Len() != 0 {
+		t.Fatalf("conditional body length = %d", recorder.Body.Len())
+	}
+	if got := recorder.Header().Get("Cache-Control"); got != "public, no-cache" {
+		t.Fatalf("Cache-Control = %q", got)
 	}
 }
 

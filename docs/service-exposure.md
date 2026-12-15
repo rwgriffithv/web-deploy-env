@@ -39,7 +39,7 @@ credential.
 | Term | Meaning |
 |---|---|
 | **Edge-public** | Reachable from a browser through Caddy and the Cloudflare Tunnel. Edge-public does not mean anonymous. |
-| **Anonymous-public** | Edge-public with no credential. Limited to immutable public media and versioned client assets. |
+| **Anonymous-public** | Edge-public with no credential. Limited to immutable public media and revalidated versioned client assets. |
 | **Capability-gated** | Edge-public with a short-lived auth-issued JWT bound to audience, purpose, scope, and operation. The service verifies it. |
 | **Backend-only** | No Caddy route; reachable only from the internal `backend` network. Not the same as unauthenticated. |
 | **Service-authenticated** | Backend-only route protected by a service/management token or an internal service identity. |
@@ -50,7 +50,7 @@ credential.
 
 | Class | Typical routes | Credential | Caching | Examples |
 |---|---|---|---|---|
-| `edge-anonymous` | Public reads, versioned assets | None | Immutable or short public cache | `/media/public/*`, `/speech/client/v1/*` |
+| `edge-anonymous` | Public reads, versioned assets | None | Immutable (content-addressed) or revalidated public cache | `/media/public/*`, `/speech/client/v1/*` |
 | `edge-capability` | Real-time media, private reads/uploads | Short-lived capability | `no-store` for private data; streaming flush | `/speech/recognition`, `/speech/synthesis`, `/media/private/*`, `/media/uploads*` |
 | `edge-public-key` | Verification keys only | None | Short public cache | `/.well-known/jwks.json` |
 | `backend-only` | Management, settings, health, refs | Service/management token | No public cache | `/auth/api/*`, `/media/api/*`, `/speech/api/*`, service `/healthz` |
@@ -109,14 +109,15 @@ service-side token check, origin policy, and abuse limits.
 - Caddy is the sole ingress; no service publishes a host port.
 - Management, settings, metrics, and health routes are backend-only.
 - Credentialed edge-public routes validate their own credential; anonymous
-  routes are limited to immutable public data and versioned assets. No service
-  trusts client-supplied identity headers. Follow
+  routes are limited to immutable public data and versioned assets with safe
+  revalidation. No service trusts client-supplied identity headers. Follow
   [`client-ip.md`](client-ip.md).
 - Capabilities are auth-issued, short-lived, audience/purpose-scoped, and
   operation-scoped. The app/BFF mints; the browser never holds a management or
   auth-session token.
-- Public assets are versioned, immutable, same-origin, and served without auth
-  or CORS headers.
+- Public assets are versioned, same-origin, and served without auth or CORS
+  headers. Cache immutably only when the URL changes with the bytes;
+  otherwise send validators and revalidate.
 - Public immutable reads may be cached; private and user-specific responses use
   `no-store`.
 - Streaming routes get explicit edge flushing, compression exclusion,

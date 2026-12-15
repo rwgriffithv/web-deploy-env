@@ -166,6 +166,29 @@ test('buildRecognitionUrl maps same-origin http(s) to ws(s)', () => {
   assert.throws(() => helpers.buildRecognitionUrl(''), /page URL/);
 });
 
+test('resolveWorkletUrl keeps the client cache-busting version', () => {
+  assert.equal(
+    helpers.resolveWorkletUrl(
+      '',
+      'https://dev.example/terminal',
+      'https://dev.example/speech/client/v1/speech-client.js?v=abc123'
+    ),
+    'https://dev.example/speech/client/v1/capture-worklet.js?v=abc123'
+  );
+  assert.equal(
+    helpers.resolveWorkletUrl(
+      '',
+      'https://dev.example/terminal',
+      'https://dev.example/speech/client/v1/speech-client.js'
+    ),
+    'https://dev.example/speech/client/v1/capture-worklet.js'
+  );
+  assert.equal(
+    helpers.resolveWorkletUrl('/custom/worklet.js', 'https://dev.example/terminal', 'https://dev.example/x.js?v=abc'),
+    'https://dev.example/custom/worklet.js'
+  );
+});
+
 test('synthesis parser handles split and coalesced frames', () => {
   const parser = helpers.createSynthesisParser();
   const audio = new Uint8Array([1, 2, 3]);

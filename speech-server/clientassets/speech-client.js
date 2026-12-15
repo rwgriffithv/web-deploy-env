@@ -351,12 +351,21 @@
     return url.toString();
   }
 
-  function resolveWorkletUrl(override, locationHref) {
+  function resolveWorkletUrl(override, locationHref, scriptSrc) {
     if (override) {
       return new URL(override, locationHref || 'https://localhost/').toString();
     }
-    if (CURRENT_SCRIPT_SRC) {
-      return new URL('capture-worklet.js', CURRENT_SCRIPT_SRC).toString();
+    var source = scriptSrc === undefined ? CURRENT_SCRIPT_SRC : scriptSrc;
+    if (source) {
+      var scriptUrl = new URL(source);
+      var workletUrl = new URL('capture-worklet.js', scriptUrl);
+      // The consumer's cache-busting version belongs to the whole client asset
+      // set, not just the bootstrap script.
+      var version = scriptUrl.searchParams.get('v');
+      if (version) {
+        workletUrl.searchParams.set('v', version);
+      }
+      return workletUrl.toString();
     }
     return DEFAULT_WORKLET_URL;
   }
@@ -1765,6 +1774,7 @@
       decideFeatureSupport: decideFeatureSupport,
       applyCapabilities: applyCapabilities,
       buildRecognitionUrl: buildRecognitionUrl,
+      resolveWorkletUrl: resolveWorkletUrl,
       normalizeConfig: normalizeConfig,
       captureEncoderConfig: captureEncoderConfig,
       decoderConfig: decoderConfig

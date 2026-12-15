@@ -10,6 +10,19 @@ and served same-origin at `/speech/client/v1/`:
 Consumers load those versioned routes through the reverse proxy. They do not
 vendor, fork, or re-bundle a copy (see `rules/client-assets.md`).
 
+## Caching
+
+The route version (`v1`) names the client API, not the asset bytes. The server
+sends `Cache-Control: public, no-cache` and a content-hash `ETag`, so browsers
+and the edge revalidate and receive a `304` when the asset is unchanged. This
+prevents a contract change from being masked by an immutable cached copy at the
+old URL.
+
+Consumers may add a deployment version query to bypass an older cached URL.
+The server still sends `no-cache`, so changed speech bytes revalidate; the query
+does not make the response immutable. The client propagates that `v` value to
+the sibling `capture-worklet.js` URL.
+
 ## Codec policy
 
 The client has one codec: **Opus**. Capture uses WebCodecs `AudioEncoder` at

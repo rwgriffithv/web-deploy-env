@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"strings"
 	"time"
@@ -14,7 +16,11 @@ const (
 	// service. Consumers load assets from this route and never vendor a copy.
 	clientAssetPrefix = "/speech/client/v1/"
 
-	clientAssetCacheControl = "public, max-age=31536000, immutable"
+	// The route version names the client API, not the asset bytes. Assets can
+	// change without a path change (as the ASR-only interrupt cutover did), so
+	// they must revalidate instead of being cached immutably. The ETag below
+	// makes an unchanged asset a cheap 304.
+	clientAssetCacheControl = "public, no-cache"
 	clientAssetContentType  = "text/javascript; charset=utf-8"
 )
 
@@ -26,8 +32,9 @@ var clientAssetFiles = map[string]struct{}{
 }
 
 // clientAsset serves one embedded client asset. The route is public and
-// versioned, so it carries immutable caching, a fixed JavaScript MIME type,
-// nosniff, and no authentication or CORS headers.
+// revalidated with an ETag, so a content change reaches existing consumers
+// without a new path. It carries a fixed JavaScript MIME type, nosniff, and no
+// authentication or CORS headers.
 func (s *Server) clientAsset(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, clientAssetPrefix)
 	if _, ok := clientAssetFiles[name]; !ok {
@@ -40,9 +47,11 @@ func (s *Server) clientAsset(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
 		return
 	}
+	digest := sha256.Sum256(data)
 	header := w.Header()
 	header.Set("Content-Type", clientAssetContentType)
 	header.Set("Cache-Control", clientAssetCacheControl)
+	header.Set("ETag", `"`+hex.EncodeToString(digest[:])+`"`)
 	header.Set("X-Content-Type-Options", "nosniff")
 	header.Set("Content-Security-Policy", "default-src 'none'")
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))

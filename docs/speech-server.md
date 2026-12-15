@@ -16,8 +16,9 @@ only supported language.
 ## Exposure
 
 **Classes:** `edge-capability` for `/speech/recognition` and
-`/speech/synthesis`; `edge-anonymous` for versioned `/speech/client/v1/*`
-assets; `backend-only` for `/speech/api/*` and `/speech/healthz`. See the
+`/speech/synthesis`; `edge-anonymous` for the versioned, revalidated
+`/speech/client/v1/*` assets; `backend-only` for `/speech/api/*` and
+`/speech/healthz`. See the
 [Service Exposure Model](service-exposure.md).
 
 Browser audio needs a direct WebSocket/streaming path: proxying every audio
@@ -35,7 +36,7 @@ single-deployment service, not a multi-tenant public API.
 |---|---|---|
 | `GET /speech/recognition` | WebSocket recognition session (STT or interrupt) | `edge-capability` (edge-public, capability-gated) |
 | `POST /speech/synthesis` | Streaming TTS (release image) | `edge-capability` (edge-public, capability-gated) |
-| `/speech/client/v1/*` | Shared browser client assets | `edge-anonymous` (edge-public, versioned assets) |
+| `/speech/client/v1/*` | Shared browser client assets | `edge-anonymous` (edge-public, revalidated assets) |
 | `/speech/api/*` | Management API | `backend-only` (hidden by Caddy) |
 | `/speech/healthz` | Readiness | `backend-only` (hidden by Caddy) |
 
@@ -100,10 +101,16 @@ proxy; they do not vendor, fork, or re-bundle it.
 | `/speech/client/v1/speech-client.js` | Strict-mode IIFE exposing `window.SpeechClient` |
 | `/speech/client/v1/capture-worklet.js` | 48 kHz capture/resample worklet loaded by the client |
 
-Both are embedded in the binary, served with JavaScript MIME types, immutable
-caching, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy:
-default-src 'none'`. No authentication or CORS headers are added; the browser
-loads them from the deployment's own origin.
+Both are embedded in the binary, served with JavaScript MIME types,
+`Cache-Control: public, no-cache`, a content-hash `ETag`,
+`X-Content-Type-Options: nosniff`, and `Content-Security-Policy:
+default-src 'none'`. The route version names the client API, not the asset
+bytes, so an asset change must not be cached immutably. The ETag makes an
+unchanged asset a cheap `304`. Consumers may add a deployment version query to
+bypass an older cached URL; the server still sends `no-cache`, so changed bytes
+revalidate. The shared client propagates that `v` query to the capture worklet.
+No authentication or CORS headers are added; the browser loads them from the
+deployment's own origin.
 
 `SpeechClient.createSpeechController(options)` accepts a capability endpoint
 and independent `stt`, `interrupt`, and `tts` blocks:
