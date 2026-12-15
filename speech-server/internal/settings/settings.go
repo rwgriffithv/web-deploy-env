@@ -130,8 +130,8 @@ func validateValues(values map[string]float64) error {
 	if values["max_sessions_per_subject"] > values["max_sessions"] {
 		return errors.New("max_sessions_per_subject must not exceed max_sessions")
 	}
-	if values["kws_confirm_silence_ms"] > values["kws_confirm_window_ms"] {
-		return errors.New("kws_confirm_silence_ms must not exceed kws_confirm_window_ms")
+	if values["interrupt_confirm_silence_ms"] > values["interrupt_confirm_window_ms"] {
+		return errors.New("interrupt_confirm_silence_ms must not exceed interrupt_confirm_window_ms")
 	}
 	if values["idle_timeout_seconds"] > values["max_session_seconds"] {
 		return errors.New("idle_timeout_seconds must not exceed max_session_seconds")

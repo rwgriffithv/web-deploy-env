@@ -33,7 +33,7 @@ const (
 	// (2.5 intervals) of its last pong and well before the idle timeout.
 	recognitionPingTimeout = 15 * time.Second
 	// maxStreamCapabilities is the recognition endpoint's bearer cap: one
-	// speech_stt and/or one speech_kws.
+	// speech_stt and/or one speech_interrupt.
 	maxStreamCapabilities = 2
 	// recognitionIDBytes is the random session identifier size.
 	recognitionIDBytes = 16
@@ -211,25 +211,25 @@ func (s *Server) serveRecognition(parent context.Context, conn *websocket.Conn, 
 	}
 
 	jtis := make([]string, 0, len(grants))
-	var kwsGrant *authcap.StreamGrant
+	var interruptGrant *authcap.StreamGrant
 	for _, grant := range grants {
 		jtis = append(jtis, grant.JTI)
-		if grant.Purpose == authcontract.PurposeKWS {
-			kwsGrant = grant
+		if grant.Purpose == authcontract.PurposeInterrupt {
+			interruptGrant = grant
 		}
 	}
-	// The profile snapshot is pinned for the session. When speech_kws is
-	// absent it stays nil, and session.New rejects a stray keywordProfile.
+	// The profile snapshot is pinned for the session. When speech_interrupt is
+	// absent it stays nil, and session.New rejects a stray phraseProfile.
 	var snapshot *session.ProfileSnapshot
-	if kwsGrant != nil {
-		profileID, hasProfile := start.Profile()
+	if interruptGrant != nil {
+		profileID, hasProfile := start.PhraseProfileID()
 		if hasProfile {
 			snapshot, _ = s.profiles.Snapshot(profileID)
 			if snapshot == nil && !s.profiles.HasUsable() {
-				// The deployment has no enabled compiled profile, so this is
-				// the documented no_keyword_profile case rather than an
-				// unknown ID within a working KWS deployment.
-				writeProtocolError(parent, conn, protocol.ErrorCodeNoKeywordProfile)
+				// The deployment has no enabled profile, so this is the
+				// documented no_phrase_profile case rather than an unknown ID
+				// within a working interrupt deployment.
+				writeProtocolError(parent, conn, protocol.ErrorCodeNoPhraseProfile)
 				closeProtocolError(conn)
 				return
 			}
@@ -278,7 +278,8 @@ func (s *Server) serveRecognition(parent context.Context, conn *websocket.Conn, 
 		cancel()
 		sess.Close()
 		bridge.wg.Wait()
-		s.logRecognitionClose(sessionID, grants, start, profileID, started, bridge)
+		stats := sess.Stats()
+		s.logRecognitionClose(sessionID, grants, start, profileID, started, bridge, stats)
 	}()
 
 	go sess.Run(ctx)
@@ -358,18 +359,18 @@ func errorMessage(code protocol.ErrorCode) string {
 		return "the requested mode is not authorized"
 	case protocol.ErrorCodePurposeNotAllowed:
 		return "the presented capability cannot be used here"
-	case protocol.ErrorCodeKeywordProfileRequired:
-		return "keywordProfile is required"
-	case protocol.ErrorCodeKeywordProfileNotAllowed:
-		return "keywordProfile is not allowed"
-	case protocol.ErrorCodeNoKeywordProfile:
-		return "no keyword profile is available"
-	case protocol.ErrorCodeUnknownKeywordProfile:
-		return "the keyword profile does not exist"
+	case protocol.ErrorCodePhraseProfileRequired:
+		return "phraseProfile is required"
+	case protocol.ErrorCodePhraseProfileNotAllowed:
+		return "phraseProfile is not allowed"
+	case protocol.ErrorCodeNoPhraseProfile:
+		return "no phrase profile is available"
+	case protocol.ErrorCodeUnknownPhraseProfile:
+		return "the phrase profile does not exist"
 	case protocol.ErrorCodeProfileDisabled:
-		return "the keyword profile is disabled"
+		return "the phrase profile is disabled"
 	case protocol.ErrorCodeProfileMismatch:
-		return "the keyword profile does not match the capability"
+		return "the phrase profile does not match the capability"
 	case protocol.ErrorCodeCapabilityExpired:
 		return "the capability expired"
 	case protocol.ErrorCodeCapabilityInUse:
@@ -576,7 +577,7 @@ func (s *Server) logRecognitionOpen(sessionID string, grants []*authcap.StreamGr
 
 // logRecognitionClose logs one close line per session with duration, byte
 // counts, and the stable error code when one occurred.
-func (s *Server) logRecognitionClose(sessionID string, grants []*authcap.StreamGrant, start protocol.StartMessage, profileID string, started time.Time, bridge *recognitionBridge) {
+func (s *Server) logRecognitionClose(sessionID string, grants []*authcap.StreamGrant, start protocol.StartMessage, profileID string, started time.Time, bridge *recognitionBridge, stats session.MonitorStats) {
 	args := []any{
 		"session", sessionID,
 		"modes", grantModes(grants),
@@ -584,6 +585,12 @@ func (s *Server) logRecognitionClose(sessionID string, grants []*authcap.StreamG
 		"duration_ms", time.Since(started).Milliseconds(),
 		"bytes_in", bridge.bytesIn.Load(),
 		"bytes_out", bridge.bytesOut.Load(),
+		"monitor_candidates", stats.Candidates,
+		"confirm_accepted", stats.ConfirmAccepted,
+		"confirm_rejected", stats.ConfirmRejected,
+		"confirm_timeouts", stats.ConfirmTimeouts,
+		"confirm_budget_suppressed", stats.ConfirmBudgetSuppressed,
+		"monitor_decode_max_ms", stats.MaxDecodeMs,
 	}
 	if profileID != "" {
 		args = append(args, "profile", profileID)
@@ -596,21 +603,21 @@ func (s *Server) logRecognitionClose(sessionID string, grants []*authcap.StreamG
 
 // grantModes returns the authorized recognition modes in canonical order.
 func grantModes(grants []*authcap.StreamGrant) []string {
-	var stt, kws bool
+	var stt, interrupt bool
 	for _, grant := range grants {
 		switch grant.Purpose {
 		case authcontract.PurposeSTT:
 			stt = true
-		case authcontract.PurposeKWS:
-			kws = true
+		case authcontract.PurposeInterrupt:
+			interrupt = true
 		}
 	}
 	modes := make([]string, 0, 2)
 	if stt {
 		modes = append(modes, string(protocol.ModeSTT))
 	}
-	if kws {
-		modes = append(modes, string(protocol.ModeKWS))
+	if interrupt {
+		modes = append(modes, string(protocol.ModeInterrupt))
 	}
 	return modes
 }

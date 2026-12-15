@@ -15,7 +15,6 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/httpapi"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/recognizer"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/session"
@@ -50,15 +49,11 @@ func newRecognitionTestServer(t *testing.T, withRecognitionDeps bool) *recogniti
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiler, err := keywords.NewCompiler(
-		filepath.Join(fixtureDir, "bpe.model"),
-		filepath.Join(fixtureDir, "tokens.txt"),
-	)
+	profileService, err := profiles.New(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	profileService, err := profiles.New(db, compiler)
-	if err != nil {
+	if err := profileService.Load(ctx); err != nil {
 		t.Fatal(err)
 	}
 	harness := authcaptest.New(t)
@@ -198,12 +193,12 @@ func TestRecognitionCapabilityRejections(t *testing.T) {
 	t.Run("identity mismatch", func(t *testing.T) {
 		env := newRecognitionTestServer(t, true)
 		stt := env.harness.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": 600}, nil)
-		kws := env.harness.Sign(authcontract.PurposeKWS, map[string]any{
-			"kws_profile": "interrupt", "max_session_seconds": 600,
+		interrupt := env.harness.Sign(authcontract.PurposeInterrupt, map[string]any{
+			"phrase_profile": "interrupt", "max_session_seconds": 600,
 		}, func(claims *authkitjwt.Claims) { claims.SessionID = "other-session" })
 		recorder := env.do(t, http.MethodGet, map[string]string{
 			"Origin":                 recognitionPublicOrigin,
-			"Sec-WebSocket-Protocol": "speech.v1, bearer." + stt + ", bearer." + kws,
+			"Sec-WebSocket-Protocol": "speech.v1, bearer." + stt + ", bearer." + interrupt,
 		})
 		expectError(t, recorder, http.StatusBadRequest, "invalid_capability")
 	})

@@ -23,21 +23,20 @@ const (
 	// ErrorCodePurposeNotAllowed means a presented purpose cannot be used on
 	// this endpoint.
 	ErrorCodePurposeNotAllowed ErrorCode = "purpose_not_allowed"
-	// ErrorCodeKeywordProfileRequired means a speech_kws capability is present
-	// but the start message omitted keywordProfile.
-	ErrorCodeKeywordProfileRequired ErrorCode = "keyword_profile_required"
-	// ErrorCodeKeywordProfileNotAllowed means keywordProfile was sent on an
+	// ErrorCodePhraseProfileRequired means a speech_interrupt capability is
+	// present but the start message omitted phraseProfile.
+	ErrorCodePhraseProfileRequired ErrorCode = "phrase_profile_required"
+	// ErrorCodePhraseProfileNotAllowed means phraseProfile was sent on an
 	// STT-only connection.
-	ErrorCodeKeywordProfileNotAllowed ErrorCode = "keyword_profile_not_allowed"
-	// ErrorCodeNoKeywordProfile means no configured profile can serve KWS.
-	ErrorCodeNoKeywordProfile ErrorCode = "no_keyword_profile"
-	// ErrorCodeUnknownKeywordProfile means the requested profile does not
-	// exist.
-	ErrorCodeUnknownKeywordProfile ErrorCode = "unknown_keyword_profile"
+	ErrorCodePhraseProfileNotAllowed ErrorCode = "phrase_profile_not_allowed"
+	// ErrorCodeNoPhraseProfile means no configured profile can serve interrupt.
+	ErrorCodeNoPhraseProfile ErrorCode = "no_phrase_profile"
+	// ErrorCodeUnknownPhraseProfile means the requested profile does not exist.
+	ErrorCodeUnknownPhraseProfile ErrorCode = "unknown_phrase_profile"
 	// ErrorCodeProfileDisabled means the profile exists but is disabled.
 	ErrorCodeProfileDisabled ErrorCode = "profile_disabled"
 	// ErrorCodeProfileMismatch means the start profile differs from the
-	// speech_kws claim.
+	// speech_interrupt claim.
 	ErrorCodeProfileMismatch ErrorCode = "profile_mismatch"
 	// ErrorCodeCapabilityExpired means the session cap passed.
 	ErrorCodeCapabilityExpired ErrorCode = "capability_expired"
@@ -62,10 +61,10 @@ var errorCodes = []ErrorCode{
 	ErrorCodeUnsupportedCodec,
 	ErrorCodeModeNotAllowed,
 	ErrorCodePurposeNotAllowed,
-	ErrorCodeKeywordProfileRequired,
-	ErrorCodeKeywordProfileNotAllowed,
-	ErrorCodeNoKeywordProfile,
-	ErrorCodeUnknownKeywordProfile,
+	ErrorCodePhraseProfileRequired,
+	ErrorCodePhraseProfileNotAllowed,
+	ErrorCodeNoPhraseProfile,
+	ErrorCodeUnknownPhraseProfile,
 	ErrorCodeProfileDisabled,
 	ErrorCodeProfileMismatch,
 	ErrorCodeCapabilityExpired,

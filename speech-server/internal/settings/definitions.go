@@ -63,13 +63,11 @@ func Definitions() []Definition {
 }
 
 var definitions = []Definition{
-	{Key: "kws_score", Label: "KWS boosting score", Type: KindFloat, Default: 3.0, Min: 0, Max: 10},
-	{Key: "kws_threshold", Label: "KWS detection threshold", Type: KindFloat, Default: 0.1, Min: 0, Max: 1},
-	{Key: "kws_confirm_timeout_ms", Label: "ASR confirmation timeout", Type: KindInt, Default: 500, Min: 50, Max: 5000, Unit: "ms"},
-	{Key: "kws_confirm_window_ms", Label: "Post-hit confirmation window", Type: KindInt, Default: 800, Min: 100, Max: 5000, Unit: "ms"},
-	{Key: "kws_confirm_silence_ms", Label: "Silence that ends the confirmation window", Type: KindInt, Default: 300, Min: 50, Max: 5000, Unit: "ms"},
-	{Key: "kws_confirm_budget_per_10s", Label: "Confirmation decodes per session per 10s", Type: KindInt, Default: 3, Min: 1, Max: 60},
-	{Key: "kws_ring_buffer_ms", Label: "KWS pre-hit ring buffer", Type: KindInt, Default: 2000, Min: 500, Max: 10000, Unit: "ms"},
+	{Key: "interrupt_confirm_timeout_ms", Label: "ASR confirmation timeout", Type: KindInt, Default: 500, Min: 50, Max: 5000, Unit: "ms"},
+	{Key: "interrupt_confirm_window_ms", Label: "Post-hit confirmation window", Type: KindInt, Default: 800, Min: 100, Max: 5000, Unit: "ms"},
+	{Key: "interrupt_confirm_silence_ms", Label: "Silence that ends the confirmation window", Type: KindInt, Default: 300, Min: 50, Max: 5000, Unit: "ms"},
+	{Key: "interrupt_confirm_budget_per_10s", Label: "Confirmation decodes per session per 10s", Type: KindInt, Default: 3, Min: 1, Max: 60},
+	{Key: "interrupt_ring_buffer_ms", Label: "Interrupt pre-hit ring buffer", Type: KindInt, Default: 2000, Min: 500, Max: 10000, Unit: "ms"},
 	{Key: "asr_partial_interval_ms", Label: "Minimum partial interval", Type: KindInt, Default: 500, Min: 100, Max: 5000, Unit: "ms"},
 	{Key: "max_sessions", Label: "Maximum recognition sessions", Type: KindInt, Default: 4, Min: 1, Max: 64},
 	{Key: "max_sessions_per_subject", Label: "Maximum recognition sessions per subject", Type: KindInt, Default: 2, Min: 1, Max: 32},

@@ -1,6 +1,6 @@
 // Command server runs the shared speech service. It owns process wiring only:
-// configuration, the config database, model validation and loading, keyword
-// profile compilation, and the HTTP listener.
+// configuration, the config database, model validation and loading, phrase
+// profile loading, and the HTTP listener.
 package main
 
 import (
@@ -18,7 +18,6 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/httpapi"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/models"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/recognizer"
@@ -67,8 +66,8 @@ func main() {
 }
 
 // run starts every dependency in the documented order and serves until
-// SIGINT/SIGTERM. A stored profile that no longer compiles degrades health but
-// never fails startup; a model load failure is fatal.
+// SIGINT/SIGTERM. A stored enabled profile that no longer validates fails
+// startup with its ID and a stable reason; a model load failure is fatal.
 func run(cfg config.Config, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -84,39 +83,31 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		return fmt.Errorf("load settings: %w", err)
 	}
 
-	kwsModels, err := models.ValidateKWS(cfg.KWSModelDir)
-	if err != nil {
-		return err
-	}
 	asrModels, err := models.ValidateASR(cfg.ASRModelDir)
 	if err != nil {
 		return err
 	}
-	compiler, err := keywords.NewCompiler(kwsModels.Files["bpe.model"], kwsModels.Files["tokens.txt"])
-	if err != nil {
-		return fmt.Errorf("load KWS tokenizer: %w", err)
-	}
 
-	profileService, err := profiles.New(db, compiler)
+	profileService, err := profiles.New(db)
 	if err != nil {
 		return err
 	}
-	if err := profileService.Load(ctx, policy.Float("kws_score"), policy.Float("kws_threshold")); err != nil {
-		return fmt.Errorf("load keyword profiles: %w", err)
-	}
-	for _, invalid := range profileService.Invalid() {
-		logger.Warn("keyword profile is invalid; KWS disabled for profile",
-			"profile", invalid.ID, "reason", invalid.Reason)
+	if err := profileService.Load(ctx); err != nil {
+		var loadErr *profiles.LoadError
+		if errors.As(err, &loadErr) {
+			logger.Error("phrase profile is invalid",
+				"profile", loadErr.ID, "reason", loadErr.Reason)
+			return fmt.Errorf("load phrase profiles: invalid stored profile")
+		}
+		return fmt.Errorf("load phrase profiles: %w", err)
 	}
 
 	engine, err := recognizer.New(recognizer.Config{
-		KWS:               kwsModels,
-		ASR:               asrModels,
-		ModelThreads:      cfg.ModelThreads,
-		KWSMaxActivePaths: cfg.KWSMaxActivePaths,
-		ASREndpointRule1:  cfg.ASREndpointRule1,
-		ASREndpointRule2:  cfg.ASREndpointRule2,
-		ASREndpointRule3:  cfg.ASREndpointRule3,
+		ASR:              asrModels,
+		ModelThreads:     cfg.ModelThreads,
+		ASREndpointRule1: cfg.ASREndpointRule1,
+		ASREndpointRule2: cfg.ASREndpointRule2,
+		ASREndpointRule3: cfg.ASREndpointRule3,
 	})
 	if err != nil {
 		return fmt.Errorf("load speech models: %w", err)

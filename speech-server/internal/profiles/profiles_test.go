@@ -4,26 +4,13 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/store"
 )
-
-const fixtureDir = "../../testdata/kws"
-
-func newCompiler(t *testing.T) *keywords.Compiler {
-	t.Helper()
-	compiler, err := keywords.NewCompiler(
-		filepath.Join(fixtureDir, "bpe.model"),
-		filepath.Join(fixtureDir, "tokens.txt"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return compiler
-}
 
 func openStore(t *testing.T) *store.Store {
 	t.Helper()
@@ -38,7 +25,7 @@ func openStore(t *testing.T) *store.Store {
 func newService(t *testing.T) (*profiles.Service, *store.Store) {
 	t.Helper()
 	db := openStore(t)
-	service, err := profiles.New(db, newCompiler(t))
+	service, err := profiles.New(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,48 +34,35 @@ func newService(t *testing.T) (*profiles.Service, *store.Store) {
 
 func validInput() profiles.Input {
 	return profiles.Input{
-		Label:    "Interrupt",
-		Purpose:  "interrupt",
-		Match:    "standalone",
-		Confirm:  "asr",
-		Keywords: []string{"stop", "cancel"},
+		Label:   "Interrupt",
+		Phrases: []string{"stop", "cancel"},
 	}
 }
 
-func revision(t *testing.T, db *store.Store, id string) int64 {
-	t.Helper()
-	stored, err := db.KeywordProfile(context.Background(), id)
-	if err != nil || stored == nil {
-		t.Fatalf("stored profile = %+v, %v", stored, err)
+func storedProfile(id string, enabled bool, phrases ...string) store.PhraseProfile {
+	return store.PhraseProfile{
+		ID:      id,
+		Label:   "Interrupt",
+		Enabled: enabled,
+		Phrases: phrases,
 	}
-	return stored.Revision
 }
 
-func TestLoadCompilesStoredProfiles(t *testing.T) {
+func TestLoadStoredProfiles(t *testing.T) {
 	ctx := context.Background()
 	service, db := newService(t)
-	if _, err := db.UpsertKeywordProfile(ctx, store.KeywordProfile{
-		ID: "interrupt", Label: "Interrupt", Purpose: "interrupt",
-		Match: "standalone", Confirm: "asr", Enabled: true,
-		Keywords: []string{"stop", "cancel"}, Revision: 1,
-	}); err != nil {
+	if err := db.UpsertPhraseProfile(ctx, storedProfile("interrupt", true, "stop", "cancel")); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.Load(ctx, 3.0, 0.1); err != nil {
+	if err := service.Load(ctx); err != nil {
 		t.Fatal(err)
-	}
-	if invalid := service.Invalid(); len(invalid) != 0 {
-		t.Fatalf("invalid = %+v", invalid)
 	}
 	snapshot, ok := service.Snapshot("interrupt")
-	if !ok || snapshot.Profile.ID != "interrupt" || snapshot.Buffer == nil {
+	if !ok || snapshot.Profile.ID != "interrupt" || len(snapshot.Profile.Phrases) != 2 {
 		t.Fatalf("snapshot = %+v, %v", snapshot, ok)
 	}
-	if snapshot.Buffer.String() == "" {
-		t.Fatal("compiled buffer is empty")
-	}
 	list := service.List()
-	if len(list) != 1 || list[0].ID != "interrupt" || len(list[0].Keywords) != 2 {
+	if len(list) != 1 || list[0].ID != "interrupt" || len(list[0].Phrases) != 2 {
 		t.Fatalf("list = %+v", list)
 	}
 	if got, ok := service.Get("interrupt"); !ok || got.Label != "Interrupt" {
@@ -96,146 +70,111 @@ func TestLoadCompilesStoredProfiles(t *testing.T) {
 	}
 }
 
-func TestLoadRecordsInvalidEnabledProfile(t *testing.T) {
+func TestLoadFailsClosedForInvalidEnabledProfile(t *testing.T) {
 	ctx := context.Background()
 	service, db := newService(t)
-	// Bypass the management write to simulate a stored profile whose model
-	// vocabulary changed underneath it.
-	if _, err := db.UpsertKeywordProfile(ctx, store.KeywordProfile{
-		ID: "broken", Label: "Broken", Purpose: "command",
-		Match: "standalone", Confirm: "none", Enabled: true,
-		Keywords: []string{"stop 1"}, Revision: 1,
-	}); err != nil {
+	if err := db.UpsertPhraseProfile(ctx, storedProfile("broken", true, "stop_now")); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.Load(ctx, 3.0, 0.1); err != nil {
-		t.Fatal(err)
+	err := service.Load(ctx)
+	var loadErr *profiles.LoadError
+	if !errors.As(err, &loadErr) {
+		t.Fatalf("err = %v, want *profiles.LoadError", err)
 	}
-	invalid := service.Invalid()
-	if len(invalid) != 1 || invalid[0].ID != "broken" || invalid[0].Reason == "" {
-		t.Fatalf("invalid = %+v", invalid)
+	if loadErr.ID != "broken" || loadErr.Reason == "" {
+		t.Fatalf("load error = %+v", loadErr)
 	}
-	snapshot, ok := service.Snapshot("broken")
-	if !ok || snapshot.Buffer != nil {
-		t.Fatalf("snapshot = %+v, %v", snapshot, ok)
+	if strings.Contains(err.Error(), "stop_now") {
+		t.Fatalf("load error contains phrase text: %v", err)
+	}
+	if _, ok := service.Snapshot("broken"); ok {
+		t.Fatal("failed load published a snapshot")
 	}
 }
 
-func TestDisabledProfileStoresWithoutCompiling(t *testing.T) {
+func TestLoadAllowsInvalidDisabledProfile(t *testing.T) {
 	ctx := context.Background()
-	service, _ := newService(t)
-	disabled := false
-	input := validInput()
-	input.Enabled = &disabled
-	input.Keywords = []string{"stop 1"} // grammar-valid, does not tokenize
-	got, err := service.Put(ctx, "broken", input, 3.0, 0.1)
-	if err != nil {
-		t.Fatalf("put disabled profile: %v", err)
+	service, db := newService(t)
+	if err := db.UpsertPhraseProfile(ctx, storedProfile("off", false, "stop_now")); err != nil {
+		t.Fatal(err)
 	}
-	if got.Enabled {
-		t.Fatal("profile is enabled")
+	if err := service.Load(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if invalid := service.Invalid(); len(invalid) != 0 {
-		t.Fatalf("invalid = %+v", invalid)
-	}
-	snapshot, ok := service.Snapshot("broken")
-	if !ok || snapshot.Profile.Enabled || snapshot.Buffer != nil {
+	snapshot, ok := service.Snapshot("off")
+	if !ok || snapshot.Profile.Enabled {
 		t.Fatalf("snapshot = %+v, %v", snapshot, ok)
+	}
+	if service.HasUsable() {
+		t.Fatal("disabled profile counts as usable")
 	}
 }
 
-func TestPutInvalidLeavesOldSnapshot(t *testing.T) {
+func TestPutValidatesAndLeavesOldSnapshot(t *testing.T) {
 	ctx := context.Background()
 	service, _ := newService(t)
-	if _, err := service.Put(ctx, "interrupt", validInput(), 3.0, 0.1); err != nil {
+	if _, err := service.Put(ctx, "interrupt", validInput()); err != nil {
 		t.Fatal(err)
 	}
 	before, ok := service.Snapshot("interrupt")
-	if !ok || before.Buffer == nil {
+	if !ok {
 		t.Fatal("missing initial snapshot")
 	}
-	first := before.Buffer.String()
 
 	input := validInput()
-	input.Keywords = []string{"stop 1"}
-	if _, err := service.Put(ctx, "interrupt", input, 3.0, 0.1); !errors.Is(err, keywords.ErrUnknownToken) {
+	input.Phrases = []string{"stop_now"}
+	if _, err := service.Put(ctx, "interrupt", input); !errors.Is(err, phrases.ErrInvalidProfile) {
 		t.Fatalf("put invalid = %v", err)
 	}
 	after, ok := service.Snapshot("interrupt")
-	if !ok || after.Buffer == nil || after.Buffer.String() != first {
+	if !ok || len(after.Profile.Phrases) != 2 || after.Profile.Phrases[0] != before.Profile.Phrases[0] {
 		t.Fatalf("snapshot changed: %+v", after)
 	}
-	if profile, _ := service.Get("interrupt"); len(profile.Keywords) != 2 {
+	if profile, _ := service.Get("interrupt"); len(profile.Phrases) != 2 {
 		t.Fatalf("profile changed: %+v", profile)
 	}
 }
 
-func TestPutDefaults(t *testing.T) {
+func TestPutDefaultsAndNormalization(t *testing.T) {
 	ctx := context.Background()
-	service, _ := newService(t)
-	input := profiles.Input{Label: "Defaults", Purpose: "wake", Keywords: []string{"hello"}}
-	got, err := service.Put(ctx, "wake", input, 3.0, 0.1)
+	service, db := newService(t)
+	input := profiles.Input{Label: "  Defaults  ", Phrases: []string{" stop-watch ", "Don’t"}}
+	got, err := service.Put(ctx, "wake", input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Match != "standalone" || got.Confirm != "asr" || !got.Enabled {
+	if !got.Enabled || got.Label != "Defaults" {
 		t.Fatalf("defaults = %+v", got)
 	}
-}
-
-func TestRevisionBumpsOnPutAndRecompile(t *testing.T) {
-	ctx := context.Background()
-	service, db := newService(t)
-	if _, err := service.Put(ctx, "interrupt", validInput(), 3.0, 0.1); err != nil {
-		t.Fatal(err)
+	if len(got.Phrases) != 2 || got.Phrases[0] != "stop watch" || got.Phrases[1] != "Don't" {
+		t.Fatalf("phrases = %+v", got.Phrases)
 	}
-	if got := revision(t, db, "interrupt"); got != 1 {
-		t.Fatalf("revision after first put = %d", got)
-	}
-	if _, err := service.Put(ctx, "interrupt", validInput(), 3.0, 0.1); err != nil {
-		t.Fatal(err)
-	}
-	if got := revision(t, db, "interrupt"); got != 2 {
-		t.Fatalf("revision after second put = %d", got)
-	}
-	snapshot, _ := service.Snapshot("interrupt")
-	before := snapshot.Buffer.Revision()
-	beforeString := snapshot.Buffer.String()
-	if err := service.Recompile(ctx, 2.0, 0.5); err != nil {
-		t.Fatal(err)
-	}
-	if got := revision(t, db, "interrupt"); got != 3 {
-		t.Fatalf("revision after recompile = %d", got)
-	}
-	after, _ := service.Snapshot("interrupt")
-	if after.Buffer.Revision() != before+1 {
-		t.Fatalf("buffer revision = %d, want %d", after.Buffer.Revision(), before+1)
-	}
-	if after.Buffer.String() == beforeString {
-		t.Fatal("recompile did not apply the new score/threshold")
+	stored, err := db.PhraseProfile(ctx, "wake")
+	if err != nil || stored == nil || stored.Phrases[0] != "stop watch" {
+		t.Fatalf("stored = %+v, %v", stored, err)
 	}
 }
 
 func TestSnapshotIsPinned(t *testing.T) {
 	ctx := context.Background()
 	service, _ := newService(t)
-	if _, err := service.Put(ctx, "interrupt", validInput(), 3.0, 0.1); err != nil {
+	if _, err := service.Put(ctx, "interrupt", validInput()); err != nil {
 		t.Fatal(err)
 	}
 	pinned, _ := service.Snapshot("interrupt")
-	first := pinned.Buffer.String()
+	first := pinned.Profile.Phrases[0]
 
 	input := validInput()
-	input.Keywords = []string{"pause"}
-	if _, err := service.Put(ctx, "interrupt", input, 3.0, 0.1); err != nil {
+	input.Phrases = []string{"pause"}
+	if _, err := service.Put(ctx, "interrupt", input); err != nil {
 		t.Fatal(err)
 	}
-	if pinned.Buffer.String() != first {
-		t.Fatalf("pinned buffer changed: %q -> %q", first, pinned.Buffer.String())
+	if pinned.Profile.Phrases[0] != first {
+		t.Fatalf("pinned profile changed: %+v", pinned.Profile)
 	}
 	fresh, _ := service.Snapshot("interrupt")
-	if fresh.Buffer.String() == first {
-		t.Fatal("new snapshot reused the old buffer")
+	if fresh.Profile.Phrases[0] == first {
+		t.Fatal("new snapshot reused the old phrases")
 	}
 }
 
@@ -248,17 +187,17 @@ func TestHasUsable(t *testing.T) {
 	disabled := false
 	input := validInput()
 	input.Enabled = &disabled
-	if _, err := service.Put(ctx, "off", input, 3.0, 0.1); err != nil {
+	if _, err := service.Put(ctx, "off", input); err != nil {
 		t.Fatal(err)
 	}
 	if service.HasUsable() {
 		t.Fatal("disabled profile counts as usable")
 	}
-	if _, err := service.Put(ctx, "interrupt", validInput(), 3.0, 0.1); err != nil {
+	if _, err := service.Put(ctx, "interrupt", validInput()); err != nil {
 		t.Fatal(err)
 	}
 	if !service.HasUsable() {
-		t.Fatal("enabled compiled profile is not usable")
+		t.Fatal("enabled profile is not usable")
 	}
 }
 
@@ -268,7 +207,7 @@ func TestListGetDelete(t *testing.T) {
 	for _, id := range []string{"media", "interrupt"} {
 		input := validInput()
 		input.Label = id
-		if _, err := service.Put(ctx, id, input, 3.0, 0.1); err != nil {
+		if _, err := service.Put(ctx, id, input); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -292,53 +231,10 @@ func TestListGetDelete(t *testing.T) {
 	}
 }
 
-func TestRecompileRecordsInvalidWithoutFailing(t *testing.T) {
+func TestPutRejectsInvalidID(t *testing.T) {
 	ctx := context.Background()
-	service, db := newService(t)
-	if _, err := db.UpsertKeywordProfile(ctx, store.KeywordProfile{
-		ID: "broken", Label: "Broken", Purpose: "command",
-		Match: "standalone", Confirm: "none", Enabled: true,
-		Keywords: []string{"stop 1"}, Revision: 3,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := service.Load(ctx, 3.0, 0.1); err != nil {
-		t.Fatal(err)
-	}
-	if err := service.Recompile(ctx, 2.0, 0.5); err != nil {
-		t.Fatal(err)
-	}
-	if invalid := service.Invalid(); len(invalid) != 1 || invalid[0].ID != "broken" {
-		t.Fatalf("invalid = %+v", invalid)
-	}
-	if got := revision(t, db, "broken"); got != 3 {
-		t.Fatalf("invalid profile revision changed: %d", got)
-	}
-
-	// Fixing the profile clears the invalid record.
-	if _, err := service.Put(ctx, "broken", profiles.Input{
-		Label: "Fixed", Purpose: "command", Confirm: "none", Keywords: []string{"stop"},
-	}, 2.0, 0.5); err != nil {
-		t.Fatal(err)
-	}
-	if invalid := service.Invalid(); len(invalid) != 0 {
-		t.Fatalf("invalid after fix = %+v", invalid)
-	}
-}
-
-func TestRecompileSkipsDisabledProfiles(t *testing.T) {
-	ctx := context.Background()
-	service, db := newService(t)
-	disabled := false
-	input := validInput()
-	input.Enabled = &disabled
-	if _, err := service.Put(ctx, "off", input, 3.0, 0.1); err != nil {
-		t.Fatal(err)
-	}
-	if err := service.Recompile(ctx, 2.0, 0.5); err != nil {
-		t.Fatal(err)
-	}
-	if got := revision(t, db, "off"); got != 1 {
-		t.Fatalf("disabled revision = %d", got)
+	service, _ := newService(t)
+	if _, err := service.Put(ctx, "Bad ID", validInput()); !errors.Is(err, phrases.ErrInvalidProfile) {
+		t.Fatalf("err = %v, want ErrInvalidProfile", err)
 	}
 }

@@ -45,7 +45,7 @@ const (
 	fixtureFrameInterval = 20 * time.Millisecond
 	waitReadyTimeout     = 15 * time.Second
 	waitFinalTimeout     = 30 * time.Second
-	waitKeywordTimeout   = 30 * time.Second
+	waitPhraseTimeout    = 30 * time.Second
 	waitPongTimeout      = 10 * time.Second
 	writeTimeout         = 10 * time.Second
 	defaultHTTPTimeout   = 15 * time.Second
@@ -53,27 +53,27 @@ const (
 )
 
 type config struct {
-	authURL      string
-	speechURL    string
-	host         string
-	origin       string
-	apiURL       string
-	apiToken     string
-	clientID     string
-	identifier   string
-	password     string
-	sessionToken string
-	sttToken     string
-	kwsToken     string
-	profile      string
-	sessions     int
-	mode         string
-	sttFixture   string
-	kwsFixture   string
-	gapMs        int
-	hold         time.Duration
-	timeout      time.Duration
-	jsonOutput   bool
+	authURL          string
+	speechURL        string
+	host             string
+	origin           string
+	apiURL           string
+	apiToken         string
+	clientID         string
+	identifier       string
+	password         string
+	sessionToken     string
+	sttToken         string
+	interruptToken   string
+	profile          string
+	sessions         int
+	mode             string
+	sttFixture       string
+	interruptFixture string
+	gapMs            int
+	hold             time.Duration
+	timeout          time.Duration
+	jsonOutput       bool
 }
 
 func main() {
@@ -105,7 +105,7 @@ func run(args []string, lookupEnv func(string) (string, bool)) error {
 	if err != nil {
 		return err
 	}
-	kwsPackets, err := readFixture(cfg.kwsFixture, needsKWS(cfg.mode))
+	interruptPackets, err := readFixture(cfg.interruptFixture, needsInterrupt(cfg.mode))
 	if err != nil {
 		return err
 	}
@@ -122,7 +122,7 @@ func run(args []string, lookupEnv func(string) (string, bool)) error {
 				errs[index] = tokenErr
 				return
 			}
-			result, runErr := runSession(ctx, cfg, index, tokens, sttPackets, kwsPackets)
+			result, runErr := runSession(ctx, cfg, index, tokens, sttPackets, interruptPackets)
 			results[index] = result
 			errs[index] = runErr
 		}(i)
@@ -162,25 +162,25 @@ func run(args []string, lookupEnv func(string) (string, bool)) error {
 
 func parseFlags(args []string, lookupEnv func(string) (string, bool)) (config, error) {
 	cfg := config{
-		authURL:      envOr(lookupEnv, "SPEECH_SMOKE_AUTH_URL", defaultAuthURL),
-		speechURL:    envOr(lookupEnv, "SPEECH_SMOKE_SPEECH_URL", defaultSpeechURL),
-		host:         envOr(lookupEnv, "SPEECH_SMOKE_HOST", ""),
-		origin:       envOr(lookupEnv, "SPEECH_SMOKE_ORIGIN", ""),
-		apiURL:       envOr(lookupEnv, "SPEECH_SMOKE_API_URL", defaultAPIURL),
-		apiToken:     envOr(lookupEnv, "SPEECH_API_TOKEN", ""),
-		clientID:     envOr(lookupEnv, "SPEECH_SMOKE_CLIENT_ID", "app"),
-		identifier:   envOr(lookupEnv, "SPEECH_SMOKE_IDENTIFIER", ""),
-		password:     envOr(lookupEnv, "SPEECH_SMOKE_PASSWORD", ""),
-		sessionToken: envOr(lookupEnv, "SPEECH_SMOKE_SESSION_TOKEN", ""),
-		sttToken:     envOr(lookupEnv, "SPEECH_SMOKE_STT_TOKEN", ""),
-		kwsToken:     envOr(lookupEnv, "SPEECH_SMOKE_KWS_TOKEN", ""),
-		profile:      envOr(lookupEnv, "SPEECH_KWS_PROFILE", defaultProfile),
-		sessions:     1,
-		mode:         "both",
-		sttFixture:   "testdata/audio/asr_sentence_48k_mono_stream.opus",
-		kwsFixture:   "testdata/audio/kws_stop_48k_mono_stream.opus",
-		gapMs:        120,
-		timeout:      5 * time.Minute,
+		authURL:          envOr(lookupEnv, "SPEECH_SMOKE_AUTH_URL", defaultAuthURL),
+		speechURL:        envOr(lookupEnv, "SPEECH_SMOKE_SPEECH_URL", defaultSpeechURL),
+		host:             envOr(lookupEnv, "SPEECH_SMOKE_HOST", ""),
+		origin:           envOr(lookupEnv, "SPEECH_SMOKE_ORIGIN", ""),
+		apiURL:           envOr(lookupEnv, "SPEECH_SMOKE_API_URL", defaultAPIURL),
+		apiToken:         envOr(lookupEnv, "SPEECH_API_TOKEN", ""),
+		clientID:         envOr(lookupEnv, "SPEECH_SMOKE_CLIENT_ID", "app"),
+		identifier:       envOr(lookupEnv, "SPEECH_SMOKE_IDENTIFIER", ""),
+		password:         envOr(lookupEnv, "SPEECH_SMOKE_PASSWORD", ""),
+		sessionToken:     envOr(lookupEnv, "SPEECH_SMOKE_SESSION_TOKEN", ""),
+		sttToken:         envOr(lookupEnv, "SPEECH_SMOKE_STT_TOKEN", ""),
+		interruptToken:   envOr(lookupEnv, "SPEECH_SMOKE_INTERRUPT_TOKEN", ""),
+		profile:          envOr(lookupEnv, "SPEECH_INTERRUPT_PROFILE", defaultProfile),
+		sessions:         1,
+		mode:             "both",
+		sttFixture:       "testdata/audio/asr_sentence_48k_mono_stream.opus",
+		interruptFixture: "testdata/audio/interrupt_stop_48k_mono_stream.opus",
+		gapMs:            120,
+		timeout:          5 * time.Minute,
 	}
 
 	fs := flag.NewFlagSet("smoke", flag.ContinueOnError)
@@ -196,12 +196,12 @@ func parseFlags(args []string, lookupEnv func(string) (string, bool)) (config, e
 	fs.StringVar(&cfg.password, "password", cfg.password, "auth login password")
 	fs.StringVar(&cfg.sessionToken, "session-token", cfg.sessionToken, "existing auth session token (skips login)")
 	fs.StringVar(&cfg.sttToken, "stt-token", cfg.sttToken, "explicit speech_stt capability (single session only)")
-	fs.StringVar(&cfg.kwsToken, "kws-token", cfg.kwsToken, "explicit speech_kws capability (single session only)")
-	fs.StringVar(&cfg.profile, "profile", cfg.profile, "keyword profile id for the speech_kws claim")
+	fs.StringVar(&cfg.interruptToken, "interrupt-token", cfg.interruptToken, "explicit speech_interrupt capability (single session only)")
+	fs.StringVar(&cfg.profile, "profile", cfg.profile, "phrase profile id for the speech_interrupt claim")
 	fs.IntVar(&cfg.sessions, "sessions", cfg.sessions, "concurrent recognition sessions (1-16)")
-	fs.StringVar(&cfg.mode, "mode", cfg.mode, "stt, kws, or both")
+	fs.StringVar(&cfg.mode, "mode", cfg.mode, "stt, interrupt, or both")
 	fs.StringVar(&cfg.sttFixture, "stt-fixture", cfg.sttFixture, "length-prefixed Opus stream fixture for STT")
-	fs.StringVar(&cfg.kwsFixture, "kws-fixture", cfg.kwsFixture, "length-prefixed Opus stream fixture for KWS")
+	fs.StringVar(&cfg.interruptFixture, "interrupt-fixture", cfg.interruptFixture, "length-prefixed Opus stream fixture for interrupt")
 	fs.IntVar(&cfg.gapMs, "gap-ms", cfg.gapMs, "dropped-audio report sent during the STT phase")
 	fs.DurationVar(&cfg.hold, "hold", 0, "after recognition, hold the session open with an application ping every 30s (for a Cloudflare idle check; max 58m)")
 	fs.DurationVar(&cfg.timeout, "timeout", cfg.timeout, "overall smoke timeout")
@@ -217,12 +217,12 @@ func parseFlags(args []string, lookupEnv func(string) (string, bool)) (config, e
 		return config{}, fmt.Errorf("sessions must be between 1 and 16")
 	}
 	switch cfg.mode {
-	case "stt", "kws", "both":
+	case "stt", "interrupt", "both":
 	default:
-		return config{}, fmt.Errorf("mode must be stt, kws, or both")
+		return config{}, fmt.Errorf("mode must be stt, interrupt, or both")
 	}
-	if needsKWS(cfg.mode) && strings.TrimSpace(cfg.profile) == "" {
-		return config{}, fmt.Errorf("a keyword profile is required for kws mode")
+	if needsInterrupt(cfg.mode) && strings.TrimSpace(cfg.profile) == "" {
+		return config{}, fmt.Errorf("a phrase profile is required for interrupt mode")
 	}
 	if cfg.gapMs < 1 || cfg.gapMs > protocol.MaxGapDroppedMs {
 		return config{}, fmt.Errorf("gap-ms must be between 1 and %d", protocol.MaxGapDroppedMs)
@@ -236,7 +236,7 @@ func parseFlags(args []string, lookupEnv func(string) (string, bool)) (config, e
 	if cfg.hold > maxHold {
 		return config{}, fmt.Errorf("hold must be at most %s so the capability lifetime covers processing", maxHold)
 	}
-	explicit := cfg.sttToken != "" || cfg.kwsToken != ""
+	explicit := cfg.sttToken != "" || cfg.interruptToken != ""
 	if explicit && cfg.sessions > 1 {
 		return config{}, fmt.Errorf("explicit capability tokens are single-session; use auth credentials for multiple sessions")
 	}
@@ -246,8 +246,8 @@ func parseFlags(args []string, lookupEnv func(string) (string, bool)) (config, e
 	return cfg, nil
 }
 
-func needsSTT(mode string) bool { return mode == "stt" || mode == "both" }
-func needsKWS(mode string) bool { return mode == "kws" || mode == "both" }
+func needsSTT(mode string) bool       { return mode == "stt" || mode == "both" }
+func needsInterrupt(mode string) bool { return mode == "interrupt" || mode == "both" }
 
 // capabilitySeconds gives a session enough lifetime for the recognition run
 // plus an optional idle hold. The auth purpose caps TTL at maxCapabilitySec.
@@ -303,12 +303,12 @@ func newAuthenticator(ctx context.Context, cfg config) (*authenticator, error) {
 		seconds:      capabilitySeconds(cfg.hold),
 		cfg:          cfg,
 	}
-	if cfg.sttToken != "" || cfg.kwsToken != "" {
+	if cfg.sttToken != "" || cfg.interruptToken != "" {
 		if needsSTT(cfg.mode) && cfg.sttToken == "" {
 			return nil, errors.New("stt-token is required for stt mode")
 		}
-		if needsKWS(cfg.mode) && cfg.kwsToken == "" {
-			return nil, errors.New("kws-token is required for kws mode")
+		if needsInterrupt(cfg.mode) && cfg.interruptToken == "" {
+			return nil, errors.New("interrupt-token is required for interrupt mode")
 		}
 		return a, nil
 	}
@@ -338,18 +338,18 @@ func (a *authenticator) tokensForSession(ctx context.Context) (capabilityTokens,
 			tokens.stt = token
 		}
 	}
-	if needsKWS(a.cfg.mode) {
-		if a.cfg.kwsToken != "" {
-			tokens.kws = a.cfg.kwsToken
+	if needsInterrupt(a.cfg.mode) {
+		if a.cfg.interruptToken != "" {
+			tokens.interrupt = a.cfg.interruptToken
 		} else {
-			token, err := a.mint(ctx, "speech_kws", map[string]any{
-				"kws_profile":         a.cfg.profile,
+			token, err := a.mint(ctx, "speech_interrupt", map[string]any{
+				"phrase_profile":      a.cfg.profile,
 				"max_session_seconds": a.seconds,
 			})
 			if err != nil {
 				return capabilityTokens{}, err
 			}
-			tokens.kws = token
+			tokens.interrupt = token
 		}
 	}
 	return tokens, nil
@@ -430,8 +430,8 @@ func (a *authenticator) post(ctx context.Context, endpoint, bearer string, body 
 }
 
 type capabilityTokens struct {
-	stt string
-	kws string
+	stt       string
+	interrupt string
 }
 
 type sessionResult struct {
@@ -440,7 +440,7 @@ type sessionResult struct {
 	GapReadyMs   int64 `json:"gapReadyMs,omitempty"`
 	FirstTextMs  int64 `json:"firstTextMs,omitempty"`
 	FinalMs      int64 `json:"finalMs,omitempty"`
-	KeywordMs    int64 `json:"keywordMs,omitempty"`
+	PhraseMs     int64 `json:"phraseMs,omitempty"`
 	PongMs       int64 `json:"pongMs,omitempty"`
 	SwitchMs     int64 `json:"switchMs,omitempty"`
 	SwitchBackMs int64 `json:"switchBackMs,omitempty"`
@@ -449,7 +449,7 @@ type sessionResult struct {
 	BytesIn      int64 `json:"bytesIn"`
 	Partials     int   `json:"partials"`
 	Finals       int   `json:"finals"`
-	Keywords     int   `json:"keywords"`
+	Phrases      int   `json:"phrases"`
 	Errors       int   `json:"errors"`
 }
 
@@ -462,17 +462,17 @@ func (r sessionResult) passed(mode string) bool {
 	if needsSTT(mode) && r.Finals == 0 {
 		return false
 	}
-	if needsKWS(mode) && r.Keywords == 0 {
+	if needsInterrupt(mode) && r.Phrases == 0 {
 		return false
 	}
 	return true
 }
 
 type serverEvent struct {
-	Type           protocol.MessageType `json:"type"`
-	Code           string               `json:"code"`
-	Mode           protocol.Mode        `json:"mode"`
-	KeywordProfile string               `json:"keywordProfile,omitempty"`
+	Type          protocol.MessageType `json:"type"`
+	Code          string               `json:"code"`
+	Mode          protocol.Mode        `json:"mode"`
+	PhraseProfile string               `json:"phraseProfile,omitempty"`
 	// At records when the event arrived so latency is measured from the audio
 	// that produced it, not from when the client happened to read the queue.
 	At time.Time `json:"-"`
@@ -561,7 +561,7 @@ func (q *eventQueue) wait(ctx context.Context, want protocol.MessageType, timeou
 	}
 }
 
-func runSession(ctx context.Context, cfg config, index int, tokens capabilityTokens, sttPackets, kwsPackets [][]byte) (result sessionResult, err error) {
+func runSession(ctx context.Context, cfg config, index int, tokens capabilityTokens, sttPackets, interruptPackets [][]byte) (result sessionResult, err error) {
 	result = sessionResult{Session: index + 1}
 	started := time.Now()
 
@@ -573,8 +573,8 @@ func runSession(ctx context.Context, cfg config, index int, tokens capabilityTok
 	if tokens.stt != "" {
 		protocols = append(protocols, protocol.BearerPrefix+tokens.stt)
 	}
-	if tokens.kws != "" {
-		protocols = append(protocols, protocol.BearerPrefix+tokens.kws)
+	if tokens.interrupt != "" {
+		protocols = append(protocols, protocol.BearerPrefix+tokens.interrupt)
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
@@ -609,8 +609,8 @@ func runSession(ctx context.Context, cfg config, index int, tokens capabilityTok
 	go readEvents(ctx, conn, queue, &bytesIn)
 
 	initialMode := protocol.ModeSTT
-	if cfg.mode == "kws" {
-		initialMode = protocol.ModeKWS
+	if cfg.mode == "interrupt" {
+		initialMode = protocol.ModeInterrupt
 	}
 	profile := cfg.profile
 	start := protocol.StartMessage{
@@ -622,7 +622,7 @@ func runSession(ctx context.Context, cfg config, index int, tokens capabilityTok
 		FrameMs:    20,
 	}
 	if cfg.mode != "stt" {
-		start.KeywordProfile = &profile
+		start.PhraseProfile = &profile
 	}
 	if err := writeJSON(ctx, conn, start, &bytesOut); err != nil {
 		return result, fmt.Errorf("send start: %w", err)
@@ -674,8 +674,8 @@ func runSession(ctx context.Context, cfg config, index int, tokens capabilityTok
 	}
 
 	if cfg.mode == "both" {
-		if err := writeJSON(ctx, conn, protocol.ModeMessage{Type: protocol.TypeMode, Mode: protocol.ModeKWS}, &bytesOut); err != nil {
-			return result, fmt.Errorf("switch to kws: %w", err)
+		if err := writeJSON(ctx, conn, protocol.ModeMessage{Type: protocol.TypeMode, Mode: protocol.ModeInterrupt}, &bytesOut); err != nil {
+			return result, fmt.Errorf("switch to interrupt: %w", err)
 		}
 		if _, err := queue.wait(ctx, protocol.TypeReady, waitReadyTimeout); err != nil {
 			return result, err
@@ -683,17 +683,17 @@ func runSession(ctx context.Context, cfg config, index int, tokens capabilityTok
 		result.SwitchMs = elapsedMs(started)
 	}
 
-	if needsKWS(cfg.mode) {
-		keywordStart := time.Now()
-		if err := sendPackets(ctx, conn, kwsPackets, &bytesOut); err != nil {
-			return result, sendError("send KWS fixture", err, queue)
+	if needsInterrupt(cfg.mode) {
+		phraseStart := time.Now()
+		if err := sendPackets(ctx, conn, interruptPackets, &bytesOut); err != nil {
+			return result, sendError("send interrupt fixture", err, queue)
 		}
-		event, err := queue.wait(ctx, protocol.TypeKeyword, waitKeywordTimeout)
+		event, err := queue.wait(ctx, protocol.TypePhrase, waitPhraseTimeout)
 		if err != nil {
 			return result, err
 		}
-		result.KeywordMs = eventLatency(event, keywordStart)
-		result.Keywords++
+		result.PhraseMs = eventLatency(event, phraseStart)
+		result.Phrases++
 	}
 
 	if cfg.mode == "both" {
@@ -899,10 +899,10 @@ func printResult(index int, result sessionResult) {
 		fmt.Printf(" final=%dms", result.FinalMs)
 	}
 	if result.SwitchMs > 0 {
-		fmt.Printf(" kwsReady=%dms", result.SwitchMs)
+		fmt.Printf(" interruptReady=%dms", result.SwitchMs)
 	}
-	if result.Keywords > 0 {
-		fmt.Printf(" keyword=%dms", result.KeywordMs)
+	if result.Phrases > 0 {
+		fmt.Printf(" phrase=%dms", result.PhraseMs)
 	}
 	if result.SwitchBackMs > 0 {
 		fmt.Printf(" sttReady=%dms", result.SwitchBackMs)
@@ -910,8 +910,8 @@ func printResult(index int, result sessionResult) {
 	if result.HoldPings > 0 {
 		fmt.Printf(" holdPings=%d", result.HoldPings)
 	}
-	fmt.Printf(" bytesOut=%d bytesIn=%d partials=%d finals=%d keywords=%d\n",
-		result.BytesOut, result.BytesIn, result.Partials, result.Finals, result.Keywords)
+	fmt.Printf(" bytesOut=%d bytesIn=%d partials=%d finals=%d phrases=%d\n",
+		result.BytesOut, result.BytesIn, result.Partials, result.Finals, result.Phrases)
 }
 
 type limitRestore func()

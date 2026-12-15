@@ -10,14 +10,15 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/audio"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/protocol"
 )
 
-// kwsOptionsWithSettings builds a KWS session wiring with setting overrides.
-func kwsOptionsWithSettings(t *testing.T, confirm keywords.ConfirmMode, overrides map[string]string) Options {
+// interruptOptionsWithSettings builds an interrupt session wiring with setting
+// overrides.
+func interruptOptionsWithSettings(t *testing.T, overrides map[string]string) Options {
 	t.Helper()
-	options := kwsOptions(t, confirm)
+	options := interruptOptions(t)
 	if len(overrides) == 0 {
 		return options
 	}
@@ -65,8 +66,8 @@ func syncSession(t *testing.T, s *Session, id int64) {
 	}
 }
 
-// expectNoKeyword drains events for window and fails on a keyword event.
-func expectNoKeyword(t *testing.T, s *Session, window time.Duration) {
+// expectNoPhrase drains events for window and fails on a phrase event.
+func expectNoPhrase(t *testing.T, s *Session, window time.Duration) {
 	t.Helper()
 	deadline := time.After(window)
 	for {
@@ -75,8 +76,8 @@ func expectNoKeyword(t *testing.T, s *Session, window time.Duration) {
 			if !ok {
 				return
 			}
-			if keyword, isKeyword := event.(protocol.KeywordEvent); isKeyword {
-				t.Fatalf("unexpected keyword event: %+v", keyword)
+			if phrase, isPhrase := event.(protocol.PhraseEvent); isPhrase {
+				t.Fatalf("unexpected phrase event: %+v", phrase)
 			}
 		case <-deadline:
 			return
@@ -85,8 +86,8 @@ func expectNoKeyword(t *testing.T, s *Session, window time.Duration) {
 }
 
 func TestConfirmationRingSizing(t *testing.T) {
-	profile := func(phrases ...string) keywords.Profile {
-		return keywords.Profile{Keywords: phrases}
+	profile := func(phraseList ...string) phrases.Profile {
+		return phrases.Profile{Phrases: phraseList}
 	}
 	samples := func(duration time.Duration) int {
 		return int(duration * audio.EngineSampleRate / time.Second)
@@ -94,7 +95,7 @@ func TestConfirmationRingSizing(t *testing.T) {
 	cases := []struct {
 		name      string
 		settingMs int
-		profile   keywords.Profile
+		profile   phrases.Profile
 		want      int
 	}{
 		{
@@ -132,134 +133,118 @@ func TestConfirmationRingSizing(t *testing.T) {
 }
 
 func TestConfirmationRingAllocation(t *testing.T) {
-	cases := []struct {
-		name    string
-		confirm keywords.ConfirmMode
-		wantNil bool
-	}{
-		{name: "asr confirmation allocates", confirm: keywords.ConfirmASR},
-		{name: "confirm none skips", confirm: keywords.ConfirmNone, wantNil: true},
+	s, err := New(interruptOptions(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, err := New(kwsOptions(t, tc.confirm))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			if gotNil := s.ring == nil; gotNil != tc.wantNil {
-				t.Fatalf("ring nil = %v, want %v", gotNil, tc.wantNil)
-			}
-			if tc.wantNil {
-				return
-			}
-			want := int(2 * time.Second * audio.EngineSampleRate / time.Second)
-			if got := s.ring.capacity(); got != want {
-				t.Fatalf("ring capacity = %d, want %d", got, want)
-			}
-		})
+	defer s.Close()
+	if s.ring == nil {
+		t.Fatal("interrupt sessions must allocate the pre-hit ring")
+	}
+	want := int(2 * time.Second * audio.EngineSampleRate / time.Second)
+	if got := s.ring.capacity(); got != want {
+		t.Fatalf("ring capacity = %d, want %d", got, want)
 	}
 }
 
 func TestConfirmationEmitsOnceAfterWindow(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmASR)
+	options := interruptOptions(t)
 	engine := options.factory.(*fakeFactory).engine
-	engine.kwsHits = []string{"@stop", "@stop"}
-	engine.asrResult = func(int) (string, bool) { return "stop", false }
+	engine.asrHits = []string{"stop"}
+	engine.asrResult = func(int, int) (string, bool) { return "stop", false }
 	s, err := New(options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	startRun(t, s)
-	expectReady(t, s, protocol.ModeKWS)
+	expectReady(t, s, protocol.ModeInterrupt)
 
-	submitFrames(t, s, 1, pcmFrame())  // hit opens the window
+	submitFrames(t, s, 5, pcmFrame())  // 100 ms monitor tick opens the window
 	submitFrames(t, s, 15, pcmFrame()) // 300 ms of silence ends it
 
-	event, ok := nextEvent(t, s).(protocol.KeywordEvent)
+	event, ok := nextEvent(t, s).(protocol.PhraseEvent)
 	if !ok {
-		t.Fatalf("event = %T, want keyword", event)
+		t.Fatalf("event = %T, want phrase", event)
 	}
 	if event.Profile != "interrupt" || event.ID != "stop" || event.Phrase != "stop" {
-		t.Fatalf("keyword = %+v", event)
+		t.Fatalf("phrase = %+v", event)
 	}
-	if event.AudioMs != 20 {
-		t.Fatalf("keyword audioMs = %d, want the hit-time 20", event.AudioMs)
+	if event.AudioMs != 100 {
+		t.Fatalf("phrase audioMs = %d, want the hit-time 100", event.AudioMs)
 	}
-	expectNoKeyword(t, s, 100*time.Millisecond)
-	if snapshot := engine.snapshot(); snapshot.asrCreates != 1 {
-		t.Fatalf("asr creates = %d, want one confirmation decode", snapshot.asrCreates)
+	expectNoPhrase(t, s, 100*time.Millisecond)
+	if snapshot := engine.snapshot(); snapshot.asrCreates != 2 {
+		t.Fatalf("asr creates = %d, want monitor plus one confirmation decode", snapshot.asrCreates)
 	}
 }
 
 func TestConfirmationWindowEnds(t *testing.T) {
 	t.Run("silence ends the window early", func(t *testing.T) {
-		options := kwsOptions(t, keywords.ConfirmASR)
+		options := interruptOptions(t)
 		engine := options.factory.(*fakeFactory).engine
-		engine.kwsHits = []string{"@stop"}
-		engine.asrResult = func(int) (string, bool) { return "stop", false }
+		engine.asrHits = []string{"stop"}
+		engine.asrResult = func(int, int) (string, bool) { return "stop", false }
 		s, err := New(options)
 		if err != nil {
 			t.Fatal(err)
 		}
 		startRun(t, s)
-		expectReady(t, s, protocol.ModeKWS)
+		expectReady(t, s, protocol.ModeInterrupt)
 
-		submitFrames(t, s, 1, pcmFrame())
+		submitFrames(t, s, 5, pcmFrame())  // hit
 		submitFrames(t, s, 14, pcmFrame()) // 280 ms, below the silence threshold
 		syncSession(t, s, 1)
-		if snapshot := engine.snapshot(); snapshot.asrCreates != 0 {
+		if snapshot := engine.snapshot(); snapshot.asrCreates != 1 {
 			t.Fatalf("decode started before %d ms of silence", 300)
 		}
 		submitFrames(t, s, 1, pcmFrame()) // 300 ms
-		if _, ok := nextEvent(t, s).(protocol.KeywordEvent); !ok {
-			t.Fatal("no keyword after the silence threshold")
+		if _, ok := nextEvent(t, s).(protocol.PhraseEvent); !ok {
+			t.Fatal("no phrase after the silence threshold")
 		}
 	})
 
 	t.Run("wall-clock maximum when audio stops", func(t *testing.T) {
-		options := kwsOptionsWithSettings(t, keywords.ConfirmASR, map[string]string{
-			"SPEECH_KWS_CONFIRM_WINDOW_MS":  "100",
-			"SPEECH_KWS_CONFIRM_SILENCE_MS": "50",
+		options := interruptOptionsWithSettings(t, map[string]string{
+			"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS":  "100",
+			"SPEECH_INTERRUPT_CONFIRM_SILENCE_MS": "50",
 		})
 		engine := options.factory.(*fakeFactory).engine
-		engine.kwsHits = []string{"@stop"}
-		engine.asrResult = func(int) (string, bool) { return "stop", false }
+		engine.asrHits = []string{"stop"}
+		engine.asrResult = func(int, int) (string, bool) { return "stop", false }
 		s, err := New(options)
 		if err != nil {
 			t.Fatal(err)
 		}
 		startRun(t, s)
-		expectReady(t, s, protocol.ModeKWS)
+		expectReady(t, s, protocol.ModeInterrupt)
 
-		submitFrames(t, s, 1, pcmFrame())
-		submitFrames(t, s, 2, loudFrame()) // 40 ms, below the 100 ms maximum
-		if _, ok := nextEvent(t, s).(protocol.KeywordEvent); !ok {
-			t.Fatal("no keyword after the wall-clock window")
+		submitFrames(t, s, 5, pcmFrame()) // hit at the first monitor tick
+		if _, ok := nextEvent(t, s).(protocol.PhraseEvent); !ok {
+			t.Fatal("no phrase after the wall-clock window")
 		}
 	})
 
 	t.Run("maximum window with continuing audio", func(t *testing.T) {
-		options := kwsOptions(t, keywords.ConfirmASR)
+		options := interruptOptions(t)
 		engine := options.factory.(*fakeFactory).engine
-		engine.kwsHits = []string{"@stop"}
-		engine.asrResult = func(int) (string, bool) { return "stop", false }
+		engine.asrHits = []string{"stop"}
+		engine.asrResult = func(int, int) (string, bool) { return "stop", false }
 		s, err := New(options)
 		if err != nil {
 			t.Fatal(err)
 		}
 		startRun(t, s)
-		expectReady(t, s, protocol.ModeKWS)
+		expectReady(t, s, protocol.ModeInterrupt)
 
-		submitFrames(t, s, 1, pcmFrame())
+		submitFrames(t, s, 5, pcmFrame())   // hit
 		submitFrames(t, s, 39, loudFrame()) // 780 ms, below the maximum
 		syncSession(t, s, 2)
-		if snapshot := engine.snapshot(); snapshot.asrCreates != 0 {
+		if snapshot := engine.snapshot(); snapshot.asrCreates != 1 {
 			t.Fatal("decode started before the maximum window")
 		}
 		submitFrames(t, s, 1, loudFrame()) // 800 ms
-		if _, ok := nextEvent(t, s).(protocol.KeywordEvent); !ok {
-			t.Fatal("no keyword at the maximum window")
+		if _, ok := nextEvent(t, s).(protocol.PhraseEvent); !ok {
+			t.Fatal("no phrase at the maximum window")
 		}
 	})
 }
@@ -267,45 +252,40 @@ func TestConfirmationWindowEnds(t *testing.T) {
 func TestConfirmationMatchRules(t *testing.T) {
 	cases := []struct {
 		name       string
-		match      keywords.MatchMode
 		transcript string
 		want       bool
 	}{
-		{
-			name:       "standalone rejects the phrase inside a sentence",
-			match:      keywords.MatchStandalone,
-			transcript: "stop the music",
-			want:       false,
-		},
-		{
-			name:       "contains accepts the phrase inside a sentence",
-			match:      keywords.MatchContains,
-			transcript: "stop the music",
-			want:       true,
-		},
+		{name: "contains accepts the phrase inside a sentence", transcript: "stop the music", want: true},
+		{name: "contains accepts a leading word", transcript: "please stop", want: true},
+		{name: "contains rejects a longer word", transcript: "stopwatch", want: false},
+		{name: "contains rejects an unrelated transcript", transcript: "top", want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			options := kwsOptions(t, keywords.ConfirmASR)
-			options.Profile.Profile.Match = tc.match
+			options := interruptOptions(t)
 			engine := options.factory.(*fakeFactory).engine
-			engine.kwsHits = []string{"@stop"}
-			engine.asrResult = func(int) (string, bool) { return tc.transcript, false }
+			engine.asrHits = []string{"stop"}
+			engine.asrResult = func(stream, _ int) (string, bool) {
+				if stream == 1 {
+					return "", false
+				}
+				return tc.transcript, false
+			}
 			s, err := New(options)
 			if err != nil {
 				t.Fatal(err)
 			}
 			startRun(t, s)
-			expectReady(t, s, protocol.ModeKWS)
+			expectReady(t, s, protocol.ModeInterrupt)
 
-			submitFrames(t, s, 1, pcmFrame())
+			submitFrames(t, s, 5, pcmFrame())
 			submitFrames(t, s, 15, pcmFrame())
 			if !tc.want {
-				expectNoKeyword(t, s, 200*time.Millisecond)
+				expectNoPhrase(t, s, 200*time.Millisecond)
 				return
 			}
-			if _, ok := nextEvent(t, s).(protocol.KeywordEvent); !ok {
-				t.Fatal("no keyword for an accepted transcript")
+			if _, ok := nextEvent(t, s).(protocol.PhraseEvent); !ok {
+				t.Fatal("no phrase for an accepted transcript")
 			}
 		})
 	}
@@ -315,55 +295,98 @@ func TestConfirmationFailsClosed(t *testing.T) {
 	cases := []struct {
 		name      string
 		overrides map[string]string
+		timeout   bool
 		configure func(*fakeEngine)
 	}{
 		{
 			name:      "timeout",
-			overrides: map[string]string{"SPEECH_KWS_CONFIRM_TIMEOUT_MS": "50"},
+			overrides: map[string]string{"SPEECH_INTERRUPT_CONFIRM_TIMEOUT_MS": "50"},
+			timeout:   true,
 			configure: func(engine *fakeEngine) {
-				engine.asrResult = func(int) (string, bool) {
+				engine.asrResult = func(int, int) (string, bool) {
 					time.Sleep(150 * time.Millisecond)
 					return "stop", false
 				}
 			},
 		},
 		{
-			name:      "asr feed error",
-			configure: func(engine *fakeEngine) { engine.asrAcceptErr = errors.New("feed failed") },
+			name: "asr feed error",
+			configure: func(engine *fakeEngine) {
+				engine.asrAcceptErr = func(stream int) error {
+					if stream == 1 {
+						return nil
+					}
+					return errors.New("feed failed")
+				}
+			},
 		},
 		{
-			name:      "asr stream error",
-			configure: func(engine *fakeEngine) { engine.asrErr = errors.New("stream failed") },
+			name: "asr stream error",
+			configure: func(engine *fakeEngine) {
+				engine.asrCreateErr = func(stream int) error {
+					if stream == 1 {
+						return nil
+					}
+					return errors.New("stream failed")
+				}
+			},
 		},
 		{
 			name: "empty transcript",
 			configure: func(engine *fakeEngine) {
-				engine.asrResult = func(int) (string, bool) { return "", false }
+				engine.asrResult = func(int, int) (string, bool) { return "", false }
 			},
 		},
 		{
 			name: "non-matching transcript",
 			configure: func(engine *fakeEngine) {
-				engine.asrResult = func(int) (string, bool) { return "stop the music", false }
+				engine.asrResult = func(stream, _ int) (string, bool) {
+					if stream == 1 {
+						return "", false
+					}
+					return "stopwatch", false
+				}
 			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			options := kwsOptionsWithSettings(t, keywords.ConfirmASR, tc.overrides)
+			options := interruptOptionsWithSettings(t, tc.overrides)
 			engine := options.factory.(*fakeFactory).engine
-			engine.kwsHits = []string{"@stop"}
-			tc.configure(engine)
+			engine.asrHits = []string{"stop"}
+			if tc.configure != nil {
+				tc.configure(engine)
+			}
 			s, err := New(options)
 			if err != nil {
 				t.Fatal(err)
 			}
 			startRun(t, s)
-			expectReady(t, s, protocol.ModeKWS)
+			expectReady(t, s, protocol.ModeInterrupt)
 
-			submitFrames(t, s, 1, pcmFrame())
+			submitFrames(t, s, 5, pcmFrame())
 			submitFrames(t, s, 15, pcmFrame())
-			expectNoKeyword(t, s, 500*time.Millisecond)
+			expectNoPhrase(t, s, 500*time.Millisecond)
+
+			stats := s.Stats()
+			if stats.ConfirmAccepted != 0 {
+				t.Fatalf("accepted = %d, want 0", stats.ConfirmAccepted)
+			}
+			if tc.timeout {
+				if stats.ConfirmTimeouts != 1 {
+					t.Fatalf("timeouts = %d, want 1", stats.ConfirmTimeouts)
+				}
+				if stats.ConfirmRejected != 0 {
+					t.Fatalf("rejected = %d, want 0", stats.ConfirmRejected)
+				}
+			} else {
+				if stats.ConfirmRejected != 1 {
+					t.Fatalf("rejected = %d, want 1", stats.ConfirmRejected)
+				}
+				if stats.ConfirmTimeouts != 0 {
+					t.Fatalf("timeouts = %d, want 0", stats.ConfirmTimeouts)
+				}
+			}
 		})
 	}
 }
@@ -371,39 +394,51 @@ func TestConfirmationFailsClosed(t *testing.T) {
 func TestConfirmationBudget(t *testing.T) {
 	for _, budget := range []int{1, 3} {
 		t.Run(fmt.Sprintf("budget %d", budget), func(t *testing.T) {
-			options := kwsOptionsWithSettings(t, keywords.ConfirmASR, map[string]string{
-				"SPEECH_KWS_CONFIRM_BUDGET_PER_10S": strconv.Itoa(budget),
+			options := interruptOptionsWithSettings(t, map[string]string{
+				"SPEECH_INTERRUPT_CONFIRM_BUDGET_PER_10S": strconv.Itoa(budget),
 			})
 			engine := options.factory.(*fakeFactory).engine
-			engine.asrResult = func(int) (string, bool) { return "stop", false }
+			engine.asrResult = func(stream, _ int) (string, bool) {
+				if stream == 1 {
+					return "", false
+				}
+				return "stop", false
+			}
 			s, err := New(options)
 			if err != nil {
 				t.Fatal(err)
 			}
 			startRun(t, s)
-			expectReady(t, s, protocol.ModeKWS)
+			expectReady(t, s, protocol.ModeInterrupt)
 
 			setHit := func() {
 				engine.mu.Lock()
-				engine.kwsHits = []string{"@stop"}
+				engine.asrHits = []string{"stop"}
 				engine.mu.Unlock()
 			}
 			for attempt := 0; attempt < budget; attempt++ {
 				setHit()
-				submitFrames(t, s, 1, pcmFrame())
+				submitFrames(t, s, 5, pcmFrame())
 				submitFrames(t, s, 15, pcmFrame())
-				if _, ok := nextEvent(t, s).(protocol.KeywordEvent); !ok {
+				if _, ok := nextEvent(t, s).(protocol.PhraseEvent); !ok {
 					t.Fatalf("attempt %d did not emit", attempt+1)
 				}
 			}
 			// The next attempt is over budget: no window, no decode, no event.
 			setHit()
-			submitFrames(t, s, 1, pcmFrame())
+			submitFrames(t, s, 5, pcmFrame())
 			syncSession(t, s, int64(budget))
 			submitFrames(t, s, 15, pcmFrame())
-			expectNoKeyword(t, s, 100*time.Millisecond)
-			if snapshot := engine.snapshot(); snapshot.asrCreates != budget {
-				t.Fatalf("asr creates = %d, want %d", snapshot.asrCreates, budget)
+			expectNoPhrase(t, s, 100*time.Millisecond)
+			if snapshot := engine.snapshot(); snapshot.asrCreates != budget+1 {
+				t.Fatalf("asr creates = %d, want %d monitor plus one per accepted attempt", snapshot.asrCreates, budget+1)
+			}
+			stats := s.Stats()
+			if stats.ConfirmBudgetSuppressed != 1 {
+				t.Fatalf("budget suppressed = %d, want 1", stats.ConfirmBudgetSuppressed)
+			}
+			if stats.ConfirmAccepted != int64(budget) {
+				t.Fatalf("accepted = %d, want %d", stats.ConfirmAccepted, budget)
 			}
 		})
 	}
@@ -415,34 +450,34 @@ func TestConfirmationCancelDuringWindow(t *testing.T) {
 		input Input
 		mode  protocol.Mode
 	}{
-		{name: "reset", input: ResetInput(), mode: protocol.ModeKWS},
-		{name: "gap", input: GapInput(120), mode: protocol.ModeKWS},
+		{name: "reset", input: ResetInput(), mode: protocol.ModeInterrupt},
+		{name: "gap", input: GapInput(120), mode: protocol.ModeInterrupt},
 		{name: "mode switch", input: ModeInput(protocol.ModeSTT), mode: protocol.ModeSTT},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			options := kwsOptions(t, keywords.ConfirmASR)
+			options := interruptOptions(t)
 			engine := options.factory.(*fakeFactory).engine
-			engine.kwsHits = []string{"@stop"}
+			engine.asrHits = []string{"stop"}
 			s, err := New(options)
 			if err != nil {
 				t.Fatal(err)
 			}
 			startRun(t, s)
-			expectReady(t, s, protocol.ModeKWS)
+			expectReady(t, s, protocol.ModeInterrupt)
 
-			submitFrames(t, s, 1, pcmFrame())
+			submitFrames(t, s, 5, pcmFrame())
 			submitFrames(t, s, 5, pcmFrame())
 			if err := s.Submit(tc.input); err != nil {
 				t.Fatal(err)
 			}
 			expectReady(t, s, tc.mode)
 			submitFrames(t, s, 15, pcmFrame())
-			expectNoKeyword(t, s, 200*time.Millisecond)
+			expectNoPhrase(t, s, 200*time.Millisecond)
 
-			wantCreates := 0
+			wantCreates := 1 // the monitor stream; no confirmation decode
 			if tc.mode == protocol.ModeSTT {
-				wantCreates = 1 // the mode-switch ASR stream, not a confirmation
+				wantCreates = 2 // the mode-switch ASR stream, not a confirmation
 			}
 			if snapshot := engine.snapshot(); snapshot.asrCreates != wantCreates {
 				t.Fatalf("asr creates = %d, want %d", snapshot.asrCreates, wantCreates)
@@ -457,16 +492,21 @@ func TestConfirmationCancelDuringDecode(t *testing.T) {
 		input Input
 		mode  protocol.Mode
 	}{
-		{name: "reset", input: ResetInput(), mode: protocol.ModeKWS},
-		{name: "gap", input: GapInput(120), mode: protocol.ModeKWS},
+		{name: "reset", input: ResetInput(), mode: protocol.ModeInterrupt},
+		{name: "gap", input: GapInput(120), mode: protocol.ModeInterrupt},
 		{name: "mode switch", input: ModeInput(protocol.ModeSTT), mode: protocol.ModeSTT},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			options := kwsOptions(t, keywords.ConfirmASR)
+			options := interruptOptions(t)
 			engine := options.factory.(*fakeFactory).engine
-			engine.kwsHits = []string{"@stop"}
-			engine.asrResult = func(int) (string, bool) { return "stop", false }
+			engine.asrHits = []string{"stop"}
+			engine.asrResult = func(stream, _ int) (string, bool) {
+				if stream == 1 {
+					return "", false
+				}
+				return "stop", false
+			}
 			gate := make(chan struct{})
 			entered := make(chan struct{}, 1)
 			engine.asrGate = gate
@@ -476,9 +516,9 @@ func TestConfirmationCancelDuringDecode(t *testing.T) {
 				t.Fatal(err)
 			}
 			startRun(t, s)
-			expectReady(t, s, protocol.ModeKWS)
+			expectReady(t, s, protocol.ModeInterrupt)
 
-			submitFrames(t, s, 1, pcmFrame())
+			submitFrames(t, s, 5, pcmFrame())
 			submitFrames(t, s, 15, pcmFrame())
 			select {
 			case <-entered:
@@ -491,16 +531,16 @@ func TestConfirmationCancelDuringDecode(t *testing.T) {
 			}
 			expectReady(t, s, tc.mode)
 			close(gate)
-			expectNoKeyword(t, s, 200*time.Millisecond)
+			expectNoPhrase(t, s, 200*time.Millisecond)
 		})
 	}
 }
 
 func TestConfirmationCloseDuringDecode(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmASR)
+	options := interruptOptions(t)
 	engine := options.factory.(*fakeFactory).engine
-	engine.kwsHits = []string{"@stop"}
-	engine.asrResult = func(int) (string, bool) { return "stop", false }
+	engine.asrHits = []string{"stop"}
+	engine.asrResult = func(int, int) (string, bool) { return "stop", false }
 	gate := make(chan struct{})
 	entered := make(chan struct{}, 1)
 	engine.asrGate = gate
@@ -510,9 +550,9 @@ func TestConfirmationCloseDuringDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 	startRun(t, s)
-	expectReady(t, s, protocol.ModeKWS)
+	expectReady(t, s, protocol.ModeInterrupt)
 
-	submitFrames(t, s, 1, pcmFrame())
+	submitFrames(t, s, 5, pcmFrame())
 	submitFrames(t, s, 15, pcmFrame())
 	select {
 	case <-entered:
@@ -538,25 +578,25 @@ func TestConfirmationCloseDuringDecode(t *testing.T) {
 		t.Fatal("Close did not return after the decode finished")
 	}
 	for event := range s.Events() {
-		if keyword, ok := event.(protocol.KeywordEvent); ok {
-			t.Fatalf("keyword emitted on close: %+v", keyword)
+		if phrase, ok := event.(protocol.PhraseEvent); ok {
+			t.Fatalf("phrase emitted on close: %+v", phrase)
 		}
 	}
 }
 
 func TestConfirmationPingDuringWindow(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmASR)
+	options := interruptOptions(t)
 	engine := options.factory.(*fakeFactory).engine
-	engine.kwsHits = []string{"@stop"}
-	engine.asrResult = func(int) (string, bool) { return "stop", false }
+	engine.asrHits = []string{"stop"}
+	engine.asrResult = func(int, int) (string, bool) { return "stop", false }
 	s, err := New(options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	startRun(t, s)
-	expectReady(t, s, protocol.ModeKWS)
+	expectReady(t, s, protocol.ModeInterrupt)
 
-	submitFrames(t, s, 1, pcmFrame())
+	submitFrames(t, s, 5, pcmFrame())
 	if err := s.Submit(PingInput(7)); err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +604,7 @@ func TestConfirmationPingDuringWindow(t *testing.T) {
 		t.Fatalf("event = %+v, want pong 7", pong)
 	}
 	submitFrames(t, s, 15, pcmFrame())
-	if _, ok := nextEvent(t, s).(protocol.KeywordEvent); !ok {
+	if _, ok := nextEvent(t, s).(protocol.PhraseEvent); !ok {
 		t.Fatal("ping disturbed the confirmation window")
 	}
 }

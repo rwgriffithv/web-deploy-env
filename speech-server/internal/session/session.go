@@ -1,6 +1,6 @@
 // Package session owns one recognition connection: its capability grants, one
 // active recognition mode, the ordered input queue, the audio pipeline, and the
-// STT/KWS stream lifecycle. It emits protocol events and never logs or stores
+// STT/interrupt stream lifecycle. It emits protocol events and never logs or stores
 // audio or transcript text. The Manager is the only process-global state.
 package session
 
@@ -15,7 +15,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/audio"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/protocol"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/recognizer"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/settings"
@@ -29,6 +29,10 @@ const (
 	maxQueueEntries = 4096
 	// minQueueEntries keeps the queue usable for very small audio budgets.
 	minQueueEntries = 4
+	// monitorIntervalSamples is 100 ms of 16 kHz audio. The monitor decodes
+	// after this much audio rather than on a wall clock so bursty input and
+	// tests see the same cadence as realtime capture.
+	monitorIntervalSamples = audio.EngineSampleRate / 10
 )
 
 // Options configures one session. Grants are already verified by authcap; New
@@ -40,7 +44,7 @@ type Options struct {
 	// Subject is the shared capability subject (user:<id>).
 	Subject string
 	// Grants are the verified stream capabilities: one speech_stt and/or one
-	// speech_kws.
+	// speech_interrupt.
 	Grants []*authcap.StreamGrant
 	// JTIs are the presented token identifiers. They must match the grants.
 	JTIs []string
@@ -53,8 +57,8 @@ type Options struct {
 	Engine *recognizer.Engine
 	// Manager enforces the global and per-subject session caps.
 	Manager *Manager
-	// Profile is the pinned keyword-profile snapshot. It is required when a
-	// speech_kws grant is presented, even if the initial mode is stt.
+	// Profile is the pinned phrase-profile snapshot. It is required when a
+	// speech_interrupt grant is presented, even if the initial mode is stt.
 	Profile *ProfileSnapshot
 	// Start is the validated client hello.
 	Start protocol.StartMessage
@@ -75,28 +79,31 @@ type Session struct {
 	manager  *Manager
 	factory  streamFactory
 
-	sttGrant *authcap.StreamGrant
-	kwsGrant *authcap.StreamGrant
-	profile  *ProfileSnapshot
-	// compiledKeywords is the pinned rendered buffer from New. Mode switches
-	// reuse it so a live rebuild never changes this session.
-	compiledKeywords string
-	modes            []protocol.Mode
+	sttGrant       *authcap.StreamGrant
+	interruptGrant *authcap.StreamGrant
+	profile        *ProfileSnapshot
+	modes          []protocol.Mode
 
-	start           protocol.StartMessage
-	inputs          chan Input
-	events          chan protocol.ServerEvent
-	done            chan struct{}
-	lastActivity    atomic.Int64
-	maxFrameBytes   int
-	maxQueuedAudio  int64
-	queuedAudioMs   atomic.Int64
-	modeSwitchLimit int
-	partialInterval time.Duration
-	idleTimeout     time.Duration
-	durationCap     time.Duration
-	durationCode    protocol.ErrorCode
-	startedAt       time.Time
+	start                   protocol.StartMessage
+	inputs                  chan Input
+	events                  chan protocol.ServerEvent
+	done                    chan struct{}
+	lastActivity            atomic.Int64
+	maxFrameBytes           int
+	maxQueuedAudio          int64
+	queuedAudioMs           atomic.Int64
+	monitorCandidates       atomic.Int64
+	confirmAccepted         atomic.Int64
+	confirmRejected         atomic.Int64
+	confirmTimeouts         atomic.Int64
+	confirmBudgetSuppressed atomic.Int64
+	monitorDecodeMax        atomic.Int64
+	modeSwitchLimit         int
+	partialInterval         time.Duration
+	idleTimeout             time.Duration
+	durationCap             time.Duration
+	durationCode            protocol.ErrorCode
+	startedAt               time.Time
 
 	// Confirmation policy is pinned at creation like the limits above.
 	confirmTimeout time.Duration
@@ -117,31 +124,55 @@ type Session struct {
 	// Fields below belong to the Run goroutine after Run starts.
 	mode             protocol.Mode
 	asr              asrStream
-	kws              kwsStream
 	opus             *audio.OpusDecoder
 	resampler        *audio.Resampler48to16
 	audioMs          int64
 	lastPartial      string
 	lastPartialAt    time.Time
+	monitorPending   int
+	pendingMonitor   string
 	generation       uint64
 	switchTimes      []time.Time
 	runStart         time.Time
 	durationDeadline time.Time
 
 	// Pre-hit ring and confirmation window state. Only the Run goroutine
-	// touches these after Run starts; the ring is nil unless the pinned
-	// profile requires ASR confirmation.
+	// touches these after Run starts; the ring is nil only when the session
+	// has no pinned interrupt profile.
 	ring             *sampleRing
 	confirming       bool
 	capture          []float32
 	postHitSamples   int
 	silentSamples    int
-	windowHit        kwsHit
+	windowHit        phraseHit
 	windowAudioMs    int64
 	windowDeadline   time.Time
 	decodePending    bool
 	decodeGeneration uint64
 	confirmTimes     []time.Time
+}
+
+// MonitorStats is the non-sensitive barge-in accounting for one session. It
+// never contains audio or transcript text.
+type MonitorStats struct {
+	Candidates              int64
+	ConfirmAccepted         int64
+	ConfirmRejected         int64
+	ConfirmTimeouts         int64
+	ConfirmBudgetSuppressed int64
+	MaxDecodeMs             int64
+}
+
+// Stats returns a snapshot of the session's barge-in counters.
+func (s *Session) Stats() MonitorStats {
+	return MonitorStats{
+		Candidates:              s.monitorCandidates.Load(),
+		ConfirmAccepted:         s.confirmAccepted.Load(),
+		ConfirmRejected:         s.confirmRejected.Load(),
+		ConfirmTimeouts:         s.confirmTimeouts.Load(),
+		ConfirmBudgetSuppressed: s.confirmBudgetSuppressed.Load(),
+		MaxDecodeMs:             s.monitorDecodeMax.Load() / int64(time.Millisecond),
+	}
 }
 
 // lifecycle tracks who owns the events channel and the resource release.
@@ -162,11 +193,11 @@ func New(options Options) (*Session, error) {
 		return nil, err
 	}
 	now := time.Now()
-	grants, sttGrant, kwsGrant, err := validateGrants(options, now)
+	grants, sttGrant, interruptGrant, err := validateGrants(options, now)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateStart(options, sttGrant, kwsGrant); err != nil {
+	if err := validateStart(options, sttGrant, interruptGrant); err != nil {
 		return nil, err
 	}
 
@@ -205,9 +236,9 @@ func New(options Options) (*Session, error) {
 		manager:         options.Manager,
 		factory:         factory,
 		sttGrant:        sttGrant,
-		kwsGrant:        kwsGrant,
+		interruptGrant:  interruptGrant,
 		profile:         pinProfile(options.Profile),
-		modes:           grantedModes(sttGrant, kwsGrant),
+		modes:           grantedModes(sttGrant, interruptGrant),
 		start:           options.Start,
 		inputs:          make(chan Input, inputQueueSize(options.Settings)),
 		events:          make(chan protocol.ServerEvent, eventQueueSize),
@@ -222,17 +253,14 @@ func New(options Options) (*Session, error) {
 		opus:            opusDecoder,
 		resampler:       resampler,
 
-		confirmTimeout: time.Duration(options.Settings.Int("kws_confirm_timeout_ms")) * time.Millisecond,
-		confirmWindow:  time.Duration(options.Settings.Int("kws_confirm_window_ms")) * time.Millisecond,
-		confirmSilence: time.Duration(options.Settings.Int("kws_confirm_silence_ms")) * time.Millisecond,
-		confirmBudget:  options.Settings.Int("kws_confirm_budget_per_10s"),
+		confirmTimeout: time.Duration(options.Settings.Int("interrupt_confirm_timeout_ms")) * time.Millisecond,
+		confirmWindow:  time.Duration(options.Settings.Int("interrupt_confirm_window_ms")) * time.Millisecond,
+		confirmSilence: time.Duration(options.Settings.Int("interrupt_confirm_silence_ms")) * time.Millisecond,
+		confirmBudget:  options.Settings.Int("interrupt_confirm_budget_per_10s"),
 		confirmResults: make(chan confirmResult, confirmationResultQueue),
 	}
-	if s.kwsGrant != nil && s.profile != nil && s.profile.Buffer != nil {
-		s.compiledKeywords = s.profile.Buffer.String()
-	}
-	if s.profile != nil && s.profile.Profile.RequiresConfirmation() {
-		s.ring = newSampleRing(ringCapacitySamples(options.Settings.Int("kws_ring_buffer_ms"), s.profile.Profile))
+	if s.interruptGrant != nil && s.profile != nil {
+		s.ring = newSampleRing(ringCapacitySamples(options.Settings.Int("interrupt_ring_buffer_ms"), s.profile.Profile))
 	}
 	s.durationCap = authcap.SessionCap(grants, options.Settings.Int("max_session_seconds"), now)
 	if s.durationCap <= 0 {
@@ -293,11 +321,12 @@ func (o Options) validate() error {
 	return nil
 }
 
-// validateGrants enforces one STT and at most one KWS grant, stream purposes,
-// session-minted tokens, unexpired tokens, and shared subject/client/session.
+// validateGrants enforces one STT and at most one interrupt grant, stream
+// purposes, session-minted tokens, unexpired tokens, and shared
+// subject/client/session.
 func validateGrants(options Options, now time.Time) ([]*authcap.StreamGrant, *authcap.StreamGrant, *authcap.StreamGrant, error) {
 	grants := make([]*authcap.StreamGrant, 0, len(options.Grants))
-	var sttGrant, kwsGrant *authcap.StreamGrant
+	var sttGrant, interruptGrant *authcap.StreamGrant
 	for _, grant := range options.Grants {
 		if grant == nil {
 			return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "nil capability grant")
@@ -326,11 +355,11 @@ func validateGrants(options Options, now time.Time) ([]*authcap.StreamGrant, *au
 				return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "duplicate purpose %q", grant.Purpose)
 			}
 			sttGrant = grant
-		case authcontract.PurposeKWS:
-			if kwsGrant != nil {
+		case authcontract.PurposeInterrupt:
+			if interruptGrant != nil {
 				return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "duplicate purpose %q", grant.Purpose)
 			}
-			kwsGrant = grant
+			interruptGrant = grant
 		}
 		grants = append(grants, grant)
 	}
@@ -346,7 +375,7 @@ func validateGrants(options Options, now time.Time) ([]*authcap.StreamGrant, *au
 	if err := validateJTIs(options.JTIs, grants); err != nil {
 		return nil, nil, nil, err
 	}
-	return grants, sttGrant, kwsGrant, nil
+	return grants, sttGrant, interruptGrant, nil
 }
 
 // validateJTIs requires the presented JTI list to be exactly the grants' JTIs.
@@ -371,55 +400,49 @@ func validateJTIs(jtis []string, grants []*authcap.StreamGrant) error {
 }
 
 // validateStart enforces the mode/purpose and profile rules from the blueprint.
-func validateStart(options Options, sttGrant, kwsGrant *authcap.StreamGrant) error {
+func validateStart(options Options, sttGrant, interruptGrant *authcap.StreamGrant) error {
 	switch options.Start.Mode {
 	case protocol.ModeSTT:
 		if sttGrant == nil {
 			return coded(protocol.ErrorCodeModeNotAllowed, "stt mode requires a speech_stt capability")
 		}
-	case protocol.ModeKWS:
-		if kwsGrant == nil {
-			return coded(protocol.ErrorCodeModeNotAllowed, "kws mode requires a speech_kws capability")
+	case protocol.ModeInterrupt:
+		if interruptGrant == nil {
+			return coded(protocol.ErrorCodeModeNotAllowed, "interrupt mode requires a speech_interrupt capability")
 		}
 	}
-	profileID, hasProfile := options.Start.Profile()
+	profileID, hasProfile := options.Start.PhraseProfileID()
 	switch {
-	case kwsGrant != nil:
+	case interruptGrant != nil:
 		if !hasProfile {
-			return coded(protocol.ErrorCodeKeywordProfileRequired, "keywordProfile is required when speech_kws is presented")
+			return coded(protocol.ErrorCodePhraseProfileRequired, "phraseProfile is required when speech_interrupt is presented")
 		}
-		if profileID != kwsGrant.KWSProfile {
-			return coded(protocol.ErrorCodeProfileMismatch, "keywordProfile does not match the speech_kws claim")
+		if profileID != interruptGrant.PhraseProfile {
+			return coded(protocol.ErrorCodeProfileMismatch, "phraseProfile does not match the speech_interrupt claim")
 		}
-		if options.Profile == nil {
-			return coded(protocol.ErrorCodeUnknownKeywordProfile, "keyword profile %q does not exist", profileID)
-		}
-		if options.Profile.Profile.ID != profileID {
-			return coded(protocol.ErrorCodeUnknownKeywordProfile, "keyword profile %q does not exist", profileID)
+		if options.Profile == nil || options.Profile.Profile.ID != profileID {
+			return coded(protocol.ErrorCodeUnknownPhraseProfile, "phrase profile %q does not exist", profileID)
 		}
 		if err := options.Profile.Profile.ValidateForSession(); err != nil {
-			if errors.Is(err, keywords.ErrProfileDisabled) {
-				return coded(protocol.ErrorCodeProfileDisabled, "keyword profile %q is disabled", profileID)
+			if errors.Is(err, phrases.ErrProfileDisabled) {
+				return coded(protocol.ErrorCodeProfileDisabled, "phrase profile %q is disabled", profileID)
 			}
-			return coded(protocol.ErrorCodeUnknownKeywordProfile, "keyword profile %q is invalid", profileID)
-		}
-		if options.Profile.Buffer == nil {
-			return coded(protocol.ErrorCodeNoKeywordProfile, "keyword profile %q is not compiled", profileID)
+			return coded(protocol.ErrorCodeUnknownPhraseProfile, "phrase profile %q is invalid", profileID)
 		}
 	case hasProfile:
-		return coded(protocol.ErrorCodeKeywordProfileNotAllowed, "keywordProfile is allowed only when speech_kws is presented")
+		return coded(protocol.ErrorCodePhraseProfileNotAllowed, "phraseProfile is allowed only when speech_interrupt is presented")
 	}
 	return nil
 }
 
 // grantedModes returns the modes the grants authorize in canonical order.
-func grantedModes(sttGrant, kwsGrant *authcap.StreamGrant) []protocol.Mode {
+func grantedModes(sttGrant, interruptGrant *authcap.StreamGrant) []protocol.Mode {
 	modes := make([]protocol.Mode, 0, 2)
 	if sttGrant != nil {
 		modes = append(modes, protocol.ModeSTT)
 	}
-	if kwsGrant != nil {
-		modes = append(modes, protocol.ModeKWS)
+	if interruptGrant != nil {
+		modes = append(modes, protocol.ModeInterrupt)
 	}
 	return modes
 }
@@ -736,8 +759,8 @@ func (s *Session) handleAudio(frame []byte) bool {
 	switch s.mode {
 	case protocol.ModeSTT:
 		return s.handleSTTAudio(samples)
-	case protocol.ModeKWS:
-		return s.handleKWSAudio(samples)
+	case protocol.ModeInterrupt:
+		return s.handleInterruptAudio(samples)
 	default:
 		s.fail(protocol.ErrorCodeBadMessage)
 		return false
@@ -787,51 +810,98 @@ func (s *Session) handleSTTAudio(samples []float32) bool {
 	return s.emit(protocol.NewPartial(text, s.audioMs))
 }
 
-// handleKWSAudio feeds the keyword stream and handles one hit. While a
-// confirmation window is open it also appends the frame to the capture and
-// suppresses duplicate hits; the KWS stream keeps running so live audio is not
-// lost during a decode.
-func (s *Session) handleKWSAudio(samples []float32) bool {
-	if err := s.kws.AcceptWaveform(samples); err != nil {
+// handleInterruptAudio feeds the ASR monitor stream, keeps the pre-hit ring
+// current on every frame, and decodes partial text no more than once per
+// monitorInterval. A candidate must persist across two decodes (or arrive at
+// an endpoint) before it starts mandatory confirmation.
+func (s *Session) handleInterruptAudio(samples []float32) bool {
+	if s.asr == nil {
+		s.fail(protocol.ErrorCodeBadMessage)
+		return false
+	}
+	if err := s.asr.AcceptWaveform(samples); err != nil {
 		s.fail(protocol.ErrorCodeBadMessage)
 		return false
 	}
 	if s.confirming {
 		s.appendWindow(samples)
-		// Keep the keyword stream running through the post-hit window without
-		// polling it: the hit result is still latched until Reset, and a
-		// second detection cannot start another capture.
 		if s.windowComplete() {
 			s.finalizeWindow()
 		}
 		return true
 	}
-	// Record before decoding so the frame that fires the hit is already in
-	// the pre-hit buffer.
+	// The ring must contain every frame, not only cadence ticks, or the
+	// confirmation capture has holes.
 	s.ring.write(samples)
-	raw, hit := s.kws.Decode()
-	if !hit {
+	s.monitorPending += len(samples)
+	if s.decodePending {
 		return true
 	}
-	return s.handleKeywordHit(raw)
+	if s.monitorPending < monitorIntervalSamples {
+		return true
+	}
+	s.monitorPending = 0
+
+	started := time.Now()
+	text := protocol.SanitizeText(s.asr.Decode())
+	elapsed := time.Since(started)
+	if ns := elapsed.Nanoseconds(); ns > s.monitorDecodeMax.Load() {
+		s.monitorDecodeMax.Store(ns)
+	}
+	endpoint := s.asr.IsEndpoint()
+
+	phrase := s.matchMonitorPhrase(text)
+	switch {
+	case phrase != "" && (endpoint || s.pendingMonitor == phrase):
+		s.pendingMonitor = ""
+		s.monitorCandidates.Add(1)
+		return s.handlePhraseHit(phraseHit{
+			id:     phrases.PhraseID(phrase),
+			phrase: phrase,
+		})
+	case phrase != "":
+		s.pendingMonitor = phrase
+	default:
+		s.pendingMonitor = ""
+	}
+	if endpoint {
+		// Match before reset; no candidate survived this utterance.
+		s.resetMonitor()
+	}
+	return true
 }
 
-// handleKeywordHit routes one detected keyword. confirm: none resets the
-// stream and emits immediately; confirm: asr leaves the stream latched through
-// the post-hit capture and resets it in finalizeWindow. Unknown hits and
-// suppressed confirmations reset immediately.
-func (s *Session) handleKeywordHit(raw string) bool {
-	hit, known := s.profile.lookup(raw)
-	if !known {
-		s.kws.Reset()
-		return true
+// matchMonitorPhrase returns the first configured phrase present as a
+// whole-word consecutive sequence in the partial hypothesis. List order is the
+// operator's only precedence control.
+func (s *Session) matchMonitorPhrase(text string) string {
+	if s.profile == nil || text == "" {
+		return ""
 	}
-	if s.profile.Profile.RequiresConfirmation() {
-		s.confirmKeyword(hit)
-		return true
+	for _, phrase := range s.profile.Profile.Phrases {
+		if phrases.ContainsPhrase(phrase, text) {
+			return phrase
+		}
 	}
-	s.kws.Reset()
-	return s.emit(protocol.NewKeyword(s.profile.Profile.ID, hit.id, hit.phrase, s.audioMs))
+	return ""
+}
+
+// handlePhraseHit starts the mandatory ASR confirmation for one resolved hit.
+// No event is emitted until the selected phrase is confirmed; there is no
+// confirm-none path and no fallback to another phrase.
+func (s *Session) handlePhraseHit(hit phraseHit) bool {
+	s.confirmPhrase(hit)
+	return true
+}
+
+// resetMonitor resets the ASR stream and clears the monitor hypothesis so a
+// stale phrase cannot trigger after a reset.
+func (s *Session) resetMonitor() {
+	s.monitorPending = 0
+	s.pendingMonitor = ""
+	if s.asr != nil {
+		s.asr.Reset()
+	}
 }
 
 // handleMode switches the active mode: it destroys the old stream before
@@ -875,8 +945,8 @@ func (s *Session) modeAllowed(mode protocol.Mode) bool {
 	switch mode {
 	case protocol.ModeSTT:
 		return s.sttGrant != nil
-	case protocol.ModeKWS:
-		return s.kwsGrant != nil && s.profile != nil && s.compiledKeywords != ""
+	case protocol.ModeInterrupt:
+		return s.interruptGrant != nil && s.profile != nil
 	default:
 		return false
 	}
@@ -891,15 +961,15 @@ func (s *Session) createStream(mode protocol.Mode) error {
 			return coded(protocol.ErrorCodeBadMessage, "create ASR stream: %w", err)
 		}
 		s.asr = stream
-	case protocol.ModeKWS:
-		if s.profile == nil || s.compiledKeywords == "" {
-			return coded(protocol.ErrorCodeNoKeywordProfile, "no compiled keyword profile for this session")
+	case protocol.ModeInterrupt:
+		if s.profile == nil {
+			return coded(protocol.ErrorCodeNoPhraseProfile, "no phrase profile for this session")
 		}
-		stream, err := s.factory.newKWS(s.compiledKeywords)
+		stream, err := s.factory.newASR()
 		if err != nil {
-			return coded(protocol.ErrorCodeNoKeywordProfile, "create KWS stream: %w", err)
+			return coded(protocol.ErrorCodeBadMessage, "create ASR monitor stream: %w", err)
 		}
-		s.kws = stream
+		s.asr = stream
 	default:
 		return coded(protocol.ErrorCodeBadMessage, "invalid mode %q", mode)
 	}
@@ -908,15 +978,14 @@ func (s *Session) createStream(mode protocol.Mode) error {
 }
 
 // destroyStream closes the active stream. It is called before a mode switch
-// creates the replacement.
+// creates the replacement. The monitor hypothesis belongs to the stream being
+// destroyed; a new stream must not inherit a half-stable phrase or cadence.
 func (s *Session) destroyStream() {
+	s.monitorPending = 0
+	s.pendingMonitor = ""
 	if s.asr != nil {
 		s.asr.Close()
 		s.asr = nil
-	}
-	if s.kws != nil {
-		s.kws.Close()
-		s.kws = nil
 	}
 }
 
@@ -929,10 +998,8 @@ func (s *Session) resetSegment() {
 		if s.asr != nil {
 			s.asr.Reset()
 		}
-	case protocol.ModeKWS:
-		if s.kws != nil {
-			s.kws.Reset()
-		}
+	case protocol.ModeInterrupt:
+		s.resetMonitor()
 	}
 	s.clearSegment()
 }

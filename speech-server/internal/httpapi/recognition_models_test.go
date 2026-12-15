@@ -23,7 +23,6 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/httpapi"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/models"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/recognizer"
@@ -32,7 +31,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/store"
 )
 
-// modelEnv is a full recognition stack backed by the pinned KWS/ASR models.
+// modelEnv is a full recognition stack backed by the pinned ASR model.
 type modelEnv struct {
 	server   *httptest.Server
 	harness  *authcaptest.Harness
@@ -42,31 +41,23 @@ type modelEnv struct {
 	dataDir  string
 }
 
-// newModelEnv skips unless both model directories are configured, like the
-// internal/session model tests.
+// newModelEnv builds the stack with the shared ASR model.
 func newModelEnv(t *testing.T) *modelEnv {
 	t.Helper()
-	kwsDir := os.Getenv("SPEECH_KWS_MODEL_DIR")
 	asrDir := os.Getenv("SPEECH_ASR_MODEL_DIR")
-	if kwsDir == "" || asrDir == "" {
-		t.Skip("SPEECH_KWS_MODEL_DIR and SPEECH_ASR_MODEL_DIR are not set")
-	}
-	kwsPaths, err := models.ValidateKWS(kwsDir)
-	if err != nil {
-		t.Fatalf("validate KWS model: %v", err)
+	if asrDir == "" {
+		t.Skip("SPEECH_ASR_MODEL_DIR is not set")
 	}
 	asrPaths, err := models.ValidateASR(asrDir)
 	if err != nil {
 		t.Fatalf("validate ASR model: %v", err)
 	}
 	engine, err := recognizer.New(recognizer.Config{
-		KWS:               kwsPaths,
-		ASR:               asrPaths,
-		ModelThreads:      1,
-		KWSMaxActivePaths: 4,
-		ASREndpointRule1:  2400 * time.Millisecond,
-		ASREndpointRule2:  1200 * time.Millisecond,
-		ASREndpointRule3:  20 * time.Second,
+		ASR:              asrPaths,
+		ModelThreads:     1,
+		ASREndpointRule1: 2400 * time.Millisecond,
+		ASREndpointRule2: 1200 * time.Millisecond,
+		ASREndpointRule3: 20 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("load recognizer: %v", err)
@@ -91,15 +82,11 @@ func newModelEnv(t *testing.T) *modelEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiler, err := keywords.NewCompiler(kwsPaths.Files["bpe.model"], kwsPaths.Files["tokens.txt"])
-	if err != nil {
-		t.Fatalf("load keyword compiler: %v", err)
-	}
-	profileService, err := profiles.New(db, compiler)
+	profileService, err := profiles.New(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := profileService.Load(ctx, policy.Float("kws_score"), policy.Float("kws_threshold")); err != nil {
+	if err := profileService.Load(ctx); err != nil {
 		t.Fatal(err)
 	}
 	manager, err := session.NewManager(policy)
@@ -139,26 +126,24 @@ func (e *modelEnv) sttToken(t *testing.T, configure func(*authkitjwt.Claims)) st
 	return e.harness.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": 600}, configure)
 }
 
-// kwsToken signs one session-minted speech_kws capability bound to profile.
-func (e *modelEnv) kwsToken(t *testing.T, profile string, configure func(*authkitjwt.Claims)) string {
+// interruptToken signs one session-minted speech_interrupt capability bound to profile.
+func (e *modelEnv) interruptToken(t *testing.T, profile string, configure func(*authkitjwt.Claims)) string {
 	t.Helper()
-	return e.harness.Sign(authcontract.PurposeKWS, map[string]any{
-		"kws_profile":         profile,
+	return e.harness.Sign(authcontract.PurposeInterrupt, map[string]any{
+		"phrase_profile":      profile,
 		"max_session_seconds": 600,
 	}, configure)
 }
 
-// putProfile stores and compiles one keyword profile.
-func (e *modelEnv) putProfile(t *testing.T, id, confirm string, phrases ...string) {
+// putProfile stores one phrase profile.
+func (e *modelEnv) putProfile(t *testing.T, id string, phrases ...string) {
 	t.Helper()
 	enabled := true
 	if _, err := e.profiles.Put(context.Background(), id, profiles.Input{
-		Label:    "Test",
-		Purpose:  "command",
-		Confirm:  confirm,
-		Enabled:  &enabled,
-		Keywords: phrases,
-	}, e.settings.Float("kws_score"), e.settings.Float("kws_threshold")); err != nil {
+		Label:   "Test",
+		Enabled: &enabled,
+		Phrases: phrases,
+	}); err != nil {
 		t.Fatalf("put profile %q: %v", id, err)
 	}
 }
@@ -203,7 +188,7 @@ type wireEvent struct {
 func startFrame(mode, profile string) string {
 	profileField := ""
 	if profile != "" {
-		profileField = `"keywordProfile":"` + profile + `",`
+		profileField = `"phraseProfile":"` + profile + `",`
 	}
 	return `{"v":1,"type":"start","mode":"` + mode + `",` + profileField +
 		`"codec":"opus","sampleRate":48000,"frameMs":20}`
@@ -369,36 +354,36 @@ func TestRecognitionSTTModelBacked(t *testing.T) {
 	}
 }
 
-func TestRecognitionKWSModelBacked(t *testing.T) {
+func TestRecognitionInterruptModelBacked(t *testing.T) {
 	env := newModelEnv(t)
-	env.putProfile(t, "wake", "none", "light up")
-	kws := env.kwsToken(t, "wake", nil)
-	conn := env.dial(t, recognitionPublicOrigin, "speech.v1", "bearer."+kws)
+	env.putProfile(t, "wake", "stop the music")
+	interrupt := env.interruptToken(t, "wake", nil)
+	conn := env.dial(t, recognitionPublicOrigin, "speech.v1", "bearer."+interrupt)
 
-	sendText(t, conn, startFrame("kws", "wake"))
+	sendText(t, conn, startFrame("interrupt", "wake"))
 	ready := expectEvent(t, conn, "ready", 15*time.Second)
-	if ready.Mode != "kws" || ready.Session == "" {
+	if ready.Mode != "interrupt" || ready.Session == "" {
 		t.Fatalf("ready = %+v", ready)
 	}
 
-	for _, packet := range readPacketStream(t, "kws_light_up_48k_mono_stream.opus") {
+	for _, packet := range readPacketStream(t, "interrupt_stop_music_48k_mono_stream.opus") {
 		sendBinary(t, conn, packet)
 	}
-	event := expectEvent(t, conn, "keyword", 60*time.Second)
-	if event.Profile != "wake" || event.Phrase != "light up" {
-		t.Fatalf("keyword = %+v", event)
+	event := expectEvent(t, conn, "phrase", 60*time.Second)
+	if event.Profile != "wake" || event.Phrase != "stop the music" {
+		t.Fatalf("phrase = %+v", event)
 	}
-	if id := strings.Trim(string(event.ID), `"`); id != "light_up" {
-		t.Fatalf("keyword id = %q", id)
+	if id := strings.Trim(string(event.ID), `"`); id != "stop_the_music" {
+		t.Fatalf("phrase id = %q", id)
 	}
 }
 
 func TestRecognitionModeSwitchResetGapModelBacked(t *testing.T) {
 	env := newModelEnv(t)
-	env.putProfile(t, "wake", "none", "light up")
+	env.putProfile(t, "wake", "stop the music")
 	stt := env.sttToken(t, nil)
-	kws := env.kwsToken(t, "wake", nil)
-	conn := env.dial(t, recognitionPublicOrigin, "speech.v1", "bearer."+stt, "bearer."+kws)
+	interrupt := env.interruptToken(t, "wake", nil)
+	conn := env.dial(t, recognitionPublicOrigin, "speech.v1", "bearer."+stt, "bearer."+interrupt)
 
 	sendText(t, conn, startFrame("stt", "wake"))
 	expectEvent(t, conn, "ready", 15*time.Second)
@@ -409,7 +394,7 @@ func TestRecognitionModeSwitchResetGapModelBacked(t *testing.T) {
 	}
 	sendText(t, conn, `{"type":"reset"}`)
 	sendText(t, conn, `{"type":"gap","droppedMs":120}`)
-	sendText(t, conn, `{"type":"mode","mode":"kws"}`)
+	sendText(t, conn, `{"type":"mode","mode":"interrupt"}`)
 	sendText(t, conn, `{"type":"mode","mode":"stt"}`)
 
 	deadline := time.Now().Add(30 * time.Second)

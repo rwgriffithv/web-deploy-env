@@ -12,14 +12,14 @@ const helpers = SpeechClient.__test;
 function validCapabilities() {
   return {
     stt: { token: 'stt-token', expiresAt: 1760000000, maxSessionSeconds: 600 },
-    kws: {
-      token: 'kws-token',
+    interrupt: {
+      token: 'interrupt-token',
       expiresAt: 1760000000,
-      keywordProfile: 'interrupt',
+      phraseProfile: 'interrupt',
       maxSessionSeconds: 600
     },
     tts: { token: 'tts-token', expiresAt: 1760000000, maxChars: 1000, maxRequests: 100 },
-    modes: ['stt', 'kws']
+    modes: ['stt', 'interrupt']
   };
 }
 
@@ -52,27 +52,33 @@ test('normalizeConfig requires a capabilityUrl and validates callbacks', () => {
     /onFinal/
   );
   assert.throws(
-    () => helpers.normalizeConfig({ capabilityUrl: '/api/speech/capability', kws: { profile: 'Bad Profile' } }),
+    () => helpers.normalizeConfig({ capabilityUrl: '/api/speech/capability', interrupt: { profile: 'Bad Profile' } }),
     /profile/
+  );
+  // The pre-cutover client config key must fail loudly instead of silently
+  // disabling interruption.
+  assert.throws(
+    () => helpers.normalizeConfig({ capabilityUrl: '/api/speech/capability', kws: { profile: 'interrupt' } }),
+    /unknown field/
   );
   const config = helpers.normalizeConfig({
     capabilityUrl: '/api/speech/capability',
     capabilityHeaders: { 'X-CSRF-Token': 'csrf' },
     stt: { enabled: true },
-    kws: { profile: 'interrupt' },
+    interrupt: { profile: 'interrupt' },
     tts: { enabled: true }
   });
   assert.equal(config.stt.enabled, true);
-  assert.equal(config.kws.enabled, true);
-  assert.equal(config.kws.duringTts, true);
+  assert.equal(config.interrupt.enabled, true);
+  assert.equal(config.interrupt.duringTts, true);
   assert.equal(config.tts.interrupt, true);
   assert.equal(config.capabilityHeaders['X-CSRF-Token'], 'csrf');
 });
 
 test('parseCapabilityResponse accepts the contract and read-aloud TTS-only shape', () => {
   const parsed = helpers.parseCapabilityResponse(validCapabilities());
-  assert.deepEqual(parsed.modes, ['stt', 'kws']);
-  assert.equal(parsed.kws.keywordProfile, 'interrupt');
+  assert.deepEqual(parsed.modes, ['stt', 'interrupt']);
+  assert.equal(parsed.interrupt.phraseProfile, 'interrupt');
   assert.equal(parsed.tts.maxChars, 1000);
 
   const ttsOnly = helpers.parseCapabilityResponse({
@@ -89,14 +95,14 @@ test('parseCapabilityResponse fails closed on malformed or inconsistent response
     null,
     [],
     {},
-    { modes: ['stt', 'kws'] },
+    { modes: ['stt', 'interrupt'] },
     { stt: { token: 't', expiresAt: 1, maxSessionSeconds: 1 }, modes: [] },
     { modes: ['stt'] },
     { ...validCapabilities(), extra: true },
     { ...validCapabilities(), tts: { token: 't', expiresAt: 1, maxChars: 0, maxRequests: 1 } },
-    { ...validCapabilities(), kws: { token: 't', expiresAt: 1, keywordProfile: 'BAD', maxSessionSeconds: 1 } },
-    { ...validCapabilities(), modes: ['stt', 'stt', 'kws'] },
-    { tts: { token: 't', expiresAt: 1, maxChars: 1, maxRequests: 1 }, modes: ['kws'] }
+    { ...validCapabilities(), interrupt: { token: 't', expiresAt: 1, phraseProfile: 'BAD', maxSessionSeconds: 1 } },
+    { ...validCapabilities(), modes: ['stt', 'stt', 'interrupt'] },
+    { tts: { token: 't', expiresAt: 1, maxChars: 1, maxRequests: 1 }, modes: ['interrupt'] }
   ];
   for (const value of cases) {
     assert.throws(() => helpers.parseCapabilityResponse(value), (error) => {
@@ -107,20 +113,20 @@ test('parseCapabilityResponse fails closed on malformed or inconsistent response
 });
 
 test('decideFeatureSupport disables only the features lacking Opus support', () => {
-  const all = { stt: true, kws: true, tts: true };
+  const all = { stt: true, interrupt: true, tts: true };
   const captureOnly = helpers.decideFeatureSupport(all, { capture: true, playback: false });
-  assert.deepEqual({ stt: captureOnly.stt, kws: captureOnly.kws, tts: captureOnly.tts }, { stt: true, kws: true, tts: false });
+  assert.deepEqual({ stt: captureOnly.stt, interrupt: captureOnly.interrupt, tts: captureOnly.tts }, { stt: true, interrupt: true, tts: false });
   assert.equal(captureOnly.notices.length, 1);
   assert.equal(captureOnly.notices[0].code, 'opus_playback_unsupported');
   assert.equal(captureOnly.notices[0].feature, 'tts');
 
   const playbackOnly = helpers.decideFeatureSupport(all, { capture: false, playback: true });
-  assert.deepEqual({ stt: playbackOnly.stt, kws: playbackOnly.kws, tts: playbackOnly.tts }, { stt: false, kws: false, tts: true });
+  assert.deepEqual({ stt: playbackOnly.stt, interrupt: playbackOnly.interrupt, tts: playbackOnly.tts }, { stt: false, interrupt: false, tts: true });
   assert.deepEqual(playbackOnly.notices.map((n) => n.code), ['opus_capture_unsupported', 'opus_capture_unsupported']);
-  assert.deepEqual(playbackOnly.notices.map((n) => n.feature), ['stt', 'kws']);
+  assert.deepEqual(playbackOnly.notices.map((n) => n.feature), ['stt', 'interrupt']);
 
   const none = helpers.decideFeatureSupport(all, { capture: false, playback: false });
-  assert.deepEqual({ stt: none.stt, kws: none.kws, tts: none.tts }, { stt: false, kws: false, tts: false });
+  assert.deepEqual({ stt: none.stt, interrupt: none.interrupt, tts: none.tts }, { stt: false, interrupt: false, tts: false });
   assert.equal(none.notices.length, 3);
 });
 
@@ -128,29 +134,29 @@ test('applyCapabilities intersects configuration, minted capabilities, and profi
   const config = helpers.normalizeConfig({
     capabilityUrl: '/api/speech/capability',
     stt: {},
-    kws: { profile: 'interrupt' },
+    interrupt: { profile: 'interrupt' },
     tts: {}
   });
   const parsed = helpers.parseCapabilityResponse(validCapabilities());
-  const applied = helpers.applyCapabilities({ stt: true, kws: true, tts: true }, config, parsed);
+  const applied = helpers.applyCapabilities({ stt: true, interrupt: true, tts: true }, config, parsed);
   assert.equal(applied.stt, true);
-  assert.equal(applied.kws, true);
+  assert.equal(applied.interrupt, true);
   assert.equal(applied.tts, true);
-  assert.equal(applied.keywordProfile, 'interrupt');
+  assert.equal(applied.phraseProfile, 'interrupt');
   assert.equal(applied.notices.length, 0);
 
   const wrongProfile = helpers.normalizeConfig({
     capabilityUrl: '/api/speech/capability',
     stt: {},
-    kws: { profile: 'media' }
+    interrupt: { profile: 'media' }
   });
-  const mismatched = helpers.applyCapabilities({ stt: true, kws: true, tts: false }, wrongProfile, parsed);
-  assert.equal(mismatched.kws, false);
-  assert.equal(mismatched.notices[0].code, 'keyword_profile_mismatch');
+  const mismatched = helpers.applyCapabilities({ stt: true, interrupt: true, tts: false }, wrongProfile, parsed);
+  assert.equal(mismatched.interrupt, false);
+  assert.equal(mismatched.notices[0].code, 'phrase_profile_mismatch');
 
-  const missing = helpers.applyCapabilities({ stt: true, kws: true, tts: true }, config, { modes: [] });
+  const missing = helpers.applyCapabilities({ stt: true, interrupt: true, tts: true }, config, { modes: [] });
   assert.deepEqual(missing.notices.map((n) => n.code), ['capability_missing', 'capability_missing', 'capability_missing']);
-  assert.equal(missing.stt || missing.kws || missing.tts, false);
+  assert.equal(missing.stt || missing.interrupt || missing.tts, false);
 });
 
 test('buildRecognitionUrl maps same-origin http(s) to ws(s)', () => {
@@ -209,15 +215,15 @@ test('error frames surface their stable code', () => {
   assert.equal(JSON.parse(new TextDecoder().decode(frames[0].payload)).error, 'synthesis_failed');
 });
 
-test('keyword events are not filtered by the text being spoken', async () => {
-  const keywords = [];
+test('phrase events are not filtered by the text being spoken', async () => {
+  const phrases = [];
   const env = installFakeEnvironment({
     fetch: async (call) => {
       if (call === 1) {
         const caps = validCapabilities();
         const farFuture = Math.floor(Date.now() / 1000) + 3600;
         caps.stt.expiresAt = farFuture;
-        caps.kws.expiresAt = farFuture;
+        caps.interrupt.expiresAt = farFuture;
         caps.tts.expiresAt = farFuture;
         return { ok: true, status: 200, json: async () => caps };
       }
@@ -251,7 +257,7 @@ test('keyword events are not filtered by the text being spoken', async () => {
   const controller = SpeechClient.createSpeechController({
     capabilityUrl: '/api/speech/capability',
     stt: { enabled: true },
-    kws: { profile: 'interrupt', onKeyword: (keyword) => keywords.push(keyword) },
+    interrupt: { profile: 'interrupt', onPhrase: (phrase) => phrases.push(phrase) },
     tts: { enabled: true, interrupt: true }
   });
   try {
@@ -265,13 +271,13 @@ test('keyword events are not filtered by the text being spoken', async () => {
     const speaking = controller.speak('Please stop the music.');
     speaking.catch(() => {});
     await env.settle();
-    socket.emitMessage({ type: 'ready', mode: 'kws' });
+    socket.emitMessage({ type: 'ready', mode: 'interrupt' });
     await env.settle();
 
-    socket.emitMessage({ type: 'keyword', profile: 'interrupt', id: 'stop', phrase: 'stop' });
+    socket.emitMessage({ type: 'phrase', profile: 'interrupt', id: 'stop', phrase: 'stop' });
     await env.settle();
 
-    assert.deepEqual(keywords, [{ profile: 'interrupt', id: 'stop' }]);
+    assert.deepEqual(phrases, [{ profile: 'interrupt', id: 'stop', phrase: 'stop' }]);
     await assert.rejects(speaking, (error) => error.code === 'interrupted');
   } finally {
     controller.stop();
@@ -345,7 +351,7 @@ test('unsupported Opus disables all speech with notices and no fallback', async 
   const controller = SpeechClient.createSpeechController({
     capabilityUrl: '/api/speech/capability',
     stt: { enabled: true },
-    kws: { profile: 'interrupt' },
+    interrupt: { profile: 'interrupt' },
     tts: { enabled: true },
     onNotice: (notice) => notices.push(notice)
   });
@@ -353,7 +359,7 @@ test('unsupported Opus disables all speech with notices and no fallback', async 
   assert.equal(status.started, false);
   assert.equal(status.speech, false);
   assert.equal(status.stt, false);
-  assert.equal(status.kws, false);
+  assert.equal(status.interrupt, false);
   assert.equal(status.tts, false);
   assert.deepEqual(notices.map((n) => n.code).sort(), [
     'opus_capture_unsupported',
@@ -424,11 +430,11 @@ test('stop and restart ignore late events from the previous connection and captu
   const env = installFakeEnvironment();
   const notices = [];
   const finals = [];
-  const keywords = [];
+  const phrases = [];
   const controller = SpeechClient.createSpeechController({
     capabilityUrl: '/api/speech/capability',
     stt: { enabled: true, onFinal: (text) => finals.push(text) },
-    kws: { profile: 'interrupt', onKeyword: (keyword) => keywords.push(keyword) },
+    interrupt: { profile: 'interrupt', onPhrase: (phrase) => phrases.push(phrase) },
     onNotice: (notice) => notices.push(notice)
   });
   try {
@@ -461,7 +467,7 @@ test('stop and restart ignore late events from the previous connection and captu
     // Each callback below belongs to the stopped lifecycle. A late delivery
     // must not fire callbacks, halt the new capture, or send old audio.
     oldMessage({ data: JSON.stringify({ type: 'final', text: 'stale final' }) });
-    oldMessage({ data: JSON.stringify({ type: 'keyword', profile: 'interrupt', id: 'stop' }) });
+    oldMessage({ data: JSON.stringify({ type: 'phrase', profile: 'interrupt', id: 'stop' }) });
     oldClose({});
     oldEnded();
     oldEncoder.handlers.output({
@@ -473,7 +479,7 @@ test('stop and restart ignore late events from the previous connection and captu
     });
 
     assert.deepEqual(finals, []);
-    assert.deepEqual(keywords, []);
+    assert.deepEqual(phrases, []);
     assert.equal(newSocket.sent.filter((data) => data instanceof Uint8Array).length, binaryBefore);
     assert.equal(notices.some((notice) => notice.code === 'capture_ended'), false);
     assert.equal(controller.status().started, true);

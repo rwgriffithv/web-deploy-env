@@ -23,24 +23,24 @@ func TestVerifyStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	if grant.Purpose != authcontract.PurposeSTT || grant.MaxSessionSeconds != 600 ||
-		grant.KWSProfile != "" || !grant.SessionMinted() {
+		grant.PhraseProfile != "" || !grant.SessionMinted() {
 		t.Fatalf("stt grant = %+v", grant)
 	}
 	if grant.ExpiresAt-grant.IssuedAt != 600 {
 		t.Fatalf("lifetime = %d", grant.ExpiresAt-grant.IssuedAt)
 	}
 
-	kws := h.Sign(authcontract.PurposeKWS, map[string]any{
-		"kws_profile": "interrupt", "max_session_seconds": float64(300),
+	interrupt := h.Sign(authcontract.PurposeInterrupt, map[string]any{
+		"phrase_profile": "interrupt", "max_session_seconds": float64(300),
 	}, nil)
-	grant, err = h.Verifier.VerifyStream(ctx, kws)
+	grant, err = h.Verifier.VerifyStream(ctx, interrupt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if grant.Purpose != authcontract.PurposeKWS || grant.MaxSessionSeconds != 300 ||
-		grant.KWSProfile != "interrupt" || grant.JTI == "" || grant.Subject != "user:test" ||
+	if grant.Purpose != authcontract.PurposeInterrupt || grant.MaxSessionSeconds != 300 ||
+		grant.PhraseProfile != "interrupt" || grant.JTI == "" || grant.Subject != "user:test" ||
 		grant.ClientID != "test-client" || grant.SessionID != "test-session" {
-		t.Fatalf("kws grant = %+v", grant)
+		t.Fatalf("interrupt grant = %+v", grant)
 	}
 }
 
@@ -186,8 +186,8 @@ func TestVerifyRejectsBadClaims(t *testing.T) {
 		{name: "stt max session low", token: h.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(59)}, nil)},
 		{name: "stt max session high", token: h.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(3601)}, nil)},
 		{name: "stt unknown claim", token: h.Sign(authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(600), "extra": true}, nil)},
-		{name: "kws missing profile", token: h.Sign(authcontract.PurposeKWS, map[string]any{"max_session_seconds": float64(600)}, nil)},
-		{name: "kws bad profile", token: h.Sign(authcontract.PurposeKWS, map[string]any{"kws_profile": "Interrupt", "max_session_seconds": float64(600)}, nil)},
+		{name: "interrupt missing profile", token: h.Sign(authcontract.PurposeInterrupt, map[string]any{"max_session_seconds": float64(600)}, nil)},
+		{name: "interrupt bad profile", token: h.Sign(authcontract.PurposeInterrupt, map[string]any{"phrase_profile": "Interrupt", "max_session_seconds": float64(600)}, nil)},
 		{name: "tts missing chars", token: h.Sign(authcontract.PurposeTTS, map[string]any{"max_requests": float64(1)}, nil), synthesis: true},
 		{name: "tts missing requests", token: h.Sign(authcontract.PurposeTTS, map[string]any{"max_chars": float64(1)}, nil), synthesis: true},
 	}

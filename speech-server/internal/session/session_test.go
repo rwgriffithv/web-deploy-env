@@ -9,7 +9,7 @@ import (
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/protocol"
 )
 
@@ -40,7 +40,7 @@ func TestNewValidation(t *testing.T) {
 		{
 			name: "stt mode without stt grant",
 			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
+				o := interruptOptions(t)
 				setGrants(&o, o.Grants[1])
 				o.Start.Mode = protocol.ModeSTT
 				return o
@@ -48,10 +48,10 @@ func TestNewValidation(t *testing.T) {
 			want: protocol.ErrorCodeModeNotAllowed,
 		},
 		{
-			name: "kws mode without kws grant",
+			name: "interrupt mode without interrupt grant",
 			build: func(t *testing.T) Options {
 				o := baseOptions(t)
-				o.Start = startMessage(protocol.ModeKWS, "")
+				o.Start = startMessage(protocol.ModeInterrupt, "")
 				return o
 			},
 			want: protocol.ErrorCodeModeNotAllowed,
@@ -105,7 +105,7 @@ func TestNewValidation(t *testing.T) {
 		{
 			name: "identity mismatch",
 			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
+				o := interruptOptions(t)
 				o.Grants[1].SessionID = "other-session"
 				return o
 			},
@@ -139,29 +139,29 @@ func TestNewValidation(t *testing.T) {
 			want: protocol.ErrorCodeBadMessage,
 		},
 		{
-			name: "kws capability requires profile",
+			name: "interrupt capability requires profile",
 			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
-				o.Start.KeywordProfile = nil
+				o := interruptOptions(t)
+				o.Start.PhraseProfile = nil
 				return o
 			},
-			want: protocol.ErrorCodeKeywordProfileRequired,
+			want: protocol.ErrorCodePhraseProfileRequired,
 		},
 		{
-			name: "profile without kws capability",
+			name: "profile without interrupt capability",
 			build: func(t *testing.T) Options {
 				o := baseOptions(t)
 				o.Start = startMessage(protocol.ModeSTT, "interrupt")
 				return o
 			},
-			want: protocol.ErrorCodeKeywordProfileNotAllowed,
+			want: protocol.ErrorCodePhraseProfileNotAllowed,
 		},
 		{
 			name: "profile differs from claim",
 			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
+				o := interruptOptions(t)
 				other := "media"
-				o.Start.KeywordProfile = &other
+				o.Start.PhraseProfile = &other
 				return o
 			},
 			want: protocol.ErrorCodeProfileMismatch,
@@ -169,34 +169,25 @@ func TestNewValidation(t *testing.T) {
 		{
 			name: "profile does not exist",
 			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
+				o := interruptOptions(t)
 				o.Profile = nil
 				return o
 			},
-			want: protocol.ErrorCodeUnknownKeywordProfile,
-		},
-		{
-			name: "profile is not compiled",
-			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
-				o.Profile.Buffer = nil
-				return o
-			},
-			want: protocol.ErrorCodeNoKeywordProfile,
+			want: protocol.ErrorCodeUnknownPhraseProfile,
 		},
 		{
 			name: "unknown profile",
 			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
+				o := interruptOptions(t)
 				o.Profile.Profile.ID = "other"
 				return o
 			},
-			want: protocol.ErrorCodeUnknownKeywordProfile,
+			want: protocol.ErrorCodeUnknownPhraseProfile,
 		},
 		{
 			name: "disabled profile",
 			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
+				o := interruptOptions(t)
 				o.Profile.Profile.Enabled = false
 				return o
 			},
@@ -205,11 +196,11 @@ func TestNewValidation(t *testing.T) {
 		{
 			name: "invalid profile",
 			build: func(t *testing.T) Options {
-				o := kwsOptions(t, keywords.ConfirmNone)
-				o.Profile.Profile.Keywords = nil
+				o := interruptOptions(t)
+				o.Profile.Profile.Phrases = nil
 				return o
 			},
-			want: protocol.ErrorCodeUnknownKeywordProfile,
+			want: protocol.ErrorCodeUnknownPhraseProfile,
 		},
 		{
 			name: "wrong version",
@@ -389,32 +380,19 @@ func TestNewCapabilityInUse(t *testing.T) {
 }
 
 func TestNewReleasesClaimsOnStreamFailure(t *testing.T) {
-	t.Run("asr", func(t *testing.T) {
-		options := baseOptions(t)
-		options.factory.(*fakeFactory).engine.asrErr = errors.New("asr unavailable")
-		if _, err := New(options); err == nil {
-			t.Fatal("New succeeded despite the stream failure")
-		}
-		if options.Registry.Active("jti-stt") {
-			t.Fatal("failed New left the JTI claimed")
-		}
-		if total, _ := options.Manager.active(); total != 0 {
-			t.Fatalf("failed New left a manager slot: %d", total)
-		}
-	})
-	t.Run("kws", func(t *testing.T) {
-		options := kwsOptions(t, keywords.ConfirmNone)
-		options.factory.(*fakeFactory).engine.kwsErr = errors.New("kws unavailable")
-		if _, err := New(options); err == nil {
-			t.Fatal("New succeeded despite the stream failure")
-		}
-		if options.Registry.Active("jti-stt") || options.Registry.Active("jti-kws") {
-			t.Fatal("failed New left a JTI claimed")
-		}
-		if total, _ := options.Manager.active(); total != 0 {
-			t.Fatalf("failed New left a manager slot: %d", total)
-		}
-	})
+	options := baseOptions(t)
+	options.factory.(*fakeFactory).engine.asrCreateErr = func(int) error {
+		return errors.New("asr unavailable")
+	}
+	if _, err := New(options); err == nil {
+		t.Fatal("New succeeded despite the stream failure")
+	}
+	if options.Registry.Active("jti-stt") {
+		t.Fatal("failed New left the JTI claimed")
+	}
+	if total, _ := options.Manager.active(); total != 0 {
+		t.Fatalf("failed New left a manager slot: %d", total)
+	}
 }
 
 func TestRunReadyAndPong(t *testing.T) {
@@ -430,8 +408,8 @@ func TestRunReadyAndPong(t *testing.T) {
 	if ready.Codec != protocol.CodecPCM16 || ready.SampleRate != protocol.PCM16SampleRate {
 		t.Fatalf("ready = %+v", ready)
 	}
-	if ready.KeywordProfile != "" {
-		t.Fatalf("keywordProfile = %q, want empty", ready.KeywordProfile)
+	if ready.PhraseProfile != "" {
+		t.Fatalf("phraseProfile = %q, want empty", ready.PhraseProfile)
 	}
 
 	if err := s.Submit(PingInput(42)); err != nil {
@@ -444,7 +422,7 @@ func TestRunReadyAndPong(t *testing.T) {
 }
 
 func TestReadyModesWithBothCapabilities(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmNone)
+	options := interruptOptions(t)
 	options.Start = startMessage(protocol.ModeSTT, "interrupt")
 	s, err := New(options)
 	if err != nil {
@@ -452,18 +430,18 @@ func TestReadyModesWithBothCapabilities(t *testing.T) {
 	}
 	startRun(t, s)
 	ready := expectReady(t, s, protocol.ModeSTT)
-	if !slices.Equal(ready.Modes, []protocol.Mode{protocol.ModeSTT, protocol.ModeKWS}) {
+	if !slices.Equal(ready.Modes, []protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}) {
 		t.Fatalf("modes = %v", ready.Modes)
 	}
-	if ready.KeywordProfile != "interrupt" {
-		t.Fatalf("keywordProfile = %q", ready.KeywordProfile)
+	if ready.PhraseProfile != "interrupt" {
+		t.Fatalf("phraseProfile = %q", ready.PhraseProfile)
 	}
 }
 
 func TestSTTPartialFinalAndDedupe(t *testing.T) {
 	options := baseOptions(t)
 	engine := options.factory.(*fakeFactory).engine
-	engine.asrResult = func(samples int) (string, bool) {
+	engine.asrResult = func(_, samples int) (string, bool) {
 		switch {
 		case samples >= 640:
 			return "HELLO WORLD", true
@@ -506,7 +484,7 @@ func TestSTTPartialFinalAndDedupe(t *testing.T) {
 
 	// Identical consecutive hypotheses are not re-emitted.
 	engine.mu.Lock()
-	engine.asrResult = func(int) (string, bool) { return "SAME", false }
+	engine.asrResult = func(_, _ int) (string, bool) { return "SAME", false }
 	engine.mu.Unlock()
 	if err := s.Submit(AudioInput(pcmFrame())); err != nil {
 		t.Fatal(err)
@@ -529,7 +507,7 @@ func TestResetAndGapDiscardPendingFinal(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			options := baseOptions(t)
 			engine := options.factory.(*fakeFactory).engine
-			engine.asrResult = func(samples int) (string, bool) {
+			engine.asrResult = func(_, samples int) (string, bool) {
 				switch {
 				case samples >= 640:
 					return "SETTLED", true
@@ -578,10 +556,10 @@ func TestResetAndGapDiscardPendingFinal(t *testing.T) {
 }
 
 func TestModeSwitchDiscardsPendingFinal(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmNone)
+	options := interruptOptions(t)
 	options.Start = startMessage(protocol.ModeSTT, "interrupt")
 	engine := options.factory.(*fakeFactory).engine
-	engine.asrResult = func(samples int) (string, bool) {
+	engine.asrResult = func(_, samples int) (string, bool) {
 		switch {
 		case samples >= 640:
 			return "SETTLED", true
@@ -606,11 +584,11 @@ func TestModeSwitchDiscardsPendingFinal(t *testing.T) {
 		t.Fatalf("partial = %+v", partial)
 	}
 
-	if err := s.Submit(ModeInput(protocol.ModeKWS)); err != nil {
+	if err := s.Submit(ModeInput(protocol.ModeInterrupt)); err != nil {
 		t.Fatal(err)
 	}
-	ready := expectReady(t, s, protocol.ModeKWS)
-	if ready.KeywordProfile != "interrupt" {
+	ready := expectReady(t, s, protocol.ModeInterrupt)
+	if ready.PhraseProfile != "interrupt" {
 		t.Fatalf("ready = %+v", ready)
 	}
 
@@ -633,7 +611,7 @@ func TestModeSwitchDiscardsPendingFinal(t *testing.T) {
 }
 
 func TestModeSwitchDestroysOldStreamBeforeNew(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmNone)
+	options := interruptOptions(t)
 	options.Start = startMessage(protocol.ModeSTT, "interrupt")
 	engine := options.factory.(*fakeFactory).engine
 	s, err := New(options)
@@ -646,10 +624,10 @@ func TestModeSwitchDestroysOldStreamBeforeNew(t *testing.T) {
 	if err := s.Submit(AudioInput(pcmFrame())); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Submit(ModeInput(protocol.ModeKWS)); err != nil {
+	if err := s.Submit(ModeInput(protocol.ModeInterrupt)); err != nil {
 		t.Fatal(err)
 	}
-	expectReady(t, s, protocol.ModeKWS)
+	expectReady(t, s, protocol.ModeInterrupt)
 	if err := s.Submit(AudioInput(pcmFrame())); err != nil {
 		t.Fatal(err)
 	}
@@ -664,20 +642,20 @@ func TestModeSwitchDestroysOldStreamBeforeNew(t *testing.T) {
 		if entry == "asr-close" && closeIndex < 0 {
 			closeIndex = i
 		}
-		if entry == "kws-create" && createIndex < 0 {
+		if entry == "asr-create" && createIndex < 0 && closeIndex >= 0 {
 			createIndex = i
 		}
 	}
 	if closeIndex < 0 || createIndex < 0 || closeIndex > createIndex {
-		t.Fatalf("stream order = %v, want asr-close before kws-create", snapshot.log)
+		t.Fatalf("stream order = %v, want asr-close before the replacement asr-create", snapshot.log)
 	}
-	if snapshot.asrAccepted != 320 || snapshot.kwsAccepted != 320 {
-		t.Fatalf("accepted asr=%d kws=%d, want one frame each", snapshot.asrAccepted, snapshot.kwsAccepted)
+	if snapshot.asrAccepted != 640 {
+		t.Fatalf("accepted = %d, want one frame per active stream", snapshot.asrAccepted)
 	}
 }
 
 func TestModeSwitchRateLimited(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmNone)
+	options := interruptOptions(t)
 	policy := testSettings(t, map[string]string{"SPEECH_MODE_SWITCHES_PER_MINUTE": "1"})
 	manager, err := NewManager(policy)
 	if err != nil {
@@ -691,12 +669,12 @@ func TestModeSwitchRateLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	startRun(t, s)
-	expectReady(t, s, protocol.ModeKWS)
+	expectReady(t, s, protocol.ModeInterrupt)
 	if err := s.Submit(ModeInput(protocol.ModeSTT)); err != nil {
 		t.Fatal(err)
 	}
 	expectReady(t, s, protocol.ModeSTT)
-	if err := s.Submit(ModeInput(protocol.ModeKWS)); err != nil {
+	if err := s.Submit(ModeInput(protocol.ModeInterrupt)); err != nil {
 		t.Fatal(err)
 	}
 	event, ok := nextEvent(t, s).(protocol.ErrorEvent)
@@ -709,7 +687,7 @@ func TestModeSwitchRateLimited(t *testing.T) {
 func TestEventQueueOverflowClosesWithError(t *testing.T) {
 	options := baseOptions(t)
 	engine := options.factory.(*fakeFactory).engine
-	engine.asrResult = func(samples int) (string, bool) {
+	engine.asrResult = func(_, samples int) (string, bool) {
 		return "TEXT " + strconv.Itoa(samples), false
 	}
 	s, err := New(options)
@@ -923,83 +901,10 @@ func TestDurationErrorCode(t *testing.T) {
 	}
 }
 
-func TestKeywordImmediateEmitsAndResets(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmNone)
-	engine := options.factory.(*fakeFactory).engine
-	engine.kwsHits = []string{"▁ST OP @stop :3.0 #0.1"}
-	s, err := New(options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	startRun(t, s)
-	expectReady(t, s, protocol.ModeKWS)
-	if err := s.Submit(AudioInput(pcmFrame())); err != nil {
-		t.Fatal(err)
-	}
-	event, ok := nextEvent(t, s).(protocol.KeywordEvent)
-	if !ok {
-		t.Fatalf("event = %T, want keyword", event)
-	}
-	if event.Profile != "interrupt" || event.ID != "stop" || event.Phrase != "stop" || event.AudioMs != 20 {
-		t.Fatalf("keyword = %+v", event)
-	}
-	snapshot := engine.snapshot()
-	if snapshot.kwsResets != 1 {
-		t.Fatalf("kws resets = %d, want 1", snapshot.kwsResets)
-	}
-}
-
-func TestKeywordConfirmationSuppressesUnconfirmedHit(t *testing.T) {
-	options := kwsOptionsWithSettings(t, keywords.ConfirmASR, map[string]string{
-		"SPEECH_KWS_CONFIRM_WINDOW_MS":  "100",
-		"SPEECH_KWS_CONFIRM_SILENCE_MS": "50",
-	})
-	engine := options.factory.(*fakeFactory).engine
-	engine.kwsHits = []string{"@stop"}
-	s, err := New(options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	startRun(t, s)
-	expectReady(t, s, protocol.ModeKWS)
-	if err := s.Submit(AudioInput(pcmFrame())); err != nil {
-		t.Fatal(err)
-	}
-	// The stream stays latched through the window; it is reset only after the
-	// capture is final.
-	time.Sleep(30 * time.Millisecond)
-	if snapshot := engine.snapshot(); snapshot.kwsResets != 0 {
-		t.Fatalf("kws resets during window = %d, want 0", snapshot.kwsResets)
-	}
-	expectNoEvent(t, s, 200*time.Millisecond)
-	if snapshot := engine.snapshot(); snapshot.kwsResets != 1 {
-		t.Fatalf("kws resets = %d, want 1", snapshot.kwsResets)
-	}
-}
-
-func TestUnknownKeywordHitFailsClosed(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmNone)
-	engine := options.factory.(*fakeFactory).engine
-	engine.kwsHits = []string{"@not-configured"}
-	s, err := New(options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	startRun(t, s)
-	expectReady(t, s, protocol.ModeKWS)
-	if err := s.Submit(AudioInput(pcmFrame())); err != nil {
-		t.Fatal(err)
-	}
-	expectNoEvent(t, s, 150*time.Millisecond)
-	if snapshot := engine.snapshot(); snapshot.kwsResets != 1 {
-		t.Fatalf("kws resets = %d, want 1", snapshot.kwsResets)
-	}
-}
-
 func TestNoFinalOnClose(t *testing.T) {
 	options := baseOptions(t)
 	engine := options.factory.(*fakeFactory).engine
-	engine.asrResult = func(samples int) (string, bool) {
+	engine.asrResult = func(_, samples int) (string, bool) {
 		if samples >= 320 {
 			return "PENDING", false
 		}
@@ -1027,52 +932,52 @@ func TestNoFinalOnClose(t *testing.T) {
 }
 
 func TestProfileIsPinned(t *testing.T) {
-	options := kwsOptions(t, keywords.ConfirmNone)
+	options := interruptOptions(t)
 	options.Start = startMessage(protocol.ModeSTT, "interrupt")
-	pinned := options.Profile.Buffer.String()
-	engine := options.factory.(*fakeFactory).engine
+	pinned := slices.Clone(options.Profile.Profile.Phrases)
 	s, err := New(options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A profile update and a settings-driven rebuild after creation must not
-	// affect the active session.
-	options.Profile.Profile.Keywords[0] = "changed"
-	options.Profile.Buffer.Rebuild(9.0, 0.9)
+	// A profile update after creation must not affect the active session.
+	options.Profile.Profile.Phrases[0] = "changed"
 
 	startRun(t, s)
 	expectReady(t, s, protocol.ModeSTT)
-	if err := s.Submit(ModeInput(protocol.ModeKWS)); err != nil {
+	if err := s.Submit(ModeInput(protocol.ModeInterrupt)); err != nil {
 		t.Fatal(err)
 	}
-	expectReady(t, s, protocol.ModeKWS)
+	expectReady(t, s, protocol.ModeInterrupt)
 
-	engine.mu.Lock()
-	compiled := append([]string(nil), engine.compiled...)
-	engine.mu.Unlock()
-	if len(compiled) != 1 || compiled[0] != pinned {
-		t.Fatalf("session used %q, want the pinned %q", compiled, pinned)
+	if !slices.Equal(s.profile.Profile.Phrases, pinned) {
+		t.Fatalf("session phrases = %q, want the pinned %q", s.profile.Profile.Phrases, pinned)
 	}
 }
 
-func TestProfileLookup(t *testing.T) {
-	profile := testProfile(t, "interrupt", keywords.ConfirmNone, "stop", "next song")
-	cases := map[string]string{
-		"@stop":                             "stop",
-		"stop":                              "stop",
-		"▁ST OP @stop :3.0 #0.1":            "stop",
-		"▁N EXT ▁SONG @next_song :3.0 #0.1": "next song",
+func TestMonitorPhraseSelection(t *testing.T) {
+	selection := func(phraseList []string, text string) string {
+		s := &Session{profile: &ProfileSnapshot{Profile: phrases.Profile{Phrases: phraseList}}}
+		return s.matchMonitorPhrase(text)
 	}
-	for raw, want := range cases {
-		hit, ok := profile.lookup(raw)
-		if !ok || hit.phrase != want || hit.id != keywords.KeywordID(want) {
-			t.Errorf("lookup(%q) = %+v, %v; want %q", raw, hit, ok, want)
-		}
+	if got := selection([]string{"stop", "next song"}, "please stop"); got != "stop" {
+		t.Fatalf("selection = %q, want stop", got)
 	}
-	for _, raw := range []string{"", "@unknown", "completely different"} {
-		if hit, ok := profile.lookup(raw); ok {
-			t.Errorf("lookup(%q) = %+v, want no match", raw, hit)
-		}
+	if got := selection([]string{"stop", "next song"}, "next song"); got != "next song" {
+		t.Fatalf("selection = %q, want next song", got)
+	}
+	if got := selection([]string{"stop", "next song"}, "stopwatch"); got != "" {
+		t.Fatalf("selection = %q, want no match for a longer word", got)
+	}
+	if got := selection([]string{"stop", "next song"}, "next songs"); got != "" {
+		t.Fatalf("selection = %q, want no match for a longer word", got)
+	}
+	// List order is the operator's precedence control: the first configured
+	// phrase wins when several are present.
+	if got := selection([]string{"stop", "next song"}, "next song, stop"); got != "stop" {
+		t.Fatalf("selection = %q, want the first configured phrase", got)
+	}
+	if got := selection([]string{"next song", "stop"}, "next song, stop"); got != "next song" {
+		t.Fatalf("selection = %q, want the reordered first phrase", got)
 	}
 }
 

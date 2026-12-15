@@ -12,42 +12,35 @@ import (
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/models"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/protocol"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/recognizer"
 )
 
-// modelPaths skips unless both model directories are configured.
-func modelPaths(t *testing.T) (models.Paths, models.Paths) {
+// modelPaths skips unless the ASR model directory is configured.
+func modelPaths(t *testing.T) models.Paths {
 	t.Helper()
-	kwsDir := os.Getenv("SPEECH_KWS_MODEL_DIR")
 	asrDir := os.Getenv("SPEECH_ASR_MODEL_DIR")
-	if kwsDir == "" || asrDir == "" {
-		t.Skip("SPEECH_KWS_MODEL_DIR and SPEECH_ASR_MODEL_DIR are not set")
-	}
-	kwsPaths, err := models.ValidateKWS(kwsDir)
-	if err != nil {
-		t.Fatalf("validate KWS model: %v", err)
+	if asrDir == "" {
+		t.Skip("SPEECH_ASR_MODEL_DIR is not set")
 	}
 	asrPaths, err := models.ValidateASR(asrDir)
 	if err != nil {
 		t.Fatalf("validate ASR model: %v", err)
 	}
-	return kwsPaths, asrPaths
+	return asrPaths
 }
 
-// modelEngine loads the shared sherpa engine for the configured models.
-func modelEngine(t *testing.T, kwsPaths, asrPaths models.Paths) *recognizer.Engine {
+// modelEngine loads the shared sherpa engine for the configured model.
+func modelEngine(t *testing.T, asrPaths models.Paths) *recognizer.Engine {
 	t.Helper()
 	engine, err := recognizer.New(recognizer.Config{
-		KWS:               kwsPaths,
-		ASR:               asrPaths,
-		ModelThreads:      1,
-		KWSMaxActivePaths: 4,
-		ASREndpointRule1:  2400 * time.Millisecond,
-		ASREndpointRule2:  1200 * time.Millisecond,
-		ASREndpointRule3:  20 * time.Second,
+		ASR:              asrPaths,
+		ModelThreads:     1,
+		ASREndpointRule1: 2400 * time.Millisecond,
+		ASREndpointRule2: 1200 * time.Millisecond,
+		ASREndpointRule3: 20 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("load recognizer: %v", err)
@@ -82,8 +75,8 @@ func readPacketStream(t *testing.T, name string) [][]byte {
 	return packets
 }
 
-// feedPackets submits every packet from a goroutine, retrying while the bounded
-// queue is full, so the test can consume events concurrently.
+// feedPackets submits every packet in order, retrying while the bounded queue is
+// full. Callers consume events concurrently.
 func feedPackets(t *testing.T, s *Session, packets [][]byte) {
 	t.Helper()
 	go func() {
@@ -115,9 +108,9 @@ func modelSession(t *testing.T, engine *recognizer.Engine, profile *ProfileSnaps
 	grants := []*authcap.StreamGrant{grant}
 	jtis := []string{grant.JTI}
 	if profile != nil {
-		kwsGrant := testGrant(authcontract.PurposeKWS, profileID, "jti-kws")
-		grants = append(grants, kwsGrant)
-		jtis = append(jtis, kwsGrant.JTI)
+		interruptGrant := testGrant(authcontract.PurposeInterrupt, profileID, "jti-interrupt")
+		grants = append(grants, interruptGrant)
+		jtis = append(jtis, interruptGrant.JTI)
 	}
 	start := startMessage(mode, profileID)
 	start.Codec = protocol.CodecOpus
@@ -141,8 +134,7 @@ func modelSession(t *testing.T, engine *recognizer.Engine, profile *ProfileSnaps
 }
 
 func TestModelBackedSTT(t *testing.T) {
-	kwsPaths, asrPaths := modelPaths(t)
-	engine := modelEngine(t, kwsPaths, asrPaths)
+	engine := modelEngine(t, modelPaths(t))
 	s := modelSession(t, engine, nil, protocol.ModeSTT, "")
 	// Emit every hypothesis so the partial path is exercised.
 	s.partialInterval = 0
@@ -185,55 +177,45 @@ func TestModelBackedSTT(t *testing.T) {
 	}
 }
 
-func TestModelBackedKWS(t *testing.T) {
-	kwsPaths, asrPaths := modelPaths(t)
-	engine := modelEngine(t, kwsPaths, asrPaths)
-
-	compiler, err := keywords.NewCompiler(kwsPaths.Files["bpe.model"], kwsPaths.Files["tokens.txt"])
-	if err != nil {
-		t.Fatalf("load keyword compiler: %v", err)
-	}
-	profile := keywords.Profile{
-		ID:       "test",
-		Label:    "Test",
-		Purpose:  "command",
-		Match:    keywords.MatchStandalone,
-		Confirm:  keywords.ConfirmNone,
-		Enabled:  true,
-		Keywords: []string{"light up"},
-	}
-	buffer, err := compiler.Compile(profile, 3.0, 0.1)
-	if err != nil {
-		t.Fatalf("compile profile: %v", err)
+func TestModelBackedInterrupt(t *testing.T) {
+	engine := modelEngine(t, modelPaths(t))
+	profile := &ProfileSnapshot{Profile: phrases.Profile{
+		ID:      "test",
+		Label:   "Test",
+		Enabled: true,
+		Phrases: []string{"stop"},
+	}}
+	if err := profile.Profile.Validate(); err != nil {
+		t.Fatal(err)
 	}
 
-	s := modelSession(t, engine, &ProfileSnapshot{Profile: profile, Buffer: buffer}, protocol.ModeKWS, "test")
+	s := modelSession(t, engine, profile, protocol.ModeInterrupt, "test")
 	startRun(t, s)
-	expectReady(t, s, protocol.ModeKWS)
+	expectReady(t, s, protocol.ModeInterrupt)
 
-	feedPackets(t, s, readPacketStream(t, "kws_light_up_48k_mono_stream.opus"))
+	feedPackets(t, s, readPacketStream(t, "interrupt_stop_48k_mono_stream.opus"))
 
 	deadline := time.After(60 * time.Second)
 	for {
 		select {
 		case event, ok := <-s.Events():
 			if !ok {
-				t.Fatal("session closed before a keyword event")
+				t.Fatal("session closed before a phrase event")
 			}
 			switch typed := event.(type) {
-			case protocol.KeywordEvent:
-				if typed.Profile != "test" || typed.ID != "light_up" || typed.Phrase != "light up" {
-					t.Fatalf("keyword = %+v", typed)
+			case protocol.PhraseEvent:
+				if typed.Profile != "test" || typed.ID != "stop" || typed.Phrase != "stop" {
+					t.Fatalf("phrase = %+v", typed)
 				}
 				if typed.AudioMs <= 0 {
-					t.Fatalf("keyword audioMs = %d", typed.AudioMs)
+					t.Fatalf("phrase audioMs = %d", typed.AudioMs)
 				}
 				return
 			case protocol.ErrorEvent:
 				t.Fatalf("session error: %+v", typed)
 			}
 		case <-deadline:
-			t.Fatal("timed out waiting for a keyword event")
+			t.Fatal("timed out waiting for a phrase event")
 		}
 	}
 }

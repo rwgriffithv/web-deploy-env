@@ -22,7 +22,7 @@ The archive mirrors the host layout:
 - `data/app/` → `HOST_APP_DATA_DIR` (SQLite databases under `sqlite/`, plus any other app files)
 - `data/media/` → `HOST_MEDIA_DATA_DIR` (media files plus a consistent `db/media.db`; `tmp/` excluded)
 - `data/auth/` → `HOST_AUTH_DATA_DIR` (a consistent `db/auth.db` plus the `keys/` signing-key directory)
-- `data/speech/` → `HOST_SPEECH_DATA_DIR` (a consistent `db/speech.db` holding only settings and keyword-profile configuration; no audio, transcripts, or TTS text is stored). Included only when the directory exists, so backups from deployments without the speech service still restore.
+- `data/speech/` → `HOST_SPEECH_DATA_DIR` (a consistent `db/speech.db` holding only settings and phrase-profile configuration; no audio, transcripts, or TTS text is stored). Included only when the directory exists, so backups from deployments without the speech service still restore.
 
 Auth signing keys are credentials material: losing them invalidates outstanding access and capability tokens, and leaking them lets an attacker mint tokens. They are included in the archive and restored with the key directory at mode `0700` and private files at `0600`; the auth service refuses to start if those permissions are wrong.
 

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -16,16 +17,12 @@ func openTest(t *testing.T) *Store {
 	return db
 }
 
-func testProfile() *KeywordProfile {
-	return &KeywordProfile{
-		ID:       "interrupt",
-		Label:    "Interrupt",
-		Purpose:  "interrupt",
-		Match:    "standalone",
-		Confirm:  "asr",
-		Enabled:  true,
-		Keywords: []string{"stop", "cancel"},
-		Revision: 1,
+func testProfile() *PhraseProfile {
+	return &PhraseProfile{
+		ID:      "interrupt",
+		Label:   "Interrupt",
+		Enabled: true,
+		Phrases: []string{"stop", "cancel"},
 	}
 }
 
@@ -71,6 +68,41 @@ func TestOpenSelfInitializes(t *testing.T) {
 	}
 }
 
+func TestSchemaIsCurrentPhraseProfileShape(t *testing.T) {
+	db := openTest(t)
+	rows, err := db.db.Query(`SELECT name FROM pragma_table_info('phrase_profiles') ORDER BY cid`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var columns []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		columns = append(columns, name)
+	}
+	want := []string{"id", "label", "is_enabled", "phrases_json", "updated_at"}
+	if len(columns) != len(want) {
+		t.Fatalf("columns = %v, want %v", columns, want)
+	}
+	for index := range want {
+		if columns[index] != want[index] {
+			t.Fatalf("columns = %v, want %v", columns, want)
+		}
+	}
+	var sql string
+	if err := db.db.QueryRow(
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'phrase_profiles'`,
+	).Scan(&sql); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sql, "STRICT") {
+		t.Fatalf("phrase_profiles is not STRICT: %s", sql)
+	}
+}
+
 func TestSeedIsOneTimeGate(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "speech.db")
@@ -79,7 +111,7 @@ func TestSeedIsOneTimeGate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	seeded, err := db.Seed(ctx, map[string]string{"kws_score": "3"}, testProfile())
+	seeded, err := db.Seed(ctx, map[string]string{"max_sessions": "3"}, testProfile())
 	if err != nil || !seeded {
 		t.Fatalf("first seed = %v, %v", seeded, err)
 	}
@@ -89,20 +121,20 @@ func TestSeedIsOneTimeGate(t *testing.T) {
 	}
 
 	// A second seed with different values is a no-op.
-	seeded, err = db.Seed(ctx, map[string]string{"kws_score": "9"}, testProfile())
+	seeded, err = db.Seed(ctx, map[string]string{"max_sessions": "9"}, testProfile())
 	if err != nil || seeded {
 		t.Fatalf("second seed = %v, %v", seeded, err)
 	}
-	stored, err := db.GetSetting(ctx, "kws_score")
+	stored, err := db.GetSetting(ctx, "max_sessions")
 	if err != nil || stored == nil || *stored != "3" {
-		t.Fatalf("stored kws_score = %v, %v", stored, err)
+		t.Fatalf("stored max_sessions = %v, %v", stored, err)
 	}
 
 	// Deleting rows and restarting never resurrects them.
-	if _, err := db.DeleteSetting(ctx, "kws_score"); err != nil {
+	if _, err := db.DeleteSetting(ctx, "max_sessions"); err != nil {
 		t.Fatal(err)
 	}
-	if deleted, err := db.DeleteKeywordProfile(ctx, "interrupt"); err != nil || !deleted {
+	if deleted, err := db.DeletePhraseProfile(ctx, "interrupt"); err != nil || !deleted {
 		t.Fatalf("delete profile = %v, %v", deleted, err)
 	}
 	if err := db.Close(); err != nil {
@@ -114,15 +146,15 @@ func TestSeedIsOneTimeGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	seeded, err = db.Seed(ctx, map[string]string{"kws_score": "3"}, testProfile())
+	seeded, err = db.Seed(ctx, map[string]string{"max_sessions": "3"}, testProfile())
 	if err != nil || seeded {
 		t.Fatalf("seed after restart = %v, %v", seeded, err)
 	}
-	stored, err = db.GetSetting(ctx, "kws_score")
+	stored, err = db.GetSetting(ctx, "max_sessions")
 	if err != nil || stored != nil {
 		t.Fatalf("deleted setting resurrected: %v, %v", stored, err)
 	}
-	profile, err := db.KeywordProfile(ctx, "interrupt")
+	profile, err := db.PhraseProfile(ctx, "interrupt")
 	if err != nil || profile != nil {
 		t.Fatalf("deleted profile resurrected: %+v, %v", profile, err)
 	}
@@ -131,11 +163,11 @@ func TestSeedIsOneTimeGate(t *testing.T) {
 func TestSeedWithoutProfile(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
-	seeded, err := db.Seed(ctx, map[string]string{"kws_score": "3"}, nil)
+	seeded, err := db.Seed(ctx, map[string]string{"max_sessions": "3"}, nil)
 	if err != nil || !seeded {
 		t.Fatalf("seed = %v, %v", seeded, err)
 	}
-	profiles, err := db.ListKeywordProfiles(ctx)
+	profiles, err := db.ListPhraseProfiles(ctx)
 	if err != nil || len(profiles) != 0 {
 		t.Fatalf("profiles = %+v, %v", profiles, err)
 	}
@@ -174,71 +206,45 @@ func TestSettingsRoundTrip(t *testing.T) {
 	}
 }
 
-func TestUpsertKeywordProfileIncrementsRevision(t *testing.T) {
+func TestUpsertPhraseProfileRefreshesTimestamp(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
 
 	profile := testProfile()
-	revision, err := db.UpsertKeywordProfile(ctx, *profile)
-	if err != nil || revision != 1 {
-		t.Fatalf("insert revision = %d, %v", revision, err)
+	if err := db.UpsertPhraseProfile(ctx, *profile); err != nil {
+		t.Fatal(err)
 	}
-	stored, err := db.KeywordProfile(ctx, profile.ID)
-	if err != nil || stored == nil || stored.Revision != 1 {
+	stored, err := db.PhraseProfile(ctx, profile.ID)
+	if err != nil || stored == nil {
 		t.Fatalf("stored = %+v, %v", stored, err)
+	}
+	if stored.Label != "Interrupt" || !stored.Enabled ||
+		len(stored.Phrases) != 2 || stored.Phrases[0] != "stop" {
+		t.Fatalf("stored = %+v", stored)
 	}
 	// Force a distinguishable timestamp before the update.
 	if _, err := db.db.ExecContext(ctx,
-		`UPDATE keyword_profiles SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`, profile.ID,
+		`UPDATE phrase_profiles SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`, profile.ID,
 	); err != nil {
 		t.Fatal(err)
 	}
 
 	profile.Label = "Changed"
-	profile.Keywords = []string{"pause"}
+	profile.Phrases = []string{"pause"}
 	profile.Enabled = false
-	revision, err = db.UpsertKeywordProfile(ctx, *profile)
-	if err != nil || revision != 2 {
-		t.Fatalf("update revision = %d, %v", revision, err)
+	if err := db.UpsertPhraseProfile(ctx, *profile); err != nil {
+		t.Fatal(err)
 	}
-	stored, err = db.KeywordProfile(ctx, profile.ID)
+	stored, err = db.PhraseProfile(ctx, profile.ID)
 	if err != nil || stored == nil {
 		t.Fatalf("stored = %+v, %v", stored, err)
 	}
-	if stored.Revision != 2 || stored.Label != "Changed" || stored.Enabled ||
-		len(stored.Keywords) != 1 || stored.Keywords[0] != "pause" {
+	if stored.Label != "Changed" || stored.Enabled ||
+		len(stored.Phrases) != 1 || stored.Phrases[0] != "pause" {
 		t.Fatalf("stored = %+v", stored)
 	}
 	if stored.UpdatedAt == "2000-01-01T00:00:00.000Z" {
 		t.Fatalf("updated_at was not refreshed: %q", stored.UpdatedAt)
-	}
-
-	// A third upsert keeps counting from the stored revision.
-	revision, err = db.UpsertKeywordProfile(ctx, *profile)
-	if err != nil || revision != 3 {
-		t.Fatalf("third revision = %d, %v", revision, err)
-	}
-}
-
-func TestBumpKeywordProfileRevision(t *testing.T) {
-	ctx := context.Background()
-	db := openTest(t)
-	if _, err := db.UpsertKeywordProfile(ctx, *testProfile()); err != nil {
-		t.Fatal(err)
-	}
-	revision, err := db.BumpKeywordProfileRevision(ctx, "interrupt")
-	if err != nil || revision != 2 {
-		t.Fatalf("bump = %d, %v", revision, err)
-	}
-	stored, err := db.KeywordProfile(ctx, "interrupt")
-	if err != nil || stored == nil || stored.Revision != 2 {
-		t.Fatalf("stored = %+v, %v", stored, err)
-	}
-	if stored.Label != "Interrupt" || len(stored.Keywords) != 2 {
-		t.Fatalf("bump changed content: %+v", stored)
-	}
-	if _, err := db.BumpKeywordProfileRevision(ctx, "missing"); err == nil {
-		t.Fatal("expected an error for a missing profile")
 	}
 }
 
@@ -252,10 +258,10 @@ func TestUpsertDoesNotBypassSeedGate(t *testing.T) {
 	if _, err := db.Seed(ctx, nil, testProfile()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.UpsertKeywordProfile(ctx, *testProfile()); err != nil {
+	if err := db.UpsertPhraseProfile(ctx, *testProfile()); err != nil {
 		t.Fatal(err)
 	}
-	if deleted, err := db.DeleteKeywordProfile(ctx, "interrupt"); err != nil || !deleted {
+	if deleted, err := db.DeletePhraseProfile(ctx, "interrupt"); err != nil || !deleted {
 		t.Fatalf("delete = %v, %v", deleted, err)
 	}
 	if err := db.Close(); err != nil {
@@ -271,33 +277,33 @@ func TestUpsertDoesNotBypassSeedGate(t *testing.T) {
 	if err != nil || seeded {
 		t.Fatalf("seed after restart = %v, %v", seeded, err)
 	}
-	if profile, err := db.KeywordProfile(ctx, "interrupt"); err != nil || profile != nil {
+	if profile, err := db.PhraseProfile(ctx, "interrupt"); err != nil || profile != nil {
 		t.Fatalf("deleted profile resurrected: %+v, %v", profile, err)
 	}
 }
 
-func TestKeywordProfileRoundTrip(t *testing.T) {
+func TestPhraseProfileRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	db := openTest(t)
 	if _, err := db.Seed(ctx, nil, testProfile()); err != nil {
 		t.Fatal(err)
 	}
-	profile, err := db.KeywordProfile(ctx, "interrupt")
+	profile, err := db.PhraseProfile(ctx, "interrupt")
 	if err != nil || profile == nil {
 		t.Fatalf("profile = %+v, %v", profile, err)
 	}
-	if profile.Label != "Interrupt" || !profile.Enabled || profile.Revision != 1 ||
-		len(profile.Keywords) != 2 || profile.Keywords[0] != "stop" {
+	if profile.Label != "Interrupt" || !profile.Enabled ||
+		len(profile.Phrases) != 2 || profile.Phrases[0] != "stop" {
 		t.Fatalf("profile = %+v", profile)
 	}
 	if profile.UpdatedAt == "" {
 		t.Fatal("updated_at is empty")
 	}
-	profiles, err := db.ListKeywordProfiles(ctx)
+	profiles, err := db.ListPhraseProfiles(ctx)
 	if err != nil || len(profiles) != 1 {
 		t.Fatalf("profiles = %+v, %v", profiles, err)
 	}
-	if missing, err := db.KeywordProfile(ctx, "missing"); err != nil || missing != nil {
+	if missing, err := db.PhraseProfile(ctx, "missing"); err != nil || missing != nil {
 		t.Fatalf("missing profile = %+v, %v", missing, err)
 	}
 }

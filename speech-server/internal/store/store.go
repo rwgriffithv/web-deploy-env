@@ -1,5 +1,5 @@
 // Package store owns the speech SQLite schema and every query. The database is
-// configuration only: settings and keyword profiles. It never stores audio,
+// configuration only: settings and phrase profiles. It never stores audio,
 // transcripts, TTS input text, sessions, or users.
 package store
 
@@ -27,15 +27,11 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 ) STRICT;
-CREATE TABLE IF NOT EXISTS keyword_profiles (
+CREATE TABLE IF NOT EXISTS phrase_profiles (
   id TEXT PRIMARY KEY,
   label TEXT NOT NULL,
-  purpose TEXT NOT NULL,
-  "match" TEXT NOT NULL,
-  confirm TEXT NOT NULL,
-  enabled INTEGER NOT NULL,
-  keywords_json TEXT NOT NULL,
-  revision INTEGER NOT NULL,
+  is_enabled INTEGER NOT NULL,
+  phrases_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -45,17 +41,13 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 ) STRICT;
 `
 
-// KeywordProfile is one stored keyword profile. Revision is an internal
-// compile-buffer counter and is deliberately absent from the public JSON.
-type KeywordProfile struct {
+// PhraseProfile is one stored phrase profile. UpdatedAt is internal and is
+// deliberately absent from the public JSON.
+type PhraseProfile struct {
 	ID        string   `json:"id"`
 	Label     string   `json:"label"`
-	Purpose   string   `json:"purpose"`
-	Match     string   `json:"match"`
-	Confirm   string   `json:"confirm"`
 	Enabled   bool     `json:"enabled"`
-	Keywords  []string `json:"keywords"`
-	Revision  int64    `json:"-"`
+	Phrases   []string `json:"phrases"`
 	UpdatedAt string   `json:"-"`
 }
 
@@ -164,11 +156,11 @@ func (s *Store) Seeded(ctx context.Context) (bool, error) {
 	return meta.SeededAt != "", nil
 }
 
-// Seed writes the first-boot settings and optional keyword profile and marks
+// Seed writes the first-boot settings and optional phrase profile and marks
 // schema_meta.seeded_at in one transaction. It is a one-time gate, not a
 // per-row presence check: once seeded_at is set this is a no-op, so a row
 // deleted afterwards is never resurrected. It reports whether it seeded.
-func (s *Store) Seed(ctx context.Context, settings map[string]string, profile *KeywordProfile) (bool, error) {
+func (s *Store) Seed(ctx context.Context, settings map[string]string, profile *PhraseProfile) (bool, error) {
 	seeded := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		var seededAt sql.NullString
@@ -190,24 +182,19 @@ func (s *Store) Seed(ctx context.Context, settings map[string]string, profile *K
 			}
 		}
 		if profile != nil {
-			keywords, err := json.Marshal(profile.Keywords)
+			phrases, err := json.Marshal(profile.Phrases)
 			if err != nil {
 				return err
-			}
-			revision := profile.Revision
-			if revision < 1 {
-				revision = 1
 			}
 			enabled := 0
 			if profile.Enabled {
 				enabled = 1
 			}
 			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO keyword_profiles
-				   (id, label, purpose, "match", confirm, enabled, keywords_json, revision, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
-				profile.ID, profile.Label, profile.Purpose, profile.Match, profile.Confirm,
-				enabled, string(keywords), revision,
+				`INSERT INTO phrase_profiles
+				   (id, label, is_enabled, phrases_json, updated_at)
+				 VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+				profile.ID, profile.Label, enabled, string(phrases),
 			); err != nil {
 				return err
 			}
@@ -289,17 +276,16 @@ func (s *Store) DeleteSetting(ctx context.Context, key string) (bool, error) {
 	return changed > 0, err
 }
 
-const profileColumns = `id, label, purpose, "match", confirm, enabled, keywords_json, revision, updated_at`
+const phraseProfileColumns = `id, label, is_enabled, phrases_json, updated_at`
 
-func scanProfile(row interface{ Scan(dest ...any) error }) (*KeywordProfile, error) {
+func scanPhraseProfile(row interface{ Scan(dest ...any) error }) (*PhraseProfile, error) {
 	var (
-		profile  KeywordProfile
-		enabled  int
-		keywords string
+		profile PhraseProfile
+		enabled int
+		phrases string
 	)
 	if err := row.Scan(
-		&profile.ID, &profile.Label, &profile.Purpose, &profile.Match, &profile.Confirm,
-		&enabled, &keywords, &profile.Revision, &profile.UpdatedAt,
+		&profile.ID, &profile.Label, &enabled, &phrases, &profile.UpdatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -307,34 +293,34 @@ func scanProfile(row interface{ Scan(dest ...any) error }) (*KeywordProfile, err
 		return nil, err
 	}
 	profile.Enabled = enabled != 0
-	if err := json.Unmarshal([]byte(keywords), &profile.Keywords); err != nil {
-		return nil, fmt.Errorf("keyword profile %s: invalid keywords_json: %w", profile.ID, err)
+	if err := json.Unmarshal([]byte(phrases), &profile.Phrases); err != nil {
+		return nil, fmt.Errorf("phrase profile %s: invalid phrases_json: %w", profile.ID, err)
 	}
-	if profile.Keywords == nil {
-		profile.Keywords = []string{}
+	if profile.Phrases == nil {
+		profile.Phrases = []string{}
 	}
 	return &profile, nil
 }
 
-// KeywordProfile returns one profile or nil when it does not exist.
-func (s *Store) KeywordProfile(ctx context.Context, id string) (*KeywordProfile, error) {
-	return scanProfile(s.db.QueryRowContext(ctx,
-		`SELECT `+profileColumns+` FROM keyword_profiles WHERE id = ?`, id,
+// PhraseProfile returns one profile or nil when it does not exist.
+func (s *Store) PhraseProfile(ctx context.Context, id string) (*PhraseProfile, error) {
+	return scanPhraseProfile(s.db.QueryRowContext(ctx,
+		`SELECT `+phraseProfileColumns+` FROM phrase_profiles WHERE id = ?`, id,
 	))
 }
 
-// ListKeywordProfiles returns every profile ordered by ID.
-func (s *Store) ListKeywordProfiles(ctx context.Context) ([]KeywordProfile, error) {
+// ListPhraseProfiles returns every profile ordered by ID.
+func (s *Store) ListPhraseProfiles(ctx context.Context) ([]PhraseProfile, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+profileColumns+` FROM keyword_profiles ORDER BY id`,
+		`SELECT `+phraseProfileColumns+` FROM phrase_profiles ORDER BY id`,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	profiles := []KeywordProfile{}
+	profiles := []PhraseProfile{}
 	for rows.Next() {
-		profile, err := scanProfile(rows)
+		profile, err := scanPhraseProfile(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -343,73 +329,35 @@ func (s *Store) ListKeywordProfiles(ctx context.Context) ([]KeywordProfile, erro
 	return profiles, rows.Err()
 }
 
-// UpsertKeywordProfile inserts or replaces one profile atomically. Replacing a
-// row increments its revision and refreshes updated_at, so every management
-// write is observable as a new compile generation. It returns the stored
-// revision.
-func (s *Store) UpsertKeywordProfile(ctx context.Context, profile KeywordProfile) (int64, error) {
-	keywords, err := json.Marshal(profile.Keywords)
+// UpsertPhraseProfile inserts or replaces one profile atomically and refreshes
+// updated_at.
+func (s *Store) UpsertPhraseProfile(ctx context.Context, profile PhraseProfile) error {
+	phrases, err := json.Marshal(profile.Phrases)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	enabled := 0
 	if profile.Enabled {
 		enabled = 1
 	}
-	revision := profile.Revision
-	if revision < 1 {
-		revision = 1
-	}
-	var stored int64
-	err = s.db.QueryRowContext(ctx,
-		`INSERT INTO keyword_profiles
-		   (id, label, purpose, "match", confirm, enabled, keywords_json, revision, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO phrase_profiles
+		   (id, label, is_enabled, phrases_json, updated_at)
+		 VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 		 ON CONFLICT(id) DO UPDATE SET
 		   label = excluded.label,
-		   purpose = excluded.purpose,
-		   "match" = excluded."match",
-		   confirm = excluded.confirm,
-		   enabled = excluded.enabled,
-		   keywords_json = excluded.keywords_json,
-		   revision = keyword_profiles.revision + 1,
-		   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-		 RETURNING revision`,
-		profile.ID, profile.Label, profile.Purpose, profile.Match, profile.Confirm,
-		enabled, string(keywords), revision,
-	).Scan(&stored)
-	if err != nil {
-		return 0, err
-	}
-	return stored, nil
+		   is_enabled = excluded.is_enabled,
+		   phrases_json = excluded.phrases_json,
+		   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+		profile.ID, profile.Label, enabled, string(phrases),
+	)
+	return err
 }
 
-// BumpKeywordProfileRevision increments one profile's compile revision after a
-// successful recompile and returns the new value. It never changes the profile
-// content.
-func (s *Store) BumpKeywordProfileRevision(ctx context.Context, id string) (int64, error) {
-	var revision int64
-	err := s.db.QueryRowContext(ctx,
-		`UPDATE keyword_profiles
-		 SET revision = revision + 1,
-		     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-		 WHERE id = ?
-		 RETURNING revision`,
-		id,
-	).Scan(&revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("keyword profile %s does not exist", id)
-	}
-	if err != nil {
-		return 0, err
-	}
-	return revision, nil
-}
-
-// DeleteKeywordProfile removes one profile. The one-time seed gate does not
+// DeletePhraseProfile removes one profile. The one-time seed gate does not
 // recreate it on restart.
-func (s *Store) DeleteKeywordProfile(ctx context.Context, id string) (bool, error) {
-	result, err := s.db.ExecContext(ctx, "DELETE FROM keyword_profiles WHERE id = ?", id)
+func (s *Store) DeletePhraseProfile(ctx context.Context, id string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, "DELETE FROM phrase_profiles WHERE id = ?", id)
 	if err != nil {
 		return false, err
 	}

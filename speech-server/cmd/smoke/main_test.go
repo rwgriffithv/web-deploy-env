@@ -107,9 +107,9 @@ func TestParseFlags(t *testing.T) {
 	})
 	t.Run("reads environment", func(t *testing.T) {
 		cfg, err := parseFlags([]string{"-mode", "stt"}, env(map[string]string{
-			"SPEECH_SMOKE_IDENTIFIER": "operator@example.test",
-			"SPEECH_SMOKE_PASSWORD":   "secret",
-			"SPEECH_KWS_PROFILE":      "media",
+			"SPEECH_SMOKE_IDENTIFIER":  "operator@example.test",
+			"SPEECH_SMOKE_PASSWORD":    "secret",
+			"SPEECH_INTERRUPT_PROFILE": "media",
 		}))
 		if err != nil {
 			t.Fatal(err)
@@ -121,7 +121,7 @@ func TestParseFlags(t *testing.T) {
 }
 
 func TestSessionResultPassed(t *testing.T) {
-	result := sessionResult{ReadyMs: 1, Finals: 1, Keywords: 1}
+	result := sessionResult{ReadyMs: 1, Finals: 1, Phrases: 1}
 	if !result.passed("both") {
 		t.Fatal("both modes should pass")
 	}
@@ -132,11 +132,11 @@ func TestSessionResultPassed(t *testing.T) {
 	if result.passed("stt") {
 		t.Fatal("stt without a final must fail")
 	}
-	if !result.passed("kws") {
-		t.Fatal("kws should pass with a keyword")
+	if !result.passed("interrupt") {
+		t.Fatal("interrupt should pass with a phrase")
 	}
 	result.Errors = 1
-	if result.passed("kws") {
+	if result.passed("interrupt") {
 		t.Fatal("a session error must fail")
 	}
 }
@@ -188,8 +188,7 @@ func TestCapabilitySeconds(t *testing.T) {
 func TestCheckedInFixturesParse(t *testing.T) {
 	for _, name := range []string{
 		"asr_sentence_48k_mono_stream.opus",
-		"kws_stop_48k_mono_stream.opus",
-		"kws_light_up_48k_mono_stream.opus",
+		"interrupt_stop_48k_mono_stream.opus",
 	} {
 		packets, err := readFixture("../../testdata/audio/"+name, true)
 		if err != nil {

@@ -1,9 +1,9 @@
 // Package httpapi serves the speech management API, readiness endpoint, the
 // recognition WebSocket, and the synthesis stream. It owns no speech engines:
-// management handlers read the settings store and recompile keyword profiles,
-// readiness reports their health, the recognition endpoint bridges one
-// connection to an internal/session session, and the synthesis handler frames
-// one tts.Engine request.
+// management handlers read the settings store and phrase profiles, readiness
+// reports the database, the recognition endpoint bridges one connection to an
+// internal/session session, and the synthesis handler frames one tts.Engine
+// request.
 package httpapi
 
 import (
@@ -91,7 +91,7 @@ func New(deps Deps) (*Server, error) {
 		return nil, errors.New("http API requires a settings store")
 	}
 	if deps.Profiles == nil {
-		return nil, errors.New("http API requires a keyword profile service")
+		return nil, errors.New("http API requires a phrase profile service")
 	}
 	logger := deps.Logger
 	if logger == nil {
@@ -204,10 +204,10 @@ func (s *Server) routes() {
 		http.MethodGet:   s.mgmt(s.getSettings),
 		http.MethodPatch: s.mgmt(s.patchSettings),
 	})
-	s.route("/speech/api/v1/keyword-profiles", map[string]http.HandlerFunc{
+	s.route("/speech/api/v1/phrase-profiles", map[string]http.HandlerFunc{
 		http.MethodGet: s.mgmt(s.listProfiles),
 	})
-	s.route("/speech/api/v1/keyword-profiles/{id}", map[string]http.HandlerFunc{
+	s.route("/speech/api/v1/phrase-profiles/{id}", map[string]http.HandlerFunc{
 		http.MethodGet:    s.mgmt(s.getProfile),
 		http.MethodPut:    s.mgmt(s.putProfile),
 		http.MethodDelete: s.mgmt(s.deleteProfile),

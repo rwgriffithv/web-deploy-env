@@ -9,10 +9,10 @@ import (
 	"unicode/utf8"
 )
 
-// keywordProfilePattern mirrors the speech_kws claim schema and the keyword
+// phraseProfilePattern mirrors the speech_interrupt claim schema and the phrase
 // profile grammar. Protocol validates the shape; the session layer checks
 // existence, enabled state, and the capability claim.
-var keywordProfilePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+var phraseProfilePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
 // ClientMessage is a validated speech.v1 client message.
 type ClientMessage interface {
@@ -20,27 +20,28 @@ type ClientMessage interface {
 }
 
 // StartMessage is the first client message. It selects the recognition mode,
-// codec, and (when a speech_kws capability is present) the keyword profile.
+// codec, and (when a speech_interrupt capability is present) the phrase
+// profile.
 type StartMessage struct {
-	Type           MessageType `json:"type"`
-	Version        int         `json:"v"`
-	Mode           Mode        `json:"mode"`
-	KeywordProfile *string     `json:"keywordProfile,omitempty"`
-	Codec          Codec       `json:"codec"`
-	SampleRate     int         `json:"sampleRate"`
-	FrameMs        int         `json:"frameMs"`
+	Type          MessageType `json:"type"`
+	Version       int         `json:"v"`
+	Mode          Mode        `json:"mode"`
+	PhraseProfile *string     `json:"phraseProfile,omitempty"`
+	Codec         Codec       `json:"codec"`
+	SampleRate    int         `json:"sampleRate"`
+	FrameMs       int         `json:"frameMs"`
 }
 
 // MessageType implements ClientMessage.
 func (m StartMessage) MessageType() MessageType { return m.Type }
 
-// Profile returns the keyword profile and whether the client sent one. An
-// explicitly empty profile is rejected during validation.
-func (m StartMessage) Profile() (string, bool) {
-	if m.KeywordProfile == nil {
+// PhraseProfileID returns the phrase profile and whether the client sent one.
+// An explicitly empty profile is rejected during validation.
+func (m StartMessage) PhraseProfileID() (string, bool) {
+	if m.PhraseProfile == nil {
 		return "", false
 	}
-	return *m.KeywordProfile, true
+	return *m.PhraseProfile, true
 }
 
 func (m StartMessage) validate() error {
@@ -62,8 +63,8 @@ func (m StartMessage) validate() error {
 	if !validFrameMs(m.Codec, m.FrameMs) {
 		return badMessage("frameMs %d is not valid for %s", m.FrameMs, m.Codec)
 	}
-	if m.KeywordProfile != nil && !keywordProfilePattern.MatchString(*m.KeywordProfile) {
-		return badMessage("keywordProfile %q is invalid", *m.KeywordProfile)
+	if m.PhraseProfile != nil && !phraseProfilePattern.MatchString(*m.PhraseProfile) {
+		return badMessage("phraseProfile %q is invalid", *m.PhraseProfile)
 	}
 	return nil
 }

@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/audio"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/protocol"
 )
 
@@ -36,8 +36,8 @@ const (
 // stays internal: the result is dropped and the transcript discarded.
 var errConfirmationTimeout = errors.New("confirmation decode timed out")
 
-// sampleRing is the fixed-capacity pre-hit buffer for one KWS session. It is
-// owned by the Run goroutine.
+// sampleRing is the fixed-capacity pre-hit buffer for one interrupt session.
+// It is owned by the Run goroutine.
 type sampleRing struct {
 	buf  []float32
 	pos  int
@@ -100,13 +100,13 @@ func (r *sampleRing) reset() {
 
 // ringCapacitySamples sizes the pre-hit buffer: the larger of the setting and
 // the profile's longest phrase plus a margin, capped at the 10 s phrase limit.
-func ringCapacitySamples(settingMs int, profile keywords.Profile) int {
+func ringCapacitySamples(settingMs int, profile phrases.Profile) int {
 	capacity := time.Duration(settingMs) * time.Millisecond
 	if longest := profile.LongestPhraseDuration() + confirmationPhraseMargin; longest > capacity {
 		capacity = longest
 	}
-	if capacity > keywords.MaxPhraseDuration {
-		capacity = keywords.MaxPhraseDuration
+	if capacity > phrases.MaxPhraseDuration {
+		capacity = phrases.MaxPhraseDuration
 	}
 	if capacity <= 0 {
 		return 0
@@ -119,25 +119,25 @@ func ringCapacitySamples(settingMs int, profile keywords.Profile) int {
 // or close.
 type confirmResult struct {
 	generation uint64
-	hit        kwsHit
+	hit        phraseHit
 	audioMs    int64
 	text       string
 	err        error
 }
 
-// confirmKeyword starts the bounded post-hit window for one KWS hit. The
-// keyword stream stays latched until finalizeWindow resets it, so the hit
-// frame remains part of the capture and no duplicate detection can start a
-// second window. A hit during an open window or an in-flight decode is
-// suppressed, and the budget is charged only when a window starts.
-func (s *Session) confirmKeyword(hit kwsHit) {
+// confirmPhrase starts the bounded post-hit window for one phrase hit. The
+// monitor is reset in finalizeWindow, so the hit frame remains part of the
+// capture and no duplicate detection can start a second window. A hit during
+// an open window or an in-flight decode is suppressed, and the budget is
+// charged only when a window starts.
+func (s *Session) confirmPhrase(hit phraseHit) {
 	if s.confirming {
 		return
 	}
 	if s.decodePending {
 		// Never queue a second decode behind the first; drop the pre-hit
 		// audio so it cannot leak into a later confirmation.
-		s.kws.Reset()
+		s.resetMonitor()
 		s.ring.reset()
 		return
 	}
@@ -151,7 +151,8 @@ func (s *Session) confirmKeyword(hit kwsHit) {
 	}
 	s.confirmTimes = kept
 	if len(s.confirmTimes) >= s.confirmBudget {
-		s.kws.Reset()
+		s.confirmBudgetSuppressed.Add(1)
+		s.resetMonitor()
 		s.ring.reset()
 		return
 	}
@@ -197,8 +198,8 @@ func (s *Session) windowComplete() bool {
 	return s.silentSamples >= int(s.confirmSilence*audio.EngineSampleRate/time.Second)
 }
 
-// finalizeWindow closes the window, resets the keyword stream, clears the ring
-// so post-hit audio is never replayed into the reset stream, and starts one
+// finalizeWindow closes the window, resets the monitor, clears the ring so
+// post-hit audio is never replayed into the reset stream, and starts one
 // bounded ASR decode.
 func (s *Session) finalizeWindow() {
 	s.confirming = false
@@ -206,8 +207,8 @@ func (s *Session) finalizeWindow() {
 	s.capture = nil
 	hit := s.windowHit
 	audioMs := s.windowAudioMs
-	s.windowHit = kwsHit{}
-	s.kws.Reset()
+	s.windowHit = phraseHit{}
+	s.resetMonitor()
 	s.ring.reset()
 	s.startConfirmationDecode(hit, audioMs, capture)
 }
@@ -215,7 +216,7 @@ func (s *Session) finalizeWindow() {
 // startConfirmationDecode runs one bounded ASR decode off the Run goroutine.
 // The goroutine owns its ASR stream and the captured sample copy; the result is
 // tagged with the generation it started in.
-func (s *Session) startConfirmationDecode(hit kwsHit, audioMs int64, capture []float32) {
+func (s *Session) startConfirmationDecode(hit phraseHit, audioMs int64, capture []float32) {
 	generation := s.generation
 	timeout := s.confirmTimeout
 	s.decodePending = true
@@ -246,6 +247,9 @@ func (s *Session) startConfirmationDecode(hit kwsHit, audioMs int64, capture []f
 				s.deliverConfirmation(confirmResult{generation: generation, hit: hit, audioMs: audioMs, err: err})
 				return
 			}
+			// Drain each bounded chunk so the shared ASR engine mutex is not
+			// held for the whole capture while the monitor needs it.
+			_ = stream.Decode()
 			if time.Since(started) > timeout {
 				s.deliverConfirmation(confirmResult{generation: generation, hit: hit, audioMs: audioMs, err: errConfirmationTimeout})
 				return
@@ -283,12 +287,19 @@ func (s *Session) handleConfirmationResult(result confirmResult) bool {
 	}
 	s.decodePending = false
 	if result.err != nil || result.text == "" {
+		if errors.Is(result.err, errConfirmationTimeout) {
+			s.confirmTimeouts.Add(1)
+		} else {
+			s.confirmRejected.Add(1)
+		}
 		return true
 	}
-	if !keywords.MatchTranscript(s.profile.Profile.Match, result.hit.phrase, result.text) {
+	if !phrases.ContainsPhrase(result.hit.phrase, result.text) {
+		s.confirmRejected.Add(1)
 		return true
 	}
-	return s.emit(protocol.NewKeyword(s.profile.Profile.ID, result.hit.id, result.hit.phrase, result.audioMs))
+	s.confirmAccepted.Add(1)
+	return s.emit(protocol.NewPhrase(s.profile.Profile.ID, result.hit.id, result.hit.phrase, result.audioMs))
 }
 
 // cancelConfirmation drops an open window and any pending decode. Callers
@@ -298,7 +309,7 @@ func (s *Session) cancelConfirmation() {
 	s.capture = nil
 	s.postHitSamples = 0
 	s.silentSamples = 0
-	s.windowHit = kwsHit{}
+	s.windowHit = phraseHit{}
 	s.windowAudioMs = 0
 	s.windowDeadline = time.Time{}
 	s.decodePending = false

@@ -21,9 +21,9 @@ func TestParseStart(t *testing.T) {
 			mode:  ModeSTT, codec: CodecOpus, rate: 48000, frameMs: 20,
 		},
 		{
-			name:    "kws opus with profile",
-			frame:   `{"v":1,"type":"start","mode":"kws","keywordProfile":"interrupt","codec":"opus","sampleRate":48000,"frameMs":60}`,
-			mode:    ModeKWS,
+			name:    "interrupt opus with profile",
+			frame:   `{"v":1,"type":"start","mode":"interrupt","phraseProfile":"interrupt","codec":"opus","sampleRate":48000,"frameMs":60}`,
+			mode:    ModeInterrupt,
 			profile: "interrupt",
 			codec:   CodecOpus,
 			rate:    48000,
@@ -48,7 +48,7 @@ func TestParseStart(t *testing.T) {
 			if start.Mode != test.mode || start.Codec != test.codec || start.SampleRate != test.rate || start.FrameMs != test.frameMs {
 				t.Fatalf("parsed %+v, want mode=%s codec=%s rate=%d frameMs=%d", start, test.mode, test.codec, test.rate, test.frameMs)
 			}
-			if profile, ok := start.Profile(); profile != test.profile || ok != (test.profile != "") {
+			if profile, ok := start.PhraseProfileID(); profile != test.profile || ok != (test.profile != "") {
 				t.Fatalf("profile = %q, %v; want %q", profile, ok, test.profile)
 			}
 		})
@@ -56,12 +56,12 @@ func TestParseStart(t *testing.T) {
 }
 
 func TestParseControls(t *testing.T) {
-	mode, err := ParseClientMessage([]byte(`{"type":"mode","mode":"kws"}`))
+	mode, err := ParseClientMessage([]byte(`{"type":"mode","mode":"interrupt"}`))
 	if err != nil {
 		t.Fatalf("mode: %v", err)
 	}
-	if got := mode.(ModeMessage).Mode; got != ModeKWS {
-		t.Fatalf("mode = %q, want kws", got)
+	if got := mode.(ModeMessage).Mode; got != ModeInterrupt {
+		t.Fatalf("mode = %q, want interrupt", got)
 	}
 
 	reset, err := ParseClientMessage([]byte(`{"type":"reset"}`))
@@ -111,8 +111,8 @@ func TestParseClientMessageRejectsInvalid(t *testing.T) {
 		{"start opus bad frame", `{"v":1,"type":"start","mode":"stt","codec":"opus","sampleRate":48000,"frameMs":30}`, ErrorCodeBadMessage},
 		{"start pcm16 bad frame", `{"v":1,"type":"start","mode":"stt","codec":"pcm16","sampleRate":16000,"frameMs":40}`, ErrorCodeBadMessage},
 		{"start extra field", `{"v":1,"type":"start","mode":"stt","codec":"opus","sampleRate":48000,"frameMs":20,"extra":true}`, ErrorCodeBadMessage},
-		{"start empty profile", `{"v":1,"type":"start","mode":"stt","keywordProfile":"","codec":"opus","sampleRate":48000,"frameMs":20}`, ErrorCodeBadMessage},
-		{"start uppercase profile", `{"v":1,"type":"start","mode":"kws","keywordProfile":"Interrupt","codec":"opus","sampleRate":48000,"frameMs":20}`, ErrorCodeBadMessage},
+		{"start empty profile", `{"v":1,"type":"start","mode":"stt","phraseProfile":"","codec":"opus","sampleRate":48000,"frameMs":20}`, ErrorCodeBadMessage},
+		{"start uppercase profile", `{"v":1,"type":"start","mode":"interrupt","phraseProfile":"Interrupt","codec":"opus","sampleRate":48000,"frameMs":20}`, ErrorCodeBadMessage},
 		{"mode invalid", `{"type":"mode","mode":"tts"}`, ErrorCodeBadMessage},
 		{"mode missing", `{"type":"mode"}`, ErrorCodeBadMessage},
 		{"reset extra field", `{"type":"reset","mode":"stt"}`, ErrorCodeBadMessage},

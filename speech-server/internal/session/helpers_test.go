@@ -10,7 +10,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/protocol"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/store"
@@ -48,7 +48,7 @@ func testGrant(purpose, profile, jti string) *authcap.StreamGrant {
 	return &authcap.StreamGrant{
 		Purpose:           purpose,
 		MaxSessionSeconds: 600,
-		KWSProfile:        profile,
+		PhraseProfile:     profile,
 		JTI:               jti,
 		Subject:           "user:test",
 		ClientID:          "test-client",
@@ -58,33 +58,22 @@ func testGrant(purpose, profile, jti string) *authcap.StreamGrant {
 	}
 }
 
-// testProfile compiles a keyword profile with the pinned KWS fixture tokenizer.
-func testProfile(t *testing.T, id string, confirm keywords.ConfirmMode, phrases ...string) *ProfileSnapshot {
+// testProfile builds a valid phrase profile without any model artifacts.
+func testProfile(t *testing.T, id string, phraseList ...string) *ProfileSnapshot {
 	t.Helper()
-	compiler, err := keywords.NewCompiler(
-		filepath.Join("..", "..", "testdata", "kws", "bpe.model"),
-		filepath.Join("..", "..", "testdata", "kws", "tokens.txt"),
-	)
-	if err != nil {
+	if len(phraseList) == 0 {
+		phraseList = []string{"stop"}
+	}
+	profile := phrases.Profile{
+		ID:      id,
+		Label:   "Test",
+		Enabled: true,
+		Phrases: phraseList,
+	}
+	if err := profile.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if len(phrases) == 0 {
-		phrases = []string{"stop"}
-	}
-	profile := keywords.Profile{
-		ID:       id,
-		Label:    "Test",
-		Purpose:  "interrupt",
-		Match:    keywords.MatchStandalone,
-		Confirm:  confirm,
-		Enabled:  true,
-		Keywords: phrases,
-	}
-	buffer, err := compiler.Compile(profile, 3.0, 0.1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &ProfileSnapshot{Profile: profile, Buffer: buffer}
+	return &ProfileSnapshot{Profile: profile}
 }
 
 // startMessage builds a validated-shape start message.
@@ -98,7 +87,7 @@ func startMessage(mode protocol.Mode, profile string) protocol.StartMessage {
 		FrameMs:    20,
 	}
 	if profile != "" {
-		message.KeywordProfile = &profile
+		message.PhraseProfile = &profile
 	}
 	return message
 }
@@ -128,42 +117,42 @@ func baseOptions(t *testing.T) Options {
 	}
 }
 
-// kwsOptions is a valid STT+KWS session wired to the interrupt profile.
-func kwsOptions(t *testing.T, confirm keywords.ConfirmMode) Options {
+// interruptOptions is a valid STT+interrupt session wired to the interrupt
+// profile. The interrupt mode always confirms through ASR.
+func interruptOptions(t *testing.T) Options {
 	t.Helper()
 	options := baseOptions(t)
 	stt := testGrant(authcontract.PurposeSTT, "", "jti-stt")
-	kws := testGrant(authcontract.PurposeKWS, "interrupt", "jti-kws")
-	options.Grants = []*authcap.StreamGrant{stt, kws}
-	options.JTIs = []string{stt.JTI, kws.JTI}
-	options.Profile = testProfile(t, "interrupt", confirm)
-	options.Start = startMessage(protocol.ModeKWS, "interrupt")
+	interrupt := testGrant(authcontract.PurposeInterrupt, "interrupt", "jti-interrupt")
+	options.Grants = []*authcap.StreamGrant{stt, interrupt}
+	options.JTIs = []string{stt.JTI, interrupt.JTI}
+	options.Profile = testProfile(t, "interrupt", "stop", "cancel")
+	options.Start = startMessage(protocol.ModeInterrupt, "interrupt")
 	return options
 }
 
-// fakeEngine is the shared state behind the fake streams.
+// fakeEngine is the shared state behind the fake streams. Every ASR stream is
+// identified by a creation index so a test can distinguish the monitor stream
+// from the short-lived confirmation streams.
 type fakeEngine struct {
 	mu sync.Mutex
 
 	log []string
 
-	asrResult func(samples int) (string, bool)
-	kwsHits   []string
+	asrResult func(stream, samples int) (string, bool)
+	// asrHits are consumed by the monitor stream (stream 1) one decode at a
+	// time. A hit is reported as an endpoint so a test can open a confirmation
+	// window without simulating the two-partial stability rule.
+	asrHits []string
 
-	asrCreates int
-	kwsCreates int
-	asrClosed  int
-	kwsClosed  int
-	kwsResets  int
-
+	asrCreates  int
+	asrClosed   int
+	asrResets   int
+	asrDecodes  int
 	asrAccepted int
-	kwsAccepted int
 
-	compiled []string
-	asrErr   error
-	kwsErr   error
-
-	asrAcceptErr error
+	asrCreateErr func(stream int) error
+	asrAcceptErr func(stream int) error
 	asrGate      <-chan struct{}
 	asrEntered   chan struct{}
 }
@@ -171,6 +160,7 @@ type fakeEngine struct {
 // fakeASR implements asrStream over fakeEngine.
 type fakeASR struct {
 	engine   *fakeEngine
+	id       int
 	samples  int
 	text     string
 	endpoint bool
@@ -180,7 +170,9 @@ func (f *fakeASR) AcceptWaveform(samples []float32) error {
 	f.engine.mu.Lock()
 	defer f.engine.mu.Unlock()
 	if f.engine.asrAcceptErr != nil {
-		return f.engine.asrAcceptErr
+		if err := f.engine.asrAcceptErr(f.id); err != nil {
+			return err
+		}
 	}
 	f.samples += len(samples)
 	f.engine.asrAccepted += len(samples)
@@ -193,6 +185,14 @@ func (f *fakeASR) Decode() string {
 	samples := f.samples
 	gate := f.engine.asrGate
 	entered := f.engine.asrEntered
+	if f.id == 1 {
+		gate, entered = nil, nil
+	}
+	var hit string
+	if f.id == 1 && len(f.engine.asrHits) > 0 {
+		hit = f.engine.asrHits[0]
+		f.engine.asrHits = f.engine.asrHits[1:]
+	}
 	f.engine.mu.Unlock()
 
 	if entered != nil {
@@ -206,11 +206,14 @@ func (f *fakeASR) Decode() string {
 	}
 
 	text, endpoint := "", false
-	if fn != nil {
-		text, endpoint = fn(samples)
+	if hit != "" {
+		text, endpoint = hit, true
+	} else if fn != nil {
+		text, endpoint = fn(f.id, samples)
 	}
 	f.engine.mu.Lock()
 	f.text, f.endpoint = text, endpoint
+	f.engine.asrDecodes++
 	f.engine.mu.Unlock()
 	return text
 }
@@ -224,6 +227,7 @@ func (f *fakeASR) IsEndpoint() bool {
 func (f *fakeASR) Reset() {
 	f.engine.mu.Lock()
 	defer f.engine.mu.Unlock()
+	f.engine.asrResets++
 	f.samples = 0
 	f.text = ""
 	f.endpoint = false
@@ -236,40 +240,6 @@ func (f *fakeASR) Close() {
 	f.engine.log = append(f.engine.log, "asr-close")
 }
 
-// fakeKWS implements kwsStream over fakeEngine.
-type fakeKWS struct{ engine *fakeEngine }
-
-func (f *fakeKWS) AcceptWaveform(samples []float32) error {
-	f.engine.mu.Lock()
-	defer f.engine.mu.Unlock()
-	f.engine.kwsAccepted += len(samples)
-	return nil
-}
-
-func (f *fakeKWS) Decode() (string, bool) {
-	f.engine.mu.Lock()
-	defer f.engine.mu.Unlock()
-	if len(f.engine.kwsHits) == 0 {
-		return "", false
-	}
-	hit := f.engine.kwsHits[0]
-	f.engine.kwsHits = f.engine.kwsHits[1:]
-	return hit, true
-}
-
-func (f *fakeKWS) Reset() {
-	f.engine.mu.Lock()
-	defer f.engine.mu.Unlock()
-	f.engine.kwsResets++
-}
-
-func (f *fakeKWS) Close() {
-	f.engine.mu.Lock()
-	defer f.engine.mu.Unlock()
-	f.engine.kwsClosed++
-	f.engine.log = append(f.engine.log, "kws-close")
-}
-
 // fakeFactory implements streamFactory over fakeEngine.
 type fakeFactory struct{ engine *fakeEngine }
 
@@ -277,32 +247,23 @@ func (f *fakeFactory) newASR() (asrStream, error) {
 	f.engine.mu.Lock()
 	defer f.engine.mu.Unlock()
 	f.engine.asrCreates++
+	id := f.engine.asrCreates
 	f.engine.log = append(f.engine.log, "asr-create")
-	if f.engine.asrErr != nil {
-		return nil, f.engine.asrErr
+	if f.engine.asrCreateErr != nil {
+		if err := f.engine.asrCreateErr(id); err != nil {
+			return nil, err
+		}
 	}
-	return &fakeASR{engine: f.engine}, nil
-}
-
-func (f *fakeFactory) newKWS(compiled string) (kwsStream, error) {
-	f.engine.mu.Lock()
-	defer f.engine.mu.Unlock()
-	f.engine.kwsCreates++
-	f.engine.compiled = append(f.engine.compiled, compiled)
-	f.engine.log = append(f.engine.log, "kws-create")
-	if f.engine.kwsErr != nil {
-		return nil, f.engine.kwsErr
-	}
-	return &fakeKWS{engine: f.engine}, nil
+	return &fakeASR{engine: f.engine, id: id}, nil
 }
 
 // snapshot returns a consistent copy of the interesting counters.
 type fakeSnapshot struct {
-	log                      []string
-	asrCreates, kwsCreates   int
-	asrClosed, kwsClosed     int
-	kwsResets                int
-	asrAccepted, kwsAccepted int
+	log                   []string
+	asrCreates, asrClosed int
+	asrResets             int
+	asrDecodes            int
+	asrAccepted           int
 }
 
 func (e *fakeEngine) snapshot() fakeSnapshot {
@@ -311,12 +272,10 @@ func (e *fakeEngine) snapshot() fakeSnapshot {
 	return fakeSnapshot{
 		log:         append([]string(nil), e.log...),
 		asrCreates:  e.asrCreates,
-		kwsCreates:  e.kwsCreates,
 		asrClosed:   e.asrClosed,
-		kwsClosed:   e.kwsClosed,
-		kwsResets:   e.kwsResets,
+		asrResets:   e.asrResets,
+		asrDecodes:  e.asrDecodes,
 		asrAccepted: e.asrAccepted,
-		kwsAccepted: e.kwsAccepted,
 	}
 }
 

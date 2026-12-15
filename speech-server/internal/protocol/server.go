@@ -15,31 +15,31 @@ type ServerEvent interface {
 // ReadyEvent acknowledges a start, mode switch, reset, or gap and reports the
 // active stream configuration.
 type ReadyEvent struct {
-	Type           MessageType `json:"type"`
-	Session        string      `json:"session"`
-	Mode           Mode        `json:"mode"`
-	Modes          []Mode      `json:"modes"`
-	KeywordProfile string      `json:"keywordProfile,omitempty"`
-	Codec          Codec       `json:"codec"`
-	SampleRate     int         `json:"sampleRate"`
+	Type          MessageType `json:"type"`
+	Session       string      `json:"session"`
+	Mode          Mode        `json:"mode"`
+	Modes         []Mode      `json:"modes"`
+	PhraseProfile string      `json:"phraseProfile,omitempty"`
+	Codec         Codec       `json:"codec"`
+	SampleRate    int         `json:"sampleRate"`
 }
 
 // MessageType implements ServerEvent.
 func (e ReadyEvent) MessageType() MessageType { return e.Type }
 
 // NewReady builds a ready event.
-func NewReady(session string, mode Mode, modes []Mode, keywordProfile string, codec Codec, sampleRate int) ReadyEvent {
+func NewReady(session string, mode Mode, modes []Mode, phraseProfile string, codec Codec, sampleRate int) ReadyEvent {
 	if modes == nil {
 		modes = []Mode{}
 	}
 	return ReadyEvent{
-		Type:           TypeReady,
-		Session:        session,
-		Mode:           mode,
-		Modes:          modes,
-		KeywordProfile: keywordProfile,
-		Codec:          codec,
-		SampleRate:     sampleRate,
+		Type:          TypeReady,
+		Session:       session,
+		Mode:          mode,
+		Modes:         modes,
+		PhraseProfile: phraseProfile,
+		Codec:         codec,
+		SampleRate:    sampleRate,
 	}
 }
 
@@ -74,9 +74,9 @@ func NewFinal(text string, audioMs int64) FinalEvent {
 	return FinalEvent{Type: TypeFinal, Text: SanitizeText(text), AudioMs: audioMs}
 }
 
-// KeywordEvent reports a confirmed keyword detection. It is detection-only:
+// PhraseEvent reports a confirmed phrase detection. It is detection-only:
 // there is no replacement text or action.
-type KeywordEvent struct {
+type PhraseEvent struct {
 	Type    MessageType `json:"type"`
 	Profile string      `json:"profile"`
 	ID      string      `json:"id"`
@@ -85,11 +85,11 @@ type KeywordEvent struct {
 }
 
 // MessageType implements ServerEvent.
-func (e KeywordEvent) MessageType() MessageType { return e.Type }
+func (e PhraseEvent) MessageType() MessageType { return e.Type }
 
-// NewKeyword builds a keyword event.
-func NewKeyword(profile, id, phrase string, audioMs int64) KeywordEvent {
-	return KeywordEvent{Type: TypeKeyword, Profile: profile, ID: id, Phrase: phrase, AudioMs: audioMs}
+// NewPhrase builds a phrase event.
+func NewPhrase(profile, id, phrase string, audioMs int64) PhraseEvent {
+	return PhraseEvent{Type: TypePhrase, Profile: profile, ID: id, Phrase: phrase, AudioMs: audioMs}
 }
 
 // PongEvent answers a client ping.

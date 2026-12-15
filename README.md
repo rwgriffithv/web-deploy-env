@@ -68,7 +68,7 @@ Six long-running Docker services plus a one-shot seed job, connected over two is
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, capability-gated private reads |
 | **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
-| **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition (STT), keyword spotting (KWS), and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
+| **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
 | **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration + first-account initialization; run by `deploy.sh` after auth, media, and speech health and before the app is (re)started |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
@@ -140,7 +140,7 @@ parent-project/
 │   ├── auth/               # HOST_AUTH_DATA_DIR: auth volume (./data/auth:/app/data/auth)
 │   │   └── db/             # Auth accounts SQLite database
 │   └── speech/             # HOST_SPEECH_DATA_DIR: speech volume (./data/speech:/app/data/speech)
-│       └── db/             # Speech settings and keyword-profile config SQLite database
+│       └── db/             # Speech settings and phrase-profile config SQLite database
 ├── backups/                # Backup snapshots (outside Docker volume)
 ├── .env                    # Compose interpolation + service env files (.env.app, .env.seed, .env.media, .env.auth, .env.speech)
 ├── docker-compose.yml      # Synced from submodule (symlink or --copy)
@@ -224,13 +224,13 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
-| **Speech service** | Shared speech server (`speech-server/`): streaming STT and KWS over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
+| **Speech service** | Shared speech server (`speech-server/`): streaming STT and interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
 Because these components live in a shared repository, improvements can be rolled out across multiple projects simply by updating the Git submodule.
 
-Speech is delivered in phases: Phase 1 delivered KWS/ASR and the G1 host
+Speech is delivered in phases: Phase 1 delivered ASR and interrupt detection and the G1 host
 smoke; Phase 2 adds the Piper/VITS TTS engine, the `speech_tts` purpose, and
 the release image. The phase gates (G1–G4) and the host smoke are in
 [`docs/speech-server.md`](docs/speech-server.md).
@@ -257,7 +257,7 @@ Configuration is split across six files, all created by `bootstrap.sh` (mode 600
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
 | `.env.media` | `media` only | Media runtime and tuning |
 | `.env.auth` | `auth` only | Auth runtime, issuer, and tuning; signing keys self-generate under `data/auth/keys` |
-| `.env.speech` | `speech` only | Speech runtime, tuning, recognition/persona limits, and keyword-profile policy |
+| `.env.speech` | `speech` only | Speech runtime, tuning, recognition/persona limits, and phrase-profile policy |
 
 The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), [`templates/.env.auth.example`](templates/.env.auth.example), and [`templates/.env.speech.example`](templates/.env.speech.example). This README describes ownership and precedence, not a second copy of that list.
 
@@ -276,7 +276,7 @@ TUNNEL_TOKEN=
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
-`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media, auth, and speech management tokens). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the auth service generates and persists an Ed25519 key set under `AUTH_KEY_DIR` on first boot. The deployment seed registers the media and speech contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, keyword profiles, limits).
+`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media, auth, and speech management tokens). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the auth service generates and persists an Ed25519 key set under `AUTH_KEY_DIR` on first boot. The deployment seed registers the media and speech contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits).
 
 Application variables can be added to the owning service file and reach the container through `env_file` without touching `docker-compose.yml`.
 
@@ -505,7 +505,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.
 * **`docs/media-server.md`**: Media service API, storage layout, uploads, and private-media access.
-* **`docs/speech-server.md`**: Speech service API, recognition and synthesis protocols, keyword profiles, and limits.
+* **`docs/speech-server.md`**: Speech service API, recognition and synthesis protocols, phrase profiles, and limits.
 * **`docs/auth-server.md`**: Auth service API, session/JWKS/capability model, key management, revocation, identity-vs-roles boundary, and app integration.
 * **`docs/go-authkit.md`**: Shared Go backend library for services consuming `auth-server`: packages, public options/accessors, JWKS cache behavior, and backend-only scope.
 * **`docs/cloudflare-setup.md`**: Step-by-step Cloudflare configuration guide.

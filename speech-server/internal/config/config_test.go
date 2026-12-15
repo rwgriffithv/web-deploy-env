@@ -32,9 +32,8 @@ func TestDefaults(t *testing.T) {
 	if cfg.DataDir != "/app/data/speech" || cfg.DBPath != "/app/data/speech/db/speech.db" {
 		t.Fatalf("paths = %q, %q", cfg.DataDir, cfg.DBPath)
 	}
-	if cfg.KWSModelDir != "/app/models/kws" || cfg.ASRModelDir != "/app/models/asr" ||
-		cfg.TTSModelDir != "/app/models/tts" {
-		t.Fatalf("model dirs = %q %q %q", cfg.KWSModelDir, cfg.ASRModelDir, cfg.TTSModelDir)
+	if cfg.ASRModelDir != "/app/models/asr" || cfg.TTSModelDir != "/app/models/tts" {
+		t.Fatalf("model dirs = %q %q", cfg.ASRModelDir, cfg.TTSModelDir)
 	}
 	if cfg.TTSVoiceID != "en_US-ljspeech-medium" || cfg.TTSThreads != 1 ||
 		cfg.TTSMaxConcurrency != 1 || cfg.TTSQueueDepth != 2 ||
@@ -43,7 +42,7 @@ func TestDefaults(t *testing.T) {
 		cfg.TTSWriteIdleTimeout != 30*time.Second || cfg.TTSMaxBodyBytes != 32768 {
 		t.Fatalf("tts = %+v", cfg)
 	}
-	if cfg.KWSMaxActivePaths != 4 || cfg.ASREndpointRule1 != 2400*time.Millisecond ||
+	if cfg.ASREndpointRule1 != 2400*time.Millisecond ||
 		cfg.ASREndpointRule2 != 1200*time.Millisecond || cfg.ASREndpointRule3 != 20*time.Second ||
 		cfg.ModelThreads != 1 {
 		t.Fatalf("engine = %+v", cfg)
@@ -52,8 +51,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatalf("log level = %q", cfg.LogLevel)
 	}
 	if cfg.ProfileSeed.ID != "interrupt" || cfg.ProfileSeed.Label != "Interrupt" ||
-		cfg.ProfileSeed.Purpose != "interrupt" || cfg.ProfileSeed.Keywords != "stop,cancel" ||
-		cfg.ProfileSeed.Match != "standalone" || cfg.ProfileSeed.Confirm != "asr" {
+		cfg.ProfileSeed.Phrases != "stop,cancel" {
 		t.Fatalf("profile seed = %+v", cfg.ProfileSeed)
 	}
 	for key, value := range cfg.SettingsSeeds {
@@ -179,7 +177,6 @@ func TestInvalidValues(t *testing.T) {
 		"tts-timeout-zero":      {"SPEECH_TTS_REQUEST_TIMEOUT_SECONDS": "0"},
 		"tts-write-idle-zero":   {"SPEECH_TTS_WRITE_IDLE_TIMEOUT_SECONDS": "0"},
 		"tts-body-too-small":    {"SPEECH_TTS_MAX_BODY_BYTES": "1"},
-		"kws-paths-zero":        {"SPEECH_KWS_MAX_ACTIVE_PATHS": "0"},
 		"asr-rule1-negative":    {"SPEECH_ASR_ENDPOINT_RULE1_MS": "-1"},
 		"asr-rule2-negative":    {"SPEECH_ASR_ENDPOINT_RULE2_MS": "-1"},
 		"asr-rule3-negative":    {"SPEECH_ASR_ENDPOINT_RULE3_S": "-1"},
@@ -203,28 +200,26 @@ func TestInvalidValues(t *testing.T) {
 
 func TestSettingsSeeds(t *testing.T) {
 	cfg, err := Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":              "https://example.test",
-		"SPEECH_KWS_SCORE":                  " 4.5 ",
-		"SPEECH_KWS_THRESHOLD":              "0.2",
-		"SPEECH_KWS_CONFIRM_WINDOW_MS":      "900",
-		"SPEECH_KWS_CONFIRM_SILENCE_MS":     "250",
-		"SPEECH_KWS_CONFIRM_BUDGET_PER_10S": "5",
-		"SPEECH_MAX_SESSIONS":               "8",
-		"SPEECH_TTS_SPEED":                  "1.25",
-		"SPEECH_TTS_MAX_CHARS":              "1200",
+		"SPEECH_PUBLIC_ORIGIN":                    "https://example.test",
+		"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS":      " 900 ",
+		"SPEECH_INTERRUPT_CONFIRM_SILENCE_MS":     "250",
+		"SPEECH_INTERRUPT_CONFIRM_BUDGET_PER_10S": "5",
+		"SPEECH_INTERRUPT_RING_BUFFER_MS":         "3000",
+		"SPEECH_MAX_SESSIONS":                     "8",
+		"SPEECH_TTS_SPEED":                        "1.25",
+		"SPEECH_TTS_MAX_CHARS":                    "1200",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"kws_score":                  "4.5",
-		"kws_threshold":              "0.2",
-		"kws_confirm_window_ms":      "900",
-		"kws_confirm_silence_ms":     "250",
-		"kws_confirm_budget_per_10s": "5",
-		"max_sessions":               "8",
-		"tts_speed":                  "1.25",
-		"tts_max_chars":              "1200",
+		"interrupt_confirm_window_ms":      "900",
+		"interrupt_confirm_silence_ms":     "250",
+		"interrupt_confirm_budget_per_10s": "5",
+		"interrupt_ring_buffer_ms":         "3000",
+		"max_sessions":                     "8",
+		"tts_speed":                        "1.25",
+		"tts_max_chars":                    "1200",
 	}
 	for key, value := range want {
 		if got := cfg.SettingsSeeds[key]; got != value {
@@ -233,35 +228,35 @@ func TestSettingsSeeds(t *testing.T) {
 	}
 }
 
-func TestProfileKeywordsUnsetVersusEmpty(t *testing.T) {
+func TestProfilePhrasesUnsetVersusEmpty(t *testing.T) {
 	cfg, err := Load(env(map[string]string{"SPEECH_PUBLIC_ORIGIN": "https://example.test"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ProfileSeed.Keywords != "stop,cancel" {
-		t.Fatalf("unset keywords = %q, want the documented default", cfg.ProfileSeed.Keywords)
+	if cfg.ProfileSeed.Phrases != "stop,cancel" {
+		t.Fatalf("unset phrases = %q, want the documented default", cfg.ProfileSeed.Phrases)
 	}
 
 	cfg, err = Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":     "https://example.test",
-		"SPEECH_KWS_SEED_KEYWORDS": "",
+		"SPEECH_PUBLIC_ORIGIN":          "https://example.test",
+		"SPEECH_INTERRUPT_SEED_PHRASES": "",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ProfileSeed.Keywords != "" {
-		t.Fatalf("explicitly empty keywords = %q, want no profile", cfg.ProfileSeed.Keywords)
+	if cfg.ProfileSeed.Phrases != "" {
+		t.Fatalf("explicitly empty phrases = %q, want no profile", cfg.ProfileSeed.Phrases)
 	}
 
 	cfg, err = Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":     "https://example.test",
-		"SPEECH_KWS_SEED_KEYWORDS": "hey assistant",
+		"SPEECH_PUBLIC_ORIGIN":          "https://example.test",
+		"SPEECH_INTERRUPT_SEED_PHRASES": "hey assistant",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ProfileSeed.Keywords != "hey assistant" {
-		t.Fatalf("keywords = %q", cfg.ProfileSeed.Keywords)
+	if cfg.ProfileSeed.Phrases != "hey assistant" {
+		t.Fatalf("phrases = %q", cfg.ProfileSeed.Phrases)
 	}
 }
 
@@ -275,7 +270,6 @@ func TestExplicitValues(t *testing.T) {
 		"SPEECH_DB_PATH":             filepath.Join(base, "data", "speech.db"),
 		"SPEECH_API_TOKEN":           " token ",
 		"SPEECH_AUTH_AUDIENCE":       "speech-custom",
-		"SPEECH_KWS_MODEL_DIR":       "/models/kws",
 		"SPEECH_ASR_MODEL_DIR":       "/models/asr",
 		"SPEECH_TTS_MODEL_DIR":       "/models/tts",
 		"SPEECH_TTS_VOICE_ID":        "voice-x",

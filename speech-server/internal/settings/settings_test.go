@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/store"
 )
 
@@ -55,19 +55,19 @@ func TestSeedsEveryDefinition(t *testing.T) {
 	if got, want := len(policy.All()), len(definitions); got != want {
 		t.Fatalf("settings = %d, definitions = %d", got, want)
 	}
-	if policy.Float("kws_score") != 3.0 || policy.Int("max_sessions") != 4 {
+	if policy.Int("interrupt_confirm_window_ms") != 800 || policy.Int("max_sessions") != 4 {
 		t.Fatalf("defaults = %v", policy.All())
 	}
 }
 
 func TestSeedsFromEnv(t *testing.T) {
 	policy := newSettings(t, openDB(t), map[string]string{
-		"SPEECH_KWS_SCORE":                "4.5",
-		"SPEECH_MAX_SESSIONS":             "8",
-		"SPEECH_MAX_SESSIONS_PER_SUBJECT": "3",
-		"SPEECH_TTS_SPEED":                "1.25",
+		"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS": "1200",
+		"SPEECH_MAX_SESSIONS":                "8",
+		"SPEECH_MAX_SESSIONS_PER_SUBJECT":    "3",
+		"SPEECH_TTS_SPEED":                   "1.25",
 	})
-	if policy.Float("kws_score") != 4.5 || policy.Int("max_sessions") != 8 ||
+	if policy.Int("interrupt_confirm_window_ms") != 1200 || policy.Int("max_sessions") != 8 ||
 		policy.Int("max_sessions_per_subject") != 3 || policy.Float("tts_speed") != 1.25 {
 		t.Fatalf("seeded = %v", policy.All())
 	}
@@ -75,12 +75,12 @@ func TestSeedsFromEnv(t *testing.T) {
 
 func TestOnlyFirstBootSeeds(t *testing.T) {
 	db := openDB(t)
-	first := newSettings(t, db, map[string]string{"SPEECH_KWS_SCORE": "4.5"})
-	if first.Float("kws_score") != 4.5 {
+	first := newSettings(t, db, map[string]string{"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS": "1200"})
+	if first.Int("interrupt_confirm_window_ms") != 1200 {
 		t.Fatalf("first boot = %v", first.All())
 	}
-	second := newSettings(t, db, map[string]string{"SPEECH_KWS_SCORE": "9"})
-	if second.Float("kws_score") != 4.5 {
+	second := newSettings(t, db, map[string]string{"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS": "900"})
+	if second.Int("interrupt_confirm_window_ms") != 1200 {
 		t.Fatalf("second boot overwrote the seed: %v", second.All())
 	}
 }
@@ -89,16 +89,16 @@ func TestDeletedRowStaysDeleted(t *testing.T) {
 	ctx := context.Background()
 	db := openDB(t)
 	newSettings(t, db, nil)
-	if _, err := db.DeleteSetting(ctx, "kws_score"); err != nil {
+	if _, err := db.DeleteSetting(ctx, "interrupt_confirm_window_ms"); err != nil {
 		t.Fatal(err)
 	}
-	policy := newSettings(t, db, map[string]string{"SPEECH_KWS_SCORE": "9"})
+	policy := newSettings(t, db, map[string]string{"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS": "900"})
 	// The missing row is the definition default in memory and is never
 	// re-inserted.
-	if policy.Float("kws_score") != 3.0 {
-		t.Fatalf("kws_score = %v, want the default", policy.Float("kws_score"))
+	if got := policy.Int("interrupt_confirm_window_ms"); got != 800 {
+		t.Fatalf("interrupt_confirm_window_ms = %d, want the default", got)
 	}
-	stored, err := db.GetSetting(ctx, "kws_score")
+	stored, err := db.GetSetting(ctx, "interrupt_confirm_window_ms")
 	if err != nil || stored != nil {
 		t.Fatalf("deleted row resurrected: %v, %v", stored, err)
 	}
@@ -108,12 +108,12 @@ func TestInvalidSeedFailsAtomically(t *testing.T) {
 	ctx := context.Background()
 	db := openDB(t)
 	cases := map[string]map[string]string{
-		"not-a-number":   {"SPEECH_KWS_SCORE": "nope"},
+		"not-a-number":   {"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS": "nope"},
 		"out-of-range":   {"SPEECH_MAX_SESSIONS": "0"},
 		"fractional-int": {"SPEECH_MAX_SESSIONS": "2.5"},
 		"cross-field": {
-			"SPEECH_KWS_CONFIRM_WINDOW_MS":  "200",
-			"SPEECH_KWS_CONFIRM_SILENCE_MS": "300",
+			"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS":  "200",
+			"SPEECH_INTERRUPT_CONFIRM_SILENCE_MS": "300",
 		},
 		"subject-cap": {
 			"SPEECH_MAX_SESSIONS":             "2",
@@ -166,20 +166,20 @@ func TestUpdateValidatesAndPersists(t *testing.T) {
 	db := openDB(t)
 	policy := newSettings(t, db, nil)
 
-	updated, err := policy.Update(ctx, Patch{"kws_score": raw("5.5"), "max_sessions": raw("6")})
-	if err != nil || updated["kws_score"] != 5.5 || updated["max_sessions"] != int64(6) {
+	updated, err := policy.Update(ctx, Patch{"interrupt_confirm_window_ms": raw("1200"), "max_sessions": raw("6")})
+	if err != nil || updated["interrupt_confirm_window_ms"] != int64(1200) || updated["max_sessions"] != int64(6) {
 		t.Fatalf("update = %v, %v", updated, err)
 	}
 	reloaded := newSettings(t, db, nil)
-	if reloaded.Float("kws_score") != 5.5 || reloaded.Int("max_sessions") != 6 {
+	if reloaded.Int("interrupt_confirm_window_ms") != 1200 || reloaded.Int("max_sessions") != 6 {
 		t.Fatalf("reloaded = %v", reloaded.All())
 	}
 
 	for name, patch := range map[string]Patch{
 		"unknown":        {"not_a_setting": raw("1")},
 		"empty":          {},
-		"wrong-type":     {"kws_score": raw(`"loud"`)},
-		"out-of-range":   {"kws_score": raw("11")},
+		"wrong-type":     {"interrupt_confirm_window_ms": raw(`"loud"`)},
+		"out-of-range":   {"interrupt_confirm_window_ms": raw("11")},
 		"fractional-int": {"max_sessions": raw("2.5")},
 		"cross-field":    {"max_sessions": raw("1"), "max_sessions_per_subject": raw("2")},
 	} {
@@ -189,7 +189,7 @@ func TestUpdateValidatesAndPersists(t *testing.T) {
 			}
 		})
 	}
-	if policy.Float("kws_score") != 5.5 || policy.Int("max_sessions") != 6 {
+	if policy.Int("interrupt_confirm_window_ms") != 1200 || policy.Int("max_sessions") != 6 {
 		t.Fatal("a rejected update changed a value")
 	}
 }
@@ -215,51 +215,48 @@ func TestDefinitionsJSON(t *testing.T) {
 		t.Fatalf("definition JSON = %s, want %s", encoded, want)
 	}
 	encoded, err = json.Marshal(Definition{
-		Key: "kws_threshold", Label: "KWS detection threshold",
-		Type: KindFloat, Default: 0.1, Min: 0, Max: 1,
+		Key: "tts_speed", Label: "TTS speaking speed",
+		Type: KindFloat, Default: 1.0, Min: 0.5, Max: 2.0,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(encoded), `"type":"float"`) ||
-		!strings.Contains(string(encoded), `"default":0.1`) {
+		!strings.Contains(string(encoded), `"default":1`) {
 		t.Fatalf("float definition JSON = %s", encoded)
 	}
 }
 
 func TestProfileFromSeed(t *testing.T) {
 	profile, err := ProfileFromSeed(config.ProfileSeed{
-		ID: "interrupt", Label: "Interrupt", Purpose: "interrupt",
-		Keywords: "stop, cancel", Match: "standalone", Confirm: "asr",
+		ID: "interrupt", Label: "Interrupt",
+		Phrases: "stop, cancel",
 	})
 	if err != nil || profile == nil {
 		t.Fatalf("profile = %+v, %v", profile, err)
 	}
-	if profile.ID != "interrupt" || !profile.Enabled || profile.Revision != 1 ||
-		len(profile.Keywords) != 2 || profile.Keywords[1] != "cancel" {
+	if profile.ID != "interrupt" || !profile.Enabled ||
+		len(profile.Phrases) != 2 || profile.Phrases[1] != "cancel" {
 		t.Fatalf("profile = %+v", profile)
 	}
 
-	empty, err := ProfileFromSeed(config.ProfileSeed{Keywords: " , "})
+	empty, err := ProfileFromSeed(config.ProfileSeed{Phrases: " , "})
 	if err != nil || empty != nil {
 		t.Fatalf("empty seed = %+v, %v", empty, err)
 	}
 
 	valid := config.ProfileSeed{
-		ID: "interrupt", Label: "Interrupt", Purpose: "interrupt",
-		Keywords: "stop", Match: "standalone", Confirm: "asr",
+		ID: "interrupt", Label: "Interrupt",
+		Phrases: "stop",
 	}
 	for name, mutate := range map[string]func(*config.ProfileSeed){
 		"bad-id":       func(s *config.ProfileSeed) { s.ID = "Interrupt!" },
 		"empty-label":  func(s *config.ProfileSeed) { s.Label = " " },
-		"bad-purpose":  func(s *config.ProfileSeed) { s.Purpose = "routing" },
-		"bad-match":    func(s *config.ProfileSeed) { s.Match = "fuzzy" },
-		"bad-confirm":  func(s *config.ProfileSeed) { s.Confirm = "always" },
-		"bad-char":     func(s *config.ProfileSeed) { s.Keywords = "stop!" },
-		"too-long":     func(s *config.ProfileSeed) { s.Keywords = strings.Repeat("a", 65) },
-		"duplicate":    func(s *config.ProfileSeed) { s.Keywords = "stop,STOP" },
-		"duplicate-id": func(s *config.ProfileSeed) { s.Keywords = "stop watch,stop-watch" },
-		"too-many":     func(s *config.ProfileSeed) { s.Keywords = strings.TrimSuffix(strings.Repeat("a,", 33), ",") },
+		"bad-char":     func(s *config.ProfileSeed) { s.Phrases = "stop!" },
+		"too-long":     func(s *config.ProfileSeed) { s.Phrases = strings.Repeat("a", 65) },
+		"duplicate":    func(s *config.ProfileSeed) { s.Phrases = "stop,STOP" },
+		"duplicate-id": func(s *config.ProfileSeed) { s.Phrases = "stop watch,stop-watch" },
+		"too-many":     func(s *config.ProfileSeed) { s.Phrases = strings.TrimSuffix(strings.Repeat("a,", 33), ",") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			seed := valid
@@ -273,16 +270,16 @@ func TestProfileFromSeed(t *testing.T) {
 
 func TestProfileFromSeedCommaSeparatesPhrases(t *testing.T) {
 	profile, err := ProfileFromSeed(config.ProfileSeed{
-		ID: "interrupt", Label: "Interrupt", Purpose: "interrupt",
-		Keywords: "stop, the music", Match: "standalone", Confirm: "asr",
+		ID: "interrupt", Label: "Interrupt",
+		Phrases: "stop, the music",
 	})
 	if err != nil || profile == nil {
 		t.Fatalf("profile = %+v, %v", profile, err)
 	}
-	if len(profile.Keywords) != 2 || profile.Keywords[0] != "stop" || profile.Keywords[1] != "the music" {
-		t.Fatalf("keywords = %q", profile.Keywords)
+	if len(profile.Phrases) != 2 || profile.Phrases[0] != "stop" || profile.Phrases[1] != "the music" {
+		t.Fatalf("phrases = %q", profile.Phrases)
 	}
-	for _, phrase := range profile.Keywords {
+	for _, phrase := range profile.Phrases {
 		if strings.Contains(phrase, ",") {
 			t.Fatalf("seeded phrase %q contains the list separator", phrase)
 		}
@@ -291,13 +288,13 @@ func TestProfileFromSeedCommaSeparatesPhrases(t *testing.T) {
 
 func TestProfileFromSeedWrapsValidationError(t *testing.T) {
 	_, err := ProfileFromSeed(config.ProfileSeed{
-		ID: "interrupt", Label: "Interrupt", Purpose: "interrupt",
-		Keywords: "stop watch,stop-watch", Match: "standalone", Confirm: "asr",
+		ID: "interrupt", Label: "Interrupt",
+		Phrases: "stop watch,stop-watch",
 	})
-	if !errors.Is(err, keywords.ErrInvalidProfile) {
+	if !errors.Is(err, phrases.ErrInvalidProfile) {
 		t.Fatalf("err = %v, want ErrInvalidProfile", err)
 	}
-	if !strings.Contains(err.Error(), `keyword profile seed "interrupt"`) {
+	if !strings.Contains(err.Error(), `phrase profile seed "interrupt"`) {
 		t.Fatalf("err = %v, want seed context", err)
 	}
 }

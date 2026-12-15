@@ -1,6 +1,6 @@
-// Package models validates the required speech-server model files for the
-// KWS, ASR, and TTS model sets. It never loads models; model loading belongs
-// to the recognizer, keyword, and TTS packages.
+// Package models validates the required speech-server model files for the ASR
+// and TTS model sets. It never loads models; model loading belongs to the
+// recognizer and TTS packages.
 package models
 
 import (
@@ -8,16 +8,6 @@ import (
 	"os"
 	"path/filepath"
 )
-
-// KWSModelFiles lists the required KWS model files in the KWS model
-// directory.
-var KWSModelFiles = []string{
-	"bpe.model",
-	"tokens.txt",
-	"encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-	"decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-	"joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-}
 
 // ASRModelFiles lists the required ASR model files in the ASR model
 // directory.
@@ -40,7 +30,7 @@ type Paths struct {
 // ModelFileError reports a required model file that is missing, is not a
 // regular file, or is empty.
 type ModelFileError struct {
-	// Role is the model set the file belongs to: "kws", "asr", or "tts".
+	// Role is the model set the file belongs to: "asr" or "tts".
 	Role string
 	// Dir is the absolute model directory containing the file.
 	Dir string
@@ -55,12 +45,6 @@ type ModelFileError struct {
 func (e *ModelFileError) Error() string {
 	return fmt.Sprintf("model role %s: file %q in directory %q: %s",
 		e.Role, e.Name, e.Dir, e.Reason)
-}
-
-// ValidateKWS validates the KWS model directory and returns the absolute
-// paths of the required KWS model files.
-func ValidateKWS(dir string) (Paths, error) {
-	return validateModelSet("kws", dir, KWSModelFiles)
 }
 
 // ValidateASR validates the ASR model directory and returns the absolute

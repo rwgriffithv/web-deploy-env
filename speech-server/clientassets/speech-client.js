@@ -38,7 +38,7 @@
   var TTS_BUSY_RETRIES = 2;
   var TTS_BUSY_DELAY_MS = 750;
   var MAX_TTS_ERROR_BODY_BYTES = 64 * 1024;
-  var KEYWORD_PROFILE_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+  var PHRASE_PROFILE_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
   var DEFAULT_WORKLET_URL = '/speech/client/v1/capture-worklet.js';
 
   function speechError(code, message, extra) {
@@ -88,13 +88,13 @@
     if (!isObject(raw)) {
       throw speechError('invalid_capability_response', 'Capability response must be an object.');
     }
-    assertKnownKeys(raw, ['stt', 'kws', 'tts', 'modes'], 'Capability response');
+    assertKnownKeys(raw, ['stt', 'interrupt', 'tts', 'modes'], 'Capability response');
     if (!Array.isArray(raw.modes)) {
       throw speechError('invalid_capability_response', 'Capability response modes must be an array.');
     }
     var modes = [];
     raw.modes.forEach(function (mode) {
-      if (mode !== 'stt' && mode !== 'kws') {
+      if (mode !== 'stt' && mode !== 'interrupt') {
         throw speechError('invalid_capability_response', 'Capability response has an invalid mode.');
       }
       if (modes.indexOf(mode) !== -1) {
@@ -119,22 +119,22 @@
         maxSessionSeconds: raw.stt.maxSessionSeconds
       };
     }
-    if (raw.kws !== undefined) {
-      if (!isObject(raw.kws)) {
-        throw speechError('invalid_capability_response', 'Capability response kws must be an object.');
+    if (raw.interrupt !== undefined) {
+      if (!isObject(raw.interrupt)) {
+        throw speechError('invalid_capability_response', 'Capability response interrupt must be an object.');
       }
-      assertKnownKeys(raw.kws, ['token', 'expiresAt', 'keywordProfile', 'maxSessionSeconds'], 'Capability response kws');
-      if (typeof raw.kws.token !== 'string' || raw.kws.token === '' ||
-          !isPositiveNumber(raw.kws.expiresAt) || !isPositiveNumber(raw.kws.maxSessionSeconds) ||
-          typeof raw.kws.keywordProfile !== 'string' ||
-          !KEYWORD_PROFILE_PATTERN.test(raw.kws.keywordProfile)) {
-        throw speechError('invalid_capability_response', 'Capability response kws is invalid.');
+      assertKnownKeys(raw.interrupt, ['token', 'expiresAt', 'phraseProfile', 'maxSessionSeconds'], 'Capability response interrupt');
+      if (typeof raw.interrupt.token !== 'string' || raw.interrupt.token === '' ||
+          !isPositiveNumber(raw.interrupt.expiresAt) || !isPositiveNumber(raw.interrupt.maxSessionSeconds) ||
+          typeof raw.interrupt.phraseProfile !== 'string' ||
+          !PHRASE_PROFILE_PATTERN.test(raw.interrupt.phraseProfile)) {
+        throw speechError('invalid_capability_response', 'Capability response interrupt is invalid.');
       }
-      parsed.kws = {
-        token: raw.kws.token,
-        expiresAt: raw.kws.expiresAt,
-        keywordProfile: raw.kws.keywordProfile,
-        maxSessionSeconds: raw.kws.maxSessionSeconds
+      parsed.interrupt = {
+        token: raw.interrupt.token,
+        expiresAt: raw.interrupt.expiresAt,
+        phraseProfile: raw.interrupt.phraseProfile,
+        maxSessionSeconds: raw.interrupt.maxSessionSeconds
       };
     }
     if (raw.tts !== undefined) {
@@ -158,7 +158,7 @@
     // The modes array is authoritative: a recognition capability without its
     // mode, or a mode without its capability, is drift and fails closed.
     if (!!parsed.stt !== (modes.indexOf('stt') !== -1) ||
-        !!parsed.kws !== (modes.indexOf('kws') !== -1)) {
+        !!parsed.interrupt !== (modes.indexOf('interrupt') !== -1)) {
       throw speechError('invalid_capability_response', 'Capability response modes do not match its capabilities.');
     }
     return parsed;
@@ -167,7 +167,7 @@
   function decideFeatureSupport(enabled, support) {
     var result = {
       stt: !!enabled.stt,
-      kws: !!enabled.kws,
+      interrupt: !!enabled.interrupt,
       tts: !!enabled.tts,
       notices: []
     };
@@ -180,12 +180,12 @@
           message: 'Speech recognition requires Opus audio capture, which this browser does not support.'
         });
       }
-      if (result.kws) {
-        result.kws = false;
+      if (result.interrupt) {
+        result.interrupt = false;
         result.notices.push({
           code: 'opus_capture_unsupported',
-          feature: 'kws',
-          message: 'Keyword detection requires Opus audio capture, which this browser does not support.'
+          feature: 'interrupt',
+          message: 'Interruption requires Opus audio capture, which this browser does not support.'
         });
       }
     }
@@ -203,12 +203,12 @@
   function applyCapabilities(enabled, config, capabilities) {
     var result = {
       stt: false,
-      kws: false,
+      interrupt: false,
       tts: false,
       sttCapability: null,
-      kwsCapability: null,
+      interruptCapability: null,
       ttsCapability: null,
-      keywordProfile: '',
+      phraseProfile: '',
       notices: []
     };
     if (enabled.stt) {
@@ -223,23 +223,23 @@
         });
       }
     }
-    if (enabled.kws) {
-      if (!capabilities.kws || capabilities.modes.indexOf('kws') === -1) {
+    if (enabled.interrupt) {
+      if (!capabilities.interrupt || capabilities.modes.indexOf('interrupt') === -1) {
         result.notices.push({
           code: 'capability_missing',
-          feature: 'kws',
-          message: 'Keyword detection is not available for this deployment.'
+          feature: 'interrupt',
+          message: 'Interruption is not available for this deployment.'
         });
-      } else if (config.kws.profile && config.kws.profile !== capabilities.kws.keywordProfile) {
+      } else if (config.interrupt.profile && config.interrupt.profile !== capabilities.interrupt.phraseProfile) {
         result.notices.push({
-          code: 'keyword_profile_mismatch',
-          feature: 'kws',
-          message: 'Keyword detection was disabled because the configured profile does not match the deployment.'
+          code: 'phrase_profile_mismatch',
+          feature: 'interrupt',
+          message: 'Interruption was disabled because the configured profile does not match the deployment.'
         });
       } else {
-        result.kws = true;
-        result.kwsCapability = capabilities.kws;
-        result.keywordProfile = capabilities.kws.keywordProfile;
+        result.interrupt = true;
+        result.interruptCapability = capabilities.interrupt;
+        result.phraseProfile = capabilities.interrupt.phraseProfile;
       }
     }
     if (enabled.tts) {
@@ -261,6 +261,11 @@
     if (!isObject(options)) {
       throw speechError('invalid_config', 'Speech controller options must be an object.');
     }
+    Object.keys(options).forEach(function (key) {
+      if (['capabilityUrl', 'capabilityHeaders', 'workletUrl', 'onNotice', 'stt', 'interrupt', 'tts'].indexOf(key) === -1) {
+        throw speechError('invalid_config', 'Speech controller options contain an unknown field.');
+      }
+    });
     if (typeof options.capabilityUrl !== 'string' || options.capabilityUrl === '') {
       throw speechError('invalid_config', 'Speech controller requires a capabilityUrl.');
     }
@@ -270,7 +275,7 @@
       workletUrl: typeof options.workletUrl === 'string' ? options.workletUrl : '',
       onNotice: options.onNotice,
       stt: { enabled: false, onPartial: null, onFinal: null },
-      kws: { enabled: false, profile: '', duringTts: true, onKeyword: null },
+      interrupt: { enabled: false, profile: '', duringTts: true, onPhrase: null },
       tts: { enabled: false, interrupt: true, onError: null }
     };
     if (options.capabilityHeaders !== undefined) {
@@ -301,21 +306,21 @@
       config.stt.onPartial = options.stt.onPartial || null;
       config.stt.onFinal = options.stt.onFinal || null;
     }
-    if (options.kws !== undefined) {
-      if (!isObject(options.kws)) {
-        throw speechError('invalid_config', 'kws must be an object.');
+    if (options.interrupt !== undefined) {
+      if (!isObject(options.interrupt)) {
+        throw speechError('invalid_config', 'interrupt must be an object.');
       }
-      if (options.kws.profile !== undefined &&
-          (typeof options.kws.profile !== 'string' || !KEYWORD_PROFILE_PATTERN.test(options.kws.profile))) {
-        throw speechError('invalid_config', 'kws.profile is invalid.');
+      if (options.interrupt.profile !== undefined &&
+          (typeof options.interrupt.profile !== 'string' || !PHRASE_PROFILE_PATTERN.test(options.interrupt.profile))) {
+        throw speechError('invalid_config', 'interrupt.profile is invalid.');
       }
-      if (options.kws.onKeyword !== undefined && typeof options.kws.onKeyword !== 'function') {
-        throw speechError('invalid_config', 'kws.onKeyword must be a function.');
+      if (options.interrupt.onPhrase !== undefined && typeof options.interrupt.onPhrase !== 'function') {
+        throw speechError('invalid_config', 'interrupt.onPhrase must be a function.');
       }
-      config.kws.enabled = options.kws.enabled !== false;
-      config.kws.profile = options.kws.profile || '';
-      config.kws.duringTts = options.kws.duringTts !== false;
-      config.kws.onKeyword = options.kws.onKeyword || null;
+      config.interrupt.enabled = options.interrupt.enabled !== false;
+      config.interrupt.profile = options.interrupt.profile || '';
+      config.interrupt.duringTts = options.interrupt.duringTts !== false;
+      config.interrupt.onPhrase = options.interrupt.onPhrase || null;
     }
     if (options.tts !== undefined) {
       if (!isObject(options.tts)) {
@@ -483,9 +488,9 @@
     var lifecycle = 0;
     var starting = null;
     var started = false;
-    var feature = { stt: false, kws: false, tts: false };
-    var selected = { stt: null, kws: null, tts: null };
-    var keywordProfile = '';
+    var feature = { stt: false, interrupt: false, tts: false };
+    var selected = { stt: null, interrupt: null, tts: null };
+    var phraseProfile = '';
     var notices = [];
     var aecOk = false;
     var monitorDuringTts = false;
@@ -546,16 +551,16 @@
     }
 
     function computeDesiredMode() {
-      if (!feature.stt && !feature.kws) {
+      if (!feature.stt && !feature.interrupt) {
         return null;
       }
-      if (ttsActive && monitorDuringTts && feature.kws) {
-        return 'kws';
+      if (ttsActive && monitorDuringTts && feature.interrupt) {
+        return 'interrupt';
       }
       if (feature.stt) {
         return 'stt';
       }
-      return 'kws';
+      return 'interrupt';
     }
 
     function shouldSendAudio() {
@@ -732,14 +737,14 @@
       }
       var settings = typeof micTrack.getSettings === 'function' ? micTrack.getSettings() : {};
       aecOk = !!(settings && settings.echoCancellation === true);
-      if (!aecOk && feature.kws && feature.tts) {
+      if (!aecOk && feature.interrupt && feature.tts) {
         emitNotice({
           code: 'aec_unavailable',
-          feature: 'kws',
+          feature: 'interrupt',
           message: 'Interruption is disabled because echo cancellation is unavailable; dictation remains half-duplex.'
         });
       }
-      monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
+      monitorDuringTts = aecOk && feature.interrupt && config.interrupt.duringTts;
 
       var track = micTrack;
       track.addEventListener('ended', function () {
@@ -872,7 +877,7 @@
         return;
       }
       if (event.type === 'ready') {
-        if (event.mode !== 'stt' && event.mode !== 'kws') {
+        if (event.mode !== 'stt' && event.mode !== 'interrupt') {
           return;
         }
         connection.mode = event.mode;
@@ -906,8 +911,8 @@
         }
         return;
       }
-      if (event.type === 'keyword') {
-        if (connection.mode !== 'kws' || !connection.ready) {
+      if (event.type === 'phrase') {
+        if (connection.mode !== 'interrupt' || !connection.ready) {
           return;
         }
         if (ttsActive && !monitorDuringTts) {
@@ -919,7 +924,11 @@
         if (ttsActive && monitorDuringTts && config.tts.interrupt) {
           stopSpeaking('interrupted');
         }
-        invoke(config.kws.onKeyword, { profile: event.profile, id: event.id });
+        invoke(config.interrupt.onPhrase, {
+          profile: event.profile,
+          id: event.id,
+          phrase: typeof event.phrase === 'string' ? event.phrase : ''
+        });
         return;
       }
       if (event.type === 'pong') {
@@ -1011,8 +1020,8 @@
         if (feature.stt && selected.stt) {
           protocols.push('bearer.' + selected.stt.token);
         }
-        if (feature.kws && selected.kws) {
-          protocols.push('bearer.' + selected.kws.token);
+        if (feature.interrupt && selected.interrupt) {
+          protocols.push('bearer.' + selected.interrupt.token);
         }
         var desired = computeDesiredMode();
         if (!desired) {
@@ -1070,8 +1079,8 @@
             sampleRate: OPUS_SAMPLE_RATE,
             frameMs: CAPTURE_FRAME_MS
           };
-          if (feature.kws) {
-            start.keywordProfile = keywordProfile;
+          if (feature.interrupt) {
+            start.phraseProfile = phraseProfile;
           }
           sendControl(connection, start);
         };
@@ -1089,7 +1098,7 @@
     }
 
     function scheduleReconnect(immediate) {
-      if (!started || recognition.halted || recognition.reconnectTimer || !feature.stt && !feature.kws) {
+      if (!started || recognition.halted || recognition.reconnectTimer || !feature.stt && !feature.interrupt) {
         return;
       }
       var gen = lifecycle;
@@ -1108,7 +1117,7 @@
           return;
         }
         recognition.reconnectTimer = 0;
-        if (!started || recognition.halted || (!feature.stt && !feature.kws)) {
+        if (!started || recognition.halted || (!feature.stt && !feature.interrupt)) {
           return;
         }
         try {
@@ -1116,27 +1125,27 @@
           if (gen !== lifecycle) {
             return;
           }
-          var applied = applyCapabilities({ stt: feature.stt, kws: feature.kws, tts: feature.tts }, config, refreshed);
+          var applied = applyCapabilities({ stt: feature.stt, interrupt: feature.interrupt, tts: feature.tts }, config, refreshed);
           if (applied.notices.length > 0) {
             applied.notices.forEach(emitNotice);
           }
-          if (!applied.stt && !applied.kws) {
+          if (!applied.stt && !applied.interrupt) {
             feature.stt = false;
-            feature.kws = false;
+            feature.interrupt = false;
             recognition.halted = true;
             stopCapture();
             return;
           }
           feature.stt = applied.stt;
-          feature.kws = applied.kws;
+          feature.interrupt = applied.interrupt;
           feature.tts = applied.tts;
           selected = {
             stt: applied.sttCapability,
-            kws: applied.kwsCapability,
+            interrupt: applied.interruptCapability,
             tts: applied.ttsCapability
           };
-          keywordProfile = applied.keywordProfile;
-          monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
+          phraseProfile = applied.phraseProfile;
+          monitorDuringTts = aecOk && feature.interrupt && config.interrupt.duringTts;
           await connectRecognition(gen);
           if (gen !== lifecycle) {
             return;
@@ -1159,11 +1168,11 @@
     }
 
     function disableRecognition(code, message) {
-      if (!feature.stt && !feature.kws) {
+      if (!feature.stt && !feature.interrupt) {
         return;
       }
       feature.stt = false;
-      feature.kws = false;
+      feature.interrupt = false;
       recognition.halted = true;
       stopCapture();
       if (feature.tts) {
@@ -1177,7 +1186,7 @@
 
     function startTtsMode() {
       ttsActive = true;
-      monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
+      monitorDuringTts = aecOk && feature.interrupt && config.interrupt.duringTts;
       syncMode();
     }
 
@@ -1595,8 +1604,8 @@
       recognition.disconnectNotice = false;
       recognition.reconnectAttempt = 0;
       notices = [];
-      selected = { stt: null, kws: null, tts: null };
-      keywordProfile = '';
+      selected = { stt: null, interrupt: null, tts: null };
+      phraseProfile = '';
       aecOk = false;
     }
 
@@ -1604,9 +1613,9 @@
       return {
         started: started,
         stt: feature.stt,
-        kws: feature.kws,
+        interrupt: feature.interrupt,
         tts: feature.tts,
-        speech: feature.stt || feature.kws || feature.tts,
+        speech: feature.stt || feature.interrupt || feature.tts,
         mode: recognition.connection ? recognition.connection.mode : null,
         speaking: ttsActive,
         aec: aecOk,
@@ -1617,14 +1626,14 @@
     async function startInternal() {
       var gen = ++lifecycle;
       started = false;
-      feature = { stt: false, kws: false, tts: false };
+      feature = { stt: false, interrupt: false, tts: false };
       var configured = {
         stt: config.stt.enabled,
-        kws: config.kws.enabled,
+        interrupt: config.interrupt.enabled,
         tts: config.tts.enabled
       };
       var captureSupported = false;
-      if (configured.stt || configured.kws) {
+      if (configured.stt || configured.interrupt) {
         captureSupported = await detectCaptureSupport(global);
       }
       if (gen !== lifecycle) {
@@ -1642,7 +1651,7 @@
         playback: playbackSupported
       });
       gated.notices.forEach(emitNotice);
-      if (!gated.stt && !gated.kws && !gated.tts) {
+      if (!gated.stt && !gated.interrupt && !gated.tts) {
         return status();
       }
       var capabilities = await fetchCapabilities(gen);
@@ -1651,22 +1660,22 @@
       }
       var applied = applyCapabilities({
         stt: gated.stt,
-        kws: gated.kws,
+        interrupt: gated.interrupt,
         tts: gated.tts
       }, config, capabilities);
       applied.notices.forEach(emitNotice);
-      feature = { stt: applied.stt, kws: applied.kws, tts: applied.tts };
+      feature = { stt: applied.stt, interrupt: applied.interrupt, tts: applied.tts };
       selected = {
         stt: applied.sttCapability,
-        kws: applied.kwsCapability,
+        interrupt: applied.interruptCapability,
         tts: applied.ttsCapability
       };
-      keywordProfile = applied.keywordProfile;
-      if (!feature.stt && !feature.kws && !feature.tts) {
+      phraseProfile = applied.phraseProfile;
+      if (!feature.stt && !feature.interrupt && !feature.tts) {
         return status();
       }
       started = true;
-      if (feature.stt || feature.kws) {
+      if (feature.stt || feature.interrupt) {
         try {
           await startCapture(gen);
         } catch (error) {
@@ -1680,7 +1689,7 @@
             ? 'Microphone access is unavailable; dictation is disabled.'
             : 'Speech capture could not be started; dictation is disabled.';
           feature.stt = false;
-          feature.kws = false;
+          feature.interrupt = false;
           stopCapture();
           emitNotice({
             code: error.code === 'microphone_unavailable' ? 'microphone_unavailable' : 'capture_unavailable',
@@ -1692,8 +1701,8 @@
       if (gen !== lifecycle) {
         throw speechError('aborted', 'Speech start was cancelled.');
       }
-      if (feature.stt || feature.kws) {
-        monitorDuringTts = aecOk && feature.kws && config.kws.duringTts;
+      if (feature.stt || feature.interrupt) {
+        monitorDuringTts = aecOk && feature.interrupt && config.interrupt.duringTts;
         try {
           await connectRecognition(gen);
         } catch (error) {
@@ -1703,7 +1712,7 @@
           disableRecognition('recognition_unavailable', 'Speech recognition is unavailable; dictation is disabled.');
         }
       }
-      if (!feature.stt && !feature.kws && !feature.tts) {
+      if (!feature.stt && !feature.interrupt && !feature.tts) {
         started = false;
         stopCapture();
       }
@@ -1735,7 +1744,7 @@
       started = false;
       starting = null;
       cleanupAll();
-      feature = { stt: false, kws: false, tts: false };
+      feature = { stt: false, interrupt: false, tts: false };
     }
 
     return {

@@ -3,17 +3,18 @@ package httpapi_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/httpapi"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/keywords"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/store"
@@ -21,8 +22,7 @@ import (
 
 const (
 	testToken    = "test-management-token"
-	fixtureDir   = "../../testdata/kws"
-	validProfile = `{"label":"Interrupt","purpose":"interrupt","match":"standalone","confirm":"asr","enabled":true,"keywords":["stop","cancel"]}`
+	validProfile = `{"label":"Interrupt","enabled":true,"phrases":["stop","cancel"]}`
 )
 
 type contractWire struct {
@@ -76,18 +76,11 @@ func newTestAPIWithLogger(
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiler, err := keywords.NewCompiler(
-		filepath.Join(fixtureDir, "bpe.model"),
-		filepath.Join(fixtureDir, "tokens.txt"),
-	)
+	profileService, err := profiles.New(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	profileService, err := profiles.New(db, compiler)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := profileService.Load(ctx, policy.Float("kws_score"), policy.Float("kws_threshold")); err != nil {
+	if err := profileService.Load(ctx); err != nil {
 		t.Fatal(err)
 	}
 	server, err := httpapi.New(httpapi.Deps{
@@ -167,7 +160,7 @@ func TestCapabilityContract(t *testing.T) {
 	if contract.Version != 1 || contract.Audience != "speech" || len(contract.Purposes) != 2 {
 		t.Fatalf("contract = %+v", contract)
 	}
-	if contract.Purposes[0].Name != "speech_stt" || contract.Purposes[1].Name != "speech_kws" {
+	if contract.Purposes[0].Name != "speech_stt" || contract.Purposes[1].Name != "speech_interrupt" {
 		t.Fatalf("purposes = %+v", contract.Purposes)
 	}
 }
@@ -184,7 +177,7 @@ func TestSettingsGet(t *testing.T) {
 			Key string `json:"key"`
 		} `json:"definitions"`
 	}](t, recorder)
-	if body.Settings["kws_score"] != 3.0 || body.Settings["kws_threshold"] != 0.1 {
+	if body.Settings["interrupt_confirm_window_ms"] != 800.0 || body.Settings["interrupt_ring_buffer_ms"] != 2000.0 {
 		t.Fatalf("settings = %v", body.Settings)
 	}
 	if len(body.Definitions) == 0 || body.Definitions[0].Key == "" {
@@ -192,73 +185,38 @@ func TestSettingsGet(t *testing.T) {
 	}
 }
 
-func TestSettingsPatchRecompilesProfiles(t *testing.T) {
+// TestSettingsPatchLeavesProfilesAlone pins the ASR-only contract: no settings
+// write recompiles, bumps, or otherwise mutates a stored phrase profile.
+func TestSettingsPatchLeavesProfilesAlone(t *testing.T) {
 	api := newTestAPI(t, testToken)
-	recorder := api.do(t, http.MethodPut, "/speech/api/v1/keyword-profiles/interrupt", testToken, validProfile)
+	recorder := api.do(t, http.MethodPut, "/speech/api/v1/phrase-profiles/interrupt", testToken, validProfile)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("put status = %d: %s", recorder.Code, recorder.Body)
 	}
-	snapshot, _ := api.profiles.Snapshot("interrupt")
-	before := snapshot.Buffer.Revision()
+	before, _ := api.profiles.Snapshot("interrupt")
+	if before == nil {
+		t.Fatal("missing snapshot")
+	}
 
-	recorder = api.do(t, http.MethodPatch, "/speech/api/v1/settings", testToken, `{"kws_score":4.5}`)
+	recorder = api.do(t, http.MethodPatch, "/speech/api/v1/settings", testToken, `{"interrupt_confirm_window_ms":1200}`)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("patch status = %d: %s", recorder.Code, recorder.Body)
 	}
-	if got := api.settings.Float("kws_score"); got != 4.5 {
-		t.Fatalf("kws_score = %v", got)
+	if got := api.settings.Int("interrupt_confirm_window_ms"); got != 1200 {
+		t.Fatalf("interrupt_confirm_window_ms = %d", got)
 	}
 	after, _ := api.profiles.Snapshot("interrupt")
-	if after.Buffer.Revision() != before+1 {
-		t.Fatalf("buffer revision = %d, want %d", after.Buffer.Revision(), before+1)
-	}
-	stored, err := api.db.KeywordProfile(context.Background(), "interrupt")
-	if err != nil || stored == nil {
-		t.Fatal(err)
-	}
-	if stored.Revision != 2 {
-		t.Fatalf("stored revision = %d", stored.Revision)
-	}
-	afterRevision := after.Buffer.Revision()
-
-	// A setting that does not change the compiled keyword lines leaves the
-	// compile buffers and their revisions alone.
-	recorder = api.do(t, http.MethodPatch, "/speech/api/v1/settings", testToken, `{"max_sessions":8}`)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("unrelated patch status = %d: %s", recorder.Code, recorder.Body)
-	}
-	if got := api.settings.Int("max_sessions"); got != 8 {
-		t.Fatalf("max_sessions = %d", got)
-	}
-	unchanged, _ := api.profiles.Snapshot("interrupt")
-	if unchanged.Buffer.Revision() != afterRevision {
-		t.Fatalf("unrelated patch bumped buffer revision to %d", unchanged.Buffer.Revision())
-	}
-
-	// A threshold change recompiles and bumps both counters.
-	recorder = api.do(t, http.MethodPatch, "/speech/api/v1/settings", testToken, `{"kws_threshold":0.2}`)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("threshold patch status = %d: %s", recorder.Code, recorder.Body)
-	}
-	thresholded, _ := api.profiles.Snapshot("interrupt")
-	if thresholded.Buffer.Revision() != afterRevision+1 {
-		t.Fatalf("threshold buffer revision = %d, want %d", thresholded.Buffer.Revision(), afterRevision+1)
-	}
-	stored, err = api.db.KeywordProfile(context.Background(), "interrupt")
-	if err != nil || stored == nil {
-		t.Fatal(err)
-	}
-	if stored.Revision != 3 {
-		t.Fatalf("stored revision after threshold = %d", stored.Revision)
+	if after == nil || !slices.Equal(before.Profile.Phrases, after.Profile.Phrases) {
+		t.Fatalf("profile changed: before=%+v after=%+v", before, after)
 	}
 
 	// A rejected patch changes nothing.
-	recorder = api.do(t, http.MethodPatch, "/speech/api/v1/settings", testToken, `{"kws_score":99}`)
+	recorder = api.do(t, http.MethodPatch, "/speech/api/v1/settings", testToken, `{"interrupt_confirm_window_ms":99}`)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("invalid patch status = %d", recorder.Code)
 	}
-	if got := api.settings.Float("kws_score"); got != 4.5 {
-		t.Fatalf("kws_score after invalid patch = %v", got)
+	if got := api.settings.Int("interrupt_confirm_window_ms"); got != 1200 {
+		t.Fatalf("interrupt_confirm_window_ms after invalid patch = %d", got)
 	}
 }
 
@@ -266,8 +224,8 @@ func TestSettingsPatchStrict(t *testing.T) {
 	api := newTestAPI(t, testToken)
 	for name, body := range map[string]string{
 		"unknown key":   `{"nope":1}`,
-		"wrong type":    `{"kws_score":"high"}`,
-		"trailing data": `{"kws_score":4} {"kws_score":5}`,
+		"wrong type":    `{"interrupt_confirm_window_ms":"high"}`,
+		"trailing data": `{"interrupt_confirm_window_ms":900} {"interrupt_confirm_window_ms":1000}`,
 		"not an object": `[]`,
 		"empty":         ``,
 		"cross field":   `{"max_sessions":1,"max_sessions_per_subject":4}`,
@@ -283,7 +241,7 @@ func TestSettingsPatchStrict(t *testing.T) {
 
 func TestProfileCRUDWireShape(t *testing.T) {
 	api := newTestAPI(t, testToken)
-	recorder := api.do(t, http.MethodPut, "/speech/api/v1/keyword-profiles/interrupt", testToken, validProfile)
+	recorder := api.do(t, http.MethodPut, "/speech/api/v1/phrase-profiles/interrupt", testToken, validProfile)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("put status = %d: %s", recorder.Code, recorder.Body)
 	}
@@ -291,7 +249,7 @@ func TestProfileCRUDWireShape(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"id", "label", "purpose", "match", "confirm", "enabled", "keywords"}
+	want := []string{"id", "label", "enabled", "phrases"}
 	if len(raw) != len(want) {
 		t.Fatalf("profile keys = %v", raw)
 	}
@@ -300,13 +258,8 @@ func TestProfileCRUDWireShape(t *testing.T) {
 			t.Fatalf("missing %q in %v", key, raw)
 		}
 	}
-	for _, forbidden := range []string{"revision", "updated_at", "compiled", "tokens"} {
-		if _, ok := raw[forbidden]; ok {
-			t.Fatalf("leaked %q", forbidden)
-		}
-	}
 
-	recorder = api.do(t, http.MethodGet, "/speech/api/v1/keyword-profiles", testToken, "")
+	recorder = api.do(t, http.MethodGet, "/speech/api/v1/phrase-profiles", testToken, "")
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("list status = %d", recorder.Code)
 	}
@@ -317,23 +270,23 @@ func TestProfileCRUDWireShape(t *testing.T) {
 		t.Fatalf("profiles = %+v", list.Profiles)
 	}
 
-	recorder = api.do(t, http.MethodGet, "/speech/api/v1/keyword-profiles/interrupt", testToken, "")
+	recorder = api.do(t, http.MethodGet, "/speech/api/v1/phrase-profiles/interrupt", testToken, "")
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("get status = %d", recorder.Code)
 	}
 
-	recorder = api.do(t, http.MethodDelete, "/speech/api/v1/keyword-profiles/interrupt", testToken, "")
+	recorder = api.do(t, http.MethodDelete, "/speech/api/v1/phrase-profiles/interrupt", testToken, "")
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("delete status = %d", recorder.Code)
 	}
 	if body := decode[map[string]bool](t, recorder); !body["deleted"] {
 		t.Fatalf("delete body = %v", body)
 	}
-	recorder = api.do(t, http.MethodGet, "/speech/api/v1/keyword-profiles/interrupt", testToken, "")
+	recorder = api.do(t, http.MethodGet, "/speech/api/v1/phrase-profiles/interrupt", testToken, "")
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("get after delete = %d", recorder.Code)
 	}
-	recorder = api.do(t, http.MethodDelete, "/speech/api/v1/keyword-profiles/interrupt", testToken, "")
+	recorder = api.do(t, http.MethodDelete, "/speech/api/v1/phrase-profiles/interrupt", testToken, "")
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("second delete = %d", recorder.Code)
 	}
@@ -341,34 +294,42 @@ func TestProfileCRUDWireShape(t *testing.T) {
 
 func TestProfilePutStrictAndInvalid(t *testing.T) {
 	api := newTestAPI(t, testToken)
-	if recorder := api.do(t, http.MethodPut, "/speech/api/v1/keyword-profiles/interrupt", testToken, validProfile); recorder.Code != http.StatusOK {
+	if recorder := api.do(t, http.MethodPut, "/speech/api/v1/phrase-profiles/interrupt", testToken, validProfile); recorder.Code != http.StatusOK {
 		t.Fatalf("put status = %d", recorder.Code)
 	}
 
-	// Unknown fields are rejected.
-	recorder := api.do(t, http.MethodPut, "/speech/api/v1/keyword-profiles/interrupt", testToken,
-		`{"label":"Interrupt","purpose":"interrupt","keywords":["stop"],"revision":9}`)
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("unknown field status = %d", recorder.Code)
+	// Unknown fields are rejected, and the ID is path-only: a body id is an
+	// unknown field.
+	for name, body := range map[string]string{
+		"unknown field": `{"label":"Interrupt","phrases":["stop"],"revision":9}`,
+		"body id":       `{"id":"other","label":"Interrupt","phrases":["stop"]}`,
+	} {
+		recorder := api.do(t, http.MethodPut, "/speech/api/v1/phrase-profiles/interrupt", testToken, body)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d", name, recorder.Code)
+		}
 	}
 
-	// An enabled profile that does not tokenize is rejected and leaves the old
-	// profile in place.
-	recorder = api.do(t, http.MethodPut, "/speech/api/v1/keyword-profiles/interrupt", testToken,
-		`{"label":"Broken","purpose":"interrupt","keywords":["stop 1"]}`)
+	// An enabled profile with invalid phrase grammar is rejected and leaves the
+	// old profile in place.
+	recorder := api.do(t, http.MethodPut, "/speech/api/v1/phrase-profiles/interrupt", testToken,
+		`{"label":"Broken","phrases":["stop!"]}`)
 	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("invalid token status = %d: %s", recorder.Code, recorder.Body)
+		t.Fatalf("invalid phrase status = %d: %s", recorder.Code, recorder.Body)
 	}
-	recorder = api.do(t, http.MethodGet, "/speech/api/v1/keyword-profiles/interrupt", testToken, "")
+	if code := decode[map[string]string](t, recorder)["error"]; code != "invalid_phrase_profile" {
+		t.Fatalf("error = %q", code)
+	}
+	recorder = api.do(t, http.MethodGet, "/speech/api/v1/phrase-profiles/interrupt", testToken, "")
 	profile := decode[profiles.Profile](t, recorder)
-	if profile.Label != "Interrupt" || len(profile.Keywords) != 2 {
+	if profile.Label != "Interrupt" || len(profile.Phrases) != 2 {
 		t.Fatalf("profile changed: %+v", profile)
 	}
 
 	// The same profile is storable when disabled, so an operator can always
-	// turn off a profile that no longer compiles.
-	recorder = api.do(t, http.MethodPut, "/speech/api/v1/keyword-profiles/interrupt", testToken,
-		`{"label":"Broken","purpose":"interrupt","enabled":false,"keywords":["stop 1"]}`)
+	// turn off a profile that no longer validates.
+	recorder = api.do(t, http.MethodPut, "/speech/api/v1/phrase-profiles/interrupt", testToken,
+		`{"label":"Broken","enabled":false,"phrases":["stop!"]}`)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("disabled put status = %d: %s", recorder.Code, recorder.Body)
 	}
@@ -387,29 +348,32 @@ func TestHealth(t *testing.T) {
 	if body := decode[map[string]string](t, recorder); body["status"] != "ok" {
 		t.Fatalf("body = %v", body)
 	}
+}
 
-	// A stored profile that no longer compiles degrades readiness.
-	if _, err := api.db.UpsertKeywordProfile(context.Background(), store.KeywordProfile{
-		ID: "broken", Label: "Broken", Purpose: "command",
-		Match: "standalone", Confirm: "none", Enabled: true,
-		Keywords: []string{"stop 1"}, Revision: 1,
+// TestLoadFailsClosedOnInvalidEnabledProfile pins startup behavior: an enabled
+// stored profile that no longer validates fails the load with its ID and a
+// stable reason, never the phrase text.
+func TestLoadFailsClosedOnInvalidEnabledProfile(t *testing.T) {
+	api := newTestAPI(t, testToken)
+	if err := api.db.UpsertPhraseProfile(context.Background(), store.PhraseProfile{
+		ID: "broken", Label: "Broken", Enabled: true, Phrases: []string{"stop!"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := api.profiles.Load(context.Background(), api.settings.Float("kws_score"), api.settings.Float("kws_threshold")); err != nil {
-		t.Fatal(err)
+	err := api.profiles.Load(context.Background())
+	var loadErr *profiles.LoadError
+	if !errors.As(err, &loadErr) {
+		t.Fatalf("Load() = %v, want *profiles.LoadError", err)
 	}
-	recorder = api.do(t, http.MethodGet, "/speech/healthz", "", "")
-	if recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("degraded status = %d", recorder.Code)
+	if loadErr.ID != "broken" || loadErr.Reason != "invalid_phrase_character" {
+		t.Fatalf("LoadError = %+v", loadErr)
 	}
-	body := decode[struct {
-		Status  string `json:"status"`
-		Reason  string `json:"reason"`
-		Profile string `json:"profile"`
-	}](t, recorder)
-	if body.Status != "degraded" || body.Reason != "kws_profile_invalid" || body.Profile != "broken" {
-		t.Fatalf("body = %+v", body)
+	if strings.Contains(err.Error(), "stop!") {
+		t.Fatalf("error leaked phrase text: %v", err)
+	}
+	// The failed load left no usable profile behind.
+	if api.profiles.HasUsable() {
+		t.Fatal("HasUsable() = true after failed load")
 	}
 }
 
@@ -466,9 +430,9 @@ func TestNoStoreAndNoCORS(t *testing.T) {
 
 func TestPayloadTooLarge(t *testing.T) {
 	api := newTestAPI(t, testToken)
-	body := `{"label":"Interrupt","purpose":"interrupt","keywords":["stop"],"padding":"` +
+	body := `{"label":"Interrupt","phrases":["stop"],"padding":"` +
 		strings.Repeat("x", 70<<10) + `"}`
-	recorder := api.do(t, http.MethodPut, "/speech/api/v1/keyword-profiles/interrupt", testToken, body)
+	recorder := api.do(t, http.MethodPut, "/speech/api/v1/phrase-profiles/interrupt", testToken, body)
 	if recorder.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d", recorder.Code)
 	}

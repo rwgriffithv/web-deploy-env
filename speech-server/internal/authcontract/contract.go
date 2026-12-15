@@ -16,9 +16,9 @@ const (
 	// Audience is the JWT audience for every speech capability.
 	Audience = "speech"
 
-	PurposeSTT = "speech_stt"
-	PurposeKWS = "speech_kws"
-	PurposeTTS = "speech_tts"
+	PurposeSTT       = "speech_stt"
+	PurposeInterrupt = "speech_interrupt"
+	PurposeTTS       = "speech_tts"
 
 	// DefaultTTLSeconds and MaxTTLSeconds bound every speech capability.
 	DefaultTTLSeconds = 600
@@ -35,10 +35,10 @@ const (
 		}
 	}`
 
-	kwsSchema = `{
-		"required": ["kws_profile", "max_session_seconds"],
+	interruptSchema = `{
+		"required": ["phrase_profile", "max_session_seconds"],
 		"properties": {
-			"kws_profile": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
+			"phrase_profile": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
 			"max_session_seconds": {"type": "integer", "minimum": 60, "maximum": 3600}
 		}
 	}`
@@ -64,13 +64,13 @@ var purposes = map[string]contract.Purpose{
 		RequireIntrospection: false,
 		MaxMintsPerMinute:    MaxMintsPerMinute,
 	},
-	PurposeKWS: {
-		Name:                 PurposeKWS,
-		Description:          "Stream one recognition session for keyword spotting with one profile.",
+	PurposeInterrupt: {
+		Name:                 PurposeInterrupt,
+		Description:          "Stream one ASR interrupt session with one phrase profile.",
 		Audience:             Audience,
 		DefaultTTLSeconds:    DefaultTTLSeconds,
 		MaxTTLSeconds:        MaxTTLSeconds,
-		ClaimSchema:          json.RawMessage(kwsSchema),
+		ClaimSchema:          json.RawMessage(interruptSchema),
 		Revocable:            false,
 		RequireIntrospection: false,
 		MaxMintsPerMinute:    MaxMintsPerMinute,
@@ -90,13 +90,13 @@ var purposes = map[string]contract.Purpose{
 
 // ReleasePurposes returns the three release purposes in contract order.
 func ReleasePurposes() []string {
-	return []string{PurposeSTT, PurposeKWS, PurposeTTS}
+	return []string{PurposeSTT, PurposeInterrupt, PurposeTTS}
 }
 
 // Phase1Purposes returns the two purposes exposed by Phase 1 development
 // images. TTS is added to the contract in Phase 2.
 func Phase1Purposes() []string {
-	return []string{PurposeSTT, PurposeKWS}
+	return []string{PurposeSTT, PurposeInterrupt}
 }
 
 func build(names []string) contract.Contract {
@@ -114,7 +114,7 @@ func ReleaseContract() contract.Contract {
 }
 
 // Phase1Contract is the two-purpose contract exposed by Phase 1 development
-// images: speech_stt and speech_kws only.
+// images: speech_stt and speech_interrupt only.
 func Phase1Contract() contract.Contract {
 	return build(Phase1Purposes())
 }
@@ -128,7 +128,7 @@ func Purpose(name string) (contract.Purpose, bool) {
 // IsStreamPurpose reports whether name may be presented on the recognition
 // endpoint.
 func IsStreamPurpose(name string) bool {
-	return name == PurposeSTT || name == PurposeKWS
+	return name == PurposeSTT || name == PurposeInterrupt
 }
 
 // IsSynthesisPurpose reports whether name may be presented on the synthesis

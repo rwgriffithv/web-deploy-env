@@ -125,33 +125,15 @@ func runValidateTable(t *testing.T, role string,
 	}
 }
 
-func TestValidateKWS(t *testing.T) {
-	runValidateTable(t, "kws", ValidateKWS, KWSModelFiles)
-}
-
 func TestValidateASR(t *testing.T) {
 	runValidateTable(t, "asr", ValidateASR, ASRModelFiles)
 }
 
 func TestValidateEmptyDir(t *testing.T) {
-	cases := []struct {
-		name     string
-		role     string
-		validate func(dir string) (Paths, error)
-	}{
-		{"kws", "kws", ValidateKWS},
-		{"asr", "asr", ValidateASR},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := tc.validate("")
-			if err == nil {
-				t.Fatal("expected an error for an empty directory")
-			}
-			if !strings.Contains(err.Error(), tc.role) {
-				t.Errorf("error %q does not mention role %q", err.Error(), tc.role)
-			}
-		})
+	if _, err := ValidateASR(""); err == nil {
+		t.Fatal("expected an error for an empty directory")
+	} else if !strings.Contains(err.Error(), "asr") {
+		t.Errorf("error %q does not mention role %q", err.Error(), "asr")
 	}
 }
 
@@ -161,9 +143,7 @@ func TestValidateDirIsFile(t *testing.T) {
 	if err := os.WriteFile(notDir, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, validate := range []func(dir string) (Paths, error){ValidateKWS, ValidateASR} {
-		if _, err := validate(notDir); err == nil {
-			t.Fatalf("validate(%q) succeeded, want error", notDir)
-		}
+	if _, err := ValidateASR(notDir); err == nil {
+		t.Fatalf("validate(%q) succeeded, want error", notDir)
 	}
 }

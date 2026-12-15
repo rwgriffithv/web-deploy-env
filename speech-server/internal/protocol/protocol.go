@@ -37,7 +37,7 @@ const (
 	TypeReady   MessageType = "ready"
 	TypePartial MessageType = "partial"
 	TypeFinal   MessageType = "final"
-	TypeKeyword MessageType = "keyword"
+	TypePhrase  MessageType = "phrase"
 	TypePong    MessageType = "pong"
 	TypeError   MessageType = "error"
 )
@@ -49,12 +49,12 @@ type Mode string
 const (
 	// ModeSTT streams partial and final raw transcription.
 	ModeSTT Mode = "stt"
-	// ModeKWS streams keyword events from one profile.
-	ModeKWS Mode = "kws"
+	// ModeInterrupt streams confirmed phrase events from one profile.
+	ModeInterrupt Mode = "interrupt"
 )
 
 // Valid reports whether the mode is a speech.v1 recognition mode.
-func (m Mode) Valid() bool { return m == ModeSTT || m == ModeKWS }
+func (m Mode) Valid() bool { return m == ModeSTT || m == ModeInterrupt }
 
 // Codec is the audio encoding of the client stream.
 type Codec string

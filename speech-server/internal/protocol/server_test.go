@@ -44,26 +44,26 @@ func TestEncodeReadyOmitsAbsentProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeEvent: %v", err)
 	}
-	if strings.Contains(string(encoded), "keywordProfile") {
+	if strings.Contains(string(encoded), "phraseProfile") {
 		t.Fatalf("ready with no profile encoded %s", encoded)
 	}
 
-	encoded, err = EncodeEvent(NewReady("session-1", ModeKWS, []Mode{ModeSTT, ModeKWS}, "interrupt", CodecOpus, 48000))
+	encoded, err = EncodeEvent(NewReady("session-1", ModeInterrupt, []Mode{ModeSTT, ModeInterrupt}, "interrupt", CodecOpus, 48000))
 	if err != nil {
 		t.Fatalf("EncodeEvent: %v", err)
 	}
-	if !strings.Contains(string(encoded), `"keywordProfile":"interrupt"`) {
+	if !strings.Contains(string(encoded), `"phraseProfile":"interrupt"`) {
 		t.Fatalf("ready with profile encoded %s", encoded)
 	}
 }
 
-func TestEncodeKeywordPongAndError(t *testing.T) {
-	keyword, err := EncodeEvent(NewKeyword("interrupt", "stop", "stop", 4300))
+func TestEncodePhrasePongAndError(t *testing.T) {
+	phrase, err := EncodeEvent(NewPhrase("interrupt", "stop", "stop", 4300))
 	if err != nil {
-		t.Fatalf("keyword: %v", err)
+		t.Fatalf("phrase: %v", err)
 	}
-	if want := `{"type":"keyword","profile":"interrupt","id":"stop","phrase":"stop","audioMs":4300}`; string(keyword) != want {
-		t.Fatalf("keyword = %s, want %s", keyword, want)
+	if want := `{"type":"phrase","profile":"interrupt","id":"stop","phrase":"stop","audioMs":4300}`; string(phrase) != want {
+		t.Fatalf("phrase = %s, want %s", phrase, want)
 	}
 
 	pong, err := EncodeEvent(NewPong(42, 3))
@@ -74,11 +74,11 @@ func TestEncodeKeywordPongAndError(t *testing.T) {
 		t.Fatalf("pong = %s, want %s", pong, want)
 	}
 
-	failure, err := EncodeEvent(NewError(ErrorCodeUnknownKeywordProfile, "keyword profile not found"))
+	failure, err := EncodeEvent(NewError(ErrorCodeUnknownPhraseProfile, "phrase profile not found"))
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
-	if want := `{"type":"error","code":"unknown_keyword_profile","message":"keyword profile not found"}`; string(failure) != want {
+	if want := `{"type":"error","code":"unknown_phrase_profile","message":"phrase profile not found"}`; string(failure) != want {
 		t.Fatalf("error = %s, want %s", failure, want)
 	}
 }

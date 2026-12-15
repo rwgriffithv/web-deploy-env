@@ -13,14 +13,14 @@ import (
 )
 
 // TestRunSessionAgainstFakeServer exercises the smoke client's ordered protocol
-// flow without native models: start, ping, gap, STT, mode switch, KWS, and
+// flow without native models: start, ping, gap, STT, mode switch, interrupt, and
 // reset.
 func TestRunSessionAgainstFakeServer(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(fakeRegistrationHandler(t)))
 	defer server.Close()
 
 	sttPackets := [][]byte{{1, 2, 3}, {4, 5}}
-	kwsPackets := [][]byte{{6, 7}, {8, 9}}
+	interruptPackets := [][]byte{{6, 7}, {8, 9}}
 	cfg := config{
 		speechURL: server.URL,
 		profile:   "interrupt",
@@ -29,9 +29,9 @@ func TestRunSessionAgainstFakeServer(t *testing.T) {
 		timeout:   10 * time.Second,
 	}
 	result, err := runSession(context.Background(), cfg, 0, capabilityTokens{
-		stt: "stt-token",
-		kws: "kws-token",
-	}, sttPackets, kwsPackets)
+		stt:       "stt-token",
+		interrupt: "interrupt-token",
+	}, sttPackets, interruptPackets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,8 +40,8 @@ func TestRunSessionAgainstFakeServer(t *testing.T) {
 	if result.GapReadyMs == 0 {
 		t.Fatalf("missing early timing: %+v", result)
 	}
-	if result.Finals != 1 || result.Keywords != 1 {
-		t.Fatalf("finals = %d, keywords = %d", result.Finals, result.Keywords)
+	if result.Finals != 1 || result.Phrases != 1 {
+		t.Fatalf("finals = %d, phrases = %d", result.Finals, result.Phrases)
 	}
 	if result.SwitchMs == 0 || result.SwitchBackMs == 0 {
 		t.Fatalf("missing switch timings: %+v", result)
@@ -73,12 +73,12 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 			t.Errorf("start mode = %q, want stt", start.Mode)
 			return
 		}
-		if _, ok := start.Profile(); !ok {
-			t.Errorf("start did not include a keyword profile")
+		if _, ok := start.PhraseProfileID(); !ok {
+			t.Errorf("start did not include a phrase profile")
 			return
 		}
 		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeSTT,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeKWS}, "interrupt",
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 
 		ping := readControl(t, ctx, conn)
@@ -96,7 +96,7 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 			return
 		}
 		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeSTT,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeKWS}, "interrupt",
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 
 		readBinary(t, ctx, conn, 2)
@@ -105,16 +105,16 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 
 		mode := readControl(t, ctx, conn)
 		modeMessage, ok := mode.(protocol.ModeMessage)
-		if !ok || modeMessage.Mode != protocol.ModeKWS {
-			t.Errorf("expected kws mode, got %T", mode)
+		if !ok || modeMessage.Mode != protocol.ModeInterrupt {
+			t.Errorf("expected interrupt mode, got %T", mode)
 			return
 		}
-		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeKWS,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeKWS}, "interrupt",
+		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeInterrupt,
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 
 		readBinary(t, ctx, conn, 2)
-		sendEvent(t, ctx, conn, protocol.NewKeyword("interrupt", "stop", "stop", 4300))
+		sendEvent(t, ctx, conn, protocol.NewPhrase("interrupt", "stop", "stop", 4300))
 
 		mode = readControl(t, ctx, conn)
 		modeMessage, ok = mode.(protocol.ModeMessage)
@@ -123,7 +123,7 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 			return
 		}
 		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeSTT,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeKWS}, "interrupt",
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 
 		reset := readControl(t, ctx, conn)
@@ -132,7 +132,7 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 			return
 		}
 		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeSTT,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeKWS}, "interrupt",
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 		_, _, _ = conn.Read(ctx)
 	}

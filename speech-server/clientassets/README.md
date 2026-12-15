@@ -21,7 +21,7 @@ There is no PCM16 path, no browser `SpeechRecognition`/`speechSynthesis`
 fallback, and no silent codec change. Before starting, the controller checks
 `AudioEncoder.isConfigSupported` and `AudioDecoder.isConfigSupported` for Opus:
 
-- If Opus capture is unsupported, STT and KWS are disabled with
+- If Opus capture is unsupported, STT and interruption are disabled with
   `opus_capture_unsupported` notices.
 - If Opus playback is unsupported, TTS is disabled with an
   `opus_playback_unsupported` notice.
@@ -36,7 +36,7 @@ const controller = window.SpeechClient.createSpeechController({
   capabilityHeaders: { "X-CSRF-Token": csrfToken }, // optional app headers
   workletUrl: "/speech/client/v1/capture-worklet.js", // optional; defaults to sibling
   stt: { enabled: true, onPartial, onFinal }, // raw speech.v1 text
-  kws: { profile: "interrupt", duringTts: true, onKeyword },
+  interrupt: { profile: "interrupt", duringTts: true, onPhrase },
   tts: { enabled: true, interrupt: true, onError },
   onNotice(notice) {},
 });
@@ -47,14 +47,16 @@ controller.stopSpeaking();
 controller.stop();
 ```
 
-- `stt`, `kws`, and `tts` are independent. An omitted block is disabled; a
-  present block is enabled unless `enabled: false`. KWS is enabled when its
-  block is present.
+- `stt`, `interrupt`, and `tts` are independent. An omitted block is disabled;
+  a present block is enabled unless `enabled: false`. Unknown top-level keys
+  are rejected, so a stale `kws` block fails loudly instead of silently
+  disabling interruption.
 - `start()` fetches capabilities with `POST capabilityUrl`, `credentials:
   "same-origin"`, and `cache: "no-store"`. The response is validated strictly;
   malformed or inconsistent responses fail closed.
 - `onPartial` and `onFinal` receive raw `speech.v1` text unchanged.
-- `onKeyword` receives `{ profile, id }` only.
+- `onPhrase` receives `{ profile, id, phrase }` from a confirmed
+  `speech_interrupt` detection.
 - `speak(text, { signal })` streams framed Opus from `/speech/synthesis` and
   resolves only after the `0x02` complete frame and playback drain. A `0x03`
   error frame, truncated stream, or decode/playback failure rejects. On
@@ -63,28 +65,28 @@ controller.stop();
 - `stopSpeaking()` stops playback, aborts synthesis, and returns recognition to
   STT. `stop()` aborts capture, the recognition WebSocket, and synthesis; it
   does not clear application text.
-- `status()` returns `{ started, stt, kws, tts, speech, mode, speaking, aec,
-  notices }`.
+- `status()` returns `{ started, stt, interrupt, tts, speech, mode, speaking,
+  aec, notices }`.
 
 `capabilityUrl` responses must match the `speech.v1` capability shape:
-`{ stt, kws, tts, modes }` with `expiresAt` in Unix seconds. `kws.profile`, if
-configured, must equal the minted `keywordProfile`; otherwise KWS is disabled
-with a `keyword_profile_mismatch` notice.
+`{ stt, interrupt, tts, modes }` with `expiresAt` in Unix seconds.
+`interrupt.profile`, if configured, must equal the minted `phraseProfile`;
+otherwise interruption is disabled with a `phrase_profile_mismatch` notice.
 
 ## Recognition behavior
 
 - Capture requests `getUserMedia` with `echoCancellation: true`,
   `noiseSuppression: true`, `autoGainControl: true`, and `channelCount: 1`.
 - The WebSocket carries `speech.v1` and one or two `bearer.` subprotocols.
-  `start` includes `keywordProfile` whenever a KWS capability is presented,
-  even when the initial mode is STT.
-- While TTS plays, the client switches to KWS and suppresses STT when KWS and
-  AEC are available. Keyword events can interrupt playback when
-  `tts.interrupt` is enabled; the client stops playback and aborts synthesis
-  before invoking `onKeyword`. After drain it returns to STT.
-- Echo cancellation is the only echo defense. Keyword events are never
-  filtered by the text being spoken, so a spoken `stop` or `cancel` interrupts
-  playback even when the reply contains the same word.
+  `start` includes `phraseProfile` whenever a `speech_interrupt` capability is
+  presented, even when the initial mode is STT.
+- While TTS plays, the client switches to `interrupt` and suppresses STT when
+  interruption and AEC are available. Confirmed phrase events can interrupt
+  playback when `tts.interrupt` is enabled; the client stops playback and
+  aborts synthesis before invoking `onPhrase`. After drain it returns to STT.
+- Echo cancellation is the only echo defense. Confirmed phrase events are
+  never filtered by the text being spoken, so a spoken `stop` or `cancel`
+  interrupts playback even when the reply contains the same word.
 - If `getSettings().echoCancellation` is not `true`, interruption is disabled
   with an `aec_unavailable` notice and recognition is half-duplex: capture
   frames and callbacks are suppressed while TTS plays.
@@ -96,11 +98,11 @@ with a `keyword_profile_mismatch` notice.
 ## Notice codes
 
 `onNotice` receives `{ code, feature, message }` (recognition server errors also
-include `serverCode`). Feature values are `stt`, `kws`, `tts`, `recognition`, or
-`speech`.
+include `serverCode`). Feature values are `stt`, `interrupt`, `tts`,
+`recognition`, or `speech`.
 
 - `opus_capture_unsupported`, `opus_playback_unsupported`
-- `capability_missing`, `keyword_profile_mismatch`
+- `capability_missing`, `phrase_profile_mismatch`
 - `microphone_unavailable`, `capture_unavailable`, `capture_failed`,
   `capture_ended`
 - `aec_unavailable`

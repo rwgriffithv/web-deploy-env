@@ -61,11 +61,12 @@ type Verifier struct {
 	issuerRetryAt time.Time
 }
 
-// StreamGrant is a verified recognition capability (speech_stt or speech_kws).
+// StreamGrant is a verified recognition capability (speech_stt or
+// speech_interrupt).
 type StreamGrant struct {
 	Purpose           string
 	MaxSessionSeconds int
-	KWSProfile        string
+	PhraseProfile     string
 	JTI               string
 	Subject           string
 	ClientID          string
@@ -307,12 +308,12 @@ func streamGrant(claims *authkitjwt.Claims, purpose string) (*StreamGrant, error
 		IssuedAt:          claims.IssuedAt,
 		ExpiresAt:         claims.ExpiresAt,
 	}
-	if purpose == authcontract.PurposeKWS {
-		profile, ok := claims.Claims["kws_profile"].(string)
+	if purpose == authcontract.PurposeInterrupt {
+		profile, ok := claims.Claims["phrase_profile"].(string)
 		if !ok || profile == "" {
 			return nil, ErrInvalid
 		}
-		grant.KWSProfile = profile
+		grant.PhraseProfile = profile
 	}
 	return grant, nil
 }

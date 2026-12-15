@@ -1,4 +1,4 @@
-# Speech service image: sherpa-onnx (KWS/ASR/TTS), Opus decode/encode,
+# Speech service image: sherpa-onnx (ASR/TTS), Opus decode/encode,
 # piper-phonemize, and DB-backed config.
 #
 # Build context is web-deploy-env/ so the sibling go-authkit replace directive
@@ -47,7 +47,7 @@ RUN set -eux; \
     esac; \
     cp -a "$piper_dir/lib/$piper_arch"/*.so /src/out/lib/
 
-RUN SPEECH_MODELS_DIR=/src/out/models bash ./scripts/fetch-models.sh kws asr tts
+RUN SPEECH_MODELS_DIR=/src/out/models bash ./scripts/fetch-models.sh asr tts
 
 FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest
 

@@ -15,7 +15,7 @@ import (
 
 // Env is an environment lookup. The boolean reports whether the variable is
 // present, so an explicitly empty value can differ from an unset one where the
-// plan gives that meaning (the keyword-profile seed).
+// plan gives that meaning (the phrase-profile seed).
 type Env func(string) (string, bool)
 
 // Config is the process-level configuration. These values belong to the
@@ -35,7 +35,6 @@ type Config struct {
 	DataDir string
 	DBPath  string
 
-	KWSModelDir string
 	ASRModelDir string
 	TTSModelDir string
 
@@ -47,7 +46,6 @@ type Config struct {
 	TTSRequestTimeout   time.Duration
 	TTSWriteIdleTimeout time.Duration
 	TTSMaxBodyBytes     int
-	KWSMaxActivePaths   int
 	ASREndpointRule1    time.Duration
 	ASREndpointRule2    time.Duration
 	ASREndpointRule3    time.Duration
@@ -57,16 +55,12 @@ type Config struct {
 	ProfileSeed         ProfileSeed
 }
 
-// ProfileSeed is the raw first-boot keyword-profile configuration. The
-// settings package validates it and creates the profile only when Keywords is
-// non-empty.
+// ProfileSeed is the raw first-boot phrase-profile configuration. The settings
+// package validates it and creates the profile only when Phrases is non-empty.
 type ProfileSeed struct {
-	ID       string
-	Label    string
-	Purpose  string
-	Keywords string
-	Match    string
-	Confirm  string
+	ID      string
+	Label   string
+	Phrases string
 }
 
 var audiencePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
@@ -162,7 +156,8 @@ func insideDir(dir, path string) bool {
 }
 
 // trimmedEnv normalizes a raw setting seed at the environment boundary, so the
-// settings store can parse `SPEECH_KWS_SCORE=" 3.0 "` like `3.0`.
+// settings store can parse `SPEECH_INTERRUPT_CONFIRM_TIMEOUT_MS=" 500 "` like
+// `500`.
 func trimmedEnv(env Env, name string) string {
 	raw, _ := env(name)
 	return strings.TrimSpace(raw)
@@ -236,10 +231,6 @@ func Load(env Env) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	kwsMaxActivePaths, err := intRangeEnv(env, "SPEECH_KWS_MAX_ACTIVE_PATHS", 4, 1, 32)
-	if err != nil {
-		return Config{}, err
-	}
 	asrRule1, err := intRangeEnv(env, "SPEECH_ASR_ENDPOINT_RULE1_MS", 2400, 0, 60000)
 	if err != nil {
 		return Config{}, err
@@ -263,9 +254,9 @@ func Load(env Env) (Config, error) {
 
 	// The documented default profile is used only when the variable is
 	// absent. An explicitly empty value ships no profile.
-	profileKeywords := "stop,cancel"
-	if raw, ok := env("SPEECH_KWS_SEED_KEYWORDS"); ok {
-		profileKeywords = strings.TrimSpace(raw)
+	profilePhrases := "stop,cancel"
+	if raw, ok := env("SPEECH_INTERRUPT_SEED_PHRASES"); ok {
+		profilePhrases = strings.TrimSpace(raw)
 	}
 	apiToken, _ := env("SPEECH_API_TOKEN")
 
@@ -279,7 +270,6 @@ func Load(env Env) (Config, error) {
 		APIToken:            strings.TrimSpace(apiToken),
 		DataDir:             dataDir,
 		DBPath:              dbPath,
-		KWSModelDir:         filepath.Clean(stringEnv(env, "SPEECH_KWS_MODEL_DIR", "/app/models/kws")),
 		ASRModelDir:         filepath.Clean(stringEnv(env, "SPEECH_ASR_MODEL_DIR", "/app/models/asr")),
 		TTSModelDir:         filepath.Clean(stringEnv(env, "SPEECH_TTS_MODEL_DIR", "/app/models/tts")),
 		TTSVoiceID:          stringEnv(env, "SPEECH_TTS_VOICE_ID", "en_US-ljspeech-medium"),
@@ -290,39 +280,33 @@ func Load(env Env) (Config, error) {
 		TTSRequestTimeout:   ttsRequestTimeout,
 		TTSWriteIdleTimeout: ttsWriteIdleTimeout,
 		TTSMaxBodyBytes:     ttsMaxBodyBytes,
-		KWSMaxActivePaths:   kwsMaxActivePaths,
 		ASREndpointRule1:    time.Duration(asrRule1) * time.Millisecond,
 		ASREndpointRule2:    time.Duration(asrRule2) * time.Millisecond,
 		ASREndpointRule3:    time.Duration(asrRule3) * time.Second,
 		ModelThreads:        modelThreads,
 		LogLevel:            logLevel,
 		SettingsSeeds: map[string]string{
-			"kws_score":                  trimmedEnv(env, "SPEECH_KWS_SCORE"),
-			"kws_threshold":              trimmedEnv(env, "SPEECH_KWS_THRESHOLD"),
-			"kws_confirm_timeout_ms":     trimmedEnv(env, "SPEECH_KWS_CONFIRM_TIMEOUT_MS"),
-			"kws_confirm_window_ms":      trimmedEnv(env, "SPEECH_KWS_CONFIRM_WINDOW_MS"),
-			"kws_confirm_silence_ms":     trimmedEnv(env, "SPEECH_KWS_CONFIRM_SILENCE_MS"),
-			"kws_confirm_budget_per_10s": trimmedEnv(env, "SPEECH_KWS_CONFIRM_BUDGET_PER_10S"),
-			"kws_ring_buffer_ms":         trimmedEnv(env, "SPEECH_KWS_RING_BUFFER_MS"),
-			"asr_partial_interval_ms":    trimmedEnv(env, "SPEECH_ASR_PARTIAL_INTERVAL_MS"),
-			"max_sessions":               trimmedEnv(env, "SPEECH_MAX_SESSIONS"),
-			"max_sessions_per_subject":   trimmedEnv(env, "SPEECH_MAX_SESSIONS_PER_SUBJECT"),
-			"max_session_seconds":        trimmedEnv(env, "SPEECH_MAX_SESSION_SECONDS"),
-			"max_frame_bytes":            trimmedEnv(env, "SPEECH_MAX_FRAME_BYTES"),
-			"max_queued_audio_ms":        trimmedEnv(env, "SPEECH_MAX_QUEUED_AUDIO_MS"),
-			"idle_timeout_seconds":       trimmedEnv(env, "SPEECH_IDLE_TIMEOUT_SECONDS"),
-			"mode_switches_per_minute":   trimmedEnv(env, "SPEECH_MODE_SWITCHES_PER_MINUTE"),
-			"tts_speed":                  trimmedEnv(env, "SPEECH_TTS_SPEED"),
-			"tts_max_chars":              trimmedEnv(env, "SPEECH_TTS_MAX_CHARS"),
-			"tts_requests_per_minute":    trimmedEnv(env, "SPEECH_TTS_REQUESTS_PER_MINUTE"),
+			"interrupt_confirm_timeout_ms":     trimmedEnv(env, "SPEECH_INTERRUPT_CONFIRM_TIMEOUT_MS"),
+			"interrupt_confirm_window_ms":      trimmedEnv(env, "SPEECH_INTERRUPT_CONFIRM_WINDOW_MS"),
+			"interrupt_confirm_silence_ms":     trimmedEnv(env, "SPEECH_INTERRUPT_CONFIRM_SILENCE_MS"),
+			"interrupt_confirm_budget_per_10s": trimmedEnv(env, "SPEECH_INTERRUPT_CONFIRM_BUDGET_PER_10S"),
+			"interrupt_ring_buffer_ms":         trimmedEnv(env, "SPEECH_INTERRUPT_RING_BUFFER_MS"),
+			"asr_partial_interval_ms":          trimmedEnv(env, "SPEECH_ASR_PARTIAL_INTERVAL_MS"),
+			"max_sessions":                     trimmedEnv(env, "SPEECH_MAX_SESSIONS"),
+			"max_sessions_per_subject":         trimmedEnv(env, "SPEECH_MAX_SESSIONS_PER_SUBJECT"),
+			"max_session_seconds":              trimmedEnv(env, "SPEECH_MAX_SESSION_SECONDS"),
+			"max_frame_bytes":                  trimmedEnv(env, "SPEECH_MAX_FRAME_BYTES"),
+			"max_queued_audio_ms":              trimmedEnv(env, "SPEECH_MAX_QUEUED_AUDIO_MS"),
+			"idle_timeout_seconds":             trimmedEnv(env, "SPEECH_IDLE_TIMEOUT_SECONDS"),
+			"mode_switches_per_minute":         trimmedEnv(env, "SPEECH_MODE_SWITCHES_PER_MINUTE"),
+			"tts_speed":                        trimmedEnv(env, "SPEECH_TTS_SPEED"),
+			"tts_max_chars":                    trimmedEnv(env, "SPEECH_TTS_MAX_CHARS"),
+			"tts_requests_per_minute":          trimmedEnv(env, "SPEECH_TTS_REQUESTS_PER_MINUTE"),
 		},
 		ProfileSeed: ProfileSeed{
-			ID:       stringEnv(env, "SPEECH_KWS_SEED_PROFILE_ID", "interrupt"),
-			Label:    stringEnv(env, "SPEECH_KWS_SEED_PROFILE_LABEL", "Interrupt"),
-			Purpose:  stringEnv(env, "SPEECH_KWS_SEED_PROFILE_PURPOSE", "interrupt"),
-			Keywords: profileKeywords,
-			Match:    stringEnv(env, "SPEECH_KWS_SEED_MATCH", "standalone"),
-			Confirm:  stringEnv(env, "SPEECH_KWS_SEED_CONFIRM", "asr"),
+			ID:      stringEnv(env, "SPEECH_INTERRUPT_SEED_PROFILE_ID", "interrupt"),
+			Label:   stringEnv(env, "SPEECH_INTERRUPT_SEED_PROFILE_LABEL", "Interrupt"),
+			Phrases: profilePhrases,
 		},
 	}, nil
 }

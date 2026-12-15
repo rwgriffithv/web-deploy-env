@@ -14,7 +14,7 @@ func TestPurposeExposure(t *testing.T) {
 	if got := len(phase1.Purposes); got != 2 {
 		t.Fatalf("Phase 1 purposes = %d, want 2", got)
 	}
-	if phase1.Purposes[0].Name != PurposeSTT || phase1.Purposes[1].Name != PurposeKWS {
+	if phase1.Purposes[0].Name != PurposeSTT || phase1.Purposes[1].Name != PurposeInterrupt {
 		t.Fatalf("Phase 1 purposes = %+v", phase1.Purposes)
 	}
 	for _, purpose := range phase1.Purposes {
@@ -30,7 +30,7 @@ func TestPurposeExposure(t *testing.T) {
 	if got := len(release.Purposes); got != 3 {
 		t.Fatalf("release purposes = %d, want 3", got)
 	}
-	want := []string{PurposeSTT, PurposeKWS, PurposeTTS}
+	want := []string{PurposeSTT, PurposeInterrupt, PurposeTTS}
 	for i, purpose := range release.Purposes {
 		if purpose.Name != want[i] {
 			t.Fatalf("release purpose %d = %q, want %q", i, purpose.Name, want[i])
@@ -66,10 +66,10 @@ func TestPurposeDefinitions(t *testing.T) {
 }
 
 func TestPurposeClassification(t *testing.T) {
-	if !IsStreamPurpose(PurposeSTT) || !IsStreamPurpose(PurposeKWS) || IsStreamPurpose(PurposeTTS) {
+	if !IsStreamPurpose(PurposeSTT) || !IsStreamPurpose(PurposeInterrupt) || IsStreamPurpose(PurposeTTS) {
 		t.Fatal("stream purpose classification is wrong")
 	}
-	if !IsSynthesisPurpose(PurposeTTS) || IsSynthesisPurpose(PurposeSTT) || IsSynthesisPurpose(PurposeKWS) {
+	if !IsSynthesisPurpose(PurposeTTS) || IsSynthesisPurpose(PurposeSTT) || IsSynthesisPurpose(PurposeInterrupt) {
 		t.Fatal("synthesis purpose classification is wrong")
 	}
 }
@@ -93,14 +93,14 @@ func TestClaimSchemas(t *testing.T) {
 			},
 		},
 		{
-			purpose: PurposeKWS,
-			valid:   map[string]any{"kws_profile": "interrupt", "max_session_seconds": float64(600)},
+			purpose: PurposeInterrupt,
+			valid:   map[string]any{"phrase_profile": "interrupt", "max_session_seconds": float64(600)},
 			invalid: []map[string]any{
 				{"max_session_seconds": float64(600)},
-				{"kws_profile": "interrupt"},
-				{"kws_profile": "Interrupt", "max_session_seconds": float64(600)},
-				{"kws_profile": "1bad", "max_session_seconds": float64(600)},
-				{"kws_profile": "a", "max_session_seconds": float64(59)},
+				{"phrase_profile": "interrupt"},
+				{"phrase_profile": "Interrupt", "max_session_seconds": float64(600)},
+				{"phrase_profile": "1bad", "max_session_seconds": float64(600)},
+				{"phrase_profile": "a", "max_session_seconds": float64(59)},
 			},
 		},
 		{
