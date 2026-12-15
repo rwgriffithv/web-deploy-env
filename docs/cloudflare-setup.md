@@ -115,6 +115,38 @@ The commands below work after `./deploy.sh` has written `DEPLOYMENT_NAME` to `.e
 - Keep any public health endpoint minimal (status only). Do not expose debug/config/version details.
 - Do not publish extra origins/ports; Cloudflare Tunnel should route only to `http://caddy:80`. The compose template publishes no host ports.
 
+## Browser Cache TTL
+
+Set **Caching → Configuration → Browser Cache TTL** to **Respect Existing
+Headers**. The default Browser Cache TTL overrides origin `Cache-Control`
+values shorter than the setting (4 hours on this zone), so it rewrites the
+speech client's `public, no-cache` to `public, max-age=14400` and delays client
+fixes in browsers.
+
+The origin policy is intentional:
+
+- `/speech/client/*`: `public, no-cache` plus `ETag`; browsers revalidate.
+- App and remote-dev HTML/APIs: `private`/`no-store`.
+- Content-addressed `/_next/static/*` and public media: immutable.
+
+This setting is zone-wide. If another hostname in the zone needs Cloudflare's
+default, add a scoped Cache Rule instead: match the speech client and
+remote-dev static paths, set **Browser TTL → Respect origin**, and leave the
+zone setting alone. Do not add a 4-hour Browser TTL override for these paths.
+
+Changing the setting does not clear browser copies already cached with the old
+header; verify in a private window or hard reload. Purge Cloudflare's cache if
+the edge still serves the old rewritten header.
+
+Verify:
+
+```bash
+curl -sI https://<domain>/speech/client/v1/speech-client.js |
+  grep -iE 'cache-control|etag|cf-cache-status'
+```
+
+Expected: `Cache-Control: public, no-cache` and an `ETag`.
+
 ## Optional Edge Rules for Media Traffic
 
 These are dashboard settings (they cannot live in the repo). The media service already sets cache headers and enforces per-IP/per-route limits, so treat these as optional edge tuning; [media-server.md](media-server.md) is the authoritative description of the service's caching and rate limiting.
