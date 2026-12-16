@@ -27,7 +27,7 @@ From the project root, with this repository present as `web-deploy-env/`:
 ./web-deploy-env/scripts/bootstrap.sh
 # bootstrap created .env, .env.app, .env.seed, .env.media, .env.auth, and .env.speech from the examples.
 # Set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
-./deploy.sh   # starts auth, runs the one-shot seed job, then starts the stack
+./deploy.sh   # starts auth, media, and speech, runs the one-shot seed job, then starts the stack
 ```
 
 See [Installing into a Project](#installing-into-a-project) for configuration,
@@ -68,8 +68,8 @@ Six long-running Docker services plus a one-shot seed job, connected over two is
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, capability-gated private reads |
 | **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
-| **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
-| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration + first-account initialization; run by `deploy.sh` after auth, media, and speech health and before the app is (re)started |
+| **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
+| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration, first-account initialization, media/speech capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after auth, media, and speech health and before the app is (re)started |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
 
@@ -112,9 +112,9 @@ Every service — auth, media, speech, and the parent app alike — initializes 
 |---|---|---|
 | **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, and `.env.speech` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
-| **3. Seed content** | The parent project | Application-meaningful initial data: the first admin account + app roles, created by a one-shot seed job from `.env.seed` credentials. `deploy.sh` runs it after auth, media, and speech health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: the first-party client and capability-contract registrations, the first admin account + app roles from `.env.seed` credentials, and the optional active interrupt profile, created by a one-shot seed job. `deploy.sh` runs it after auth, media, and speech health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
 
-The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping its first admin and roles from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
+The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping the first-party client, contracts, first admin and roles, and optional active profile from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
 
 ### Caddy's Role — Security Gateway, Not TLS Terminator
 
@@ -165,7 +165,7 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 | TLS | None — Cloudflare terminates TLS at the edge. Traffic arrives at Caddy over HTTP through the tunnel. |
 | Reverse proxy | `app:${APP_PORT:-3000}` (`APP_PORT` is mapped from `PORT`); `/media/*` routes to `media:${MEDIA_PORT:-8081}` (see [docs/media-server.md](docs/media-server.md)); `/speech/*` routes to `speech:${SPEECH_PORT:-8083}` (see [docs/speech-server.md](docs/speech-server.md)) |
 | Client IP forwarding | Preserves `CF-Connecting-IP`, strips `X-Client-IP` and `X-Forwarded-For` (see [docs/client-ip.md](docs/client-ip.md)) |
-| Compression | `gzip` (skipped for media responses and speech management/audio responses) |
+| Compression | `gzip` (skipped for media and speech responses) |
 | HSTS | `max-age=31536000; includeSubDomains; preload` |
 | X-Content-Type-Options | `nosniff` |
 | X-Frame-Options | `DENY` |
@@ -224,15 +224,16 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
-| **Speech service** | Shared speech server (`speech-server/`): streaming STT and interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
+| **Speech service** | Shared speech server (`speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
 Because these components live in a shared repository, improvements can be rolled out across multiple projects simply by updating the Git submodule.
 
-Speech is delivered in phases: Phase 1 delivered ASR and interrupt detection and the G1 host
-smoke; Phase 2 adds the Piper/VITS TTS engine, the `speech_tts` purpose, and
-the release image. The phase gates (G1–G4) and the host smoke are in
+The speech service provides streaming STT, detection-only phrase matching on
+finalized STT text with a request-scoped profile (`speech_phrases`/`phrases`),
+ASR interrupt detection, and Piper/VITS TTS (`speech_tts`). The completed release
+gates (G1–G4), status, and host smoke procedures are in
 [`docs/speech-server.md`](docs/speech-server.md).
 
 ---
@@ -497,7 +498,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 
 ## Documentation
 
-* **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across app, media, auth, and Caddy).
+* **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across app, media, speech, auth, and Caddy).
 * **`docs/service-exposure.md`**: The deployment's service-exposure model (single source of truth for public, capability-gated, and backend-only APIs, their credentials, per-service rationale, and the review checklist).
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
 * **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes, library layering, Compose identity, env initialization, and copy-vs-symlink.

@@ -39,7 +39,7 @@ jobs:
         run: docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f Dockerfile.dev-base .
       - name: Build media image
         run: docker build -t local/media:trixie-ci -f media-server/Dockerfile .
-      - name: Build Phase 1 speech image
+      - name: Build speech release image
         run: docker build -t local/speech:trixie-ci -f speech-server/Dockerfile .
       - name: Verify the Node runtime in the bases
         run: |

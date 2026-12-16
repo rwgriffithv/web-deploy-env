@@ -92,9 +92,9 @@ services:
       retries: 3
       start_period: 15s
 
-  # One-shot first-account initialization (profile: seed). deploy.sh starts
-  # auth first, runs this to completion, then starts the new app release; a
-  # previously running release keeps serving until then.
+  # One-shot initialization (profile: seed). deploy.sh starts auth, media, and
+  # speech, waits for their health checks, runs this to completion, then starts
+  # the new app release; a previously running release keeps serving until then.
   # It loads the app runtime file plus .env.seed, so seed-only credentials
   # remain available to this job only. The app service never loads .env.seed.
   # The starter app defines build:seed. Remove this service if your app has no
@@ -188,7 +188,9 @@ services:
       retries: 3
       start_period: 15s
 
-  # The Speech Server (STT/interrupt/TTS; backend-only, config-only volume)
+  # The Speech Server (STT/phrases/interrupt/TTS; internal backend network,
+  # config-only volume; Caddy exposes the public recognition/synthesis/assets
+  # routes)
   speech:
     build:
       context: ./web-deploy-env
@@ -233,8 +235,8 @@ services:
       retries: 3
       # Native model load/warm-up is slower than the Go-only services.
       start_period: 90s
-    # Provisional complete-service profile from the speech blueprint; tune
-    # with the host smoke (G1) and the TTS release smoke (G2).
+    # G2-accepted complete-service profile; retune only with host-smoke
+    # evidence.
     mem_limit: 2g
     cpus: 2.0
 

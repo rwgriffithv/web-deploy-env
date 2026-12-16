@@ -44,9 +44,9 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 
 `templates/Caddyfile`:
 
-- preserves `CF-Connecting-IP` for the app (explicitly) and media (Caddy passes headers through by default);
+- preserves `CF-Connecting-IP` for the app (explicitly) and media (Caddy passes headers through by default); speech receives it but does not use it for identity;
 - removes `X-Forwarded-For` on every public route (`header_up -X-Forwarded-For`), so neither a client-supplied chain nor Caddy's default peer entry reaches any service — it is never trusted as identity or used for rate limiting;
-- deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the app and all media routes;
+- deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the app, media, and speech routes;
 - answers `404` for `/auth/*`, except the exact public `/.well-known/jwks.json`
   verification-keys path;
 
@@ -57,6 +57,7 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 | **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only for identity, validates it as an IP, and asserts it as `X-Client-IP` for auth session login and password-reset confirmation (`src/lib/auth.ts` `forwardedClientIp`); reads `X-Forwarded-Host`/`Host` only for the same-origin CSRF check; private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
 | **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
 | **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
+| **speech** | edge-facing | does not resolve client IP; limits are keyed on capability/session identity (`speech-server/internal/httpapi/synthesis_limits.go`, `speech-server/internal/session`) | no per-IP buckets; short-lived capability TTL/scope and per-JTI/per-subject limits bound use |
 
 Auth's per-identifier login limit counts **failed** attempts only and is cleared by a successful login, so a known username cannot be locked out. Per-IP buckets remain the per-client control.
 

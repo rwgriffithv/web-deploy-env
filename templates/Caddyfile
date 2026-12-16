@@ -1,6 +1,6 @@
 # templates/Caddyfile
-# {$DOMAIN}, {$MEDIA_PORT}, and {$APP_PORT} are injected by Docker Compose
-# at runtime.
+# {$DOMAIN}, {$MEDIA_PORT}, {$SPEECH_PORT}, and {$APP_PORT} are injected by
+# Docker Compose at runtime.
 # Cloudflare handles TLS termination at the edge. Caddy serves
 # HTTP-only behind the Cloudflare Tunnel.
 
