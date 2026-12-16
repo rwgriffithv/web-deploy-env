@@ -383,8 +383,11 @@ one transport. Recognition's separate PCM16 input fallback is unchanged.
 
 Runtime configuration is environment-only and split by ownership:
 
-- `.env` supplies `SPEECH_PORT`, `SPEECH_API_TOKEN`, and
-  `SPEECH_INTERRUPT_PROFILE`.
+- `.env` supplies `SPEECH_PORT` and `SPEECH_API_TOKEN`. The app owns the
+  active interrupt profile selection: `/admin/speech` stores it in the app
+  database, and an optional first-boot value comes from
+  `SPEECH_INTERRUPT_PROFILE` in the app's `.env.seed`. The speech service owns
+  profile definitions and grammar, not the app's active selection.
 - `.env.speech` is loaded only by the speech container and supplies model
   paths, auth/JWKS, first-boot settings seeds, and the optional phrase-profile
   seed.

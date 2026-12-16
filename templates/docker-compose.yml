@@ -65,7 +65,6 @@ services:
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
       - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
-      - SPEECH_INTERRUPT_PROFILE=${SPEECH_INTERRUPT_PROFILE:-}
     networks:
       - backend
     # deploy.sh runs the seed job after the backend services are healthy and
@@ -125,7 +124,6 @@ services:
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
       - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
-      - SPEECH_INTERRUPT_PROFILE=${SPEECH_INTERRUPT_PROFILE:-}
     networks:
       - backend
     depends_on:
