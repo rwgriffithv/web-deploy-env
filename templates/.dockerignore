@@ -39,6 +39,9 @@ remote-dev.sh
 .vscode/
 .idea/
 
+# Artifacts
+.cache/
+
 # OS files
 .DS_Store
 *.log
