@@ -152,7 +152,7 @@ type Session struct {
 	confirmTimes     []time.Time
 }
 
-// MonitorStats is the non-sensitive barge-in accounting for one session. It
+// MonitorStats is the non-sensitive interrupt accounting for one session. It
 // never contains audio or transcript text.
 type MonitorStats struct {
 	Candidates              int64
@@ -163,7 +163,7 @@ type MonitorStats struct {
 	MaxDecodeMs             int64
 }
 
-// Stats returns a snapshot of the session's barge-in counters.
+// Stats returns a snapshot of the session's interrupt counters.
 func (s *Session) Stats() MonitorStats {
 	return MonitorStats{
 		Candidates:              s.monitorCandidates.Load(),

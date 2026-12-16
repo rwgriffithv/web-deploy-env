@@ -10,7 +10,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/protocol"
 )
 
-// TestModelBackedASRMonitor exercises the experimental barge-in detector with
+// TestModelBackedASRMonitor exercises the experimental interrupt detector with
 // the real ASR model and the checked-in Opus fixtures.
 func TestModelBackedASRMonitor(t *testing.T) {
 	asrPaths := modelPaths(t)
