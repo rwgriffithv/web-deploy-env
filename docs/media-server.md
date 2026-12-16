@@ -53,6 +53,8 @@ out of the media byte path.
 
 ## Architecture
 
+The service lives in this repository rather than a separate submodule because it is coupled to the deployment assets (Compose mounts, Caddyfile routes, backup script, base images) and ships on the same bootstrap/update cycle.
+
 ```
 Caddy
   /media/public/*   -> media:${MEDIA_PORT:-8081}   (public reads, immutable cache)
@@ -64,6 +66,7 @@ Caddy
 
 - `media` joins only the `backend` network (no internet access).
 - One process: Go (`net/http`) + libvips via govips (cgo) + ffmpeg/ffprobe for video posters + SQLite. No Redis; file deletion runs in an in-process background worker.
+- Capability handlers verify through a narrow verifier port (`internal/authcap`) backed by `go-authkit`: local JWKS verification is the default, and a purpose can opt into introspection for immediate session/revocation checks. Local verification does not check session liveness; TTL and the live capability lifetime caps are the revocation control.
 - Runs as the `developer` user (UID 1000), like the other containers.
 
 ## Storage layout
@@ -181,7 +184,7 @@ Upload metadata (`Upload-Metadata`): `filename`, required `visibility`, and opti
 - Successful completion returns the created asset metadata as `X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. The asset is still unreferenced; the app publishes it by creating a reference through the management API.
 - A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 24), measured from upload creation (the tus `.info` file's mtime), not from the last chunk; an upload paused or resumed across that window can be reaped. The maintenance sweep also removes orphan tus binaries without `.info`.
 
-Video uploads are also validated by frame extraction: ingest decodes one frame with ffmpeg and stores it as `poster.webp` in the same transaction as the asset. A video whose frame cannot be decoded is rejected (`422 video_decode_failed`) and is not stored. If ffmpeg/ffprobe are missing, every video upload is rejected (`503 video_pipeline_unavailable`); audio, images, and documents are unaffected. Poster width, quality, and the preferred frame offset are configured by `MEDIA_POSTER_WIDTH`, `MEDIA_POSTER_QUALITY`, and `MEDIA_POSTER_SEEK_MS`. An offset at or past the video duration is clamped to the midpoint.
+Video uploads are also validated by frame extraction: ingest decodes one frame with ffmpeg and stores it as `poster.webp` in the same transaction as the asset. Extraction runs during ingest before the upload response returns, so the same step validates that a video frame is decodable and avoids moving decode work to the first read. `internal/poster` defines a narrow `Extractor` interface with an ffmpeg/ffprobe adapter, mirroring the variants processor and allowing tests to inject a fake extractor; the `poster` variant name is reserved from `MEDIA_VARIANTS`. A video whose frame cannot be decoded is rejected (`422 video_decode_failed`) and is not stored. If ffmpeg/ffprobe are missing, every video upload is rejected (`503 video_pipeline_unavailable`); audio, images, and documents are unaffected. Poster width, quality, and the preferred frame offset are configured by `MEDIA_POSTER_WIDTH`, `MEDIA_POSTER_QUALITY`, and `MEDIA_POSTER_SEEK_MS`. An offset at or past the video duration is clamped to the midpoint.
 
 ### References
 
