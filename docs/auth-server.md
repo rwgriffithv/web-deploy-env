@@ -700,6 +700,9 @@ policy is DB-backed.
 - Media's old HMAC grants and signed URLs are removed in the capability
   cutover; they are not migrated or accepted alongside capabilities.
 - Multi-replica coordination, OIDC/third-party clients, and MFA/passkeys are out
-  of scope. Backend verification/client primitives live in
+  of scope. MFA/passkeys add enrollment/recovery complexity (and, for passkeys,
+  platform authenticator and mobile-app support) disproportionate to this
+  framework today; the login-to-token-issuance seam is where a second factor
+  would slot in if ever adopted. Backend verification/client primitives live in
   [`go-authkit`](go-authkit.md); a shared verification service is still out of
   scope.
