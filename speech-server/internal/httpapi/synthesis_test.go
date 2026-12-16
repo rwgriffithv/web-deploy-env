@@ -545,7 +545,7 @@ func TestSynthesisCapabilityContractExposesTTS(t *testing.T) {
 	for _, purpose := range contract.Purposes {
 		names = append(names, purpose.Name)
 	}
-	want := []string{authcontract.PurposeSTT, authcontract.PurposeInterrupt, authcontract.PurposeTTS}
+	want := []string{authcontract.PurposeSTT, authcontract.PurposeInterrupt, authcontract.PurposePhrases, authcontract.PurposeTTS}
 	if len(names) != len(want) {
 		t.Fatalf("purposes = %v", names)
 	}

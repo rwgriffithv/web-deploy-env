@@ -170,7 +170,7 @@ func TestNewValidation(t *testing.T) {
 			name: "profile does not exist",
 			build: func(t *testing.T) Options {
 				o := interruptOptions(t)
-				o.Profile = nil
+				o.InterruptProfile = nil
 				return o
 			},
 			want: protocol.ErrorCodeUnknownPhraseProfile,
@@ -179,7 +179,7 @@ func TestNewValidation(t *testing.T) {
 			name: "unknown profile",
 			build: func(t *testing.T) Options {
 				o := interruptOptions(t)
-				o.Profile.Profile.ID = "other"
+				o.InterruptProfile.Profile.ID = "other"
 				return o
 			},
 			want: protocol.ErrorCodeUnknownPhraseProfile,
@@ -188,7 +188,7 @@ func TestNewValidation(t *testing.T) {
 			name: "disabled profile",
 			build: func(t *testing.T) Options {
 				o := interruptOptions(t)
-				o.Profile.Profile.Enabled = false
+				o.InterruptProfile.Profile.Enabled = false
 				return o
 			},
 			want: protocol.ErrorCodeProfileDisabled,
@@ -197,7 +197,7 @@ func TestNewValidation(t *testing.T) {
 			name: "invalid profile",
 			build: func(t *testing.T) Options {
 				o := interruptOptions(t)
-				o.Profile.Profile.Phrases = nil
+				o.InterruptProfile.Profile.Phrases = nil
 				return o
 			},
 			want: protocol.ErrorCodeUnknownPhraseProfile,
@@ -423,7 +423,7 @@ func TestRunReadyAndPong(t *testing.T) {
 
 func TestReadyModesWithBothCapabilities(t *testing.T) {
 	options := interruptOptions(t)
-	options.Start = startMessage(protocol.ModeSTT, "interrupt")
+	options.Start = startMessage(protocol.ModeSTT, "")
 	s, err := New(options)
 	if err != nil {
 		t.Fatal(err)
@@ -433,8 +433,8 @@ func TestReadyModesWithBothCapabilities(t *testing.T) {
 	if !slices.Equal(ready.Modes, []protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}) {
 		t.Fatalf("modes = %v", ready.Modes)
 	}
-	if ready.PhraseProfile != "interrupt" {
-		t.Fatalf("phraseProfile = %q", ready.PhraseProfile)
+	if ready.PhraseProfile != "" {
+		t.Fatalf("phraseProfile = %q, want empty in stt mode", ready.PhraseProfile)
 	}
 }
 
@@ -557,7 +557,7 @@ func TestResetAndGapDiscardPendingFinal(t *testing.T) {
 
 func TestModeSwitchDiscardsPendingFinal(t *testing.T) {
 	options := interruptOptions(t)
-	options.Start = startMessage(protocol.ModeSTT, "interrupt")
+	options.Start = startMessage(protocol.ModeSTT, "")
 	engine := options.factory.(*fakeFactory).engine
 	engine.asrResult = func(_, samples int) (string, bool) {
 		switch {
@@ -612,7 +612,7 @@ func TestModeSwitchDiscardsPendingFinal(t *testing.T) {
 
 func TestModeSwitchDestroysOldStreamBeforeNew(t *testing.T) {
 	options := interruptOptions(t)
-	options.Start = startMessage(protocol.ModeSTT, "interrupt")
+	options.Start = startMessage(protocol.ModeSTT, "")
 	engine := options.factory.(*fakeFactory).engine
 	s, err := New(options)
 	if err != nil {
@@ -933,14 +933,14 @@ func TestNoFinalOnClose(t *testing.T) {
 
 func TestProfileIsPinned(t *testing.T) {
 	options := interruptOptions(t)
-	options.Start = startMessage(protocol.ModeSTT, "interrupt")
-	pinned := slices.Clone(options.Profile.Profile.Phrases)
+	options.Start = startMessage(protocol.ModeSTT, "")
+	pinned := slices.Clone(options.InterruptProfile.Profile.Phrases)
 	s, err := New(options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A profile update after creation must not affect the active session.
-	options.Profile.Profile.Phrases[0] = "changed"
+	options.InterruptProfile.Profile.Phrases[0] = "changed"
 
 	startRun(t, s)
 	expectReady(t, s, protocol.ModeSTT)
@@ -949,14 +949,14 @@ func TestProfileIsPinned(t *testing.T) {
 	}
 	expectReady(t, s, protocol.ModeInterrupt)
 
-	if !slices.Equal(s.profile.Profile.Phrases, pinned) {
-		t.Fatalf("session phrases = %q, want the pinned %q", s.profile.Profile.Phrases, pinned)
+	if !slices.Equal(s.interruptProfile.Profile.Phrases, pinned) {
+		t.Fatalf("session phrases = %q, want the pinned %q", s.interruptProfile.Profile.Phrases, pinned)
 	}
 }
 
 func TestMonitorPhraseSelection(t *testing.T) {
 	selection := func(phraseList []string, text string) string {
-		s := &Session{profile: &ProfileSnapshot{Profile: phrases.Profile{Phrases: phraseList}}}
+		s := &Session{interruptProfile: &ProfileSnapshot{Profile: phrases.Profile{Phrases: phraseList}}}
 		return s.matchMonitorPhrase(text)
 	}
 	if got := selection([]string{"stop", "next song"}, "please stop"); got != "stop" {

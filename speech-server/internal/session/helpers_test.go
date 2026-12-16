@@ -126,8 +126,38 @@ func interruptOptions(t *testing.T) Options {
 	interrupt := testGrant(authcontract.PurposeInterrupt, "interrupt", "jti-interrupt")
 	options.Grants = []*authcap.StreamGrant{stt, interrupt}
 	options.JTIs = []string{stt.JTI, interrupt.JTI}
-	options.Profile = testProfile(t, "interrupt", "stop", "cancel")
+	options.InterruptProfile = testProfile(t, "interrupt", "stop", "cancel")
 	options.Start = startMessage(protocol.ModeInterrupt, "interrupt")
+	return options
+}
+
+// phrasesOptions is a valid STT+phrases session wired to separate profiles,
+// starting in phrases mode.
+func phrasesOptions(t *testing.T) Options {
+	t.Helper()
+	options := baseOptions(t)
+	stt := testGrant(authcontract.PurposeSTT, "", "jti-stt")
+	phrases := testGrant(authcontract.PurposePhrases, "commands", "jti-phrases")
+	options.Grants = []*authcap.StreamGrant{stt, phrases}
+	options.JTIs = []string{stt.JTI, phrases.JTI}
+	options.PhrasesProfile = testProfile(t, "commands", "next song", "stop")
+	options.Start = startMessage(protocol.ModePhrases, "commands")
+	return options
+}
+
+// allProfilesOptions presents all three stream grants with different
+// interrupt and phrases profiles, starting in stt mode with no start profile.
+func allProfilesOptions(t *testing.T) Options {
+	t.Helper()
+	options := baseOptions(t)
+	stt := testGrant(authcontract.PurposeSTT, "", "jti-stt")
+	interrupt := testGrant(authcontract.PurposeInterrupt, "interrupt", "jti-interrupt")
+	phrases := testGrant(authcontract.PurposePhrases, "commands", "jti-phrases")
+	options.Grants = []*authcap.StreamGrant{stt, interrupt, phrases}
+	options.JTIs = []string{stt.JTI, interrupt.JTI, phrases.JTI}
+	options.InterruptProfile = testProfile(t, "interrupt", "interrupt-only", "cancel")
+	options.PhrasesProfile = testProfile(t, "commands", "next song", "stop")
+	options.Start = startMessage(protocol.ModeSTT, "")
 	return options
 }
 

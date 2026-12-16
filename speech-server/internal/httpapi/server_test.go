@@ -157,10 +157,11 @@ func TestCapabilityContract(t *testing.T) {
 		t.Fatalf("status = %d", recorder.Code)
 	}
 	contract := decode[contractWire](t, recorder)
-	if contract.Version != 1 || contract.Audience != "speech" || len(contract.Purposes) != 2 {
+	if contract.Version != 1 || contract.Audience != "speech" || len(contract.Purposes) != 3 {
 		t.Fatalf("contract = %+v", contract)
 	}
-	if contract.Purposes[0].Name != "speech_stt" || contract.Purposes[1].Name != "speech_interrupt" {
+	if contract.Purposes[0].Name != "speech_stt" || contract.Purposes[1].Name != "speech_interrupt" ||
+		contract.Purposes[2].Name != "speech_phrases" {
 		t.Fatalf("purposes = %+v", contract.Purposes)
 	}
 }

@@ -30,9 +30,23 @@ func TestParseStart(t *testing.T) {
 			frameMs: 60,
 		},
 		{
+			name:    "phrases opus with profile",
+			frame:   `{"v":1,"type":"start","mode":"phrases","phraseProfile":"commands","codec":"opus","sampleRate":48000,"frameMs":20}`,
+			mode:    ModePhrases,
+			profile: "commands",
+			codec:   CodecOpus,
+			rate:    48000,
+			frameMs: 20,
+		},
+		{
 			name:  "stt pcm16",
 			frame: `{"v":1,"type":"start","mode":"stt","codec":"pcm16","sampleRate":16000,"frameMs":20}`,
 			mode:  ModeSTT, codec: CodecPCM16, rate: 16000, frameMs: 20,
+		},
+		{
+			name:  "stt null profile counts as absent",
+			frame: `{"v":1,"type":"start","mode":"stt","phraseProfile":null,"codec":"opus","sampleRate":48000,"frameMs":20}`,
+			mode:  ModeSTT, codec: CodecOpus, rate: 48000, frameMs: 20,
 		},
 	}
 	for _, test := range tests {
@@ -62,6 +76,14 @@ func TestParseControls(t *testing.T) {
 	}
 	if got := mode.(ModeMessage).Mode; got != ModeInterrupt {
 		t.Fatalf("mode = %q, want interrupt", got)
+	}
+
+	phrases, err := ParseClientMessage([]byte(`{"type":"mode","mode":"phrases"}`))
+	if err != nil {
+		t.Fatalf("phrases mode: %v", err)
+	}
+	if got := phrases.(ModeMessage).Mode; got != ModePhrases {
+		t.Fatalf("mode = %q, want phrases", got)
 	}
 
 	reset, err := ParseClientMessage([]byte(`{"type":"reset"}`))

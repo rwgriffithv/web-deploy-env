@@ -9,8 +9,8 @@ import (
 	"unicode/utf8"
 )
 
-// phraseProfilePattern mirrors the speech_interrupt claim schema and the phrase
-// profile grammar. Protocol validates the shape; the session layer checks
+// phraseProfilePattern mirrors the phrase-bearing purpose claim schema and the
+// phrase profile grammar. Protocol validates the shape; the session layer checks
 // existence, enabled state, and the capability claim.
 var phraseProfilePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
@@ -20,8 +20,8 @@ type ClientMessage interface {
 }
 
 // StartMessage is the first client message. It selects the recognition mode,
-// codec, and (when a speech_interrupt capability is present) the phrase
-// profile.
+// codec, and (for active interrupt/phrases modes) the phrase profile guarding
+// that mode's capability claim.
 type StartMessage struct {
 	Type          MessageType `json:"type"`
 	Version       int         `json:"v"`

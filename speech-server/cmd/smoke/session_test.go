@@ -73,12 +73,12 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 			t.Errorf("start mode = %q, want stt", start.Mode)
 			return
 		}
-		if _, ok := start.PhraseProfileID(); !ok {
-			t.Errorf("start did not include a phrase profile")
+		if _, ok := start.PhraseProfileID(); ok {
+			t.Errorf("stt start must not include a phrase profile")
 			return
 		}
 		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeSTT,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 
 		ping := readControl(t, ctx, conn)
@@ -96,7 +96,7 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 			return
 		}
 		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeSTT,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 
 		readBinary(t, ctx, conn, 2)
@@ -123,7 +123,7 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 			return
 		}
 		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeSTT,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 
 		reset := readControl(t, ctx, conn)
@@ -132,9 +132,79 @@ func fakeRegistrationHandler(t *testing.T) http.HandlerFunc {
 			return
 		}
 		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeSTT,
-			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "interrupt",
+			[]protocol.Mode{protocol.ModeSTT, protocol.ModeInterrupt}, "",
 			protocol.CodecOpus, protocol.OpusSampleRate))
 		_, _, _ = conn.Read(ctx)
+	}
+}
+
+func TestRunSessionInterruptStartIncludesProfile(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols: []string{protocol.Subprotocol},
+		})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+
+		start := readStart(t, ctx, conn)
+		if start.Mode != protocol.ModeInterrupt {
+			t.Errorf("start mode = %q, want interrupt", start.Mode)
+			return
+		}
+		if profile, ok := start.PhraseProfileID(); !ok || profile != "interrupt" {
+			t.Errorf("start phrase profile = %q (present %v), want interrupt", profile, ok)
+			return
+		}
+		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeInterrupt,
+			[]protocol.Mode{protocol.ModeInterrupt}, "interrupt",
+			protocol.CodecOpus, protocol.OpusSampleRate))
+
+		ping := readControl(t, ctx, conn)
+		pingMessage, ok := ping.(protocol.PingMessage)
+		if !ok || pingMessage.ID == nil {
+			t.Errorf("expected a ping, got %T", ping)
+			return
+		}
+		sendEvent(t, ctx, conn, protocol.NewPong(*pingMessage.ID, 1))
+
+		readBinary(t, ctx, conn, 2)
+		sendEvent(t, ctx, conn, protocol.NewPhrase("interrupt", "stop", "stop", 4300))
+
+		reset := readControl(t, ctx, conn)
+		if _, ok := reset.(protocol.ResetMessage); !ok {
+			t.Errorf("expected reset, got %T", reset)
+			return
+		}
+		sendEvent(t, ctx, conn, protocol.NewReady("test", protocol.ModeInterrupt,
+			[]protocol.Mode{protocol.ModeInterrupt}, "interrupt",
+			protocol.CodecOpus, protocol.OpusSampleRate))
+		_, _, _ = conn.Read(ctx)
+	}))
+	defer server.Close()
+
+	interruptPackets := [][]byte{{6, 7}, {8, 9}}
+	cfg := config{
+		speechURL: server.URL,
+		profile:   "interrupt",
+		mode:      "interrupt",
+		timeout:   10 * time.Second,
+	}
+	result, err := runSession(context.Background(), cfg, 0, capabilityTokens{
+		interrupt: "interrupt-token",
+	}, nil, interruptPackets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Phrases != 1 || result.Finals != 0 {
+		t.Fatalf("phrases = %d, finals = %d", result.Phrases, result.Finals)
+	}
+	if !result.passed("interrupt") {
+		t.Fatalf("result did not pass: %+v", result)
 	}
 }
 

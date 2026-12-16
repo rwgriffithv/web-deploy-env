@@ -42,6 +42,32 @@ func TestVerifyStream(t *testing.T) {
 		grant.ClientID != "test-client" || grant.SessionID != "test-session" {
 		t.Fatalf("interrupt grant = %+v", grant)
 	}
+
+	phrases := h.Sign(authcontract.PurposePhrases, map[string]any{
+		"phrase_profile": "commands", "max_session_seconds": float64(300),
+	}, nil)
+	grant, err = h.Verifier.VerifyStream(ctx, phrases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.Purpose != authcontract.PurposePhrases || grant.MaxSessionSeconds != 300 ||
+		grant.PhraseProfile != "commands" || grant.JTI == "" || grant.Subject != "user:test" ||
+		grant.ClientID != "test-client" || grant.SessionID != "test-session" {
+		t.Fatalf("phrases grant = %+v", grant)
+	}
+
+	for name, claims := range map[string]map[string]any{
+		"missing-profile": {"max_session_seconds": float64(600)},
+		"empty-profile":   {"phrase_profile": "", "max_session_seconds": float64(600)},
+		"non-string":      {"phrase_profile": float64(1), "max_session_seconds": float64(600)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			token := h.Sign(authcontract.PurposePhrases, claims, nil)
+			if _, err := h.Verifier.VerifyStream(ctx, token); err != authcap.ErrInvalid {
+				t.Fatalf("VerifyStream() error = %v, want ErrInvalid", err)
+			}
+		})
+	}
 }
 
 func TestVerifySynthesis(t *testing.T) {

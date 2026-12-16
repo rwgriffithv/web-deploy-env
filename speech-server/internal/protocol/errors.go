@@ -23,20 +23,22 @@ const (
 	// ErrorCodePurposeNotAllowed means a presented purpose cannot be used on
 	// this endpoint.
 	ErrorCodePurposeNotAllowed ErrorCode = "purpose_not_allowed"
-	// ErrorCodePhraseProfileRequired means a speech_interrupt capability is
-	// present but the start message omitted phraseProfile.
+	// ErrorCodePhraseProfileRequired means the active phrase-bearing mode
+	// (interrupt or phrases) requires a phraseProfile the start omitted.
 	ErrorCodePhraseProfileRequired ErrorCode = "phrase_profile_required"
-	// ErrorCodePhraseProfileNotAllowed means phraseProfile was sent on an
-	// STT-only connection.
+	// ErrorCodePhraseProfileNotAllowed means phraseProfile was sent on an stt
+	// start.
 	ErrorCodePhraseProfileNotAllowed ErrorCode = "phrase_profile_not_allowed"
-	// ErrorCodeNoPhraseProfile means no configured profile can serve interrupt.
+	// ErrorCodeNoPhraseProfile means no enabled usable profile can serve
+	// phrase-bearing modes.
 	ErrorCodeNoPhraseProfile ErrorCode = "no_phrase_profile"
-	// ErrorCodeUnknownPhraseProfile means the requested profile does not exist.
+	// ErrorCodeUnknownPhraseProfile means the requested profile does not exist
+	// or is invalid.
 	ErrorCodeUnknownPhraseProfile ErrorCode = "unknown_phrase_profile"
 	// ErrorCodeProfileDisabled means the profile exists but is disabled.
 	ErrorCodeProfileDisabled ErrorCode = "profile_disabled"
-	// ErrorCodeProfileMismatch means the start profile differs from the
-	// speech_interrupt claim.
+	// ErrorCodeProfileMismatch means the start profile differs from the active
+	// mode's capability claim.
 	ErrorCodeProfileMismatch ErrorCode = "profile_mismatch"
 	// ErrorCodeCapabilityExpired means the session cap passed.
 	ErrorCodeCapabilityExpired ErrorCode = "capability_expired"

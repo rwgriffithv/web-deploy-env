@@ -15,6 +15,7 @@ import (
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/protocol"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/session"
 )
@@ -35,8 +36,8 @@ const (
 	// timeout) of its last pong and well before the idle timeout.
 	recognitionPingTimeout = 15 * time.Second
 	// maxStreamCapabilities is the recognition endpoint's bearer cap: one
-	// speech_stt and/or one speech_interrupt.
-	maxStreamCapabilities = 2
+	// each of speech_stt, speech_interrupt, and speech_phrases.
+	maxStreamCapabilities = 3
 	// recognitionIDBytes is the random session identifier size.
 	recognitionIDBytes = 16
 )
@@ -108,7 +109,7 @@ func (s *Server) originAllowed(r *http.Request) bool {
 }
 
 // streamTokens parses the comma-separated subprotocol list. It requires
-// speech.v1 and one or two bearer.<jwt> entries.
+// speech.v1 and one to three bearer.<jwt> entries.
 func streamTokens(r *http.Request) ([]string, error) {
 	entries := splitSubprotocols(r.Header.Values("Sec-WebSocket-Protocol"))
 	hasProtocol := false
@@ -195,6 +196,72 @@ func validateStreamGrants(grants []*authcap.StreamGrant) ([]*authcap.StreamGrant
 	return grants, nil
 }
 
+// resolveStreamProfiles pins one profile snapshot per presented phrase-bearing
+// grant from that grant's claim. It returns the protocol error code and the
+// failing purpose/profile ID when any snapshot cannot be used. Precedence is
+// deterministic across all presented phrase-bearing grants: disabled wins over
+// unknown/invalid, which wins over no_phrase_profile only when the deployment
+// has no enabled profile at all.
+func (s *Server) resolveStreamProfiles(grants []*authcap.StreamGrant) (
+	interruptProfile, phrasesProfile *session.ProfileSnapshot,
+	code protocol.ErrorCode,
+	failurePurpose, failureProfile string,
+) {
+	var disabledPurpose, disabledProfile string
+	var unknownPurpose, unknownProfile string
+	unknown := false
+	for _, grant := range grants {
+		if grant.Purpose != authcontract.PurposeInterrupt && grant.Purpose != authcontract.PurposePhrases {
+			continue
+		}
+		snapshot, ok := s.profiles.Snapshot(grant.PhraseProfile)
+		if !ok {
+			unknown = true
+			if unknownPurpose == "" {
+				unknownPurpose, unknownProfile = grant.Purpose, grant.PhraseProfile
+			}
+			continue
+		}
+		err := snapshot.Profile.ValidateForSession()
+		if errors.Is(err, phrases.ErrProfileDisabled) {
+			if disabledPurpose == "" {
+				disabledPurpose, disabledProfile = grant.Purpose, grant.PhraseProfile
+			}
+			continue
+		}
+		if err != nil {
+			unknown = true
+			if unknownPurpose == "" {
+				unknownPurpose, unknownProfile = grant.Purpose, grant.PhraseProfile
+			}
+			continue
+		}
+		if grant.Purpose == authcontract.PurposeInterrupt {
+			interruptProfile = snapshot
+		} else {
+			phrasesProfile = snapshot
+		}
+	}
+	if disabledPurpose != "" {
+		return nil, nil, protocol.ErrorCodeProfileDisabled, disabledPurpose, disabledProfile
+	}
+	if unknown {
+		if s.profiles.HasUsable() {
+			return nil, nil, protocol.ErrorCodeUnknownPhraseProfile, unknownPurpose, unknownProfile
+		}
+		return nil, nil, protocol.ErrorCodeNoPhraseProfile, unknownPurpose, unknownProfile
+	}
+	return interruptProfile, phrasesProfile, "", "", ""
+}
+
+// profileID returns a snapshot's profile ID or the empty string.
+func profileID(snapshot *session.ProfileSnapshot) string {
+	if snapshot == nil {
+		return ""
+	}
+	return snapshot.Profile.ID
+}
+
 // newRecognitionID returns a process-unique session identifier.
 func newRecognitionID() (string, error) {
 	raw := make([]byte, recognitionIDBytes)
@@ -213,42 +280,35 @@ func (s *Server) serveRecognition(parent context.Context, conn *websocket.Conn, 
 	}
 
 	jtis := make([]string, 0, len(grants))
-	var interruptGrant *authcap.StreamGrant
 	for _, grant := range grants {
 		jtis = append(jtis, grant.JTI)
-		if grant.Purpose == authcontract.PurposeInterrupt {
-			interruptGrant = grant
-		}
 	}
-	// The profile snapshot is pinned for the session. When speech_interrupt is
-	// absent it stays nil, and session.New rejects a stray phraseProfile.
-	var snapshot *session.ProfileSnapshot
-	if interruptGrant != nil {
-		profileID, hasProfile := start.PhraseProfileID()
-		if hasProfile {
-			snapshot, _ = s.profiles.Snapshot(profileID)
-			if snapshot == nil && !s.profiles.HasUsable() {
-				// The deployment has no enabled profile, so this is the
-				// documented no_phrase_profile case rather than an unknown ID
-				// within a working interrupt deployment.
-				writeProtocolError(parent, conn, protocol.ErrorCodeNoPhraseProfile)
-				closeProtocolError(conn)
-				return
-			}
-		}
+	// Resolve one pinned profile snapshot per presented phrase-bearing grant.
+	// The handshake owns snapshot existence/enabled/validity errors; no partial
+	// grant set is silently accepted.
+	interruptProfile, phrasesProfile, profileCode, failurePurpose, failureProfile := s.resolveStreamProfiles(grants)
+	if profileCode != "" {
+		s.logger.Warn("recognition handshake profile error",
+			"purpose", failurePurpose,
+			"profile", failureProfile,
+			"code", string(profileCode))
+		writeProtocolError(parent, conn, profileCode)
+		closeProtocolError(conn)
+		return
 	}
 
 	sess, err := session.New(session.Options{
-		ID:       sessionID,
-		Subject:  grants[0].Subject,
-		Grants:   grants,
-		JTIs:     jtis,
-		Registry: s.registry,
-		Settings: s.settings,
-		Engine:   s.engine,
-		Manager:  s.manager,
-		Profile:  snapshot,
-		Start:    start,
+		ID:               sessionID,
+		Subject:          grants[0].Subject,
+		Grants:           grants,
+		JTIs:             jtis,
+		Registry:         s.registry,
+		Settings:         s.settings,
+		Engine:           s.engine,
+		Manager:          s.manager,
+		InterruptProfile: interruptProfile,
+		PhrasesProfile:   phrasesProfile,
+		Start:            start,
 	})
 	if err != nil {
 		writeProtocolError(parent, conn, session.CodeOf(err))
@@ -269,19 +329,17 @@ func (s *Server) serveRecognition(parent context.Context, conn *websocket.Conn, 
 		ctx:    ctx,
 		cancel: cancel,
 	}
-	profileID := ""
-	if snapshot != nil {
-		profileID = snapshot.Profile.ID
-	}
+	interruptProfileID := profileID(interruptProfile)
+	phrasesProfileID := profileID(phrasesProfile)
 	started := time.Now()
-	s.logRecognitionOpen(sessionID, grants, start, profileID)
+	s.logRecognitionOpen(sessionID, grants, start, interruptProfileID, phrasesProfileID)
 
 	defer func() {
 		cancel()
 		sess.Close()
 		bridge.wg.Wait()
 		stats := sess.Stats()
-		s.logRecognitionClose(sessionID, grants, start, profileID, started, bridge, stats)
+		s.logRecognitionClose(sessionID, grants, start, interruptProfileID, phrasesProfileID, started, bridge, stats)
 	}()
 
 	go sess.Run(ctx)
@@ -564,22 +622,25 @@ func (b *recognitionBridge) submit(sess *session.Session, input session.Input) b
 }
 
 // logRecognitionOpen logs one open line per session. It never includes the
-// subject, tokens, claims, audio, or transcript text.
-func (s *Server) logRecognitionOpen(sessionID string, grants []*authcap.StreamGrant, start protocol.StartMessage, profileID string) {
+// subject, tokens, claims, audio, transcript, or phrase text.
+func (s *Server) logRecognitionOpen(sessionID string, grants []*authcap.StreamGrant, start protocol.StartMessage, interruptProfileID, phrasesProfileID string) {
 	args := []any{
 		"session", sessionID,
 		"modes", grantModes(grants),
 		"codec", string(start.Codec),
 	}
-	if profileID != "" {
-		args = append(args, "profile", profileID)
+	if interruptProfileID != "" {
+		args = append(args, "interrupt_profile", interruptProfileID)
+	}
+	if phrasesProfileID != "" {
+		args = append(args, "phrases_profile", phrasesProfileID)
 	}
 	s.logger.Info("recognition session open", args...)
 }
 
 // logRecognitionClose logs one close line per session with duration, byte
 // counts, and the stable error code when one occurred.
-func (s *Server) logRecognitionClose(sessionID string, grants []*authcap.StreamGrant, start protocol.StartMessage, profileID string, started time.Time, bridge *recognitionBridge, stats session.MonitorStats) {
+func (s *Server) logRecognitionClose(sessionID string, grants []*authcap.StreamGrant, start protocol.StartMessage, interruptProfileID, phrasesProfileID string, started time.Time, bridge *recognitionBridge, stats session.MonitorStats) {
 	args := []any{
 		"session", sessionID,
 		"modes", grantModes(grants),
@@ -594,8 +655,11 @@ func (s *Server) logRecognitionClose(sessionID string, grants []*authcap.StreamG
 		"confirm_budget_suppressed", stats.ConfirmBudgetSuppressed,
 		"monitor_decode_max_ms", stats.MaxDecodeMs,
 	}
-	if profileID != "" {
-		args = append(args, "profile", profileID)
+	if interruptProfileID != "" {
+		args = append(args, "interrupt_profile", interruptProfileID)
+	}
+	if phrasesProfileID != "" {
+		args = append(args, "phrases_profile", phrasesProfileID)
 	}
 	if code := bridge.errorCode(); code != "" {
 		args = append(args, "code", string(code))
@@ -605,21 +669,26 @@ func (s *Server) logRecognitionClose(sessionID string, grants []*authcap.StreamG
 
 // grantModes returns the authorized recognition modes in canonical order.
 func grantModes(grants []*authcap.StreamGrant) []string {
-	var stt, interrupt bool
+	var stt, interrupt, phrases bool
 	for _, grant := range grants {
 		switch grant.Purpose {
 		case authcontract.PurposeSTT:
 			stt = true
 		case authcontract.PurposeInterrupt:
 			interrupt = true
+		case authcontract.PurposePhrases:
+			phrases = true
 		}
 	}
-	modes := make([]string, 0, 2)
+	modes := make([]string, 0, 3)
 	if stt {
 		modes = append(modes, string(protocol.ModeSTT))
 	}
 	if interrupt {
 		modes = append(modes, string(protocol.ModeInterrupt))
+	}
+	if phrases {
+		modes = append(modes, string(protocol.ModePhrases))
 	}
 	return modes
 }

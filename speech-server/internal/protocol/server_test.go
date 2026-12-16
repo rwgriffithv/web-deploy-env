@@ -55,6 +55,14 @@ func TestEncodeReadyOmitsAbsentProfile(t *testing.T) {
 	if !strings.Contains(string(encoded), `"phraseProfile":"interrupt"`) {
 		t.Fatalf("ready with profile encoded %s", encoded)
 	}
+
+	encoded, err = EncodeEvent(NewReady("session-1", ModePhrases, []Mode{ModeSTT, ModeInterrupt, ModePhrases}, "commands", CodecOpus, 48000))
+	if err != nil {
+		t.Fatalf("EncodeEvent: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"phraseProfile":"commands"`) {
+		t.Fatalf("phrases ready with profile encoded %s", encoded)
+	}
 }
 
 func TestEncodePhrasePongAndError(t *testing.T) {

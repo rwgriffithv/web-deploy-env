@@ -1,7 +1,8 @@
 // Package session owns one recognition connection: its capability grants, one
 // active recognition mode, the ordered input queue, the audio pipeline, and the
-// STT/interrupt stream lifecycle. It emits protocol events and never logs or stores
-// audio or transcript text. The Manager is the only process-global state.
+// STT/interrupt/phrases stream lifecycle. It emits protocol events and never
+// logs or stores audio or transcript text. The Manager is the only
+// process-global state.
 package session
 
 import (
@@ -43,8 +44,8 @@ type Options struct {
 	ID string
 	// Subject is the shared capability subject (user:<id>).
 	Subject string
-	// Grants are the verified stream capabilities: one speech_stt and/or one
-	// speech_interrupt.
+	// Grants are the verified stream capabilities: one speech_stt, one
+	// speech_interrupt, and/or one speech_phrases.
 	Grants []*authcap.StreamGrant
 	// JTIs are the presented token identifiers. They must match the grants.
 	JTIs []string
@@ -57,9 +58,14 @@ type Options struct {
 	Engine *recognizer.Engine
 	// Manager enforces the global and per-subject session caps.
 	Manager *Manager
-	// Profile is the pinned phrase-profile snapshot. It is required when a
-	// speech_interrupt grant is presented, even if the initial mode is stt.
-	Profile *ProfileSnapshot
+	// InterruptProfile is the pinned snapshot for a presented
+	// speech_interrupt grant. The handshake resolves existence, enabled state,
+	// and validity before session creation.
+	InterruptProfile *ProfileSnapshot
+	// PhrasesProfile is the pinned snapshot for a presented speech_phrases
+	// grant. The handshake resolves existence, enabled state, and validity
+	// before session creation.
+	PhrasesProfile *ProfileSnapshot
 	// Start is the validated client hello.
 	Start protocol.StartMessage
 
@@ -79,10 +85,12 @@ type Session struct {
 	manager  *Manager
 	factory  streamFactory
 
-	sttGrant       *authcap.StreamGrant
-	interruptGrant *authcap.StreamGrant
-	profile        *ProfileSnapshot
-	modes          []protocol.Mode
+	sttGrant         *authcap.StreamGrant
+	interruptGrant   *authcap.StreamGrant
+	phrasesGrant     *authcap.StreamGrant
+	interruptProfile *ProfileSnapshot
+	phrasesProfile   *ProfileSnapshot
+	modes            []protocol.Mode
 
 	start                   protocol.StartMessage
 	inputs                  chan Input
@@ -138,7 +146,7 @@ type Session struct {
 
 	// Pre-hit ring and confirmation window state. Only the Run goroutine
 	// touches these after Run starts; the ring is nil only when the session
-	// has no pinned interrupt profile.
+	// has no pinned interrupt profile. Phrases mode never touches them.
 	ring             *sampleRing
 	confirming       bool
 	capture          []float32
@@ -193,11 +201,19 @@ func New(options Options) (*Session, error) {
 		return nil, err
 	}
 	now := time.Now()
-	grants, sttGrant, interruptGrant, err := validateGrants(options, now)
+	grants, streams, err := validateGrants(options, now)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateStart(options, sttGrant, interruptGrant); err != nil {
+	if err := validateStart(options, streams); err != nil {
+		return nil, err
+	}
+	interruptProfile := pinProfile(options.InterruptProfile)
+	phrasesProfile := pinProfile(options.PhrasesProfile)
+	if err := validatePinnedProfile(streams.interrupt, interruptProfile); err != nil {
+		return nil, err
+	}
+	if err := validatePinnedProfile(streams.phrases, phrasesProfile); err != nil {
 		return nil, err
 	}
 
@@ -229,29 +245,31 @@ func New(options Options) (*Session, error) {
 	}
 
 	s := &Session{
-		id:              options.ID,
-		subject:         options.Subject,
-		jtis:            uniqueStrings(options.JTIs),
-		registry:        options.Registry,
-		manager:         options.Manager,
-		factory:         factory,
-		sttGrant:        sttGrant,
-		interruptGrant:  interruptGrant,
-		profile:         pinProfile(options.Profile),
-		modes:           grantedModes(sttGrant, interruptGrant),
-		start:           options.Start,
-		inputs:          make(chan Input, inputQueueSize(options.Settings)),
-		events:          make(chan protocol.ServerEvent, eventQueueSize),
-		done:            make(chan struct{}),
-		maxFrameBytes:   options.Settings.Int("max_frame_bytes"),
-		maxQueuedAudio:  int64(options.Settings.Int("max_queued_audio_ms")),
-		modeSwitchLimit: options.Settings.Int("mode_switches_per_minute"),
-		partialInterval: time.Duration(options.Settings.Int("asr_partial_interval_ms")) * time.Millisecond,
-		idleTimeout:     time.Duration(options.Settings.Int("idle_timeout_seconds")) * time.Second,
-		startedAt:       now,
-		state:           lifecycleNew,
-		opus:            opusDecoder,
-		resampler:       resampler,
+		id:               options.ID,
+		subject:          options.Subject,
+		jtis:             uniqueStrings(options.JTIs),
+		registry:         options.Registry,
+		manager:          options.Manager,
+		factory:          factory,
+		sttGrant:         streams.stt,
+		interruptGrant:   streams.interrupt,
+		phrasesGrant:     streams.phrases,
+		interruptProfile: interruptProfile,
+		phrasesProfile:   phrasesProfile,
+		modes:            grantedModes(streams),
+		start:            options.Start,
+		inputs:           make(chan Input, inputQueueSize(options.Settings)),
+		events:           make(chan protocol.ServerEvent, eventQueueSize),
+		done:             make(chan struct{}),
+		maxFrameBytes:    options.Settings.Int("max_frame_bytes"),
+		maxQueuedAudio:   int64(options.Settings.Int("max_queued_audio_ms")),
+		modeSwitchLimit:  options.Settings.Int("mode_switches_per_minute"),
+		partialInterval:  time.Duration(options.Settings.Int("asr_partial_interval_ms")) * time.Millisecond,
+		idleTimeout:      time.Duration(options.Settings.Int("idle_timeout_seconds")) * time.Second,
+		startedAt:        now,
+		state:            lifecycleNew,
+		opus:             opusDecoder,
+		resampler:        resampler,
 
 		confirmTimeout: time.Duration(options.Settings.Int("interrupt_confirm_timeout_ms")) * time.Millisecond,
 		confirmWindow:  time.Duration(options.Settings.Int("interrupt_confirm_window_ms")) * time.Millisecond,
@@ -259,8 +277,8 @@ func New(options Options) (*Session, error) {
 		confirmBudget:  options.Settings.Int("interrupt_confirm_budget_per_10s"),
 		confirmResults: make(chan confirmResult, confirmationResultQueue),
 	}
-	if s.interruptGrant != nil && s.profile != nil {
-		s.ring = newSampleRing(ringCapacitySamples(options.Settings.Int("interrupt_ring_buffer_ms"), s.profile.Profile))
+	if s.interruptGrant != nil && s.interruptProfile != nil {
+		s.ring = newSampleRing(ringCapacitySamples(options.Settings.Int("interrupt_ring_buffer_ms"), s.interruptProfile.Profile))
 	}
 	s.durationCap = authcap.SessionCap(grants, options.Settings.Int("max_session_seconds"), now)
 	if s.durationCap <= 0 {
@@ -321,61 +339,73 @@ func (o Options) validate() error {
 	return nil
 }
 
-// validateGrants enforces one STT and at most one interrupt grant, stream
-// purposes, session-minted tokens, unexpired tokens, and shared
-// subject/client/session.
-func validateGrants(options Options, now time.Time) ([]*authcap.StreamGrant, *authcap.StreamGrant, *authcap.StreamGrant, error) {
+// streamGrantSet holds the at-most-one stream grant per recognition purpose.
+type streamGrantSet struct {
+	stt       *authcap.StreamGrant
+	interrupt *authcap.StreamGrant
+	phrases   *authcap.StreamGrant
+}
+
+// validateGrants enforces one STT, at most one interrupt, and at most one
+// phrases grant, stream purposes, session-minted tokens, unexpired tokens, and
+// shared subject/client/session. Different phrase_profile claims are valid.
+func validateGrants(options Options, now time.Time) ([]*authcap.StreamGrant, streamGrantSet, error) {
 	grants := make([]*authcap.StreamGrant, 0, len(options.Grants))
-	var sttGrant, interruptGrant *authcap.StreamGrant
+	var streams streamGrantSet
 	for _, grant := range options.Grants {
 		if grant == nil {
-			return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "nil capability grant")
+			return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "nil capability grant")
 		}
 		if !authcontract.IsStreamPurpose(grant.Purpose) {
-			return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "purpose %q is not accepted on the recognition endpoint", grant.Purpose)
+			return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "purpose %q is not accepted on the recognition endpoint", grant.Purpose)
 		}
 		if !grant.SessionMinted() {
-			return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "purpose %q was not minted for a signed-in session", grant.Purpose)
+			return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "purpose %q was not minted for a signed-in session", grant.Purpose)
 		}
 		if !strings.HasPrefix(grant.Subject, "user:") {
-			return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "purpose %q does not carry a user subject", grant.Purpose)
+			return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "purpose %q does not carry a user subject", grant.Purpose)
 		}
 		if grant.MaxSessionSeconds <= 0 {
-			return nil, nil, nil, coded(protocol.ErrorCodeBadMessage, "purpose %q has no positive max_session_seconds", grant.Purpose)
+			return nil, streamGrantSet{}, coded(protocol.ErrorCodeBadMessage, "purpose %q has no positive max_session_seconds", grant.Purpose)
 		}
 		if grant.JTI == "" {
-			return nil, nil, nil, coded(protocol.ErrorCodeBadMessage, "purpose %q has no JTI", grant.Purpose)
+			return nil, streamGrantSet{}, coded(protocol.ErrorCodeBadMessage, "purpose %q has no JTI", grant.Purpose)
 		}
 		if !now.Before(time.Unix(grant.ExpiresAt, 0)) {
-			return nil, nil, nil, coded(protocol.ErrorCodeCapabilityExpired, "purpose %q expired", grant.Purpose)
+			return nil, streamGrantSet{}, coded(protocol.ErrorCodeCapabilityExpired, "purpose %q expired", grant.Purpose)
 		}
 		switch grant.Purpose {
 		case authcontract.PurposeSTT:
-			if sttGrant != nil {
-				return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "duplicate purpose %q", grant.Purpose)
+			if streams.stt != nil {
+				return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "duplicate purpose %q", grant.Purpose)
 			}
-			sttGrant = grant
+			streams.stt = grant
 		case authcontract.PurposeInterrupt:
-			if interruptGrant != nil {
-				return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "duplicate purpose %q", grant.Purpose)
+			if streams.interrupt != nil {
+				return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "duplicate purpose %q", grant.Purpose)
 			}
-			interruptGrant = grant
+			streams.interrupt = grant
+		case authcontract.PurposePhrases:
+			if streams.phrases != nil {
+				return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "duplicate purpose %q", grant.Purpose)
+			}
+			streams.phrases = grant
 		}
 		grants = append(grants, grant)
 	}
 	first := grants[0]
 	for _, grant := range grants[1:] {
 		if grant.Subject != first.Subject || grant.ClientID != first.ClientID || grant.SessionID != first.SessionID {
-			return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "capabilities must share subject, client, and auth session")
+			return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "capabilities must share subject, client, and auth session")
 		}
 	}
 	if options.Subject != first.Subject {
-		return nil, nil, nil, coded(protocol.ErrorCodePurposeNotAllowed, "capability subject does not match the session subject")
+		return nil, streamGrantSet{}, coded(protocol.ErrorCodePurposeNotAllowed, "capability subject does not match the session subject")
 	}
 	if err := validateJTIs(options.JTIs, grants); err != nil {
-		return nil, nil, nil, err
+		return nil, streamGrantSet{}, err
 	}
-	return grants, sttGrant, interruptGrant, nil
+	return grants, streams, nil
 }
 
 // validateJTIs requires the presented JTI list to be exactly the grants' JTIs.
@@ -399,50 +429,75 @@ func validateJTIs(jtis []string, grants []*authcap.StreamGrant) error {
 	return nil
 }
 
-// validateStart enforces the mode/purpose and profile rules from the blueprint.
-func validateStart(options Options, sttGrant, interruptGrant *authcap.StreamGrant) error {
+// validateStart enforces mode/grant selection plus the active mode's start
+// profile rules. Snapshot existence, enabled state, and validity belong to the
+// handshake; validatePinnedProfile is only a defensive consistency check.
+func validateStart(options Options, streams streamGrantSet) error {
 	switch options.Start.Mode {
 	case protocol.ModeSTT:
-		if sttGrant == nil {
+		if streams.stt == nil {
 			return coded(protocol.ErrorCodeModeNotAllowed, "stt mode requires a speech_stt capability")
 		}
+		if _, hasProfile := options.Start.PhraseProfileID(); hasProfile {
+			return coded(protocol.ErrorCodePhraseProfileNotAllowed, "phraseProfile is not allowed in stt mode")
+		}
 	case protocol.ModeInterrupt:
-		if interruptGrant == nil {
+		if streams.interrupt == nil {
 			return coded(protocol.ErrorCodeModeNotAllowed, "interrupt mode requires a speech_interrupt capability")
 		}
-	}
-	profileID, hasProfile := options.Start.PhraseProfileID()
-	switch {
-	case interruptGrant != nil:
+		profileID, hasProfile := options.Start.PhraseProfileID()
 		if !hasProfile {
-			return coded(protocol.ErrorCodePhraseProfileRequired, "phraseProfile is required when speech_interrupt is presented")
+			return coded(protocol.ErrorCodePhraseProfileRequired, "phraseProfile is required in interrupt mode")
 		}
-		if profileID != interruptGrant.PhraseProfile {
+		if profileID != streams.interrupt.PhraseProfile {
 			return coded(protocol.ErrorCodeProfileMismatch, "phraseProfile does not match the speech_interrupt claim")
 		}
-		if options.Profile == nil || options.Profile.Profile.ID != profileID {
-			return coded(protocol.ErrorCodeUnknownPhraseProfile, "phrase profile %q does not exist", profileID)
+	case protocol.ModePhrases:
+		if streams.phrases == nil {
+			return coded(protocol.ErrorCodeModeNotAllowed, "phrases mode requires a speech_phrases capability")
 		}
-		if err := options.Profile.Profile.ValidateForSession(); err != nil {
-			if errors.Is(err, phrases.ErrProfileDisabled) {
-				return coded(protocol.ErrorCodeProfileDisabled, "phrase profile %q is disabled", profileID)
-			}
-			return coded(protocol.ErrorCodeUnknownPhraseProfile, "phrase profile %q is invalid", profileID)
+		profileID, hasProfile := options.Start.PhraseProfileID()
+		if !hasProfile {
+			return coded(protocol.ErrorCodePhraseProfileRequired, "phraseProfile is required in phrases mode")
 		}
-	case hasProfile:
-		return coded(protocol.ErrorCodePhraseProfileNotAllowed, "phraseProfile is allowed only when speech_interrupt is presented")
+		if profileID != streams.phrases.PhraseProfile {
+			return coded(protocol.ErrorCodeProfileMismatch, "phraseProfile does not match the speech_phrases claim")
+		}
+	default:
+		return coded(protocol.ErrorCodeBadMessage, "invalid mode %q", options.Start.Mode)
+	}
+	return nil
+}
+
+// validatePinnedProfile is a defensive session-layer check. The handshake has
+// already resolved each phrase-bearing grant's snapshot and its errors.
+func validatePinnedProfile(grant *authcap.StreamGrant, pinned *ProfileSnapshot) error {
+	if grant == nil {
+		return nil
+	}
+	if pinned == nil || pinned.Profile.ID != grant.PhraseProfile {
+		return coded(protocol.ErrorCodeUnknownPhraseProfile, "phrase profile %q was not pinned", grant.PhraseProfile)
+	}
+	if err := pinned.Profile.ValidateForSession(); err != nil {
+		if errors.Is(err, phrases.ErrProfileDisabled) {
+			return coded(protocol.ErrorCodeProfileDisabled, "phrase profile %q is disabled", grant.PhraseProfile)
+		}
+		return coded(protocol.ErrorCodeUnknownPhraseProfile, "phrase profile %q is invalid", grant.PhraseProfile)
 	}
 	return nil
 }
 
 // grantedModes returns the modes the grants authorize in canonical order.
-func grantedModes(sttGrant, interruptGrant *authcap.StreamGrant) []protocol.Mode {
-	modes := make([]protocol.Mode, 0, 2)
-	if sttGrant != nil {
+func grantedModes(streams streamGrantSet) []protocol.Mode {
+	modes := make([]protocol.Mode, 0, 3)
+	if streams.stt != nil {
 		modes = append(modes, protocol.ModeSTT)
 	}
-	if interruptGrant != nil {
+	if streams.interrupt != nil {
 		modes = append(modes, protocol.ModeInterrupt)
+	}
+	if streams.phrases != nil {
+		modes = append(modes, protocol.ModePhrases)
 	}
 	return modes
 }
@@ -758,7 +813,9 @@ func (s *Session) handleAudio(frame []byte) bool {
 	s.audioMs += int64(len(samples)) * 1000 / audio.EngineSampleRate
 	switch s.mode {
 	case protocol.ModeSTT:
-		return s.handleSTTAudio(samples)
+		return s.handleTranscriptAudio(samples, false)
+	case protocol.ModePhrases:
+		return s.handleTranscriptAudio(samples, true)
 	case protocol.ModeInterrupt:
 		return s.handleInterruptAudio(samples)
 	default:
@@ -783,17 +840,38 @@ func (s *Session) decodeAudio(frame []byte) ([]float32, error) {
 	return s.resampler.Process(pcm), nil
 }
 
-// handleSTTAudio decodes the active ASR stream, emits a throttled partial, and
-// emits exactly one non-empty final at an endpoint before resetting.
-func (s *Session) handleSTTAudio(samples []float32) bool {
+// handleTranscriptAudio decodes the active ASR stream, emits a throttled
+// partial, and emits exactly one non-empty final at an endpoint before
+// resetting. In phrases mode it evaluates the phrases snapshot over that exact
+// final text and emits at most one detection-only phrase after the final.
+func (s *Session) handleTranscriptAudio(samples []float32, matchPhrases bool) bool {
+	if s.asr == nil {
+		s.fail(protocol.ErrorCodeBadMessage)
+		return false
+	}
 	if err := s.asr.AcceptWaveform(samples); err != nil {
 		s.fail(protocol.ErrorCodeBadMessage)
 		return false
 	}
 	text := protocol.SanitizeText(s.asr.Decode())
 	if s.asr.IsEndpoint() {
-		if text != "" && !s.emit(protocol.NewFinal(text, s.audioMs)) {
-			return false
+		if text != "" {
+			audioMs := s.audioMs
+			if !s.emit(protocol.NewFinal(text, audioMs)) {
+				return false
+			}
+			if matchPhrases {
+				if phrase := s.matchPhrasesPhrase(text); phrase != "" && s.phrasesProfile != nil {
+					if !s.emit(protocol.NewPhrase(
+						s.phrasesProfile.Profile.ID,
+						phrases.PhraseID(phrase),
+						phrase,
+						audioMs,
+					)) {
+						return false
+					}
+				}
+			}
 		}
 		s.asr.Reset()
 		s.clearCounters()
@@ -808,6 +886,22 @@ func (s *Session) handleSTTAudio(samples []float32) bool {
 	}
 	s.lastPartial = text
 	return s.emit(protocol.NewPartial(text, s.audioMs))
+}
+
+// matchPhrasesPhrase returns the first configured phrases-mode phrase present
+// as a whole-word consecutive sequence in the finalized text. List order is
+// the operator's only precedence control.
+func (s *Session) matchPhrasesPhrase(text string) string {
+	profile := s.phrasesProfile
+	if profile == nil || text == "" {
+		return ""
+	}
+	for _, phrase := range profile.Profile.Phrases {
+		if phrases.ContainsPhrase(phrase, text) {
+			return phrase
+		}
+	}
+	return ""
 }
 
 // handleInterruptAudio feeds the ASR monitor stream, keeps the pre-hit ring
@@ -875,10 +969,10 @@ func (s *Session) handleInterruptAudio(samples []float32) bool {
 // whole-word consecutive sequence in the partial hypothesis. List order is the
 // operator's only precedence control.
 func (s *Session) matchMonitorPhrase(text string) string {
-	if s.profile == nil || text == "" {
+	if s.interruptProfile == nil || text == "" {
 		return ""
 	}
-	for _, phrase := range s.profile.Profile.Phrases {
+	for _, phrase := range s.interruptProfile.Profile.Phrases {
 		if phrases.ContainsPhrase(phrase, text) {
 			return phrase
 		}
@@ -946,7 +1040,9 @@ func (s *Session) modeAllowed(mode protocol.Mode) bool {
 	case protocol.ModeSTT:
 		return s.sttGrant != nil
 	case protocol.ModeInterrupt:
-		return s.interruptGrant != nil && s.profile != nil
+		return s.interruptGrant != nil && s.interruptProfile != nil
+	case protocol.ModePhrases:
+		return s.phrasesGrant != nil && s.phrasesProfile != nil
 	default:
 		return false
 	}
@@ -962,12 +1058,21 @@ func (s *Session) createStream(mode protocol.Mode) error {
 		}
 		s.asr = stream
 	case protocol.ModeInterrupt:
-		if s.profile == nil {
-			return coded(protocol.ErrorCodeNoPhraseProfile, "no phrase profile for this session")
+		if s.interruptProfile == nil {
+			return coded(protocol.ErrorCodeNoPhraseProfile, "no interrupt phrase profile for this session")
 		}
 		stream, err := s.factory.newASR()
 		if err != nil {
 			return coded(protocol.ErrorCodeBadMessage, "create ASR monitor stream: %w", err)
+		}
+		s.asr = stream
+	case protocol.ModePhrases:
+		if s.phrasesProfile == nil {
+			return coded(protocol.ErrorCodeNoPhraseProfile, "no phrases profile for this session")
+		}
+		stream, err := s.factory.newASR()
+		if err != nil {
+			return coded(protocol.ErrorCodeBadMessage, "create phrases ASR stream: %w", err)
 		}
 		s.asr = stream
 	default:
@@ -994,7 +1099,7 @@ func (s *Session) destroyStream() {
 func (s *Session) resetSegment() {
 	s.generation++
 	switch s.mode {
-	case protocol.ModeSTT:
+	case protocol.ModeSTT, protocol.ModePhrases:
 		if s.asr != nil {
 			s.asr.Reset()
 		}
@@ -1023,11 +1128,19 @@ func (s *Session) clearCounters() {
 	s.lastPartialAt = time.Time{}
 }
 
-// readyEvent reports the pinned session configuration and active mode.
+// readyEvent reports the pinned session configuration and active mode. The
+// profile is the active mode's pinned profile; stt mode omits it.
 func (s *Session) readyEvent() protocol.ReadyEvent {
 	profileID := ""
-	if s.profile != nil {
-		profileID = s.profile.Profile.ID
+	switch s.mode {
+	case protocol.ModeInterrupt:
+		if s.interruptProfile != nil {
+			profileID = s.interruptProfile.Profile.ID
+		}
+	case protocol.ModePhrases:
+		if s.phrasesProfile != nil {
+			profileID = s.phrasesProfile.Profile.ID
+		}
 	}
 	return protocol.NewReady(s.id, s.mode, append([]protocol.Mode(nil), s.modes...), profileID, s.start.Codec, s.start.SampleRate)
 }

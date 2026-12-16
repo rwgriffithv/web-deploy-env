@@ -1,7 +1,7 @@
 // Package phrases owns phrase-profile validation, normalization, and the
-// whole-word matching used by the ASR interrupt detector and confirmation. It
-// hardcodes no command vocabulary: profiles are configuration, and a phrase is
-// detection-only.
+// whole-word matching used by the finalized-text phrases detector and the ASR
+// interrupt detector and confirmation. It hardcodes no command vocabulary:
+// profiles are configuration, and a phrase is detection-only.
 package phrases
 
 import (
@@ -177,8 +177,8 @@ func (p Profile) Validate() error {
 	return nil
 }
 
-// ValidateForSession rejects a disabled or invalid profile for a new interrupt
-// session.
+// ValidateForSession rejects a disabled or invalid profile for a new
+// phrase-bearing session.
 func (p Profile) ValidateForSession() error {
 	if !p.Enabled {
 		return fmt.Errorf("%w: %s", ErrProfileDisabled, p.ID)

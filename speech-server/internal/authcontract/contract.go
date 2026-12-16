@@ -18,6 +18,7 @@ const (
 
 	PurposeSTT       = "speech_stt"
 	PurposeInterrupt = "speech_interrupt"
+	PurposePhrases   = "speech_phrases"
 	PurposeTTS       = "speech_tts"
 
 	// DefaultTTLSeconds and MaxTTLSeconds bound every speech capability.
@@ -35,7 +36,7 @@ const (
 		}
 	}`
 
-	interruptSchema = `{
+	phraseProfileSchema = `{
 		"required": ["phrase_profile", "max_session_seconds"],
 		"properties": {
 			"phrase_profile": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
@@ -70,7 +71,18 @@ var purposes = map[string]contract.Purpose{
 		Audience:             Audience,
 		DefaultTTLSeconds:    DefaultTTLSeconds,
 		MaxTTLSeconds:        MaxTTLSeconds,
-		ClaimSchema:          json.RawMessage(interruptSchema),
+		ClaimSchema:          json.RawMessage(phraseProfileSchema),
+		Revocable:            false,
+		RequireIntrospection: false,
+		MaxMintsPerMinute:    MaxMintsPerMinute,
+	},
+	PurposePhrases: {
+		Name:                 PurposePhrases,
+		Description:          "Stream one recognition session with phrase matches on finalized text.",
+		Audience:             Audience,
+		DefaultTTLSeconds:    DefaultTTLSeconds,
+		MaxTTLSeconds:        MaxTTLSeconds,
+		ClaimSchema:          json.RawMessage(phraseProfileSchema),
 		Revocable:            false,
 		RequireIntrospection: false,
 		MaxMintsPerMinute:    MaxMintsPerMinute,
@@ -88,15 +100,16 @@ var purposes = map[string]contract.Purpose{
 	},
 }
 
-// ReleasePurposes returns the three release purposes in contract order.
+// ReleasePurposes returns the four release purposes in contract order.
 func ReleasePurposes() []string {
-	return []string{PurposeSTT, PurposeInterrupt, PurposeTTS}
+	return []string{PurposeSTT, PurposeInterrupt, PurposePhrases, PurposeTTS}
 }
 
-// Phase1Purposes returns the two purposes exposed by Phase 1 development
-// images. TTS is added to the contract in Phase 2.
-func Phase1Purposes() []string {
-	return []string{PurposeSTT, PurposeInterrupt}
+// RecognitionPurposes returns the purposes exposed by recognition-only
+// deployments: speech_stt, speech_interrupt, and speech_phrases. TTS is added
+// only when the release image has the synthesis engine.
+func RecognitionPurposes() []string {
+	return []string{PurposeSTT, PurposeInterrupt, PurposePhrases}
 }
 
 func build(names []string) contract.Contract {
@@ -107,16 +120,16 @@ func build(names []string) contract.Contract {
 	return contract.Contract{Version: Version, Audience: Audience, Purposes: exposed}
 }
 
-// ReleaseContract is the full three-purpose contract implemented by the
+// ReleaseContract is the full four-purpose contract implemented by the
 // release image.
 func ReleaseContract() contract.Contract {
 	return build(ReleasePurposes())
 }
 
-// Phase1Contract is the two-purpose contract exposed by Phase 1 development
-// images: speech_stt and speech_interrupt only.
-func Phase1Contract() contract.Contract {
-	return build(Phase1Purposes())
+// RecognitionContract is the recognition-only contract: speech_stt,
+// speech_interrupt, and speech_phrases.
+func RecognitionContract() contract.Contract {
+	return build(RecognitionPurposes())
 }
 
 // Purpose returns one purpose definition by name.
@@ -128,7 +141,7 @@ func Purpose(name string) (contract.Purpose, bool) {
 // IsStreamPurpose reports whether name may be presented on the recognition
 // endpoint.
 func IsStreamPurpose(name string) bool {
-	return name == PurposeSTT || name == PurposeInterrupt
+	return name == PurposeSTT || name == PurposeInterrupt || name == PurposePhrases
 }
 
 // IsSynthesisPurpose reports whether name may be presented on the synthesis

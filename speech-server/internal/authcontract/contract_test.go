@@ -7,19 +7,22 @@ import (
 )
 
 func TestPurposeExposure(t *testing.T) {
-	phase1 := Phase1Contract()
-	if err := phase1.Validate(); err != nil {
+	recognition := RecognitionContract()
+	if err := recognition.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(phase1.Purposes); got != 2 {
-		t.Fatalf("Phase 1 purposes = %d, want 2", got)
+	if got := len(recognition.Purposes); got != 3 {
+		t.Fatalf("recognition purposes = %d, want 3", got)
 	}
-	if phase1.Purposes[0].Name != PurposeSTT || phase1.Purposes[1].Name != PurposeInterrupt {
-		t.Fatalf("Phase 1 purposes = %+v", phase1.Purposes)
+	recognitionWant := []string{PurposeSTT, PurposeInterrupt, PurposePhrases}
+	for i, purpose := range recognition.Purposes {
+		if purpose.Name != recognitionWant[i] {
+			t.Fatalf("recognition purpose %d = %q, want %q", i, purpose.Name, recognitionWant[i])
+		}
 	}
-	for _, purpose := range phase1.Purposes {
+	for _, purpose := range recognition.Purposes {
 		if purpose.Name == PurposeTTS {
-			t.Fatal("Phase 1 must not expose speech_tts")
+			t.Fatal("recognition-only contract must not expose speech_tts")
 		}
 	}
 
@@ -27,10 +30,10 @@ func TestPurposeExposure(t *testing.T) {
 	if err := release.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(release.Purposes); got != 3 {
-		t.Fatalf("release purposes = %d, want 3", got)
+	if got := len(release.Purposes); got != 4 {
+		t.Fatalf("release purposes = %d, want 4", got)
 	}
-	want := []string{PurposeSTT, PurposeInterrupt, PurposeTTS}
+	want := []string{PurposeSTT, PurposeInterrupt, PurposePhrases, PurposeTTS}
 	for i, purpose := range release.Purposes {
 		if purpose.Name != want[i] {
 			t.Fatalf("release purpose %d = %q, want %q", i, purpose.Name, want[i])
@@ -66,10 +69,12 @@ func TestPurposeDefinitions(t *testing.T) {
 }
 
 func TestPurposeClassification(t *testing.T) {
-	if !IsStreamPurpose(PurposeSTT) || !IsStreamPurpose(PurposeInterrupt) || IsStreamPurpose(PurposeTTS) {
+	if !IsStreamPurpose(PurposeSTT) || !IsStreamPurpose(PurposeInterrupt) ||
+		!IsStreamPurpose(PurposePhrases) || IsStreamPurpose(PurposeTTS) {
 		t.Fatal("stream purpose classification is wrong")
 	}
-	if !IsSynthesisPurpose(PurposeTTS) || IsSynthesisPurpose(PurposeSTT) || IsSynthesisPurpose(PurposeInterrupt) {
+	if !IsSynthesisPurpose(PurposeTTS) || IsSynthesisPurpose(PurposeSTT) ||
+		IsSynthesisPurpose(PurposeInterrupt) || IsSynthesisPurpose(PurposePhrases) {
 		t.Fatal("synthesis purpose classification is wrong")
 	}
 }
@@ -99,6 +104,17 @@ func TestClaimSchemas(t *testing.T) {
 				{"max_session_seconds": float64(600)},
 				{"phrase_profile": "interrupt"},
 				{"phrase_profile": "Interrupt", "max_session_seconds": float64(600)},
+				{"phrase_profile": "1bad", "max_session_seconds": float64(600)},
+				{"phrase_profile": "a", "max_session_seconds": float64(59)},
+			},
+		},
+		{
+			purpose: PurposePhrases,
+			valid:   map[string]any{"phrase_profile": "commands", "max_session_seconds": float64(600)},
+			invalid: []map[string]any{
+				{"max_session_seconds": float64(600)},
+				{"phrase_profile": "commands"},
+				{"phrase_profile": "Commands", "max_session_seconds": float64(600)},
 				{"phrase_profile": "1bad", "max_session_seconds": float64(600)},
 				{"phrase_profile": "a", "max_session_seconds": float64(59)},
 			},

@@ -11,7 +11,7 @@ import (
 )
 
 func (s *Server) capabilityContract(w http.ResponseWriter, _ *http.Request) {
-	contract := authcontract.Phase1Contract()
+	contract := authcontract.RecognitionContract()
 	if s.tts != nil {
 		contract = authcontract.ReleaseContract()
 	}

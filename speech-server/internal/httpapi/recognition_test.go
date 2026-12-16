@@ -125,7 +125,7 @@ func TestRecognitionSubprotocolRejections(t *testing.T) {
 	for name, header := range map[string]string{
 		"missing speech.v1": "bearer." + token,
 		"missing bearer":    "speech.v1",
-		"too many bearers":  "speech.v1, bearer.a, bearer.b, bearer.c",
+		"too many bearers":  "speech.v1, bearer.a, bearer.b, bearer.c, bearer.d",
 		"empty bearer":      "speech.v1, bearer.",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -201,6 +201,35 @@ func TestRecognitionCapabilityRejections(t *testing.T) {
 			"Sec-WebSocket-Protocol": "speech.v1, bearer." + stt + ", bearer." + interrupt,
 		})
 		expectError(t, recorder, http.StatusBadRequest, "invalid_capability")
+	})
+	t.Run("missing interrupt phrase_profile claim", func(t *testing.T) {
+		env := newRecognitionTestServer(t, true)
+		token := env.harness.Sign(authcontract.PurposeInterrupt, map[string]any{"max_session_seconds": 600}, nil)
+		recorder := env.do(t, http.MethodGet, map[string]string{
+			"Origin":                 recognitionPublicOrigin,
+			"Sec-WebSocket-Protocol": "speech.v1, bearer." + token,
+		})
+		expectError(t, recorder, http.StatusUnauthorized, "invalid_capability")
+	})
+	t.Run("missing phrases phrase_profile claim", func(t *testing.T) {
+		env := newRecognitionTestServer(t, true)
+		token := env.harness.Sign(authcontract.PurposePhrases, map[string]any{"max_session_seconds": 600}, nil)
+		recorder := env.do(t, http.MethodGet, map[string]string{
+			"Origin":                 recognitionPublicOrigin,
+			"Sec-WebSocket-Protocol": "speech.v1, bearer." + token,
+		})
+		expectError(t, recorder, http.StatusUnauthorized, "invalid_capability")
+	})
+	t.Run("invalid phrases phrase_profile claim", func(t *testing.T) {
+		env := newRecognitionTestServer(t, true)
+		token := env.harness.Sign(authcontract.PurposePhrases, map[string]any{
+			"phrase_profile": "Bad", "max_session_seconds": 600,
+		}, nil)
+		recorder := env.do(t, http.MethodGet, map[string]string{
+			"Origin":                 recognitionPublicOrigin,
+			"Sec-WebSocket-Protocol": "speech.v1, bearer." + token,
+		})
+		expectError(t, recorder, http.StatusUnauthorized, "invalid_capability")
 	})
 	t.Run("auth unavailable", func(t *testing.T) {
 		env := newRecognitionTestServer(t, true)

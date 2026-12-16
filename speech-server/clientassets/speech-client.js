@@ -86,17 +86,23 @@
     }
   }
 
+  // Recognition features share capture, connection, and reconnect lifecycle.
+  // Phrases is a recognition feature even though it can work without stt.
+  function hasRecognition(flags) {
+    return !!(flags && (flags.stt || flags.phrases || flags.interrupt));
+  }
+
   function parseCapabilityResponse(raw) {
     if (!isObject(raw)) {
       throw speechError('invalid_capability_response', 'Capability response must be an object.');
     }
-    assertKnownKeys(raw, ['stt', 'interrupt', 'tts', 'modes'], 'Capability response');
+    assertKnownKeys(raw, ['stt', 'interrupt', 'phrases', 'tts', 'modes'], 'Capability response');
     if (!Array.isArray(raw.modes)) {
       throw speechError('invalid_capability_response', 'Capability response modes must be an array.');
     }
     var modes = [];
     raw.modes.forEach(function (mode) {
-      if (mode !== 'stt' && mode !== 'interrupt') {
+      if (mode !== 'stt' && mode !== 'interrupt' && mode !== 'phrases') {
         throw speechError('invalid_capability_response', 'Capability response has an invalid mode.');
       }
       if (modes.indexOf(mode) !== -1) {
@@ -139,6 +145,24 @@
         maxSessionSeconds: raw.interrupt.maxSessionSeconds
       };
     }
+    if (raw.phrases !== undefined) {
+      if (!isObject(raw.phrases)) {
+        throw speechError('invalid_capability_response', 'Capability response phrases must be an object.');
+      }
+      assertKnownKeys(raw.phrases, ['token', 'expiresAt', 'phraseProfile', 'maxSessionSeconds'], 'Capability response phrases');
+      if (typeof raw.phrases.token !== 'string' || raw.phrases.token === '' ||
+          !isPositiveNumber(raw.phrases.expiresAt) || !isPositiveNumber(raw.phrases.maxSessionSeconds) ||
+          typeof raw.phrases.phraseProfile !== 'string' ||
+          !PHRASE_PROFILE_PATTERN.test(raw.phrases.phraseProfile)) {
+        throw speechError('invalid_capability_response', 'Capability response phrases is invalid.');
+      }
+      parsed.phrases = {
+        token: raw.phrases.token,
+        expiresAt: raw.phrases.expiresAt,
+        phraseProfile: raw.phrases.phraseProfile,
+        maxSessionSeconds: raw.phrases.maxSessionSeconds
+      };
+    }
     if (raw.tts !== undefined) {
       if (!isObject(raw.tts)) {
         throw speechError('invalid_capability_response', 'Capability response tts must be an object.');
@@ -160,7 +184,8 @@
     // The modes array is authoritative: a recognition capability without its
     // mode, or a mode without its capability, is drift and fails closed.
     if (!!parsed.stt !== (modes.indexOf('stt') !== -1) ||
-        !!parsed.interrupt !== (modes.indexOf('interrupt') !== -1)) {
+        !!parsed.interrupt !== (modes.indexOf('interrupt') !== -1) ||
+        !!parsed.phrases !== (modes.indexOf('phrases') !== -1)) {
       throw speechError('invalid_capability_response', 'Capability response modes do not match its capabilities.');
     }
     return parsed;
@@ -169,6 +194,7 @@
   function decideFeatureSupport(enabled, support) {
     var result = {
       stt: !!enabled.stt,
+      phrases: !!enabled.phrases,
       interrupt: !!enabled.interrupt,
       tts: !!enabled.tts,
       notices: []
@@ -180,6 +206,14 @@
           code: 'opus_capture_unsupported',
           feature: 'stt',
           message: 'Speech recognition requires Opus audio capture, which this browser does not support.'
+        });
+      }
+      if (result.phrases) {
+        result.phrases = false;
+        result.notices.push({
+          code: 'opus_capture_unsupported',
+          feature: 'phrases',
+          message: 'Phrase matching requires Opus audio capture, which this browser does not support.'
         });
       }
       if (result.interrupt) {
@@ -205,12 +239,14 @@
   function applyCapabilities(enabled, config, capabilities) {
     var result = {
       stt: false,
+      phrases: false,
       interrupt: false,
       tts: false,
       sttCapability: null,
+      phrasesCapability: null,
       interruptCapability: null,
       ttsCapability: null,
-      phraseProfile: '',
+      phrasesMismatch: false,
       notices: []
     };
     if (enabled.stt) {
@@ -223,6 +259,25 @@
           feature: 'stt',
           message: 'Speech recognition is not available for this deployment.'
         });
+      }
+    }
+    if (enabled.phrases) {
+      if (!capabilities.phrases || capabilities.modes.indexOf('phrases') === -1) {
+        result.notices.push({
+          code: 'phrase_profile_unavailable',
+          feature: 'phrases',
+          message: 'Phrase matching is not available for this deployment.'
+        });
+      } else if (capabilities.phrases.phraseProfile !== config.phrases.profile) {
+        result.phrasesMismatch = true;
+        result.notices.push({
+          code: 'phrase_profile_mismatch',
+          feature: 'phrases',
+          message: 'Phrase matching was disabled because the requested profile does not match the deployment.'
+        });
+      } else {
+        result.phrases = true;
+        result.phrasesCapability = capabilities.phrases;
       }
     }
     if (enabled.interrupt) {
@@ -241,7 +296,6 @@
       } else {
         result.interrupt = true;
         result.interruptCapability = capabilities.interrupt;
-        result.phraseProfile = capabilities.interrupt.phraseProfile;
       }
     }
     if (enabled.tts) {
@@ -264,7 +318,7 @@
       throw speechError('invalid_config', 'Speech controller options must be an object.');
     }
     Object.keys(options).forEach(function (key) {
-      if (['capabilityUrl', 'capabilityHeaders', 'workletUrl', 'onNotice', 'stt', 'interrupt', 'tts'].indexOf(key) === -1) {
+      if (['capabilityUrl', 'capabilityHeaders', 'workletUrl', 'onNotice', 'stt', 'interrupt', 'phrases', 'tts'].indexOf(key) === -1) {
         throw speechError('invalid_config', 'Speech controller options contain an unknown field.');
       }
     });
@@ -278,6 +332,7 @@
       onNotice: options.onNotice,
       stt: { enabled: false, onPartial: null, onFinal: null },
       interrupt: { enabled: false, profile: '', duringTts: true, onPhrase: null },
+      phrases: { enabled: false, profile: '', onPhrase: null },
       tts: { enabled: false, interrupt: true, onError: null }
     };
     if (options.capabilityHeaders !== undefined) {
@@ -323,6 +378,30 @@
       config.interrupt.profile = options.interrupt.profile || '';
       config.interrupt.duringTts = options.interrupt.duringTts !== false;
       config.interrupt.onPhrase = options.interrupt.onPhrase || null;
+    }
+    if (options.phrases !== undefined) {
+      if (!isObject(options.phrases)) {
+        throw speechError('invalid_config', 'phrases must be an object.');
+      }
+      Object.keys(options.phrases).forEach(function (key) {
+        if (['enabled', 'profile', 'onPhrase'].indexOf(key) === -1) {
+          throw speechError('invalid_config', 'phrases contains an unknown field.');
+        }
+      });
+      if (options.phrases.onPhrase !== undefined && typeof options.phrases.onPhrase !== 'function') {
+        throw speechError('invalid_config', 'phrases.onPhrase must be a function.');
+      }
+      if (options.phrases.profile !== undefined &&
+          (typeof options.phrases.profile !== 'string' || !PHRASE_PROFILE_PATTERN.test(options.phrases.profile))) {
+        throw speechError('invalid_config', 'phrases.profile is invalid.');
+      }
+      var phrasesEnabled = options.phrases.enabled !== false;
+      if (phrasesEnabled && typeof options.phrases.profile !== 'string') {
+        throw speechError('invalid_config', 'phrases.profile is required when phrases is enabled.');
+      }
+      config.phrases.enabled = phrasesEnabled;
+      config.phrases.profile = options.phrases.profile || '';
+      config.phrases.onPhrase = options.phrases.onPhrase || null;
     }
     if (options.tts !== undefined) {
       if (!isObject(options.tts)) {
@@ -499,12 +578,16 @@
     var lifecycle = 0;
     var starting = null;
     var started = false;
-    var feature = { stt: false, interrupt: false, tts: false };
-    var selected = { stt: null, interrupt: null, tts: null };
-    var phraseProfile = '';
+    var feature = { stt: false, phrases: false, interrupt: false, tts: false };
+    var selected = { stt: null, phrases: null, interrupt: null, tts: null };
+    var gatedFeatures = { stt: false, phrases: false, interrupt: false, tts: false };
     var notices = [];
     var aecOk = false;
     var monitorDuringTts = false;
+    // A minted or ready profile mismatch disables phrases for the rest of this
+    // controller instance. Recreating the controller (or reloading the page)
+    // resets it; stop/start does not silently re-request a mismatched profile.
+    var phrasesMismatchTerminal = false;
 
     var audioCtx = null;
     var mediaStream = null;
@@ -531,6 +614,82 @@
     function emitNotice(notice) {
       notices.push(notice);
       invoke(config.onNotice, notice);
+    }
+
+    function newRecoveryState() {
+      return {
+        preReadyAttempts: 0,
+        readyMismatchAttempts: 0,
+        suppressed: { stt: false, phrases: false, interrupt: false }
+      };
+    }
+
+    function effectiveEnabled(suppressed) {
+      var blocked = suppressed || { stt: false, phrases: false, interrupt: false };
+      return {
+        stt: gatedFeatures.stt && !blocked.stt,
+        phrases: gatedFeatures.phrases && !phrasesMismatchTerminal && !blocked.phrases,
+        interrupt: gatedFeatures.interrupt && !blocked.interrupt,
+        tts: gatedFeatures.tts
+      };
+    }
+
+    function applyFetchedCapabilities(enabled, capabilities) {
+      var applied = applyCapabilities(enabled, config, capabilities);
+      if (applied.phrasesMismatch) {
+        phrasesMismatchTerminal = true;
+      }
+      applied.notices.forEach(emitNotice);
+      feature = {
+        stt: applied.stt,
+        phrases: applied.phrases,
+        interrupt: applied.interrupt,
+        tts: applied.tts
+      };
+      selected = {
+        stt: applied.sttCapability,
+        phrases: applied.phrasesCapability,
+        interrupt: applied.interruptCapability,
+        tts: applied.ttsCapability
+      };
+      monitorDuringTts = aecOk && feature.interrupt && config.interrupt.duringTts;
+      return applied;
+    }
+
+    function stopRecognitionState() {
+      feature.stt = false;
+      feature.phrases = false;
+      feature.interrupt = false;
+      selected.stt = null;
+      selected.phrases = null;
+      selected.interrupt = null;
+      monitorDuringTts = false;
+      stopCapture();
+      recognition.halted = true;
+      started = feature.tts;
+    }
+
+    function disableRecognition(code, message) {
+      if (!hasRecognition(feature)) {
+        return;
+      }
+      var hasTts = feature.tts;
+      feature.stt = false;
+      feature.phrases = false;
+      feature.interrupt = false;
+      selected.stt = null;
+      selected.phrases = null;
+      selected.interrupt = null;
+      monitorDuringTts = false;
+      recognition.halted = true;
+      stopCapture();
+      if (hasTts) {
+        started = true;
+        emitNotice({ code: code, feature: 'recognition', message: message });
+      } else {
+        started = false;
+        emitNotice({ code: code, feature: 'speech', message: message });
+      }
     }
 
     function getAudioContext() {
@@ -562,16 +721,32 @@
     }
 
     function computeDesiredMode() {
-      if (!feature.stt && !feature.interrupt) {
+      if (!hasRecognition(feature)) {
         return null;
       }
       if (ttsActive && monitorDuringTts && feature.interrupt) {
         return 'interrupt';
       }
+      if (feature.phrases) {
+        return 'phrases';
+      }
       if (feature.stt) {
         return 'stt';
       }
-      return 'interrupt';
+      if (feature.interrupt) {
+        return 'interrupt';
+      }
+      return null;
+    }
+
+    function interruptReachable() {
+      if (!feature.interrupt || !selected.interrupt) {
+        return false;
+      }
+      if (!feature.phrases && !feature.stt) {
+        return true;
+      }
+      return !!(feature.tts && monitorDuringTts);
     }
 
     function shouldSendAudio() {
@@ -603,6 +778,7 @@
         return;
       }
       connection.switching = true;
+      connection.expectedMode = desired;
       sendControl(connection, { type: 'mode', mode: desired });
     }
 
@@ -871,6 +1047,93 @@
       encoder = null;
     }
 
+    function featureForMode(mode) {
+      if (mode === 'stt' || mode === 'phrases' || mode === 'interrupt') {
+        return mode;
+      }
+      return null;
+    }
+
+    function validateReadyEvent(connection, event) {
+      var mode = featureForMode(event.mode);
+      var expected = featureForMode(connection.expectedMode);
+      var failureFeature = mode || expected || featureForMode(connection.startMode) || null;
+      if (!mode) {
+        return { mode: event.mode, feature: failureFeature, message: 'Ready event has an invalid mode.' };
+      }
+      if (expected && mode !== expected) {
+        return { mode: mode, feature: expected, message: 'Ready mode does not match the requested mode.' };
+      }
+      if (!Array.isArray(event.modes) || event.modes.indexOf(mode) === -1) {
+        return { mode: mode, feature: failureFeature, message: 'Ready mode is not listed in its modes.' };
+      }
+      var capability = connection.capabilities[mode];
+      if (!capability) {
+        return { mode: mode, feature: failureFeature, message: 'Ready mode was not presented on this connection.' };
+      }
+      var profile = event.phraseProfile;
+      if (mode === 'stt') {
+        if (profile !== undefined && profile !== '') {
+          return { mode: mode, feature: failureFeature, message: 'Stt ready must not carry a phrase profile.' };
+        }
+      } else if (typeof profile !== 'string' || profile !== capability.phraseProfile) {
+        return { mode: mode, feature: failureFeature, message: 'Ready phrase profile does not match the selected capability.' };
+      }
+      return null;
+    }
+
+    function detachConnection(connection) {
+      if (connection.closed) {
+        return false;
+      }
+      connection.closed = true;
+      stopPing(connection);
+      if (connection.startTimer) {
+        global.clearTimeout(connection.startTimer);
+        connection.startTimer = 0;
+      }
+      if (recognition.connection === connection) {
+        recognition.connection = null;
+      }
+      var ws = connection.ws;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        ws.close(4000, 'connection reset');
+      } catch (error) {
+        // Already closed.
+      }
+      return true;
+    }
+
+    function failReady(connection, failure) {
+      if (connection.closed) {
+        return;
+      }
+      var reject = connection.rejectReady;
+      var wasEstablished = connection.established;
+      connection.resolveReady = null;
+      connection.rejectReady = null;
+      detachConnection(connection);
+      if (reject) {
+        reject(speechError('ready_rejected', 'Speech recognition returned an invalid ready event.', {
+          readyFailure: failure
+        }));
+        return;
+      }
+      if (wasEstablished) {
+        var gen = lifecycle;
+        recoverEstablishedConnection(gen, failure).catch(function (error) {
+          if (gen !== lifecycle || (error && error.code === 'aborted')) {
+            return;
+          }
+          disableRecognition('recognition_unavailable', 'Speech recognition could not recover from a profile mismatch.');
+        });
+      }
+    }
+
     function handleServerMessage(connection, raw) {
       if (connection.closed || recognition.connection !== connection) {
         return;
@@ -888,7 +1151,9 @@
         return;
       }
       if (event.type === 'ready') {
-        if (event.mode !== 'stt' && event.mode !== 'interrupt') {
+        var readyFailure = validateReadyEvent(connection, event);
+        if (readyFailure) {
+          failReady(connection, readyFailure);
           return;
         }
         connection.mode = event.mode;
@@ -909,21 +1174,38 @@
         return;
       }
       if (event.type === 'partial') {
-        if (connection.mode === 'stt' && connection.ready && !ttsActive &&
-            typeof event.text === 'string') {
+        if (feature.stt && (connection.mode === 'stt' || connection.mode === 'phrases') &&
+            connection.ready && !ttsActive && typeof event.text === 'string') {
           invoke(config.stt.onPartial, event.text);
         }
         return;
       }
       if (event.type === 'final') {
-        if (connection.mode === 'stt' && connection.ready && !ttsActive &&
-            typeof event.text === 'string') {
+        if (feature.stt && (connection.mode === 'stt' || connection.mode === 'phrases') &&
+            connection.ready && !ttsActive && typeof event.text === 'string') {
           invoke(config.stt.onFinal, event.text);
         }
         return;
       }
       if (event.type === 'phrase') {
-        if (connection.mode !== 'interrupt' || !connection.ready) {
+        if (!connection.ready) {
+          return;
+        }
+        if (connection.mode === 'phrases') {
+          if (ttsActive) {
+            return;
+          }
+          if (typeof event.profile !== 'string' || typeof event.id !== 'string') {
+            return;
+          }
+          invoke(config.phrases.onPhrase, {
+            profile: event.profile,
+            id: event.id,
+            phrase: typeof event.phrase === 'string' ? event.phrase : ''
+          });
+          return;
+        }
+        if (connection.mode !== 'interrupt') {
           return;
         }
         if (ttsActive && !monitorDuringTts) {
@@ -950,10 +1232,14 @@
         return;
       }
       if (event.type === 'error') {
+        var serverCode = typeof event.code === 'string' ? event.code : 'unknown';
+        if (!connection.established) {
+          connection.preReadyErrorCode = serverCode;
+        }
         emitNotice({
           code: 'recognition_error',
           feature: 'recognition',
-          serverCode: typeof event.code === 'string' ? event.code : 'unknown',
+          serverCode: serverCode,
           message: typeof event.message === 'string' && event.message !== ''
             ? event.message
             : 'Speech recognition reported an error.'
@@ -972,9 +1258,14 @@
         connection.startTimer = 0;
       }
       if (connection.rejectReady) {
-        connection.rejectReady(speechError('recognition_unavailable', 'Speech recognition connection closed before it was ready.'));
-        connection.resolveReady = null;
+        var rejectReady = connection.rejectReady;
         connection.rejectReady = null;
+        connection.resolveReady = null;
+        rejectReady(speechError('recognition_unavailable', 'Speech recognition connection closed before it was ready.', {
+          serverCode: connection.preReadyErrorCode || '',
+          startMode: connection.startMode,
+          presentedModes: Object.keys(connection.capabilities)
+        }));
       }
       var wasCurrent = recognition.connection === connection;
       if (wasCurrent) {
@@ -985,19 +1276,24 @@
       }
     }
 
-    async function fetchCapabilities(gen) {
+    async function fetchCapabilities(gen, requestPhrases) {
       var headers = { Accept: 'application/json' };
       Object.keys(config.capabilityHeaders).forEach(function (name) {
         headers[name] = config.capabilityHeaders[name];
       });
+      var options = {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: headers
+      };
+      if (requestPhrases && config.phrases.enabled && !phrasesMismatchTerminal) {
+        headers['Content-Type'] = 'application/json';
+        options.body = JSON.stringify({ phrasesProfile: config.phrases.profile });
+      }
       var response;
       try {
-        response = await global.fetch(config.capabilityUrl, {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          headers: headers
-        });
+        response = await global.fetch(config.capabilityUrl, options);
       } catch (error) {
         throw speechError('capability_unavailable', 'Speech capabilities could not be fetched.');
       }
@@ -1021,21 +1317,39 @@
       return parseCapabilityResponse(payload);
     }
 
+    function presentedCapabilityPlan() {
+      var plan = {};
+      var baselinePhrases = !!(feature.phrases && selected.phrases);
+      var baselineStt = !feature.phrases && !!(feature.stt && selected.stt);
+      if (baselinePhrases) {
+        plan.phrases = selected.phrases;
+      } else if (baselineStt) {
+        plan.stt = selected.stt;
+      }
+      if (interruptReachable()) {
+        plan.interrupt = selected.interrupt;
+      }
+      return plan;
+    }
+
     function connectRecognition(gen) {
       return new Promise(function (resolve, reject) {
         if (gen !== lifecycle) {
           reject(speechError('aborted', 'Speech start was cancelled.'));
           return;
         }
+        var plan = presentedCapabilityPlan();
         var protocols = ['speech.v1'];
-        if (feature.stt && selected.stt) {
-          protocols.push('bearer.' + selected.stt.token);
+        if (plan.phrases) {
+          protocols.push('bearer.' + plan.phrases.token);
+        } else if (plan.stt) {
+          protocols.push('bearer.' + plan.stt.token);
         }
-        if (feature.interrupt && selected.interrupt) {
-          protocols.push('bearer.' + selected.interrupt.token);
+        if (plan.interrupt) {
+          protocols.push('bearer.' + plan.interrupt.token);
         }
         var desired = computeDesiredMode();
-        if (!desired) {
+        if (!desired || !plan[desired]) {
           reject(speechError('recognition_unavailable', 'No recognition mode is enabled.'));
           return;
         }
@@ -1052,12 +1366,16 @@
           ready: false,
           switching: false,
           mode: null,
+          startMode: desired,
+          expectedMode: desired,
+          capabilities: plan,
           pingTimer: 0,
           pingSequence: 0,
           awaitingPongId: null,
           missedPongs: 0,
           closed: false,
           startTimer: 0,
+          preReadyErrorCode: '',
           resolveReady: resolve,
           rejectReady: reject
         };
@@ -1090,8 +1408,8 @@
             sampleRate: OPUS_SAMPLE_RATE,
             frameMs: CAPTURE_FRAME_MS
           };
-          if (feature.interrupt) {
-            start.phraseProfile = phraseProfile;
+          if (desired === 'interrupt' || desired === 'phrases') {
+            start.phraseProfile = plan[desired].phraseProfile;
           }
           sendControl(connection, start);
         };
@@ -1108,8 +1426,218 @@
       });
     }
 
+    function isProfileErrorCode(code) {
+      return code === 'phrase_profile_required' ||
+        code === 'phrase_profile_not_allowed' ||
+        code === 'unknown_phrase_profile' ||
+        code === 'profile_disabled' ||
+        code === 'no_phrase_profile' ||
+        code === 'profile_mismatch';
+    }
+
+    function preReadyProfileCandidates(error) {
+      var presented = error && Array.isArray(error.presentedModes) ? error.presentedModes : [];
+      var candidates = [];
+      presented.forEach(function (mode) {
+        if ((mode === 'phrases' || mode === 'interrupt') && candidates.indexOf(mode) === -1) {
+          candidates.push(mode);
+        }
+      });
+      var startMode = error ? featureForMode(error.startMode) : null;
+      var serverCode = error && error.serverCode ? error.serverCode : '';
+      // Start-validation profile errors concern the active start mode;
+      // handshake snapshot errors can belong to either presented
+      // phrase-bearing capability.
+      if (serverCode === 'phrase_profile_required' ||
+          serverCode === 'phrase_profile_not_allowed' ||
+          serverCode === 'profile_mismatch') {
+        return startMode && candidates.indexOf(startMode) !== -1 ? [startMode] : [];
+      }
+      // Handshake snapshot errors do not identify the failing purpose. Try the
+      // non-baseline interrupt token before the baseline phrases token so a bad
+      // interrupt profile does not suppress healthy phrases recognition, even
+      // when TTS temporarily makes interrupt the active start mode.
+      var ordered = [];
+      if (candidates.indexOf('interrupt') !== -1) ordered.push('interrupt');
+      if (candidates.indexOf('phrases') !== -1) ordered.push('phrases');
+      return ordered;
+    }
+
+    function handleRecoveryRefreshError(gen, error) {
+      if (gen !== lifecycle || (error && error.code === 'aborted')) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      emitNotice({
+        code: error && error.code ? error.code : 'capability_unavailable',
+        feature: 'recognition',
+        message: 'Speech capabilities could not be refreshed.'
+      });
+      if (!hasRecognition(feature)) {
+        stopRecognitionState();
+        return 'halted';
+      }
+      return 'backoff';
+    }
+
+    async function refreshForRecovery(gen, recovery) {
+      var capabilities = await fetchCapabilities(gen, true);
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      applyFetchedCapabilities(effectiveEnabled(recovery ? recovery.suppressed : null), capabilities);
+      if (!hasRecognition(feature)) {
+        stopRecognitionState();
+        return false;
+      }
+      return true;
+    }
+
+    async function prepareReadyMismatchRetry(gen, failure, recovery) {
+      var failingFeature = failure && failure.feature ? failure.feature : null;
+      emitNotice({
+        code: 'phrase_profile_mismatch',
+        feature: failingFeature || 'recognition',
+        message: (failure && failure.message) || 'Speech recognition reported a mismatched phrase profile.'
+      });
+      if (failingFeature === 'phrases') {
+        phrasesMismatchTerminal = true;
+      }
+      if (recovery.readyMismatchAttempts >= 1) {
+        disableRecognition('recognition_unavailable', 'Speech recognition was halted because the profile mismatch repeated.');
+        return 'halted';
+      }
+      recovery.readyMismatchAttempts += 1;
+      if (failingFeature && Object.prototype.hasOwnProperty.call(recovery.suppressed, failingFeature)) {
+        recovery.suppressed[failingFeature] = true;
+      }
+      var ok;
+      try {
+        ok = await refreshForRecovery(gen, recovery);
+      } catch (error) {
+        return handleRecoveryRefreshError(gen, error);
+      }
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      if (!ok) {
+        return 'halted';
+      }
+      return 'retry';
+    }
+
+    async function handlePreReadyFailure(gen, error, recovery) {
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      var serverCode = error && error.serverCode ? error.serverCode : '';
+      emitNotice({
+        code: 'recognition_unavailable',
+        feature: 'recognition',
+        message: 'Speech recognition could not connect.'
+      });
+      var ok;
+      if (recovery.preReadyAttempts === 0) {
+        recovery.preReadyAttempts = 1;
+        try {
+          ok = await refreshForRecovery(gen, recovery);
+        } catch (refreshError) {
+          return handleRecoveryRefreshError(gen, refreshError);
+        }
+        if (gen !== lifecycle) {
+          throw speechError('aborted', 'Speech start was cancelled.');
+        }
+        return ok ? 'retry' : 'halted';
+      }
+      if (isProfileErrorCode(serverCode)) {
+        var candidates = preReadyProfileCandidates(error);
+        var failingFeature = null;
+        for (var i = 0; i < candidates.length; i += 1) {
+          if (!recovery.suppressed[candidates[i]]) {
+            failingFeature = candidates[i];
+            break;
+          }
+        }
+        if (failingFeature) {
+          recovery.preReadyAttempts = 2;
+          recovery.suppressed[failingFeature] = true;
+          if (failingFeature === 'phrases' && serverCode === 'profile_mismatch') {
+            phrasesMismatchTerminal = true;
+          }
+          try {
+            ok = await refreshForRecovery(gen, recovery);
+          } catch (refreshError) {
+            return handleRecoveryRefreshError(gen, refreshError);
+          }
+          if (gen !== lifecycle) {
+            throw speechError('aborted', 'Speech start was cancelled.');
+          }
+          return ok ? 'retry' : 'halted';
+        }
+      }
+      if (!hasRecognition(feature)) {
+        stopRecognitionState();
+        return 'halted';
+      }
+      return 'backoff';
+    }
+
+    async function connectWithRecovery(gen, recovery) {
+      for (;;) {
+        if (gen !== lifecycle) {
+          throw speechError('aborted', 'Speech start was cancelled.');
+        }
+        if (!hasRecognition(feature)) {
+          return 'halted';
+        }
+        try {
+          await connectRecognition(gen);
+          if (gen !== lifecycle) {
+            throw speechError('aborted', 'Speech start was cancelled.');
+          }
+          return 'connected';
+        } catch (error) {
+          if (gen !== lifecycle || (error && error.code === 'aborted')) {
+            throw speechError('aborted', 'Speech start was cancelled.');
+          }
+          if (error && error.readyFailure) {
+            var readyOutcome = await prepareReadyMismatchRetry(gen, error.readyFailure, recovery);
+            if (readyOutcome === 'retry') {
+              continue;
+            }
+            return readyOutcome;
+          }
+          var preReadyOutcome = await handlePreReadyFailure(gen, error, recovery);
+          if (preReadyOutcome === 'retry') {
+            continue;
+          }
+          return preReadyOutcome;
+        }
+      }
+    }
+
+    async function recoverEstablishedConnection(gen, failure) {
+      var recovery = newRecoveryState();
+      var outcome = await prepareReadyMismatchRetry(gen, failure, recovery);
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      if (outcome === 'retry') {
+        outcome = await connectWithRecovery(gen, recovery);
+      }
+      if (gen !== lifecycle) {
+        throw speechError('aborted', 'Speech start was cancelled.');
+      }
+      if (outcome === 'connected') {
+        recognition.reconnectAttempt = 0;
+        return;
+      }
+      if (outcome === 'backoff' && hasRecognition(feature)) {
+        scheduleReconnect(false);
+      }
+    }
+
     function scheduleReconnect(immediate) {
-      if (!started || recognition.halted || recognition.reconnectTimer || !feature.stt && !feature.interrupt) {
+      if (!started || recognition.halted || recognition.reconnectTimer || !hasRecognition(feature)) {
         return;
       }
       var gen = lifecycle;
@@ -1128,39 +1656,56 @@
           return;
         }
         recognition.reconnectTimer = 0;
-        if (!started || recognition.halted || (!feature.stt && !feature.interrupt)) {
+        if (!started || recognition.halted || !hasRecognition(feature)) {
           return;
         }
+        var capabilities;
         try {
-          var refreshed = await fetchCapabilities(gen);
-          if (gen !== lifecycle) {
+          capabilities = await fetchCapabilities(gen, true);
+        } catch (error) {
+          if (gen !== lifecycle || (error && error.code === 'aborted')) {
             return;
           }
-          var applied = applyCapabilities({ stt: feature.stt, interrupt: feature.interrupt, tts: feature.tts }, config, refreshed);
-          if (applied.notices.length > 0) {
-            applied.notices.forEach(emitNotice);
+          emitNotice({
+            code: error && error.code ? error.code : 'capability_unavailable',
+            feature: 'recognition',
+            message: 'Speech capabilities could not be refreshed.'
+          });
+          if (hasRecognition(feature)) {
+            scheduleReconnect(false);
           }
-          if (!applied.stt && !applied.interrupt) {
-            feature.stt = false;
-            feature.interrupt = false;
-            recognition.halted = true;
-            stopCapture();
+          return;
+        }
+        if (gen !== lifecycle) {
+          return;
+        }
+        applyFetchedCapabilities(effectiveEnabled(null), capabilities);
+        if (!hasRecognition(feature)) {
+          stopRecognitionState();
+          return;
+        }
+        var recovery = newRecoveryState();
+        var outcome;
+        try {
+          outcome = await connectWithRecovery(gen, recovery);
+        } catch (error) {
+          if (gen !== lifecycle || (error && error.code === 'aborted')) {
             return;
           }
-          feature.stt = applied.stt;
-          feature.interrupt = applied.interrupt;
-          feature.tts = applied.tts;
-          selected = {
-            stt: applied.sttCapability,
-            interrupt: applied.interruptCapability,
-            tts: applied.ttsCapability
-          };
-          phraseProfile = applied.phraseProfile;
-          monitorDuringTts = aecOk && feature.interrupt && config.interrupt.duringTts;
-          await connectRecognition(gen);
-          if (gen !== lifecycle) {
-            return;
+          emitNotice({
+            code: 'recognition_unavailable',
+            feature: 'recognition',
+            message: 'Speech recognition could not reconnect.'
+          });
+          if (hasRecognition(feature)) {
+            scheduleReconnect(false);
           }
+          return;
+        }
+        if (gen !== lifecycle) {
+          return;
+        }
+        if (outcome === 'connected') {
           recognition.reconnectAttempt = 0;
           if (recognition.disconnectNotice) {
             recognition.disconnectNotice = false;
@@ -1170,29 +1715,10 @@
               message: 'Speech recognition reconnected.'
             });
           }
-        } catch (error) {
-          if (gen === lifecycle) {
-            scheduleReconnect(false);
-          }
+        } else if (outcome === 'backoff' && hasRecognition(feature)) {
+          scheduleReconnect(false);
         }
       }, delay);
-    }
-
-    function disableRecognition(code, message) {
-      if (!feature.stt && !feature.interrupt) {
-        return;
-      }
-      feature.stt = false;
-      feature.interrupt = false;
-      recognition.halted = true;
-      stopCapture();
-      if (feature.tts) {
-        emitNotice({ code: code, feature: 'recognition', message: message });
-        started = true;
-      } else {
-        emitNotice({ code: code, feature: 'speech', message: message });
-        started = false;
-      }
     }
 
     function startTtsMode() {
@@ -1324,7 +1850,7 @@
           throw speechError('aborted', 'Speech playback was aborted.');
         }
         if (selected.tts.expiresAt <= Date.now() / 1000) {
-          var refreshed = await fetchCapabilities(gen);
+          var refreshed = await fetchCapabilities(gen, false);
           if (gen !== lifecycle) {
             throw speechError('aborted', 'Speech playback was aborted.');
           }
@@ -1615,8 +2141,8 @@
       recognition.disconnectNotice = false;
       recognition.reconnectAttempt = 0;
       notices = [];
-      selected = { stt: null, interrupt: null, tts: null };
-      phraseProfile = '';
+      selected = { stt: null, phrases: null, interrupt: null, tts: null };
+      gatedFeatures = { stt: false, phrases: false, interrupt: false, tts: false };
       aecOk = false;
     }
 
@@ -1624,12 +2150,17 @@
       return {
         started: started,
         stt: feature.stt,
+        phrases: feature.phrases,
         interrupt: feature.interrupt,
         tts: feature.tts,
-        speech: feature.stt || feature.interrupt || feature.tts,
+        speech: hasRecognition(feature) || feature.tts,
         mode: recognition.connection ? recognition.connection.mode : null,
         speaking: ttsActive,
         aec: aecOk,
+        profiles: {
+          interrupt: selected.interrupt ? selected.interrupt.phraseProfile : null,
+          phrases: selected.phrases ? selected.phrases.phraseProfile : null
+        },
         notices: notices.slice()
       };
     }
@@ -1637,14 +2168,17 @@
     async function startInternal() {
       var gen = ++lifecycle;
       started = false;
-      feature = { stt: false, interrupt: false, tts: false };
+      feature = { stt: false, phrases: false, interrupt: false, tts: false };
+      selected = { stt: null, phrases: null, interrupt: null, tts: null };
+      gatedFeatures = { stt: false, phrases: false, interrupt: false, tts: false };
       var configured = {
         stt: config.stt.enabled,
+        phrases: config.phrases.enabled && !phrasesMismatchTerminal,
         interrupt: config.interrupt.enabled,
         tts: config.tts.enabled
       };
       var captureSupported = false;
-      if (configured.stt || configured.interrupt) {
+      if (hasRecognition(configured)) {
         captureSupported = await detectCaptureSupport(global);
       }
       if (gen !== lifecycle) {
@@ -1662,31 +2196,25 @@
         playback: playbackSupported
       });
       gated.notices.forEach(emitNotice);
-      if (!gated.stt && !gated.interrupt && !gated.tts) {
+      if (!hasRecognition(gated) && !gated.tts) {
         return status();
       }
-      var capabilities = await fetchCapabilities(gen);
+      gatedFeatures = {
+        stt: gated.stt,
+        phrases: gated.phrases,
+        interrupt: gated.interrupt,
+        tts: gated.tts
+      };
+      var capabilities = await fetchCapabilities(gen, true);
       if (gen !== lifecycle) {
         throw speechError('aborted', 'Speech start was cancelled.');
       }
-      var applied = applyCapabilities({
-        stt: gated.stt,
-        interrupt: gated.interrupt,
-        tts: gated.tts
-      }, config, capabilities);
-      applied.notices.forEach(emitNotice);
-      feature = { stt: applied.stt, interrupt: applied.interrupt, tts: applied.tts };
-      selected = {
-        stt: applied.sttCapability,
-        interrupt: applied.interruptCapability,
-        tts: applied.ttsCapability
-      };
-      phraseProfile = applied.phraseProfile;
-      if (!feature.stt && !feature.interrupt && !feature.tts) {
+      applyFetchedCapabilities(effectiveEnabled(null), capabilities);
+      if (!hasRecognition(feature) && !feature.tts) {
         return status();
       }
       started = true;
-      if (feature.stt || feature.interrupt) {
+      if (hasRecognition(feature)) {
         try {
           await startCapture(gen);
         } catch (error) {
@@ -1700,7 +2228,11 @@
             ? 'Microphone access is unavailable; dictation is disabled.'
             : 'Speech capture could not be started; dictation is disabled.';
           feature.stt = false;
+          feature.phrases = false;
           feature.interrupt = false;
+          selected.stt = null;
+          selected.phrases = null;
+          selected.interrupt = null;
           stopCapture();
           emitNotice({
             code: error.code === 'microphone_unavailable' ? 'microphone_unavailable' : 'capture_unavailable',
@@ -1712,18 +2244,17 @@
       if (gen !== lifecycle) {
         throw speechError('aborted', 'Speech start was cancelled.');
       }
-      if (feature.stt || feature.interrupt) {
+      if (hasRecognition(feature)) {
         monitorDuringTts = aecOk && feature.interrupt && config.interrupt.duringTts;
-        try {
-          await connectRecognition(gen);
-        } catch (error) {
-          if (gen !== lifecycle) {
-            throw speechError('aborted', 'Speech start was cancelled.');
-          }
-          disableRecognition('recognition_unavailable', 'Speech recognition is unavailable; dictation is disabled.');
+        var outcome = await connectWithRecovery(gen, newRecoveryState());
+        if (gen !== lifecycle) {
+          throw speechError('aborted', 'Speech start was cancelled.');
+        }
+        if (outcome === 'backoff' && hasRecognition(feature)) {
+          scheduleReconnect(false);
         }
       }
-      if (!feature.stt && !feature.interrupt && !feature.tts) {
+      if (!hasRecognition(feature) && !feature.tts) {
         started = false;
         stopCapture();
       }
@@ -1755,7 +2286,7 @@
       started = false;
       starting = null;
       cleanupAll();
-      feature = { stt: false, interrupt: false, tts: false };
+      feature = { stt: false, phrases: false, interrupt: false, tts: false };
     }
 
     return {
@@ -1775,6 +2306,7 @@
       parseCapabilityResponse: parseCapabilityResponse,
       decideFeatureSupport: decideFeatureSupport,
       applyCapabilities: applyCapabilities,
+      hasRecognition: hasRecognition,
       buildRecognitionUrl: buildRecognitionUrl,
       resolveWorkletUrl: resolveWorkletUrl,
       normalizeConfig: normalizeConfig,

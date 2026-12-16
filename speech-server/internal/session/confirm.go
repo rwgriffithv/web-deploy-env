@@ -299,7 +299,7 @@ func (s *Session) handleConfirmationResult(result confirmResult) bool {
 		return true
 	}
 	s.confirmAccepted.Add(1)
-	return s.emit(protocol.NewPhrase(s.profile.Profile.ID, result.hit.id, result.hit.phrase, result.audioMs))
+	return s.emit(protocol.NewPhrase(s.interruptProfile.Profile.ID, result.hit.id, result.hit.phrase, result.audioMs))
 }
 
 // cancelConfirmation drops an open window and any pending decode. Callers

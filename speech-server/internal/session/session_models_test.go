@@ -116,16 +116,16 @@ func modelSession(t *testing.T, engine *recognizer.Engine, profile *ProfileSnaps
 	start.Codec = protocol.CodecOpus
 	start.SampleRate = protocol.OpusSampleRate
 	s, err := New(Options{
-		ID:       "model-session",
-		Subject:  grant.Subject,
-		Grants:   grants,
-		JTIs:     jtis,
-		Registry: authcap.NewRegistry(),
-		Settings: policy,
-		Manager:  manager,
-		Engine:   engine,
-		Profile:  profile,
-		Start:    start,
+		ID:               "model-session",
+		Subject:          grant.Subject,
+		Grants:           grants,
+		JTIs:             jtis,
+		Registry:         authcap.NewRegistry(),
+		Settings:         policy,
+		Manager:          manager,
+		Engine:           engine,
+		InterruptProfile: profile,
+		Start:            start,
 	})
 	if err != nil {
 		t.Fatalf("create session: %v", err)

@@ -51,10 +51,13 @@ const (
 	ModeSTT Mode = "stt"
 	// ModeInterrupt streams confirmed phrase events from one profile.
 	ModeInterrupt Mode = "interrupt"
+	// ModePhrases streams partial/final transcription and detection-only
+	// phrase matches on finalized text.
+	ModePhrases Mode = "phrases"
 )
 
 // Valid reports whether the mode is a speech.v1 recognition mode.
-func (m Mode) Valid() bool { return m == ModeSTT || m == ModeInterrupt }
+func (m Mode) Valid() bool { return m == ModeSTT || m == ModeInterrupt || m == ModePhrases }
 
 // Codec is the audio encoding of the client stream.
 type Codec string

@@ -1,7 +1,7 @@
 // Package profiles owns the database-backed phrase profiles. Grammar is
 // validated on write and on load; an enabled stored profile that no longer
-// validates stops startup instead of silently disabling interrupt. Phrase text
-// is never logged by this package.
+// validates stops startup instead of silently disabling phrase-bearing modes.
+// Phrase text is never logged by this package.
 package profiles
 
 import (
@@ -193,8 +193,8 @@ func (s *Service) Snapshot(id string) (*session.ProfileSnapshot, bool) {
 }
 
 // HasUsable reports whether at least one enabled profile exists. A deployment
-// with no usable profile still serves STT and TTS but rejects interrupt
-// sessions with no_phrase_profile.
+// with no usable profile still serves STT and TTS but rejects phrase-bearing
+// sessions (interrupt and phrases) with no_phrase_profile.
 func (s *Service) HasUsable() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

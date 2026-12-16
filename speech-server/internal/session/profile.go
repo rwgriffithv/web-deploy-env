@@ -4,9 +4,9 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 )
 
-// ProfileSnapshot is the pinned phrase profile for one session. A profile
-// update applies only to new sessions; the session copies the phrase slice so
-// later mutation of the store's slice cannot change an active session.
+// ProfileSnapshot is the pinned phrase profile for one session purpose. A
+// profile update applies only to new sessions; the session copies the phrase
+// slice so later mutation of the store's slice cannot change an active session.
 type ProfileSnapshot struct {
 	Profile phrases.Profile
 }

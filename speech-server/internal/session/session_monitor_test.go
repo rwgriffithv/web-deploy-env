@@ -311,7 +311,7 @@ func finishMonitorWindow(t *testing.T, s *Session) {
 
 func TestInterruptModeSwitchUsesASRStreams(t *testing.T) {
 	options, engine := monitorOptions(t)
-	options.Start = startMessage(protocol.ModeSTT, "interrupt")
+	options.Start = startMessage(protocol.ModeSTT, "")
 	s, err := New(options)
 	if err != nil {
 		t.Fatal(err)

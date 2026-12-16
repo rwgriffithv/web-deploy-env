@@ -621,7 +621,7 @@ func runSession(ctx context.Context, cfg config, index int, tokens capabilityTok
 		SampleRate: protocol.OpusSampleRate,
 		FrameMs:    20,
 	}
-	if cfg.mode != "stt" {
+	if initialMode != protocol.ModeSTT {
 		start.PhraseProfile = &profile
 	}
 	if err := writeJSON(ctx, conn, start, &bytesOut); err != nil {
