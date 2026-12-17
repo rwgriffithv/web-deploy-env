@@ -140,21 +140,6 @@ if ! DEPLOYMENT_NAME="$(deployment_name "$(basename "$PWD")" "$DOMAIN")"; then
 fi
 export DEPLOYMENT_NAME
 
-if [[ -z "${MEDIA_API_TOKEN:-}" || -z "${MEDIA_API_TOKEN//[[:space:]]/}" ]]; then
-    warn "MEDIA_API_TOKEN is not set; the web app cannot manage media or register the capability contract until it is set.
-Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
-fi
-
-if [[ -z "${AUTH_API_TOKEN:-}" || -z "${AUTH_API_TOKEN//[[:space:]]/}" ]]; then
-    warn "AUTH_API_TOKEN is not set; the web app cannot use the auth management/introspection APIs until it is set.
-Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
-fi
-
-if [[ -z "${SPEECH_API_TOKEN:-}" || -z "${SPEECH_API_TOKEN//[[:space:]]/}" ]]; then
-    warn "SPEECH_API_TOKEN is not set; the web app/seed cannot register the speech capability contract or manage settings until it is set.
-Run ./web-deploy-env/scripts/bootstrap.sh to generate it, or set it in .env."
-fi
-
 # Persist the derived name so `docker compose` in any host shell targets this
 # deployment. deploy.sh is the only writer; repeated runs replace the same
 # value idempotently. The shared helper creates .env if the values came only
