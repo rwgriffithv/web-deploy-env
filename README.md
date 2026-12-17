@@ -66,7 +66,7 @@ Six long-running Docker services plus a one-shot seed job, connected over two is
 | **tunnel** | `cloudflare/cloudflared:2026.12.0` | frontend only | Outbound-only connection to Cloudflare edge |
 | **caddy** | `caddy:2.11.9-alpine` | frontend + backend | Security gateway — reverse proxy, security headers, network isolation |
 | **app** | Build from `Dockerfile` | backend only | Application server (Next.js on :3000 by default; `PORT`), isolated from the internet |
-| **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips, ffmpeg) | backend only | Media storage, image derivatives and video posters, tus uploads, capability-gated private reads |
+| **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, tus uploads, capability-gated private reads |
 | **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
 | **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
 | **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration, first-account initialization, media/speech capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after auth, media, and speech health and before the app is (re)started |
@@ -114,6 +114,12 @@ Every service — auth, media, speech, and the parent app alike — initializes 
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
 | **3. Seed content** | The parent project | Application-meaningful initial data: the first-party client and capability-contract registrations, the first admin account + app roles from `.env.seed` credentials, and the optional active interrupt profile, created by a one-shot seed job. `deploy.sh` runs it after auth, media, and speech health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
 
+The media service schema is **fresh-data only**: the unified `derivatives`
+schema checks `PRAGMA user_version` at startup and rejects old/unknown media
+databases with an explicit fresh-data message (no migration or backfill). Wipe
+`HOST_MEDIA_DATA_DIR` or restore a backup created in the new shape before
+deploying a revision that changes the media schema.
+
 The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping the first-party client, contracts, first admin and roles, and optional active profile from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
 
 ### Caddy's Role — Security Gateway, Not TLS Terminator
@@ -136,7 +142,7 @@ parent-project/
 │   ├── media/              # HOST_MEDIA_DATA_DIR: media volume (./data/media:/app/data/media)
 │   │   ├── db/             # Media metadata SQLite database
 │   │   ├── originals/      # Uploaded originals
-│   │   └── derivatives/    # Generated image variants
+│   │   └── derivatives/    # Generated image/poster/video/audio derivatives
 │   ├── auth/               # HOST_AUTH_DATA_DIR: auth volume (./data/auth:/app/data/auth)
 │   │   └── db/             # Auth accounts SQLite database
 │   └── speech/             # HOST_SPEECH_DATA_DIR: speech volume (./data/speech:/app/data/speech)
@@ -221,7 +227,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | --- | --- |
 | **Configuration** | Setup the host with dependencies and bootstrap project configs. |
 | **Templates** | Standardized `Caddyfile`, `docker-compose.yml`, `Dockerfile.ts` (app), `Dockerfile.go-service` (Go services), and `.dockerignore`. |
-| **Media service** | Shared media file server (`media-server/`): content-addressed storage, image derivatives, tus uploads, capability-gated private reads. |
+| **Media service** | Shared media file server (`media-server/`): content-addressed storage, image/video/audio derivatives with durable workers and manifest API, tus uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
 | **Speech service** | Shared speech server (`speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
@@ -467,7 +473,7 @@ Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific
 
 - `templates/Caddyfile` ↔ this README's **Caddy Configuration** table (CSP, security headers)
 - `templates/Dockerfile.ts` / `templates/.dockerignore` ↔ deployment architecture docs
-- `media-server/` changes ↔ `docs/media-server.md` and the media env vars in `templates/.env.example`
+- `media-server/` changes ↔ `docs/media-server.md` and the media env vars in `templates/.env.media.example`
 - `speech-server/` changes ↔ `docs/speech-server.md` and the speech env vars in `templates/.env.speech.example` / `templates/.env.example`
 - `auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `templates/.env.auth.example` / `templates/.env.example`
 - New/changed runtime behavior ↔ `docs/` runbooks and the parent app's maintenance notes
@@ -505,7 +511,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/deployment-identity.md`**: Deployment name derivation, `.env` persistence, namespacing, assumptions, and direct Compose commands.
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.
-* **`docs/media-server.md`**: Media service API, storage layout, uploads, and private-media access.
+* **`docs/media-server.md`**: Media service API (including manifests), storage/schema layout, derivative processing, uploads, and private-media access.
 * **`docs/speech-server.md`**: Speech service API, recognition and synthesis protocols, phrase profiles, and limits.
 * **`docs/auth-server.md`**: Auth service API, session/JWKS/capability model, key management, revocation, identity-vs-roles boundary, and app integration.
 * **`docs/go-authkit.md`**: Shared Go backend library for services consuming `auth-server`: packages, public options/accessors, JWKS cache behavior, and backend-only scope.

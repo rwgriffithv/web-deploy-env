@@ -13,7 +13,7 @@ type DeleteResult struct {
 	AssetRemoved bool
 	BlobPurged   bool
 	Blob         *BlobRow
-	Variants     []VariantRow
+	Derivatives  []DerivativeRow
 }
 
 // DeleteUnreferencedAsset hard-deletes an asset only when no reference uses
@@ -40,12 +40,12 @@ func (s *Store) DeleteUnreferencedAsset(ctx context.Context, assetID string) (De
 			return err
 		}
 		result.AssetRemoved = true
-		blob, variants, purged, err := s.deleteBlobIfOrphanedTx(ctx, tx, asset.BlobID)
+		blob, derivatives, purged, err := s.deleteBlobIfOrphanedTx(ctx, tx, asset.BlobID)
 		if err != nil {
 			return err
 		}
 		result.Blob = blob
-		result.Variants = variants
+		result.Derivatives = derivatives
 		result.BlobPurged = purged
 		return nil
 	})
@@ -69,15 +69,12 @@ func (s *Store) PurgeBlobIfOrphaned(ctx context.Context, blobID string) (bool, e
 	return purged, err
 }
 
-func (s *Store) deleteBlobIfOrphanedTx(ctx context.Context, tx *sql.Tx, blobID string) (*BlobRow, []VariantRow, bool, error) {
-	blob, err := scanBlob(tx.QueryRowContext(ctx,
-		`SELECT id, mime, ext, size, width, height, kind, created_at FROM blobs WHERE id = ?`,
-		blobID,
-	))
+func (s *Store) deleteBlobIfOrphanedTx(ctx context.Context, tx *sql.Tx, blobID string) (*BlobRow, []DerivativeRow, bool, error) {
+	blob, err := getBlobTx(ctx, tx, blobID)
 	if err != nil || blob == nil {
 		return blob, nil, false, err
 	}
-	variants, err := listVariantsTx(ctx, tx, blobID)
+	derivatives, err := listDerivativesTx(ctx, tx, blobID)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -94,12 +91,12 @@ func (s *Store) deleteBlobIfOrphanedTx(ctx context.Context, tx *sql.Tx, blobID s
 		return nil, nil, false, err
 	}
 	if changed == 0 {
-		return blob, variants, false, nil
+		return blob, derivatives, false, nil
 	}
-	if err := s.enqueueFileDeletionsTx(ctx, tx, *blob, variants); err != nil {
+	if err := s.enqueueFileDeletionsTx(ctx, tx, *blob, derivatives); err != nil {
 		return nil, nil, false, err
 	}
-	return blob, variants, true, nil
+	return blob, derivatives, true, nil
 }
 
 // ListPurgeableAssets returns unreferenced assets past either the abandoned

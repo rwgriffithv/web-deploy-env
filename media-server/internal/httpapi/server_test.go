@@ -207,7 +207,11 @@ func TestSettingsContract(t *testing.T) {
 	for _, entry := range body["definitions"].([]any) {
 		definitionKeys[entry.(map[string]any)["key"].(string)] = true
 	}
-	for _, key := range []string{"unreferenced_retention_days", "orphan_grace_hours", "temp_file_grace_hours", "upload_grant_grace_hours"} {
+	for _, key := range []string{
+		"unreferenced_retention_days", "orphan_grace_hours", "temp_file_grace_hours", "upload_grant_grace_hours",
+		"video_transcode_concurrency", "video_transcode_queue", "audio_transcode_concurrency", "audio_transcode_queue",
+		"video_max_duration_seconds", "video_max_long_edge", "video_max_short_edge", "audio_max_duration_seconds",
+	} {
 		if !definitionKeys[key] {
 			t.Fatalf("missing setting definition %q", key)
 		}
@@ -405,7 +409,7 @@ func assertOnlyKeys(t testing.TB, label string, object map[string]json.RawMessag
 }
 
 var mediaRowKeys = []string{
-	"id", "blobId", "originalName", "mime", "ext", "size", "width", "height",
+	"id", "blobId", "originalName", "mime", "ext", "size", "width", "height", "durationMs",
 	"kind", "visibility", "createdAt", "referenced", "referencedAt", "unreferencedAt",
 }
 
@@ -633,8 +637,13 @@ func TestContractMediaSettingsStatsAndGC(t *testing.T) {
 		"requests", "rateLimited", "overloaded", "uploadsCompleted", "transforms")
 	assertNumberFields(t, "stats.counters", rawObject(t, "stats.counters", stats["counters"]))
 	storage := rawObject(t, "stats.storage", stats["storage"])
-	assertKeys(t, "stats.storage", storage, "bytes", "media", "assets", "variants")
-	assertNumberFields(t, "stats.storage", storage)
+	assertKeys(t, "stats.storage", storage, "bytes", "media", "assets", "derivatives")
+	for _, key := range []string{"bytes", "media", "assets"} {
+		assertKind(t, "stats.storage."+key, storage[key], "number")
+	}
+	derivativeStats := rawObject(t, "stats.storage.derivatives", storage["derivatives"])
+	assertKeys(t, "stats.storage.derivatives", derivativeStats, "pending", "running", "ready", "failed", "bytes")
+	assertNumberFields(t, "stats.storage.derivatives", derivativeStats)
 	maintenance := rawObject(t, "stats.maintenance", stats["maintenance"])
 	assertHasKeys(t, "stats.maintenance", maintenance,
 		"lastRunAt", "lastSuccessAt", "runs", "failures", "missingFiles")

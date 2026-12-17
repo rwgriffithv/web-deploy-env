@@ -1,12 +1,15 @@
 # API Response Contracts
 
-- **Date:** 2026-12-10
+- **Date:** 2026-12-17
 - **Status:** Active.
 - **Scope:** `auth-server/internal/httpapi` and `media-server/internal/httpapi`.
-- **Consumers:** `src/lib/auth-client.ts` and `src/lib/media-client.ts` (runtime
-  guards that validate the full envelope for every endpoint the app calls),
-  plus any backend caller of the management APIs. Endpoints with no app
-  consumer remain unguarded; the guards are not a generic JSON-schema engine.
+- **Consumers:** `src/lib/auth-client.ts`, `src/lib/media-client.ts`, and
+  `src/lib/media-manifest.ts` (client-safe manifest guards shared with status
+  polling; `media-client.ts` imports them and re-exports the single-manifest
+  guard and types; runtime guards validate the full envelope for every
+  endpoint the app calls), plus any backend caller of the management APIs.
+  Endpoints with no app consumer remain unguarded; the guards are not a
+  generic JSON-schema engine.
 
 ## Context
 
@@ -17,8 +20,9 @@ would compile and silently change the API the web app validates at runtime.
 
 Every fixed-shape response is now a named transport struct in the service's
 `internal/httpapi/responses.go`, and the current wire shape is pinned by
-characterization tests. This was a shape-preserving refactor: no key, omission
-rule, number type, nesting, or status code changed.
+characterization tests. The named-envelope pass was shape-preserving at the time; subsequent product
+changes (such as the media manifest and derivative pipeline) update the named
+structs, their contract tests, and the web client guards together.
 
 ## Design decisions
 
@@ -93,15 +97,25 @@ rule, number type, nesting, or status code changed.
 | `uploadMedia`, `getMedia` | `store.MediaRow` |
 | `listMedia` | `mediaListResponse` |
 | `deleteMedia` | `deleteMediaResponse` |
+| `getManifest` | `derivatives.Manifest` (plan-derived, nullable sizes/dimensions/duration, enum statuses/format variants) |
+| `batchManifests` | `manifestBatchResponse` (`items` array of `derivatives.Manifest`; deduped order, missing ids omitted) |
 | `capabilityContract` | `contract.Contract` from `go-authkit/contract` |
 | `listReferences` | `referenceListResponse` (`store.ReferenceAsset`) |
 | `putReference`, `getReference` | `referenceResponse` |
 | `deleteReference` | `successResponse` |
 | `getSettings` | `mediaSettingsResponse` |
 | `patchSettings` | `settingsUpdateResponse` |
-| `stats` | `mediaStatsResponse` (`storageStats`, `metrics.CounterSnapshot`, `maintenance.Status`) |
+| `stats` | `mediaStatsResponse` (`storageStats` including `derivatives` status counts/bytes, `metrics.CounterSnapshot`, `maintenance.Status`) |
 | `maintenanceGC` (success) | `maintenance.GcResult` |
 | `maintenanceGC` (partial) | `gcPartialResponse` |
+
+Both manifest endpoints set `Cache-Control: no-store`, return no URLs,
+capability tokens, or filesystem paths, and are validated as fixed-shape
+structs by Go contract tests plus the TypeScript runtime guards. The stats
+storage envelope keeps the historical `media`/`assets` names and adds
+`derivatives` (`pending`, `running`, `ready`, `failed`, `bytes`) in place of the
+old variants count; settings values are the documented dynamic map, and
+`variants` remains the configured image-width list used by the manifest plan.
 
 Successful tus completion is not JSON: the final response carries
 `X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. These are
@@ -134,13 +148,19 @@ guard; do not add a silent map literal.
 
 ### Client adherence
 
-The web app models these envelopes in `src/lib/auth-client.ts` and
-`src/lib/media-client.ts`. Each client guards the whole envelope at the
-boundary, including fields the UI does not render yet, and unwraps to a leaf
-only where the public function intentionally returns one. `getMediaStats()` is
-the reference implementation for a read-only consumer: it validates the stats
-envelope and applies a finite timeout. Add a field to the Go struct and this
-record first, then extend the corresponding client type and guard.
+The web app models these envelopes in `src/lib/auth-client.ts`,
+`src/lib/media-client.ts`, and `src/lib/media-manifest.ts`. Each client guards
+the whole envelope at the boundary, including fields the UI does not render
+yet, and unwraps to a leaf only where the public function intentionally returns
+one. The client-safe manifest guards in `src/lib/media-manifest.ts` (shared
+with status polling) validate `MediaManifest` single/batch responses (common
+fields, branch presence by kind, format/variant order, container MIME,
+nullable sizes and dimensions, enum statuses); the media client imports them
+and guards settings definitions/variants, stats derivative counters, and error
+codes. `getMediaStats()` remains a reference implementation for a read-only
+consumer: it validates the stats envelope and applies a finite timeout. Add a
+field to the Go struct and this record first, then extend the corresponding
+client type and guard.
 
 ## Compliance
 

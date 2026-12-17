@@ -94,7 +94,7 @@ func TestReconcilesOrphanFilesAfterGrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variant, err := deps.Storage.VariantPath(hash, "lg", "webp")
+	variant, err := deps.Storage.DerivativePath(hash, "lg", "webp")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,10 +366,13 @@ func TestFileDeletionWorkerCancelsReusedHash(t *testing.T) {
 	original, _ := deps.Storage.OriginalPath(hash, "png")
 	writeStoredFile(t, deps, original, time.Now())
 	// A new ingest recreated the same hash before the worker ran.
-	if _, err := deps.DB.IngestAsset(context.Background(), store.NewBlob{
-		ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
-	}, store.NewAsset{
-		ID: secondID, BlobID: hash, OriginalName: "reused.png", Visibility: store.VisibilityPublic,
+	if _, err := deps.DB.AdmitIngest(context.Background(), store.IngestRequest{
+		Blob: store.NewBlob{
+			ID: hash, Mime: "image/png", Ext: "png", Size: 1, Kind: store.KindImage,
+		},
+		Asset: store.NewAsset{
+			ID: secondID, BlobID: hash, OriginalName: "reused.png", Visibility: store.VisibilityPublic,
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}

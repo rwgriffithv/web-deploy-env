@@ -12,12 +12,14 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ingest"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/jobs"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/maintenance"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ratelimit"
@@ -27,6 +29,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/token"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/transcode"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/tus"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
@@ -45,9 +48,16 @@ type Server struct {
 	locks    *storage.HashLocks
 	flight   *singleflight.Flight
 	runner   *maintenance.Runner
+	jobs     *jobs.Runner
+	engine   *transcode.Engine
 	mux      *http.ServeMux
 	logger   *slog.Logger
 	started  time.Time
+
+	handlerCtx    context.Context
+	handlerCancel context.CancelFunc
+	handlerMu     sync.Mutex
+	handlerActive int
 }
 
 func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
@@ -76,29 +86,51 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	counters := &metrics.Counters{}
 	sem := semaphore.New()
 	locks := storage.NewHashLocks()
-	ingestService := ingest.New(fileStorage, db, cfg, policy, sem, locks)
+	engine := transcode.NewEngine()
+	ingestService := ingest.New(fileStorage, db, cfg, policy, sem, locks, engine)
 	ingestService.SetLogger(logger)
 	tusService, err := tus.New(cfg, db, fileStorage, policy, ingestService, counters, verifier, logger)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	jobRunner := jobs.New(jobs.Deps{
+		DB:       db,
+		Storage:  fileStorage,
+		Engine:   engine,
+		Settings: policy,
+		Locks:    locks,
+		Logger:   logger,
+	})
+	ingestService.SetNotifier(func(kind store.MediaKind) {
+		switch kind {
+		case store.KindVideo:
+			jobRunner.WakeRole("video")
+		case store.KindAudio:
+			jobRunner.WakeRole("audio")
+		}
+	})
+	handlerCtx, handlerCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:      cfg,
-		verifier: verifier,
-		db:       db,
-		storage:  fileStorage,
-		settings: policy,
-		variants: variants.NewGenerator(fileStorage, db, cfg.MaxPixels, policy, sem, counters, locks),
-		ingest:   ingestService,
-		tus:      tusService,
-		limiter:  ratelimit.New(),
-		counters: counters,
-		locks:    locks,
-		flight:   &singleflight.Flight{},
-		mux:      http.NewServeMux(),
-		logger:   logger,
-		started:  time.Now(),
+		cfg:           cfg,
+		verifier:      verifier,
+		db:            db,
+		storage:       fileStorage,
+		settings:      policy,
+		variants:      variants.NewGenerator(fileStorage, db, cfg.MaxPixels, policy, sem, counters, locks),
+		ingest:        ingestService,
+		tus:           tusService,
+		limiter:       ratelimit.New(),
+		counters:      counters,
+		locks:         locks,
+		flight:        &singleflight.Flight{},
+		jobs:          jobRunner,
+		engine:        engine,
+		mux:           http.NewServeMux(),
+		logger:        logger,
+		started:       time.Now(),
+		handlerCtx:    handlerCtx,
+		handlerCancel: handlerCancel,
 	}
 	s.routes()
 	return s, nil
@@ -108,7 +140,17 @@ func (s *Server) SetLogger(logger *slog.Logger) {
 	if logger != nil {
 		s.logger = logger
 		s.ingest.SetLogger(logger)
+		if s.jobs != nil {
+			s.jobs.SetLogger(logger)
+		}
 	}
+}
+
+func (s *Server) Capabilities() transcode.Capabilities {
+	if s.engine == nil {
+		return transcode.Capabilities{}
+	}
+	return s.engine.Capabilities()
 }
 
 // StartMaintenance starts the durable deletion worker and the periodic GC
@@ -125,20 +167,103 @@ func (s *Server) StartMaintenance(ctx context.Context) {
 	}, s.logger)
 }
 
+// StartWorkers runs startup job recovery and launches the durable video/audio
+// workers.
+func (s *Server) StartWorkers(ctx context.Context) error {
+	if s.jobs == nil {
+		return nil
+	}
+	return s.jobs.Start(ctx)
+}
+
+// ShutdownJobs cancels and waits for workers, then resets interrupted rows
+// using resetCtx (a fresh bounded context).
+func (s *Server) ShutdownJobs(resetCtx context.Context) error {
+	if s.jobs == nil {
+		return nil
+	}
+	return s.jobs.Shutdown(resetCtx)
+}
+
+// StopMaintenance stops the maintenance runner and waits for its loops.
+func (s *Server) StopMaintenance() {
+	if s.runner != nil {
+		s.runner.Stop()
+		s.runner = nil
+	}
+}
+
+// CancelHandlers cancels the base context shared by all active HTTP handlers.
+func (s *Server) CancelHandlers() {
+	if s.handlerCancel != nil {
+		s.handlerCancel()
+	}
+}
+
+// WaitHandlers waits until active handlers finish or ctx expires.
+func (s *Server) WaitHandlers(ctx context.Context) bool {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.handlerMu.Lock()
+		active := s.handlerActive
+		s.handlerMu.Unlock()
+		if active == 0 {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
+// CloseDB closes SQLite. Callers must ensure workers and handlers are done.
+func (s *Server) CloseDB() error {
+	return s.db.Close()
+}
+
 func (s *Server) wakeDeletions() {
 	if s.runner != nil {
 		s.runner.Wake()
 	}
 }
 
+// Close is the test/legacy convenience lifecycle: stop background loops,
+// cancel workers, and close SQLite.
 func (s *Server) Close() error {
-	if s.runner != nil {
-		s.runner.Stop()
-	}
-	return s.db.Close()
+	s.StopMaintenance()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.ShutdownJobs(ctx)
+	s.CancelHandlers()
+	return s.CloseDB()
 }
 
-func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.withRateLimit) }
+func (s *Server) Handler() http.Handler {
+	adapter := http.HandlerFunc(s.withRateLimit)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.handlerMu.Lock()
+		s.handlerActive++
+		s.handlerMu.Unlock()
+		defer func() {
+			s.handlerMu.Lock()
+			s.handlerActive--
+			s.handlerMu.Unlock()
+		}()
+		if s.handlerCtx != nil {
+			ctx, cancel := context.WithCancel(r.Context())
+			stop := context.AfterFunc(s.handlerCtx, cancel)
+			defer func() {
+				stop()
+				cancel()
+			}()
+			r = r.WithContext(ctx)
+		}
+		adapter.ServeHTTP(w, r)
+	})
+}
 
 func (s *Server) withRateLimit(w http.ResponseWriter, r *http.Request) {
 	s.counters.Requests().Add(1)
@@ -285,6 +410,12 @@ func (s *Server) routes() {
 	s.route("/media/api/v1/media/{mediaId}", map[string]http.HandlerFunc{
 		http.MethodGet:    s.mgmt(s.getMedia),
 		http.MethodDelete: s.mgmt(s.deleteMedia),
+	})
+	s.route("/media/api/v1/manifests", map[string]http.HandlerFunc{
+		http.MethodPost: s.mgmt(s.batchManifests),
+	})
+	s.route("/media/api/v1/manifests/{assetId}", map[string]http.HandlerFunc{
+		http.MethodGet: s.mgmt(s.getManifest),
 	})
 	s.route("/media/api/v1/capability-contract", map[string]http.HandlerFunc{
 		http.MethodGet: s.mgmt(s.capabilityContract),

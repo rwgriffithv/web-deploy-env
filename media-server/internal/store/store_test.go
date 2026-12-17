@@ -38,7 +38,7 @@ func (testPlanner) OriginalRelPath(hash, ext string) (string, error) {
 	return filepath.Join("originals", hash+"."+ext), nil
 }
 
-func (testPlanner) VariantRelPath(hash, variant, format string) (string, error) {
+func (testPlanner) DerivativeRelPath(hash, variant, format string) (string, error) {
 	return filepath.Join("derivatives", hash, variant+"."+format), nil
 }
 
@@ -157,23 +157,26 @@ func TestBlobIsIdempotentAndAssetsAreDistinct(t *testing.T) {
 	}
 }
 
-func TestVariants(t *testing.T) {
+func TestDerivatives(t *testing.T) {
 	db := openTestStore(t)
 	if _, err := db.InsertBlob(context.Background(), NewBlob{
 		ID: testHash, Mime: "image/png", Ext: "png", Size: 10, Kind: KindImage,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpsertVariant(context.Background(), VariantRow{BlobID: testHash, Variant: "thumb", Format: "webp", Width: 32, Height: 16, Size: 42}); err != nil {
+	if err := db.UpsertReadyImageDerivative(context.Background(), testHash, "thumb", "webp", "image/webp", 32, 16, 42); err != nil {
 		t.Fatal(err)
 	}
-	row, err := db.GetVariant(context.Background(), testHash, "thumb", "webp")
-	if err != nil || row == nil || row.Size != 42 {
-		t.Fatalf("variant: %+v, %v", row, err)
+	row, err := db.GetDerivative(context.Background(), testHash, "thumb", "webp")
+	if err != nil || row == nil || row.Size == nil || *row.Size != 42 {
+		t.Fatalf("derivative: %+v, %v", row, err)
 	}
-	items, err := db.ListVariants(context.Background(), testHash)
+	if row.Role != "image" || row.Status != "ready" || row.Mime != "image/webp" {
+		t.Fatalf("derivative identity = %+v", row)
+	}
+	items, err := db.ListDerivatives(context.Background(), testHash)
 	if err != nil || len(items) != 1 {
-		t.Fatalf("list variants: %v, %v", items, err)
+		t.Fatalf("list derivatives: %v, %v", items, err)
 	}
 }
 
@@ -277,13 +280,10 @@ func TestDeleteUnreferencedAssetGuardsReferences(t *testing.T) {
 	}
 }
 
-func TestDeleteUnreferencedAssetEnqueuesVariantFiles(t *testing.T) {
+func TestDeleteUnreferencedAssetEnqueuesDerivativeFiles(t *testing.T) {
 	db := openTestStore(t)
 	insertAsset(t, db, testAsset, "public")
-	if err := db.UpsertVariant(context.Background(), VariantRow{
-		BlobID: testHash, Variant: "poster", Format: "webp",
-		Width: 64, Height: 36, Size: 10,
-	}); err != nil {
+	if err := db.UpsertReadyImageDerivative(context.Background(), testHash, "poster", "webp", "image/webp", 64, 36, 10); err != nil {
 		t.Fatal(err)
 	}
 	result, err := db.DeleteUnreferencedAsset(context.Background(), testAsset)
@@ -326,12 +326,15 @@ func TestDeleteUnreferencedAssetKeepsSharedBlob(t *testing.T) {
 	}
 }
 
-func TestIngestAssetTransactionRollsBackBlob(t *testing.T) {
+func TestIngestAdmissionTransactionRollsBackBlob(t *testing.T) {
 	db := openTestStore(t)
-	_, err := db.IngestAsset(context.Background(), NewBlob{
-		ID: testHash, Mime: "image/png", Ext: "png", Size: 1, Kind: KindImage,
-	}, NewAsset{
-		ID: testAsset, BlobID: testHash, OriginalName: "bad.png", Visibility: Visibility("bogus"),
+	_, err := db.AdmitIngest(context.Background(), IngestRequest{
+		Blob: NewBlob{
+			ID: testHash, Mime: "image/png", Ext: "png", Size: 1, Kind: KindImage,
+		},
+		Asset: NewAsset{
+			ID: testAsset, BlobID: testHash, OriginalName: "bad.png", Visibility: Visibility("bogus"),
+		},
 	})
 	if err == nil {
 		t.Fatal("invalid visibility should fail the asset insert")
@@ -500,7 +503,7 @@ func TestSettingsAndCounters(t *testing.T) {
 		t.Fatalf("setting overwrite = %v, %v", value, err)
 	}
 	insertAsset(t, db, testAsset, "public")
-	if err := db.UpsertVariant(context.Background(), VariantRow{BlobID: testHash, Variant: "sm", Format: "jpg", Width: 1, Height: 1, Size: 7}); err != nil {
+	if err := db.UpsertReadyImageDerivative(context.Background(), testHash, "sm", "jpg", "image/jpeg", 1, 1, 7); err != nil {
 		t.Fatal(err)
 	}
 	usage, err := db.UsageBytes(context.Background())

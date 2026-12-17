@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/derivatives"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/maintenance"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
@@ -52,15 +53,26 @@ type settingsUpdateResponse struct {
 	Settings map[string]int `json:"settings"`
 }
 
-// storageStats keeps the historical wire names even though they read inverted:
-// Media is the count of referenced assets (the admin UI's "media" gauge) and
-// Assets is the total asset-row count. The names are part of the published
-// contract, so they are documented rather than renamed.
+type manifestBatchResponse struct {
+	Items []derivatives.Manifest `json:"items"`
+}
+
+// storageStats keeps the historical wire names Media (referenced assets) and
+// Assets (total asset rows). The old variants count is replaced by derivative
+// status counts and ready derivative storage bytes.
+type derivativeStorageStats struct {
+	Pending int   `json:"pending"`
+	Running int   `json:"running"`
+	Ready   int   `json:"ready"`
+	Failed  int   `json:"failed"`
+	Bytes   int64 `json:"bytes"`
+}
+
 type storageStats struct {
-	Bytes    int64 `json:"bytes"`
-	Media    int64 `json:"media"`
-	Assets   int64 `json:"assets"`
-	Variants int64 `json:"variants"`
+	Bytes       int64                  `json:"bytes"`
+	Media       int64                  `json:"media"`
+	Assets      int64                  `json:"assets"`
+	Derivatives derivativeStorageStats `json:"derivatives"`
 }
 
 type mediaStatsResponse struct {

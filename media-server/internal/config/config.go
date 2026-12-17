@@ -38,7 +38,6 @@ type Config struct {
 	// Poster* control the single still frame extracted from every video at
 	// ingest. Posters are not image variants; the name is reserved.
 	PosterWidth   int
-	PosterQuality int
 	PosterSeek    time.Duration
 	AllowedMime   []string
 	StripMetadata bool
@@ -145,6 +144,8 @@ func parseVariants(getenv func(string) string) ([]VariantConfig, error) {
 		return defaultVariants, nil
 	}
 	variants := []VariantConfig{}
+	names := map[string]bool{}
+	widths := map[int]bool{}
 	for _, entry := range strings.Split(raw, ",") {
 		parts := strings.Split(strings.TrimSpace(entry), ":")
 		if len(parts) != 2 || !variantName.MatchString(strings.TrimSpace(parts[0])) {
@@ -154,10 +155,18 @@ func parseVariants(getenv func(string) string) ([]VariantConfig, error) {
 		if isReservedVariantName(name) {
 			return nil, fmt.Errorf("MEDIA_VARIANTS name %q is reserved for video posters", name)
 		}
+		if names[name] {
+			return nil, fmt.Errorf("duplicate MEDIA_VARIANTS name: %s", name)
+		}
 		width, err := strconv.Atoi(strings.TrimSpace(parts[1]))
 		if err != nil || width <= 0 {
 			return nil, fmt.Errorf("invalid MEDIA_VARIANTS width: %s", entry)
 		}
+		if widths[width] {
+			return nil, fmt.Errorf("duplicate MEDIA_VARIANTS width: %d", width)
+		}
+		names[name] = true
+		widths[width] = true
 		variants = append(variants, VariantConfig{Name: name, Width: width})
 	}
 	if len(variants) == 0 {
@@ -184,10 +193,6 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	posterWidth, err := intRangeEnv(getenv, "MEDIA_POSTER_WIDTH", 1280, 1, 8192)
-	if err != nil {
-		return Config{}, err
-	}
-	posterQuality, err := intRangeEnv(getenv, "MEDIA_POSTER_QUALITY", 80, 1, 100)
 	if err != nil {
 		return Config{}, err
 	}
@@ -245,7 +250,6 @@ func Load(getenv func(string) string) (Config, error) {
 		MaxPixels:                maxPixels,
 		Variants:                 variants,
 		PosterWidth:              posterWidth,
-		PosterQuality:            posterQuality,
 		PosterSeek:               time.Duration(posterSeekMS) * time.Millisecond,
 		AllowedMime:              allowed,
 		StripMetadata:            boolEnv(getenv, "MEDIA_STRIP_METADATA", true),
@@ -261,6 +265,14 @@ func Load(getenv func(string) string) (Config, error) {
 			"upload_grant_max_ttl":        trimmedEnv(getenv, "MEDIA_UPLOAD_GRANT_MAX_TTL"),
 			"transform_concurrency":       trimmedEnv(getenv, "MEDIA_TRANSFORM_CONCURRENCY"),
 			"transform_queue":             trimmedEnv(getenv, "MEDIA_TRANSFORM_QUEUE"),
+			"video_transcode_concurrency": trimmedEnv(getenv, "MEDIA_VIDEO_TRANSCODE_CONCURRENCY"),
+			"video_transcode_queue":       trimmedEnv(getenv, "MEDIA_VIDEO_TRANSCODE_QUEUE"),
+			"audio_transcode_concurrency": trimmedEnv(getenv, "MEDIA_AUDIO_TRANSCODE_CONCURRENCY"),
+			"audio_transcode_queue":       trimmedEnv(getenv, "MEDIA_AUDIO_TRANSCODE_QUEUE"),
+			"video_max_duration_seconds":  trimmedEnv(getenv, "MEDIA_VIDEO_MAX_DURATION_SECONDS"),
+			"video_max_long_edge":         trimmedEnv(getenv, "MEDIA_VIDEO_MAX_LONG_EDGE"),
+			"video_max_short_edge":        trimmedEnv(getenv, "MEDIA_VIDEO_MAX_SHORT_EDGE"),
+			"audio_max_duration_seconds":  trimmedEnv(getenv, "MEDIA_AUDIO_MAX_DURATION_SECONDS"),
 			"unreferenced_retention_days": trimmedEnv(getenv, "MEDIA_UNREFERENCED_RETENTION_DAYS"),
 			"tus_expiration_hours":        trimmedEnv(getenv, "MEDIA_TUS_EXPIRATION_HOURS"),
 			"orphan_grace_hours":          trimmedEnv(getenv, "MEDIA_ORPHAN_GRACE_HOURS"),

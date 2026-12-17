@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -73,20 +72,6 @@ func hours(value int) time.Duration {
 
 func days(value int) time.Duration {
 	return time.Duration(value) * 24 * time.Hour
-}
-
-// blobHashFromPath extracts the hash from either layout:
-// originals/aa/bb/<hash>.<ext> or derivatives/aa/bb/<hash>/<variant>.<format>.
-func blobHashFromPath(path string) (string, bool) {
-	base := filepath.Base(path)
-	if len(base) >= 64 && storage.IsValidHash(base[:64]) {
-		return base[:64], true
-	}
-	dir := filepath.Base(filepath.Dir(path))
-	if storage.IsValidHash(dir) {
-		return dir, true
-	}
-	return "", false
 }
 
 // PurgeUnreferencedAssets removes assets with no references once their grace
@@ -218,6 +203,12 @@ func RunGC(ctx context.Context, deps Deps) (GcResult, error) {
 
 	missing, err := DiagnoseMissingFiles(ctx, deps)
 	result.MissingFiles += missing
+	if err != nil {
+		errs = append(errs, err)
+	}
+
+	missingDerivatives, err := DiagnoseMissingDerivatives(ctx, deps)
+	result.MissingFiles += missingDerivatives
 	if err != nil {
 		errs = append(errs, err)
 	}

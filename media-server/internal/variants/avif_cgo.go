@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 )
 
@@ -54,8 +55,15 @@ func encodeAVIFBuffer(png []byte, outputPath string, quality int) error {
 	cOutput := C.CString(outputPath)
 	defer C.free(unsafe.Pointer(cOutput))
 
+	C.vips_error_clear()
 	if code := C.encode_avif_file(cInput, cOutput, C.int(quality)); code != 0 {
-		return fmt.Errorf("libvips heifsave failed with code %d", int(code))
+		detail := strings.TrimSpace(C.GoString(C.vips_error_buffer()))
+		C.vips_error_clear()
+		if detail == "" {
+			return fmt.Errorf("libvips heifsave failed with code %d", int(code))
+		}
+		return fmt.Errorf("libvips heifsave failed: %s", detail)
 	}
+	C.vips_error_clear()
 	return nil
 }

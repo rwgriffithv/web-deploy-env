@@ -52,3 +52,7 @@ func (fallbackProcessor) Sanitize(string, string, string, int) (SanitizeResult, 
 func (fallbackProcessor) Generate(string, string, int, Format, int) (GenerateResult, error) {
 	return GenerateResult{}, ErrPipelineUnavailable
 }
+
+func (fallbackProcessor) GeneratePoster(string, string, int, Format, int) (GenerateResult, error) {
+	return GenerateResult{}, ErrPipelineUnavailable
+}

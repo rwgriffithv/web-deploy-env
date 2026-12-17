@@ -34,8 +34,8 @@ func TestEmptyValuesAreUnset(t *testing.T) {
 	if len(cfg.Variants) != 4 || cfg.Variants[3].Name != "lg" || cfg.Variants[3].Width != 1920 {
 		t.Fatalf("variants = %+v", cfg.Variants)
 	}
-	if cfg.PosterWidth != 1280 || cfg.PosterQuality != 80 || cfg.PosterSeek != 0 {
-		t.Fatalf("poster defaults = width %d quality %d seek %v", cfg.PosterWidth, cfg.PosterQuality, cfg.PosterSeek)
+	if cfg.PosterWidth != 1280 || cfg.PosterSeek != 0 {
+		t.Fatalf("poster defaults = width %d seek %v", cfg.PosterWidth, cfg.PosterSeek)
 	}
 	if cfg.AuthServiceURL != "http://auth:8082" ||
 		cfg.AuthJWKSURL != "http://auth:8082/auth/api/v1/jwks.json" ||
@@ -87,7 +87,6 @@ func TestExplicitValues(t *testing.T) {
 		"LOG_LEVEL":            "debug",
 		"MEDIA_VARIANTS":       "small:100,large:1000",
 		"MEDIA_POSTER_WIDTH":   "960",
-		"MEDIA_POSTER_QUALITY": "70",
 		"MEDIA_POSTER_SEEK_MS": "500",
 	}))
 	if err != nil {
@@ -102,8 +101,8 @@ func TestExplicitValues(t *testing.T) {
 	if len(cfg.Variants) != 2 || cfg.Variants[0].Name != "small" || cfg.Variants[1].Width != 1000 {
 		t.Fatalf("variants = %+v", cfg.Variants)
 	}
-	if cfg.PosterWidth != 960 || cfg.PosterQuality != 70 || cfg.PosterSeek != 500*time.Millisecond {
-		t.Fatalf("poster config = width %d quality %d seek %v", cfg.PosterWidth, cfg.PosterQuality, cfg.PosterSeek)
+	if cfg.PosterWidth != 960 || cfg.PosterSeek != 500*time.Millisecond {
+		t.Fatalf("poster config = width %d seek %v", cfg.PosterWidth, cfg.PosterSeek)
 	}
 }
 
@@ -112,9 +111,10 @@ func TestInvalidValues(t *testing.T) {
 		"port":                  {"MEDIA_PORT": "abc"},
 		"variants":              {"MEDIA_VARIANTS": "UPPER:100"},
 		"width":                 {"MEDIA_VARIANTS": "sm:0"},
+		"duplicate-name":        {"MEDIA_VARIANTS": "sm:100,sm:200"},
+		"duplicate-width":       {"MEDIA_VARIANTS": "sm:100,md:100"},
 		"reserved-poster":       {"MEDIA_VARIANTS": "poster:100"},
 		"poster-width":          {"MEDIA_POSTER_WIDTH": "0"},
-		"poster-quality":        {"MEDIA_POSTER_QUALITY": "101"},
 		"poster-seek-neg":       {"MEDIA_POSTER_SEEK_MS": "-1"},
 		"poster-seek-max":       {"MEDIA_POSTER_SEEK_MS": "60001"},
 		"auth-missing-scheme":   {"AUTH_SERVICE_URL": "auth:8082"},

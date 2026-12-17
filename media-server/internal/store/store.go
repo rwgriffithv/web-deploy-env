@@ -37,16 +37,23 @@ const (
 	VisibilityPrivate Visibility = "private"
 )
 
+// SchemaVersion is the current fresh-data schema version stored in
+// PRAGMA user_version. Older/unknown schemas are rejected without migration.
+const SchemaVersion = 1
+
+var ErrIncompatibleSchema = errors.New("incompatible media database schema")
+
 // BlobRow is immutable content metadata, keyed by the sha256 of the bytes.
 type BlobRow struct {
-	ID        string    `json:"id"`
-	Mime      string    `json:"mime"`
-	Ext       string    `json:"ext"`
-	Size      int64     `json:"size"`
-	Width     *int      `json:"width"`
-	Height    *int      `json:"height"`
-	Kind      MediaKind `json:"kind"`
-	CreatedAt string    `json:"createdAt"`
+	ID         string    `json:"id"`
+	Mime       string    `json:"mime"`
+	Ext        string    `json:"ext"`
+	Size       int64     `json:"size"`
+	Width      *int      `json:"width"`
+	Height     *int      `json:"height"`
+	DurationMs *int64    `json:"durationMs"`
+	Kind       MediaKind `json:"kind"`
+	CreatedAt  string    `json:"createdAt"`
 }
 
 // MediaRow is an asset joined with its blob. ID is the app-facing asset id;
@@ -62,6 +69,7 @@ type MediaRow struct {
 	Size           int64      `json:"size"`
 	Width          *int       `json:"width"`
 	Height         *int       `json:"height"`
+	DurationMs     *int64     `json:"durationMs"`
 	Kind           MediaKind  `json:"kind"`
 	Visibility     Visibility `json:"visibility"`
 	CreatedAt      string     `json:"createdAt"`
@@ -71,13 +79,14 @@ type MediaRow struct {
 }
 
 type NewBlob struct {
-	ID     string
-	Mime   string
-	Ext    string
-	Size   int64
-	Width  *int
-	Height *int
-	Kind   MediaKind
+	ID         string
+	Mime       string
+	Ext        string
+	Size       int64
+	Width      *int
+	Height     *int
+	DurationMs *int64
+	Kind       MediaKind
 }
 
 type NewAsset struct {
@@ -87,14 +96,43 @@ type NewAsset struct {
 	Visibility   Visibility
 }
 
-type VariantRow struct {
-	BlobID    string
-	Variant   string
-	Format    string
-	Width     int
-	Height    int
-	Size      int64
-	CreatedAt string
+// DerivativeRow is one row in the unified derivative plan/job table. Row ID is
+// the durable job identity used for claim and publish ABA checks.
+type DerivativeRow struct {
+	ID         int64   `json:"id"`
+	BlobID     string  `json:"blobId"`
+	Variant    string  `json:"variant"`
+	Format     string  `json:"format"`
+	Role       string  `json:"role"`
+	Status     string  `json:"status"`
+	Mime       string  `json:"mime"`
+	VideoCodec *string `json:"videoCodec"`
+	AudioCodec *string `json:"audioCodec"`
+	Width      *int    `json:"width"`
+	Height     *int    `json:"height"`
+	DurationMs *int64  `json:"durationMs"`
+	Size       *int64  `json:"size"`
+	Attempts   int     `json:"attempts"`
+	LastError  *string `json:"lastError"`
+	ClaimedAt  *string `json:"claimedAt"`
+	ClaimToken *string `json:"claimToken"`
+	CreatedAt  string  `json:"createdAt"`
+	UpdatedAt  string  `json:"updatedAt"`
+}
+
+// NewDerivative is a planned derivative row before insertion.
+type NewDerivative struct {
+	Variant    string
+	Format     string
+	Role       string
+	Status     string
+	Mime       string
+	VideoCodec *string
+	AudioCodec *string
+	Width      *int
+	Height     *int
+	DurationMs *int64
+	Size       *int64
 }
 
 // Reference is an app-owned key pointing at an asset. Payload is opaque to
@@ -127,7 +165,7 @@ type ListOptions struct {
 // transaction that removes the metadata; the worker resolves them later.
 type DeletionPlanner interface {
 	OriginalRelPath(hash, ext string) (string, error)
-	VariantRelPath(hash, variant, format string) (string, error)
+	DerivativeRelPath(hash, variant, format string) (string, error)
 }
 
 // FileDeletion is one durable unlink intent.
@@ -149,6 +187,7 @@ CREATE TABLE IF NOT EXISTS blobs (
   size INTEGER NOT NULL,
   width INTEGER,
   height INTEGER,
+  duration_ms INTEGER,
   kind TEXT NOT NULL CHECK (kind IN ('image','video','audio','document')),
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 ) STRICT;
@@ -175,16 +214,30 @@ CREATE TABLE IF NOT EXISTS asset_refs (
   PRIMARY KEY (namespace, ref_key)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_asset_refs_asset ON asset_refs(asset_id);
-CREATE TABLE IF NOT EXISTS variants (
+CREATE TABLE IF NOT EXISTS derivatives (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   blob_id TEXT NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
   variant TEXT NOT NULL,
   format TEXT NOT NULL,
-  width INTEGER NOT NULL,
-  height INTEGER NOT NULL,
-  size INTEGER NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('image','poster','video','audio')),
+  status TEXT NOT NULL CHECK (status IN ('pending','running','ready','failed')),
+  mime TEXT NOT NULL,
+  video_codec TEXT,
+  audio_codec TEXT,
+  width INTEGER,
+  height INTEGER,
+  duration_ms INTEGER,
+  size INTEGER,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  claimed_at TEXT,
+  claim_token TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  PRIMARY KEY (blob_id, variant, format)
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE (blob_id, variant, format)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_derivatives_blob ON derivatives(blob_id);
+CREATE INDEX IF NOT EXISTS idx_derivatives_jobs ON derivatives(role, status, variant, created_at, id);
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -198,7 +251,7 @@ CREATE TABLE IF NOT EXISTS upload_grants (
 CREATE TABLE IF NOT EXISTS file_deletions (
   path TEXT PRIMARY KEY,
   blob_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('original','variant')),
+  kind TEXT NOT NULL CHECK (kind IN ('original','derivative')),
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   attempts INTEGER NOT NULL DEFAULT 0,
   next_attempt_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -237,9 +290,46 @@ func Open(dbPath string) (*Store, error) {
 			return nil, err
 		}
 	}
-	if _, err := db.Exec(schema); err != nil {
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	switch version {
+	case 0:
+		var tables int
+		if err := db.QueryRow(
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
+		).Scan(&tables); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		if tables > 0 {
+			_ = db.Close()
+			return nil, fmt.Errorf(
+				"%w: old media database has user_version=0 and %d tables; fresh media data required — wipe the media data directory and restart",
+				ErrIncompatibleSchema, tables,
+			)
+		}
+		if _, err := db.Exec(schema); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	case SchemaVersion:
+		if _, err := db.Exec(schema); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	default:
+		_ = db.Close()
+		return nil, fmt.Errorf(
+			"%w: media database user_version=%d is not supported (want %d); fresh media data required — wipe the media data directory and restart",
+			ErrIncompatibleSchema, version, SchemaVersion,
+		)
 	}
 	return &Store{db: db}, nil
 }
@@ -272,11 +362,36 @@ func (s *Store) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
 }
 
 const mediaColumns = `a.id, a.blob_id, a.original_name, b.mime, b.ext, b.size,
-	b.width, b.height, b.kind, a.visibility, a.created_at, a.referenced_at, a.unreferenced_at`
+	b.width, b.height, b.duration_ms, b.kind, a.visibility, a.created_at, a.referenced_at, a.unreferenced_at`
 const mediaFrom = `assets a JOIN blobs b ON b.id = a.blob_id`
+const blobColumns = `id, mime, ext, size, width, height, duration_ms, kind, created_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
+}
+
+func intPtrFromNull(value sql.NullInt64) *int {
+	if !value.Valid {
+		return nil
+	}
+	v := int(value.Int64)
+	return &v
+}
+
+func int64PtrFromNull(value sql.NullInt64) *int64 {
+	if !value.Valid {
+		return nil
+	}
+	v := value.Int64
+	return &v
+}
+
+func stringPtrFromNull(value sql.NullString) *string {
+	if !value.Valid {
+		return nil
+	}
+	v := value.String
+	return &v
 }
 
 func scanMedia(row rowScanner) (*MediaRow, error) {
@@ -284,12 +399,13 @@ func scanMedia(row rowScanner) (*MediaRow, error) {
 		media          MediaRow
 		width          sql.NullInt64
 		height         sql.NullInt64
+		durationMs     sql.NullInt64
 		referencedAt   sql.NullString
 		unreferencedAt sql.NullString
 	)
 	if err := row.Scan(
 		&media.ID, &media.BlobID, &media.OriginalName, &media.Mime, &media.Ext,
-		&media.Size, &width, &height, &media.Kind, &media.Visibility,
+		&media.Size, &width, &height, &durationMs, &media.Kind, &media.Visibility,
 		&media.CreatedAt, &referencedAt, &unreferencedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -297,22 +413,11 @@ func scanMedia(row rowScanner) (*MediaRow, error) {
 		}
 		return nil, err
 	}
-	if width.Valid {
-		v := int(width.Int64)
-		media.Width = &v
-	}
-	if height.Valid {
-		v := int(height.Int64)
-		media.Height = &v
-	}
-	if referencedAt.Valid {
-		v := referencedAt.String
-		media.ReferencedAt = &v
-	}
-	if unreferencedAt.Valid {
-		v := unreferencedAt.String
-		media.UnreferencedAt = &v
-	}
+	media.Width = intPtrFromNull(width)
+	media.Height = intPtrFromNull(height)
+	media.DurationMs = int64PtrFromNull(durationMs)
+	media.ReferencedAt = stringPtrFromNull(referencedAt)
+	media.UnreferencedAt = stringPtrFromNull(unreferencedAt)
 	// The lifecycle maintains this invariant: a referenced asset has a NULL
 	// unreferenced_at; an unreferenced asset has a timestamp.
 	media.Referenced = !unreferencedAt.Valid
@@ -321,38 +426,38 @@ func scanMedia(row rowScanner) (*MediaRow, error) {
 
 func scanBlob(row rowScanner) (*BlobRow, error) {
 	var (
-		blob   BlobRow
-		width  sql.NullInt64
-		height sql.NullInt64
+		blob       BlobRow
+		width      sql.NullInt64
+		height     sql.NullInt64
+		durationMs sql.NullInt64
 	)
 	if err := row.Scan(
 		&blob.ID, &blob.Mime, &blob.Ext, &blob.Size, &width, &height,
-		&blob.Kind, &blob.CreatedAt,
+		&durationMs, &blob.Kind, &blob.CreatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	if width.Valid {
-		v := int(width.Int64)
-		blob.Width = &v
-	}
-	if height.Valid {
-		v := int(height.Int64)
-		blob.Height = &v
-	}
+	blob.Width = intPtrFromNull(width)
+	blob.Height = intPtrFromNull(height)
+	blob.DurationMs = int64PtrFromNull(durationMs)
 	return &blob, nil
+}
+
+func getBlobTx(ctx context.Context, tx *sql.Tx, id string) (*BlobRow, error) {
+	return scanBlob(tx.QueryRowContext(ctx, `SELECT `+blobColumns+` FROM blobs WHERE id = ?`, id))
 }
 
 // InsertBlob records immutable content metadata. Identical bytes are
 // idempotent: an existing blob row is returned unchanged.
 func (s *Store) InsertBlob(ctx context.Context, blob NewBlob) (*BlobRow, error) {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO blobs (id, mime, ext, size, width, height, kind)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO blobs (id, mime, ext, size, width, height, duration_ms, kind)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO NOTHING`,
-		blob.ID, blob.Mime, blob.Ext, blob.Size, blob.Width, blob.Height, blob.Kind,
+		blob.ID, blob.Mime, blob.Ext, blob.Size, blob.Width, blob.Height, blob.DurationMs, blob.Kind,
 	)
 	if err != nil {
 		return nil, err
@@ -369,7 +474,7 @@ func (s *Store) InsertBlob(ctx context.Context, blob NewBlob) (*BlobRow, error) 
 
 func (s *Store) GetBlob(ctx context.Context, id string) (*BlobRow, error) {
 	return scanBlob(
-		s.db.QueryRowContext(ctx, `SELECT id, mime, ext, size, width, height, kind, created_at FROM blobs WHERE id = ?`, id),
+		s.db.QueryRowContext(ctx, `SELECT `+blobColumns+` FROM blobs WHERE id = ?`, id),
 	)
 }
 
@@ -395,60 +500,6 @@ func (s *Store) InsertAsset(ctx context.Context, asset NewAsset) (*MediaRow, err
 	return row, nil
 }
 
-// IngestAsset inserts blob metadata and the asset in one transaction. A
-// failure cannot leave a blob row without its asset.
-func (s *Store) IngestAsset(ctx context.Context, blob NewBlob, asset NewAsset) (*MediaRow, error) {
-	return s.IngestAssetWithVariant(ctx, blob, asset, nil)
-}
-
-// IngestAssetWithVariant also records one derivative in the same transaction.
-// Video ingest uses it for the poster generated from the uploaded bytes, so a
-// failed metadata commit cannot leave a poster file without its row (or a row
-// without its asset).
-func (s *Store) IngestAssetWithVariant(
-	ctx context.Context,
-	blob NewBlob,
-	asset NewAsset,
-	variant *VariantRow,
-) (*MediaRow, error) {
-	var row *MediaRow
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx,
-			`INSERT INTO blobs (id, mime, ext, size, width, height, kind)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(id) DO NOTHING`,
-			blob.ID, blob.Mime, blob.Ext, blob.Size, blob.Width, blob.Height, blob.Kind,
-		)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx,
-			`INSERT INTO assets (id, blob_id, original_name, visibility)
-			 VALUES (?, ?, ?, ?)`,
-			asset.ID, asset.BlobID, asset.OriginalName, asset.Visibility,
-		)
-		if err != nil {
-			return err
-		}
-		if variant != nil {
-			_, err = tx.ExecContext(ctx,
-				`INSERT INTO variants (blob_id, variant, format, width, height, size)
-				 VALUES (?, ?, ?, ?, ?, ?)
-				 ON CONFLICT(blob_id, variant, format) DO UPDATE SET
-				   width = excluded.width, height = excluded.height, size = excluded.size`,
-				variant.BlobID, variant.Variant, variant.Format,
-				variant.Width, variant.Height, variant.Size,
-			)
-			if err != nil {
-				return err
-			}
-		}
-		row, err = getMediaTx(ctx, tx, asset.ID)
-		return err
-	})
-	return row, err
-}
-
 func (s *Store) GetMedia(ctx context.Context, id string) (*MediaRow, error) {
 	return scanMedia(
 		s.db.QueryRowContext(ctx, `SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ?`, id),
@@ -459,6 +510,36 @@ func getMediaTx(ctx context.Context, tx *sql.Tx, id string) (*MediaRow, error) {
 	return scanMedia(
 		tx.QueryRowContext(ctx, `SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = ?`, id),
 	)
+}
+
+// ListMediaByIDs returns asset rows keyed by id. Missing ids are simply
+// omitted. Callers keep requested order for deterministic batch responses.
+func (s *Store) ListMediaByIDs(ctx context.Context, ids []string) (map[string]*MediaRow, error) {
+	out := map[string]*MediaRow{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for index, id := range ids {
+		args[index] = id
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id IN (`+placeholders+`)`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		row, err := scanMedia(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[row.ID] = row
+	}
+	return out, rows.Err()
 }
 
 // GetReferencedMedia returns an asset only while at least one app reference
@@ -525,91 +606,42 @@ func (s *Store) ListReferencedAssets(ctx context.Context) ([]MediaRow, error) {
 	return items, rows.Err()
 }
 
-func (s *Store) GetVariant(ctx context.Context, blobID, variant, format string) (*VariantRow, error) {
-	var row VariantRow
-	err := s.db.QueryRowContext(ctx,
-		`SELECT blob_id, variant, format, width, height, size, created_at
-		 FROM variants WHERE blob_id = ? AND variant = ? AND format = ?`,
-		blobID, variant, format,
-	).Scan(&row.BlobID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+func usageBytesTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var originals int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(size), 0) FROM blobs").Scan(&originals); err != nil {
+		return 0, err
 	}
-	if err != nil {
-		return nil, err
+	var derivatives int64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT COALESCE(SUM(size), 0) FROM derivatives WHERE status = 'ready'",
+	).Scan(&derivatives); err != nil {
+		return 0, err
 	}
-	return &row, nil
+	return originals + derivatives, nil
 }
 
-func (s *Store) UpsertVariant(ctx context.Context, row VariantRow) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO variants (blob_id, variant, format, width, height, size)
-		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(blob_id, variant, format) DO UPDATE SET
-		   width = excluded.width, height = excluded.height, size = excluded.size`,
-		row.BlobID, row.Variant, row.Format, row.Width, row.Height, row.Size,
-	)
-	return err
-}
-
-func (s *Store) ListVariants(ctx context.Context, blobID string) ([]VariantRow, error) {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT blob_id, variant, format, width, height, size, created_at FROM variants WHERE blob_id = ?",
-		blobID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	items := []VariantRow{}
-	for rows.Next() {
-		var row VariantRow
-		if err := rows.Scan(&row.BlobID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt); err != nil {
-			return nil, err
-		}
-		items = append(items, row)
-	}
-	return items, rows.Err()
-}
-
-func listVariantsTx(ctx context.Context, tx *sql.Tx, blobID string) ([]VariantRow, error) {
-	rows, err := tx.QueryContext(ctx,
-		"SELECT blob_id, variant, format, width, height, size, created_at FROM variants WHERE blob_id = ?",
-		blobID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	items := []VariantRow{}
-	for rows.Next() {
-		var row VariantRow
-		if err := rows.Scan(&row.BlobID, &row.Variant, &row.Format, &row.Width, &row.Height, &row.Size, &row.CreatedAt); err != nil {
-			return nil, err
-		}
-		items = append(items, row)
-	}
-	return items, rows.Err()
-}
-
+// UsageBytes sums original blob sizes and ready derivative bytes.
 func (s *Store) UsageBytes(ctx context.Context) (int64, error) {
-	var total int64
-	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(size), 0) FROM blobs").Scan(&total); err != nil {
+	var originals int64
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(size), 0) FROM blobs").Scan(&originals); err != nil {
 		return 0, err
 	}
-	var variants int64
-	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(SUM(size), 0) FROM variants").Scan(&variants); err != nil {
+	var derivatives int64
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT COALESCE(SUM(size), 0) FROM derivatives WHERE status = 'ready'",
+	).Scan(&derivatives); err != nil {
 		return 0, err
 	}
-	return total + variants, nil
+	return originals + derivatives, nil
 }
 
-func (s *Store) CountMedia(ctx context.Context) (media, variants int, err error) {
+// CountMedia returns the total asset and derivative row counts.
+func (s *Store) CountMedia(ctx context.Context) (media, derivatives int, err error) {
 	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM assets").Scan(&media); err != nil {
 		return 0, 0, err
 	}
-	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM variants").Scan(&variants)
-	return media, variants, err
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM derivatives").Scan(&derivatives)
+	return media, derivatives, err
 }
 
 // CountReferencedAssets is the gauge the admin UI calls "media".
@@ -648,7 +680,7 @@ func (s *Store) GetUploadGrant(ctx context.Context, jti string) (string, bool, e
 // is the shared upload grace period, independent of asset retention.
 func (s *Store) ListOrphanedBlobsOlderThan(ctx context.Context, grace time.Duration) ([]BlobRow, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT b.id, b.mime, b.ext, b.size, b.width, b.height, b.kind, b.created_at
+		`SELECT `+blobColumns+`
 		 FROM blobs b
 		 WHERE NOT EXISTS (SELECT 1 FROM assets a WHERE a.blob_id = b.id)
 		   AND b.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)`,

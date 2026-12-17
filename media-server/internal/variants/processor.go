@@ -6,26 +6,18 @@ package variants
 
 import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/derivatives"
 )
 
-type Format string
+type Format = derivatives.ImageFormat
 
 const (
-	FormatAVIF Format = "avif"
-	FormatWebP Format = "webp"
-	FormatJPEG Format = "jpg"
+	FormatAVIF Format = derivatives.FormatAVIF
+	FormatWebP Format = derivatives.FormatWebP
+	FormatJPEG Format = derivatives.FormatJPEG
 )
 
-var formats = []Format{FormatAVIF, FormatWebP, FormatJPEG}
-
-func ValidFormat(value string) bool {
-	for _, format := range formats {
-		if string(format) == value {
-			return true
-		}
-	}
-	return false
-}
+func ValidFormat(value string) bool { return derivatives.ValidImageFormat(value) }
 
 type Dimensions struct {
 	Width  int
@@ -53,6 +45,8 @@ type Processor interface {
 	// Generate writes one derivative at the requested width, preserving the
 	// aspect ratio and never enlarging, in the requested format.
 	Generate(sourcePath, outputPath string, width int, format Format, maxPixels int) (GenerateResult, error)
+	// GeneratePoster writes one poster format using the poster quality profile.
+	GeneratePoster(sourcePath, outputPath string, width int, format Format, maxPixels int) (GenerateResult, error)
 }
 
 // NewProcessor returns the engine for this build.

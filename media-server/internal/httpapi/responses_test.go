@@ -150,7 +150,10 @@ func TestMediaStatsResponseStruct(t *testing.T) {
 		Counters: metrics.CounterSnapshot{
 			Requests: 1, RateLimited: 2, Overloaded: 3, UploadsCompleted: 4, Transforms: 5,
 		},
-		Storage:              storageStats{Bytes: 1, Media: 2, Assets: 3, Variants: 4},
+		Storage: storageStats{
+			Bytes: 1, Media: 2, Assets: 3,
+			Derivatives: derivativeStorageStats{Pending: 4, Running: 5, Ready: 6, Failed: 7, Bytes: 8},
+		},
 		Settings:             map[string]int{"a": 1},
 		Maintenance:          maintenance.Status{Runs: 1, Failures: 2, MissingFiles: 3},
 		PendingFileDeletions: 1,
@@ -162,8 +165,10 @@ func TestMediaStatsResponseStruct(t *testing.T) {
 		"pendingFileDeletions", "references", "missingFiles")
 	wantKeys(t, "counters", decodeObjectRaw(t, object["counters"]),
 		"requests", "rateLimited", "overloaded", "uploadsCompleted", "transforms")
-	wantKeys(t, "storage", decodeObjectRaw(t, object["storage"]),
-		"bytes", "media", "assets", "variants")
+	storageObject := decodeObjectRaw(t, object["storage"])
+	wantKeys(t, "storage", storageObject, "bytes", "media", "assets", "derivatives")
+	wantKeys(t, "storage.derivatives", decodeObjectRaw(t, storageObject["derivatives"]),
+		"pending", "running", "ready", "failed", "bytes")
 	wantKeys(t, "maintenance", decodeObjectRaw(t, object["maintenance"]),
 		"lastRunAt", "lastSuccessAt", "runs", "failures", "missingFiles")
 }

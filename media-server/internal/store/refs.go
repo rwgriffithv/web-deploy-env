@@ -227,7 +227,7 @@ func (s *Store) ListReferences(ctx context.Context, namespace, prefix string, li
 		return nil, 0, err
 	}
 	query := `SELECT r.namespace, r.ref_key, r.asset_id, r.payload, r.created_at, r.updated_at,
-		a.id, a.blob_id, a.original_name, b.mime, b.ext, b.size, b.width, b.height,
+		a.id, a.blob_id, a.original_name, b.mime, b.ext, b.size, b.width, b.height, b.duration_ms,
 		b.kind, a.visibility, a.created_at, a.referenced_at, a.unreferenced_at
 		FROM asset_refs r
 		JOIN assets a ON a.id = r.asset_id
@@ -257,13 +257,14 @@ func scanReferenceAsset(row rowScanner) (*ReferenceAsset, error) {
 		media          MediaRow
 		width          sql.NullInt64
 		height         sql.NullInt64
+		durationMs     sql.NullInt64
 		referencedAt   sql.NullString
 		unreferencedAt sql.NullString
 	)
 	if err := row.Scan(
 		&ref.Namespace, &ref.Key, &ref.AssetID, &payload, &ref.CreatedAt, &ref.UpdatedAt,
 		&media.ID, &media.BlobID, &media.OriginalName, &media.Mime, &media.Ext,
-		&media.Size, &width, &height, &media.Kind, &media.Visibility,
+		&media.Size, &width, &height, &durationMs, &media.Kind, &media.Visibility,
 		&media.CreatedAt, &referencedAt, &unreferencedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -282,6 +283,10 @@ func scanReferenceAsset(row rowScanner) (*ReferenceAsset, error) {
 	if height.Valid {
 		v := int(height.Int64)
 		media.Height = &v
+	}
+	if durationMs.Valid {
+		v := durationMs.Int64
+		media.DurationMs = &v
 	}
 	if referencedAt.Valid {
 		v := referencedAt.String

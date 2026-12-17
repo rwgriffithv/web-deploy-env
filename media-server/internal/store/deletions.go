@@ -28,7 +28,7 @@ func (s *Store) enqueueFileDeletionTx(ctx context.Context, tx *sql.Tx, path, blo
 // enqueueFileDeletionsTx records every file belonging to a blob in the same
 // transaction that removes its metadata. The worker re-checks the blob row
 // before unlinking, so a re-ingested hash is never deleted.
-func (s *Store) enqueueFileDeletionsTx(ctx context.Context, tx *sql.Tx, blob BlobRow, variants []VariantRow) error {
+func (s *Store) enqueueFileDeletionsTx(ctx context.Context, tx *sql.Tx, blob BlobRow, derivatives []DerivativeRow) error {
 	if s.planner == nil {
 		return ErrMissingDeletionPlanner
 	}
@@ -39,12 +39,17 @@ func (s *Store) enqueueFileDeletionsTx(ctx context.Context, tx *sql.Tx, blob Blo
 	if err := s.enqueueFileDeletionTx(ctx, tx, original, blob.ID, "original"); err != nil {
 		return err
 	}
-	for _, variant := range variants {
-		path, err := s.planner.VariantRelPath(blob.ID, variant.Variant, variant.Format)
-		if err != nil {
-			return fmt.Errorf("plan variant path: %w", err)
+	for _, derivative := range derivatives {
+		// Only ready rows own files. Pending/running/failed rows have no
+		// durable output to enqueue.
+		if derivative.Status != "ready" {
+			continue
 		}
-		if err := s.enqueueFileDeletionTx(ctx, tx, path, blob.ID, "variant"); err != nil {
+		path, err := s.planner.DerivativeRelPath(blob.ID, derivative.Variant, derivative.Format)
+		if err != nil {
+			return fmt.Errorf("plan derivative path: %w", err)
+		}
+		if err := s.enqueueFileDeletionTx(ctx, tx, path, blob.ID, "derivative"); err != nil {
 			return err
 		}
 	}

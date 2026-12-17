@@ -233,11 +233,15 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	media, variantCount, err := s.db.CountMedia(r.Context())
+	assets, _, err := s.db.CountMedia(r.Context())
 	if err != nil {
 		return err
 	}
 	referenced, err := s.db.CountReferencedAssets(r.Context())
+	if err != nil {
+		return err
+	}
+	derivativeCounts, err := s.db.DerivativeStats(r.Context())
 	if err != nil {
 		return err
 	}
@@ -257,10 +261,16 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
 		UptimeSeconds: int(time.Since(s.started).Seconds() + 0.5),
 		Counters:      s.counters.Snapshot(),
 		Storage: storageStats{
-			Bytes:    usage,
-			Media:    int64(referenced),
-			Assets:   int64(media),
-			Variants: int64(variantCount),
+			Bytes:  usage,
+			Media:  int64(referenced),
+			Assets: int64(assets),
+			Derivatives: derivativeStorageStats{
+				Pending: derivativeCounts.Pending,
+				Running: derivativeCounts.Running,
+				Ready:   derivativeCounts.Ready,
+				Failed:  derivativeCounts.Failed,
+				Bytes:   derivativeCounts.Bytes,
+			},
 		},
 		Settings:             s.settings.All(),
 		Maintenance:          status,

@@ -1,8 +1,10 @@
-// Package ingest validates uploaded bytes, derives their identity, dedupes
-// them against stored media, and records the metadata row.
+// Package ingest validates uploaded bytes, probes media containers, derives
+// their identity, dedupes them against stored media, and atomically admits
+// derivative jobs and metadata rows.
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -11,69 +13,33 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/derivatives"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/semaphore"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/transcode"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
-func defaultAllowedMime(mime string) bool {
-	switch mime {
-	case "image/jpeg", "image/png", "image/webp", "image/avif",
-		"application/pdf",
-		"video/mp4", "video/webm", "video/quicktime",
-		"audio/mpeg", "audio/ogg", "audio/wav", "audio/webm",
-		"text/plain":
-		return true
-	default:
-		return false
-	}
-}
-
-// extensionForMime returns the storage extension for a validated MIME type.
-// SVG maps to png because it is never accepted or served; the mapping exists
-// only for the deliberate rejection path.
-func extensionForMime(mime string) string {
-	switch mime {
-	case "image/jpeg":
-		return "jpg"
-	case "image/png":
-		return "png"
-	case "image/webp":
-		return "webp"
-	case "image/avif":
-		return "avif"
-	case "image/svg+xml":
-		return "png"
-	case "application/pdf":
-		return "pdf"
-	case "video/mp4":
-		return "mp4"
-	case "video/webm":
-		return "webm"
-	case "video/quicktime":
-		return "mov"
-	case "audio/mpeg":
-		return "mp3"
-	case "audio/ogg":
-		return "ogg"
-	case "audio/wav":
-		return "wav"
-	case "audio/webm":
-		return "weba"
-	case "text/plain":
-		return "txt"
-	default:
-		return ""
-	}
+// Engine is the media-service transcode adapter used by ingest for probes,
+// poster frame extraction, and synchronous audio decode validation. It is an
+// interface so tests can inject deterministic probe/validation outcomes.
+type Engine interface {
+	Probe(ctx context.Context, path string) (transcode.MediaInfo, error)
+	ExtractPosterFrame(ctx context.Context, input string, videoIndex int, seek time.Duration, output string) error
+	ValidateAudio(ctx context.Context, input string, audioIndex int) error
+	VideoAvailable() bool
+	AudioAvailable() bool
+	HDRReady() bool
 }
 
 type Options struct {
@@ -83,15 +49,16 @@ type Options struct {
 }
 
 type Service struct {
-	storage   *storage.FileStorage
-	db        *store.Store
-	cfg       config.Config
-	settings  *settings.Store
-	sem       *semaphore.Semaphore
-	locks     *storage.HashLocks
-	proc      variants.Processor
-	extractor poster.Extractor
-	logger    *slog.Logger
+	storage  *storage.FileStorage
+	db       *store.Store
+	cfg      config.Config
+	settings *settings.Store
+	sem      *semaphore.Semaphore
+	locks    *storage.HashLocks
+	proc     variants.Processor
+	engine   Engine
+	logger   *slog.Logger
+	notifier func(store.MediaKind)
 }
 
 func New(
@@ -101,17 +68,18 @@ func New(
 	policy *settings.Store,
 	sem *semaphore.Semaphore,
 	locks *storage.HashLocks,
+	engine Engine,
 ) *Service {
 	return &Service{
-		storage:   fileStorage,
-		db:        db,
-		cfg:       cfg,
-		settings:  policy,
-		sem:       sem,
-		locks:     locks,
-		proc:      variants.NewProcessor(),
-		extractor: poster.NewFFmpeg(),
-		logger:    slog.New(slog.DiscardHandler),
+		storage:  fileStorage,
+		db:       db,
+		cfg:      cfg,
+		settings: policy,
+		sem:      sem,
+		locks:    locks,
+		proc:     variants.NewProcessor(),
+		engine:   engine,
+		logger:   slog.New(slog.DiscardHandler),
 	}
 }
 
@@ -122,17 +90,10 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	}
 }
 
-func kindFor(mime string) store.MediaKind {
-	switch {
-	case strings.HasPrefix(mime, "image/"):
-		return store.KindImage
-	case strings.HasPrefix(mime, "video/"):
-		return store.KindVideo
-	case strings.HasPrefix(mime, "audio/"):
-		return store.KindAudio
-	default:
-		return store.KindDocument
-	}
+// SetNotifier installs a callback invoked after an asset with derivative jobs
+// commits, so workers can wake immediately instead of waiting for a poll.
+func (s *Service) SetNotifier(notifier func(store.MediaKind)) {
+	s.notifier = notifier
 }
 
 // cleanName mirrors the TypeScript normalization: basename only, control
@@ -156,15 +117,21 @@ func cleanName(name string) string {
 	return printable
 }
 
+var safeExtPattern = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
+
+func safeExt(value string) string {
+	value = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(value), "."))
+	if safeExtPattern.MatchString(value) {
+		return value
+	}
+	return "bin"
+}
+
 func detectMime(filePath string) (mime, ext string, ok bool) {
 	if info, err := os.Stat(filePath); err == nil && info.Size() == 0 {
-		// file-type reports nothing for empty input; do not let the text
-		// sniffer turn an empty body into a "valid" text upload.
 		return "", "", false
 	}
 	if detected, err := mimetype.DetectFile(filePath); err == nil && detected != nil {
-		// file-type (the TS detector) reports the bare media type; mimetype
-		// appends parameters such as "; charset=utf-8".
 		mime = strings.TrimSpace(strings.Split(detected.String(), ";")[0])
 		return mime, strings.TrimPrefix(detected.Extension(), "."), true
 	}
@@ -185,131 +152,444 @@ func detectMime(filePath string) (mime, ext string, ok bool) {
 	return "", "", false
 }
 
-func (s *Service) assertQuota(ctx context.Context, incomingBytes int64) error {
-	maxGB := s.settings.Get("max_total_gb")
-	if maxGB == 0 {
+func looksLikeSVG(filePath string) bool {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = file.Close() }()
+	buffer := make([]byte, 4096)
+	read, _ := file.Read(buffer)
+	head := buffer[:read]
+	head = bytes.TrimPrefix(head, []byte{0xEF, 0xBB, 0xBF})
+	head = bytes.TrimLeft(head, " \t\r\n")
+	if len(head) == 0 || head[0] != '<' {
+		return false
+	}
+	lower := bytes.ToLower(head)
+	return bytes.Contains(lower, []byte("<svg"))
+}
+
+func supportedImageMime(mime string) bool {
+	switch mime {
+	case "image/jpeg", "image/png", "image/webp", "image/avif":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkAllowedKind(kind store.MediaKind, allowed []store.MediaKind) error {
+	if len(allowed) == 0 {
 		return nil
 	}
-	usage, err := s.db.UsageBytes(ctx)
-	if err != nil {
+	for _, candidate := range allowed {
+		if candidate == kind {
+			return nil
+		}
+	}
+	return apierr.New(415, "unsupported_media_kind: "+string(kind))
+}
+
+func canonicalVideoInput(sniffed string) (string, string, bool) {
+	canonical := derivatives.CanonicalMime(sniffed)
+	switch canonical {
+	case "video/mp4", "audio/mp4":
+		return "video/mp4", "mp4", true
+	case "video/webm", "audio/webm":
+		return "video/webm", "webm", true
+	case "video/quicktime":
+		return "video/quicktime", "mov", true
+	default:
+		ext := derivatives.ExtensionForMime(canonical)
+		if strings.HasPrefix(canonical, "video/") && ext != "" {
+			return canonical, ext, true
+		}
+		return "", "", false
+	}
+}
+
+func canonicalAudioInput(sniffed string) (string, string, bool) {
+	canonical := derivatives.CanonicalMime(sniffed)
+	if mime, ext, ok := derivatives.AudioContainerMime(canonical); ok {
+		return mime, ext, true
+	}
+	if canonical == "video/quicktime" {
+		return "", "", false
+	}
+	if strings.HasPrefix(canonical, "audio/") {
+		if ext := derivatives.ExtensionForMime(canonical); ext != "" {
+			return canonical, ext, true
+		}
+	}
+	return "", "", false
+}
+
+func transcodePlans(plans []derivatives.PlanRow) []store.NewDerivative {
+	out := make([]store.NewDerivative, 0, len(plans))
+	for _, plan := range plans {
+		out = append(out, store.NewDerivative{
+			Variant:    plan.Variant,
+			Format:     plan.Format,
+			Role:       string(plan.Role),
+			Status:     string(plan.Status),
+			Mime:       plan.Mime,
+			VideoCodec: plan.VideoCodec,
+			AudioCodec: plan.AudioCodec,
+			Width:      plan.Width,
+			Height:     plan.Height,
+			DurationMs: plan.DurationMs,
+			Size:       plan.Size,
+		})
+	}
+	return out
+}
+
+type posterFile struct {
+	Format   derivatives.ImageFormat
+	TempPath string
+	Width    int
+	Height   int
+	Size     int64
+}
+
+func posterPlans(files []posterFile) []store.NewDerivative {
+	rows := make([]store.NewDerivative, 0, len(files))
+	for _, file := range files {
+		width, height, size := file.Width, file.Height, file.Size
+		rows = append(rows, store.NewDerivative{
+			Variant: "poster",
+			Format:  string(file.Format),
+			Role:    string(derivatives.RolePoster),
+			Status:  string(derivatives.StatusReady),
+			Mime:    derivatives.ImageMIME(file.Format),
+			Width:   &width,
+			Height:  &height,
+			Size:    &size,
+		})
+	}
+	return rows
+}
+
+func (s *Service) acquireTransform(ctx context.Context) (func(), error) {
+	return s.sem.Acquire(ctx, s.settings.Get("transform_concurrency"), s.settings.Get("transform_queue"))
+}
+
+func (s *Service) probeError(sniffed string, err error) error {
+	audioHint := strings.HasPrefix(sniffed, "audio/") || sniffed == "application/ogg"
+	if errors.Is(err, transcode.ErrUnavailable) {
+		if audioHint {
+			return apierr.New(503, "audio_pipeline_unavailable")
+		}
+		return apierr.New(503, "video_pipeline_unavailable")
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if usage+incomingBytes > int64(maxGB)*1024*1024*1024 {
-		return apierr.New(507, "storage_quota_exceeded")
+	s.logger.Warn("media probe failed", "mime", sniffed, "err", err)
+	if audioHint {
+		return apierr.New(422, "audio_decode_failed")
+	}
+	return apierr.New(422, "video_decode_failed")
+}
+
+func (s *Service) validateVideoInfo(info transcode.MediaInfo) error {
+	if info.Video == nil || info.Duration <= 0 {
+		return apierr.New(422, "video_decode_failed")
+	}
+	if info.Duration > time.Duration(s.settings.Get("video_max_duration_seconds"))*time.Second {
+		return apierr.New(422, "video_too_long")
+	}
+	width, height := transcode.DisplayDimensions(info.Video)
+	if width <= 0 || height <= 0 {
+		return apierr.New(422, "video_decode_failed")
+	}
+	longEdge, shortEdge := width, height
+	if height > width {
+		longEdge, shortEdge = height, width
+	}
+	if longEdge > s.settings.Get("video_max_long_edge") || shortEdge > s.settings.Get("video_max_short_edge") {
+		return apierr.New(422, "video_too_large")
+	}
+	if info.HDR() && !s.engine.HDRReady() {
+		return apierr.New(422, "video_hdr_unsupported")
 	}
 	return nil
 }
 
-func (s *Service) withTransformSlot(ctx context.Context, task func() (variants.SanitizeResult, error)) (variants.SanitizeResult, error) {
-	release, err := s.sem.Acquire(ctx, s.settings.Get("transform_concurrency"), s.settings.Get("transform_queue"))
-	if err != nil {
-		return variants.SanitizeResult{}, err
+func (s *Service) validateAudioInfo(info transcode.MediaInfo) error {
+	if info.Audio == nil || info.Duration <= 0 {
+		return apierr.New(422, "audio_decode_failed")
 	}
-	defer release()
-	return task()
+	if info.Duration > time.Duration(s.settings.Get("audio_max_duration_seconds"))*time.Second {
+		return apierr.New(422, "audio_too_long")
+	}
+	return nil
 }
 
-// extractPoster runs ffmpeg under the same transform slot as image work so
-// video decoding cannot starve or overcommit the service.
-func (s *Service) extractPoster(ctx context.Context, sourcePath string) (string, poster.Result, error) {
-	release, err := s.sem.Acquire(ctx, s.settings.Get("transform_concurrency"), s.settings.Get("transform_queue"))
+func (s *Service) validateAudioDecode(ctx context.Context, sourcePath string, audioIndex int) error {
+	release, err := s.acquireTransform(ctx)
 	if err != nil {
-		return "", poster.Result{}, err
-	}
-	defer release()
-
-	outputPath := s.storage.CreateTempPath("." + poster.Format)
-	result, err := s.extractor.Extract(ctx, poster.Request{
-		SourcePath: sourcePath,
-		OutputPath: outputPath,
-		Width:      s.cfg.PosterWidth,
-		Quality:    s.cfg.PosterQuality,
-		Seek:       s.cfg.PosterSeek,
-	})
-	if err != nil {
-		_ = s.storage.Remove(outputPath)
-		return "", poster.Result{}, err
-	}
-	return outputPath, result, nil
-}
-
-// posterError maps extraction failures to the API contract. A missing tool is
-// an operator problem (503); an undecodable video is a bad upload (422).
-func (s *Service) posterError(err error) error {
-	switch {
-	case errors.Is(err, poster.ErrUnavailable):
-		return apierr.New(503, "video_pipeline_unavailable")
-	case errors.Is(err, poster.ErrDecode):
-		s.logger.Warn("video poster extraction failed", "err", err)
-		return apierr.New(422, "video_decode_failed")
-	default:
 		return err
 	}
+	validateErr := s.engine.ValidateAudio(ctx, sourcePath, audioIndex)
+	release()
+	if validateErr == nil {
+		return nil
+	}
+	if errors.Is(validateErr, transcode.ErrUnavailable) {
+		return apierr.New(503, "audio_pipeline_unavailable")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.logger.Warn("audio decode validation failed", "err", validateErr)
+	return apierr.New(422, "audio_decode_failed")
+}
+
+func clampSeek(seek, duration time.Duration) time.Duration {
+	if seek < 0 {
+		return 0
+	}
+	if duration > 0 && seek > duration {
+		return duration
+	}
+	return seek
+}
+
+func (s *Service) preparePosters(
+	ctx context.Context,
+	sourcePath string,
+	videoIndex int,
+	duration time.Duration,
+) ([]posterFile, error) {
+	release, err := s.acquireTransform(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	pngTemp := s.storage.CreateTempPath(".poster.png")
+	defer func() { _ = s.storage.Remove(pngTemp) }()
+	if err := s.engine.ExtractPosterFrame(
+		ctx, sourcePath, videoIndex, clampSeek(s.cfg.PosterSeek, duration), pngTemp,
+	); err != nil {
+		if errors.Is(err, transcode.ErrUnavailable) {
+			return nil, apierr.New(503, "video_pipeline_unavailable")
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		s.logger.Warn("video poster extraction failed", "err", err)
+		return nil, apierr.New(422, "video_decode_failed")
+	}
+	files := make([]posterFile, 0, len(derivatives.ImageFormats))
+	cleanup := func() {
+		for _, file := range files {
+			_ = s.storage.Remove(file.TempPath)
+		}
+	}
+	for _, format := range derivatives.ImageFormats {
+		output := s.storage.CreateTempPath("." + string(format))
+		generated, err := s.proc.GeneratePoster(
+			pngTemp, output, s.cfg.PosterWidth, variants.Format(format), s.cfg.MaxPixels,
+		)
+		if err != nil {
+			_ = s.storage.Remove(output)
+			cleanup()
+			var apiErr *apierr.Error
+			if errors.As(err, &apiErr) && apiErr.Status == 503 {
+				return nil, err
+			}
+			s.logger.Warn("poster encode failed", "format", format, "err", err)
+			return nil, apierr.New(422, "video_decode_failed")
+		}
+		if generated.Width <= 0 || generated.Height <= 0 || generated.Size <= 0 {
+			_ = s.storage.Remove(output)
+			cleanup()
+			return nil, apierr.New(422, "video_decode_failed")
+		}
+		files = append(files, posterFile{
+			Format:   format,
+			TempPath: output,
+			Width:    generated.Width,
+			Height:   generated.Height,
+			Size:     generated.Size,
+		})
+	}
+	return files, nil
 }
 
 func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options) (*store.MediaRow, error) {
-	workingPath := sourcePath
-	cleanupPath := ""
+	cleanupPaths := []string{sourcePath}
 	defer func() {
-		if cleanupPath != "" {
-			_ = s.storage.Remove(cleanupPath)
+		for _, path := range cleanupPaths {
+			if path != "" {
+				_ = s.storage.Remove(path)
+			}
 		}
-		_ = s.storage.Remove(sourcePath)
 	}()
 
-	mime, ext, ok := detectMime(sourcePath)
+	mime, sniffedExt, ok := detectMime(sourcePath)
 	if !ok {
-		mime, ext = "application/octet-stream", "bin"
+		mime, sniffedExt = "application/octet-stream", "bin"
 	}
-	var width, height *int
-
-	allowed := defaultAllowedMime(mime)
+	if looksLikeSVG(sourcePath) {
+		mime, sniffedExt = "image/svg+xml", "svg"
+	}
+	if derivatives.BlockedInputMime(mime) {
+		return nil, apierr.New(415, "unsupported_media_type: "+mime)
+	}
+	canonicalSniff := derivatives.CanonicalMime(mime)
+	allowed := derivatives.DefaultAllowedMime(mime) || derivatives.DefaultAllowedMime(canonicalSniff)
 	if len(s.cfg.AllowedMime) > 0 {
-		allowed = slices.Contains(s.cfg.AllowedMime, mime)
+		allowed = slices.Contains(s.cfg.AllowedMime, mime) ||
+			slices.Contains(s.cfg.AllowedMime, canonicalSniff)
 	}
 	if !allowed {
 		return nil, apierr.New(415, "unsupported_media_type: "+mime)
 	}
-	kind := kindFor(mime)
-	if len(options.AllowedKinds) > 0 {
-		permitted := false
-		for _, candidate := range options.AllowedKinds {
-			if candidate == kind {
-				permitted = true
-				break
+
+	workingPath := sourcePath
+	var (
+		finalMime  string
+		finalExt   string
+		kind       store.MediaKind
+		width      *int
+		height     *int
+		durationMs *int64
+		transcodes []store.NewDerivative
+		posters    []posterFile
+	)
+
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		kind = store.KindImage
+		if err := checkAllowedKind(kind, options.AllowedKinds); err != nil {
+			return nil, err
+		}
+		if !supportedImageMime(canonicalSniff) {
+			return nil, apierr.New(415, "unsupported_media_type: "+mime)
+		}
+		finalMime = canonicalSniff
+		finalExt = derivatives.ExtensionForMime(finalMime)
+		if finalExt == "" {
+			finalExt = safeExt(sniffedExt)
+		}
+		var dimensions variants.Dimensions
+		if s.cfg.StripMetadata && variants.CanSanitize(finalMime) {
+			output := s.storage.CreateTempPath("." + finalExt)
+			cleanupPaths = append(cleanupPaths, output)
+			release, err := s.acquireTransform(ctx)
+			if err != nil {
+				return nil, err
+			}
+			result, err := s.proc.Sanitize(workingPath, output, finalMime, s.cfg.MaxPixels)
+			release()
+			if err != nil {
+				return nil, err
+			}
+			workingPath = output
+			if result.Ext != "" {
+				finalExt = safeExt(result.Ext)
+			}
+			dimensions = result.Dimensions
+		} else {
+			release, err := s.acquireTransform(ctx)
+			if err != nil {
+				return nil, err
+			}
+			dimensions, err = s.proc.Dimensions(workingPath, s.cfg.MaxPixels)
+			release()
+			if err != nil {
+				return nil, err
 			}
 		}
-		if !permitted {
-			return nil, apierr.New(415, "unsupported_media_kind: "+string(kind))
+		if dimensions.Width <= 0 || dimensions.Height <= 0 {
+			return nil, apierr.New(415, "invalid_image")
+		}
+		width, height = &dimensions.Width, &dimensions.Height
+
+	case derivatives.IsMediaContainer(mime) || derivatives.IsMediaContainer(canonicalSniff) ||
+		strings.HasPrefix(mime, "video/") || strings.HasPrefix(mime, "audio/"):
+		info, err := s.engine.Probe(ctx, workingPath)
+		if err != nil {
+			return nil, s.probeError(mime, err)
+		}
+		switch {
+		case info.Video != nil:
+			kind = store.KindVideo
+			if err := checkAllowedKind(kind, options.AllowedKinds); err != nil {
+				return nil, err
+			}
+			if !s.engine.VideoAvailable() {
+				return nil, apierr.New(503, "video_pipeline_unavailable")
+			}
+			if err := s.validateVideoInfo(info); err != nil {
+				return nil, err
+			}
+			canonicalMime, ext, ok := canonicalVideoInput(mime)
+			if !ok {
+				return nil, apierr.New(415, "unsupported_media_type: "+mime)
+			}
+			finalMime, finalExt = canonicalMime, ext
+			displayWidth, displayHeight := transcode.DisplayDimensions(info.Video)
+			width, height = &displayWidth, &displayHeight
+			ms := transcode.DurationMillis(info.Duration)
+			durationMs = &ms
+			transcodes = transcodePlans(derivatives.VideoPlans(info.Audio != nil))
+			preparedPosters, err := s.preparePosters(ctx, workingPath, info.Video.Index, info.Duration)
+			if err != nil {
+				return nil, err
+			}
+			for _, file := range preparedPosters {
+				cleanupPaths = append(cleanupPaths, file.TempPath)
+			}
+			posters = preparedPosters
+
+		case info.Audio != nil:
+			kind = store.KindAudio
+			if err := checkAllowedKind(kind, options.AllowedKinds); err != nil {
+				return nil, err
+			}
+			if !s.engine.AudioAvailable() {
+				return nil, apierr.New(503, "audio_pipeline_unavailable")
+			}
+			if err := s.validateAudioInfo(info); err != nil {
+				return nil, err
+			}
+			canonicalMime, ext, ok := canonicalAudioInput(mime)
+			if !ok {
+				return nil, apierr.New(415, "unsupported_media_type: "+mime)
+			}
+			finalMime, finalExt = canonicalMime, ext
+			if err := s.validateAudioDecode(ctx, workingPath, info.Audio.Index); err != nil {
+				return nil, err
+			}
+			ms := transcode.DurationMillis(info.Duration)
+			durationMs = &ms
+			transcodes = transcodePlans(derivatives.AudioPlans())
+
+		default:
+			return nil, apierr.New(422, "video_decode_failed")
+		}
+
+	default:
+		kind = store.KindDocument
+		if err := checkAllowedKind(kind, options.AllowedKinds); err != nil {
+			return nil, err
+		}
+		finalMime = canonicalSniff
+		if finalMime == "" {
+			finalMime = mime
+		}
+		finalExt = derivatives.ExtensionForMime(finalMime)
+		if finalExt == "" {
+			finalExt = safeExt(sniffedExt)
 		}
 	}
 
-	switch {
-	case mime == "image/svg+xml":
-		// Deliberate: SVG can carry script, so it is never accepted or served.
-		return nil, apierr.New(415, "unsupported_media_type: image/svg+xml")
-	case s.cfg.StripMetadata && variants.CanSanitize(mime):
-		out := s.storage.CreateTempPath("." + extensionForMime(mime))
-		result, err := s.withTransformSlot(ctx, func() (variants.SanitizeResult, error) {
-			return s.proc.Sanitize(workingPath, out, mime, s.cfg.MaxPixels)
-		})
-		if err != nil {
-			_ = s.storage.Remove(out)
-			return nil, err
-		}
-		cleanupPath = out
-		workingPath = out
-		ext = result.Ext
-		width, height = &result.Width, &result.Height
-	case strings.HasPrefix(mime, "image/"):
-		result, err := s.proc.Dimensions(workingPath, s.cfg.MaxPixels)
-		if err != nil {
-			return nil, err
-		}
-		if mapped := extensionForMime(mime); mapped != "" {
-			ext = mapped
-		}
-		width, height = &result.Width, &result.Height
+	if finalMime == "" || finalExt == "" {
+		return nil, apierr.New(415, "unsupported_media_type: "+mime)
 	}
 
 	hash, err := storage.HashFile(workingPath)
@@ -317,37 +597,6 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		return nil, err
 	}
 
-	// Extract the poster before taking the hash lock: decoding is the slow part
-	// and two uploads of the same new bytes must not serialize on it. The lock
-	// still decides which poster file and row commit.
-	var posterTemp string
-	var posterResult poster.Result
-	if kind == store.KindVideo {
-		variantPath, err := s.storage.VariantPath(hash, poster.VariantName, poster.Format)
-		if err != nil {
-			return nil, err
-		}
-		existing, err := s.db.GetVariant(ctx, hash, poster.VariantName, poster.Format)
-		if err != nil {
-			return nil, err
-		}
-		// Existing videos created before posters, and blobs whose poster file
-		// disappeared, are filled in by the next upload of the same bytes.
-		if existing == nil || !s.storage.Exists(variantPath) {
-			posterTemp, posterResult, err = s.extractPoster(ctx, workingPath)
-			if err != nil {
-				return nil, s.posterError(err)
-			}
-			defer func() {
-				if posterTemp != "" {
-					_ = s.storage.Remove(posterTemp)
-				}
-			}()
-		}
-	}
-
-	// The hash lock covers "check bytes -> write file -> commit metadata ->
-	// release". Purge and the deletion worker take the same lock.
 	unlock := s.locks.Lock(hash)
 	defer unlock()
 
@@ -355,102 +604,124 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 	if err != nil {
 		return nil, err
 	}
-	blobExt := ext
-	blobMime := mime
-	blobWidth, blobHeight := width, height
-	if existingBlob != nil {
-		blobExt = existingBlob.Ext
-		blobMime = existingBlob.Mime
-		blobWidth = existingBlob.Width
-		blobHeight = existingBlob.Height
-	}
-	destination, err := s.storage.OriginalPath(hash, blobExt)
+	existingRows, err := s.db.ListDerivatives(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
-	size := int64(0)
-	if existingBlob != nil && s.storage.Exists(destination) {
-		size = existingBlob.Size
-	} else {
-		info, err := os.Stat(workingPath)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.assertQuota(ctx, info.Size()); err != nil {
-			return nil, err
-		}
-		// Dedupe is storage-level: identical bytes keep one original and one
-		// variant set. Only the asset row is new per upload.
-		if err := s.storage.PutFromTemp(workingPath, destination); err != nil {
-			return nil, err
-		}
-		if cleanupPath == workingPath {
-			cleanupPath = ""
-		}
-		stored, err := os.Stat(destination)
-		if err != nil {
-			return nil, err
-		}
-		size = stored.Size()
+	existingByKey := map[string]store.DerivativeRow{}
+	for _, row := range existingRows {
+		existingByKey[store.DerivativeKey(row.Variant, row.Format)] = row
 	}
 
-	// Commit the poster under the same lock. Another upload may have won the
-	// race while this one decoded; then its row and file are authoritative.
-	var posterVariant *store.VariantRow
-	if posterTemp != "" {
-		variantPath, err := s.storage.VariantPath(hash, poster.VariantName, poster.Format)
+	blob := store.NewBlob{
+		ID:         hash,
+		Mime:       finalMime,
+		Ext:        finalExt,
+		Width:      width,
+		Height:     height,
+		DurationMs: durationMs,
+		Kind:       kind,
+	}
+	if existingBlob != nil {
+		blob.Mime = existingBlob.Mime
+		blob.Ext = existingBlob.Ext
+		blob.Size = existingBlob.Size
+		blob.Width = existingBlob.Width
+		blob.Height = existingBlob.Height
+		blob.DurationMs = existingBlob.DurationMs
+		blob.Kind = existingBlob.Kind
+	} else {
+		stat, err := os.Stat(workingPath)
 		if err != nil {
 			return nil, err
 		}
-		existing, err := s.db.GetVariant(ctx, hash, poster.VariantName, poster.Format)
+		blob.Size = stat.Size()
+	}
+
+	originalDest, err := s.storage.OriginalPath(hash, blob.Ext)
+	if err != nil {
+		return nil, err
+	}
+	publishOriginal := existingBlob == nil || !s.storage.Exists(originalDest)
+
+	publishPosterKeys := map[string]bool{}
+	publishPosters := []posterFile{}
+	for _, file := range posters {
+		key := store.DerivativeKey("poster", string(file.Format))
+		destination, err := s.storage.DerivativePath(hash, "poster", string(file.Format))
 		if err != nil {
 			return nil, err
 		}
-		if existing != nil && s.storage.Exists(variantPath) {
-			_ = s.storage.Remove(posterTemp)
-			posterTemp = ""
-		} else {
-			if err := s.storage.PutFromTemp(posterTemp, variantPath); err != nil {
-				return nil, err
-			}
-			posterTemp = ""
-			posterVariant = &store.VariantRow{
-				BlobID:  hash,
-				Variant: poster.VariantName,
-				Format:  poster.Format,
-				Width:   posterResult.Width,
-				Height:  posterResult.Height,
-				Size:    posterResult.Size,
-			}
+		if existing, ok := existingByKey[key]; ok && existing.Status == "ready" && s.storage.Exists(destination) {
+			continue
 		}
+		publishPosterKeys[key] = true
+		publishPosters = append(publishPosters, file)
+	}
+
+	published := []string{}
+	publish := func() error {
+		if publishOriginal {
+			if err := s.storage.PutFromTemp(workingPath, originalDest); err != nil {
+				return err
+			}
+			published = append(published, originalDest)
+		}
+		for _, file := range publishPosters {
+			destination, err := s.storage.DerivativePath(hash, "poster", string(file.Format))
+			if err != nil {
+				return err
+			}
+			if err := s.storage.PutFromTemp(file.TempPath, destination); err != nil {
+				return err
+			}
+			published = append(published, destination)
+		}
+		return nil
 	}
 
 	assetID, err := newAssetID()
 	if err != nil {
 		return nil, err
 	}
-	row, err := s.db.IngestAssetWithVariant(ctx, store.NewBlob{
-		ID:     hash,
-		Mime:   blobMime,
-		Ext:    blobExt,
-		Size:   size,
-		Width:  blobWidth,
-		Height: blobHeight,
-		Kind:   kindFor(blobMime),
-	}, store.NewAsset{
-		ID:           assetID,
-		BlobID:       hash,
-		OriginalName: cleanName(options.OriginalName),
-		Visibility:   options.Visibility,
-	}, posterVariant)
+	queueLimits := map[string]int{
+		"video": s.settings.Get("video_transcode_queue"),
+		"audio": s.settings.Get("audio_transcode_queue"),
+	}
+	maxTotalBytes := int64(0)
+	if maxGB := s.settings.Get("max_total_gb"); maxGB > 0 {
+		maxTotalBytes = int64(maxGB) * 1024 * 1024 * 1024
+	}
+	row, err := s.db.AdmitIngest(ctx, store.IngestRequest{
+		Blob: blob,
+		Asset: store.NewAsset{
+			ID:           assetID,
+			BlobID:       hash,
+			OriginalName: cleanName(options.OriginalName),
+			Visibility:   options.Visibility,
+		},
+		Transcodes:     transcodes,
+		Posters:        posterPlans(posters),
+		PublishPosters: publishPosterKeys,
+		Publish:        publish,
+		QueueLimits:    queueLimits,
+		MaxTotalBytes:  maxTotalBytes,
+	})
 	if err != nil {
-		if posterVariant != nil {
-			// The row did not commit, so the derivative on disk has no owner.
-			if variantPath, pathErr := s.storage.VariantPath(hash, poster.VariantName, poster.Format); pathErr == nil {
-				_ = s.storage.Remove(variantPath)
-			}
+		for _, destination := range published {
+			_ = s.storage.Remove(destination)
+		}
+		var queueErr *store.QueueFullError
+		if errors.As(err, &queueErr) {
+			return nil, apierr.New(503, queueErr.Role+"_transcode_queue_full")
+		}
+		if errors.Is(err, store.ErrStorageQuotaExceeded) {
+			return nil, apierr.New(507, "storage_quota_exceeded")
 		}
 		return nil, fmt.Errorf("record asset: %w", err)
+	}
+	if s.notifier != nil && (blob.Kind == store.KindVideo || blob.Kind == store.KindAudio) {
+		s.notifier(blob.Kind)
 	}
 	return row, nil
 }

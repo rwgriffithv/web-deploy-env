@@ -64,7 +64,10 @@ func (s *FileStorage) OriginalPath(hash, ext string) (string, error) {
 	return filepath.Join(s.originalsDir, hash[0:2], hash[2:4], hash+"."+ext), nil
 }
 
-func (s *FileStorage) VariantPath(hash, variant, format string) (string, error) {
+// DerivativePath resolves a derivative file under the fixed filename layout.
+// Callers pass variant and format from the derivatives allowlist, never a
+// user-supplied path.
+func (s *FileStorage) DerivativePath(hash, variant, format string) (string, error) {
 	if err := assertValidHash(hash); err != nil {
 		return "", err
 	}
@@ -81,9 +84,9 @@ func (s *FileStorage) OriginalRelPath(hash, ext string) (string, error) {
 	return filepath.Rel(s.baseDir, path)
 }
 
-// VariantRelPath is the outbox form of VariantPath.
-func (s *FileStorage) VariantRelPath(hash, variant, format string) (string, error) {
-	path, err := s.VariantPath(hash, variant, format)
+// DerivativeRelPath is the outbox form of DerivativePath.
+func (s *FileStorage) DerivativeRelPath(hash, variant, format string) (string, error) {
+	path, err := s.DerivativePath(hash, variant, format)
 	if err != nil {
 		return "", err
 	}
@@ -238,15 +241,22 @@ func (s *FileStorage) removeEmptyHashDirs(dir string) {
 
 // StoredFile is one file under originals/ or derivatives/ with its mtime.
 type StoredFile struct {
-	Path    string
-	ModTime time.Time
+	Path       string
+	ModTime    time.Time
+	Derivative bool
 }
 
 // WalkStoredFiles streams content-addressed originals and derivatives. The
 // callback may remove the current file.
 func (s *FileStorage) WalkStoredFiles(ctx context.Context, visit func(StoredFile) error) error {
-	for _, root := range []string{s.originalsDir, s.derivativesDir} {
-		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	for _, root := range []struct {
+		dir        string
+		derivative bool
+	}{
+		{s.originalsDir, false},
+		{s.derivativesDir, true},
+	} {
+		err := filepath.Walk(root.dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
@@ -256,7 +266,7 @@ func (s *FileStorage) WalkStoredFiles(ctx context.Context, visit func(StoredFile
 			if info.IsDir() {
 				return nil
 			}
-			return visit(StoredFile{Path: path, ModTime: info.ModTime()})
+			return visit(StoredFile{Path: path, ModTime: info.ModTime(), Derivative: root.derivative})
 		})
 		if err != nil {
 			return err

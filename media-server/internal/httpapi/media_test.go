@@ -743,9 +743,15 @@ func TestStatsAndGC(t *testing.T) {
 		t.Fatalf("counters = %v", counters)
 	}
 	storage := body["storage"].(map[string]any)
-	for _, key := range []string{"bytes", "media", "assets", "variants"} {
+	for _, key := range []string{"bytes", "media", "assets", "derivatives"} {
 		if _, ok := storage[key]; !ok {
 			t.Fatalf("storage missing %q: %v", key, storage)
+		}
+	}
+	derivatives := storage["derivatives"].(map[string]any)
+	for _, key := range []string{"pending", "running", "ready", "failed", "bytes"} {
+		if _, ok := derivatives[key]; !ok {
+			t.Fatalf("storage.derivatives missing %q: %v", key, derivatives)
 		}
 	}
 	for _, key := range []string{"maintenance", "pendingFileDeletions", "references", "missingFiles"} {

@@ -8,47 +8,122 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/derivatives"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/semaphore"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/transcode"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
-// Minimal containers are enough for media-type sniffing. Ingest never decodes
-// them in these tests because the extractor is a fake.
 var (
 	minimalMP4 = []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2")
 	minimalWAV = []byte("RIFF0000WAVEfmt ")
 )
 
-type fakeExtractor struct {
-	calls  int
-	result poster.Result
-	err    error
+type fakeEngine struct {
+	probeInfo      transcode.MediaInfo
+	probeErr       error
+	extractErr     error
+	validateErr    error
+	extractCalls   int
+	validateCalls  int
+	videoAvailable bool
+	audioAvailable bool
+	hdrReady       bool
 }
 
-func (f *fakeExtractor) Extract(_ context.Context, request poster.Request) (poster.Result, error) {
-	f.calls++
-	if f.err != nil {
-		return poster.Result{}, f.err
+func newFakeEngine() *fakeEngine {
+	return &fakeEngine{videoAvailable: true, audioAvailable: true, hdrReady: true}
+}
+
+func (f *fakeEngine) Probe(context.Context, string) (transcode.MediaInfo, error) {
+	return f.probeInfo, f.probeErr
+}
+
+func (f *fakeEngine) ExtractPosterFrame(_ context.Context, _ string, _ int, _ time.Duration, output string) error {
+	f.extractCalls++
+	if f.extractErr != nil {
+		return f.extractErr
 	}
-	if err := os.WriteFile(request.OutputPath, []byte("RIFF0000WEBP"), 0o644); err != nil {
-		return poster.Result{}, err
+	return os.WriteFile(output, []byte("png-frame"), 0o644)
+}
+
+func (f *fakeEngine) ValidateAudio(context.Context, string, int) error {
+	f.validateCalls++
+	return f.validateErr
+}
+
+func (f *fakeEngine) VideoAvailable() bool { return f.videoAvailable }
+func (f *fakeEngine) AudioAvailable() bool { return f.audioAvailable }
+func (f *fakeEngine) HDRReady() bool       { return f.hdrReady }
+
+type fakeProcessor struct {
+	dimensions  variants.Dimensions
+	sanitizeErr error
+	posterErr   error
+	posterDims  variants.Dimensions
+	posterSize  int64
+}
+
+func (f *fakeProcessor) Dimensions(string, int) (variants.Dimensions, error) {
+	return f.dimensions, f.sanitizeErr
+}
+
+func (f *fakeProcessor) Sanitize(input, output, mime string, _ int) (variants.SanitizeResult, error) {
+	if f.sanitizeErr != nil {
+		return variants.SanitizeResult{}, f.sanitizeErr
 	}
-	return f.result, nil
+	data, err := os.ReadFile(input)
+	if err != nil {
+		return variants.SanitizeResult{}, err
+	}
+	if err := os.WriteFile(output, data, 0o644); err != nil {
+		return variants.SanitizeResult{}, err
+	}
+	ext := derivatives.ExtensionForMime(mime)
+	return variants.SanitizeResult{Dimensions: f.dimensions, Ext: ext}, nil
+}
+
+func (f *fakeProcessor) Generate(_ string, output string, width int, format variants.Format, _ int) (variants.GenerateResult, error) {
+	if err := os.WriteFile(output, []byte("generated"), 0o644); err != nil {
+		return variants.GenerateResult{}, err
+	}
+	return variants.GenerateResult{Dimensions: f.dimensions, Size: 9}, nil
+}
+
+func (f *fakeProcessor) GeneratePoster(_ string, output string, _ int, format variants.Format, _ int) (variants.GenerateResult, error) {
+	if f.posterErr != nil {
+		return variants.GenerateResult{}, f.posterErr
+	}
+	data := []byte("poster-" + string(format))
+	if err := os.WriteFile(output, data, 0o644); err != nil {
+		return variants.GenerateResult{}, err
+	}
+	size := f.posterSize
+	if size <= 0 {
+		size = int64(len(data))
+	}
+	dims := f.posterDims
+	if dims.Width <= 0 || dims.Height <= 0 {
+		dims = variants.Dimensions{Width: 640, Height: 360}
+	}
+	return variants.GenerateResult{Dimensions: dims, Size: size}, nil
 }
 
 type fixture struct {
-	service   *Service
-	db        *store.Store
-	policy    *settings.Store
-	dir       string
-	storage   *storage.FileStorage
-	extractor *fakeExtractor
+	service *Service
+	db      *store.Store
+	policy  *settings.Store
+	dir     string
+	storage *storage.FileStorage
+	engine  *fakeEngine
+	proc    *fakeProcessor
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -62,6 +137,7 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	db.SetDeletionPlanner(fileStorage)
 	t.Cleanup(func() { _ = db.Close() })
 	policy, err := settings.New(context.Background(), db, nil, nil)
 	if err != nil {
@@ -79,16 +155,18 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	extractor := &fakeExtractor{result: poster.Result{Width: 640, Height: 360, Size: 12}}
-	service := New(fileStorage, db, cfg, policy, semaphore.New(), storage.NewHashLocks())
-	service.extractor = extractor
+	engine := newFakeEngine()
+	service := New(fileStorage, db, cfg, policy, semaphore.New(), storage.NewHashLocks(), engine)
+	proc := &fakeProcessor{dimensions: variants.Dimensions{Width: 800, Height: 600}}
+	service.proc = proc
 	return &fixture{
-		service:   service,
-		db:        db,
-		policy:    policy,
-		dir:       dir,
-		storage:   fileStorage,
-		extractor: extractor,
+		service: service,
+		db:      db,
+		policy:  policy,
+		dir:     dir,
+		storage: fileStorage,
+		engine:  engine,
+		proc:    proc,
 	}
 }
 
@@ -106,6 +184,33 @@ func (f *fixture) writeBytes(t *testing.T, name string, content []byte) string {
 	return path
 }
 
+func videoProbe(hasAudio bool) transcode.MediaInfo {
+	info := transcode.MediaInfo{
+		FormatName: "mov,mp4,m4a,3gp,3g2,mj2",
+		Duration:   5 * time.Second,
+		Video: &transcode.Stream{
+			Index: 0, CodecType: "video", CodecName: "h264",
+			Width: 1280, Height: 720, FrameRate: 30, SAR: 1,
+		},
+	}
+	if hasAudio {
+		info.Audio = &transcode.Stream{
+			Index: 1, CodecType: "audio", CodecName: "aac", Channels: 2, SampleRate: 48000,
+		}
+	}
+	return info
+}
+
+func audioProbe() transcode.MediaInfo {
+	return transcode.MediaInfo{
+		FormatName: "wav",
+		Duration:   4 * time.Second,
+		Audio: &transcode.Stream{
+			Index: 0, CodecType: "audio", CodecName: "pcm_s16le", Channels: 2, SampleRate: 44100,
+		},
+	}
+}
+
 func TestIngestTextDocument(t *testing.T) {
 	f := newFixture(t)
 	source := f.write(t, "note.txt", "hello world")
@@ -119,11 +224,33 @@ func TestIngestTextDocument(t *testing.T) {
 	if row.Mime != "text/plain" || row.Ext != "txt" || row.Kind != store.KindDocument {
 		t.Fatalf("row = %+v", row)
 	}
-	if row.OriginalName != "note.txt" || row.Width != nil || row.Height != nil {
+	if row.OriginalName != "note.txt" || row.Width != nil || row.Height != nil || row.DurationMs != nil {
 		t.Fatalf("row metadata = %+v", row)
 	}
 	if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("source should be consumed")
+	}
+}
+
+func TestImageIngestStoresSanitizedDimensionsAndNoDerivativeRows(t *testing.T) {
+	f := newFixture(t)
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9as")
+	source := f.writeBytes(t, "photo.png", png)
+	row, err := f.service.Ingest(context.Background(), source, Options{
+		OriginalName: "photo.png", Visibility: store.VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Kind != store.KindImage || row.Mime != "image/png" || row.Ext != "png" {
+		t.Fatalf("row = %+v", row)
+	}
+	if row.Width == nil || *row.Width != 800 || row.Height == nil || *row.Height != 600 {
+		t.Fatalf("dims = %v x %v", row.Width, row.Height)
+	}
+	rows, err := f.db.ListDerivatives(context.Background(), row.BlobID)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("derivative rows = %+v, %v", rows, err)
 	}
 }
 
@@ -142,7 +269,6 @@ func TestRejectsSVG(t *testing.T) {
 
 func TestRejectsGIF(t *testing.T) {
 	f := newFixture(t)
-	// 1x1 transparent GIF89a; enough for magic-byte detection.
 	source := f.write(t, "anim.gif", "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
 	_, err := f.service.Ingest(context.Background(), source, Options{
 		OriginalName: "anim.gif",
@@ -151,6 +277,29 @@ func TestRejectsGIF(t *testing.T) {
 	var apiErr *apierr.Error
 	if !errors.As(err, &apiErr) || apiErr.Status != 415 {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestBlockedImageMimeOverrideStillRejectsSVGAndGIF(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		content string
+	}{
+		{name: "svg", content: `<svg xmlns="http://www.w3.org/2000/svg"></svg>`},
+		{name: "gif", content: "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.service.cfg.AllowedMime = []string{"image/svg+xml", "image/gif"}
+			source := f.write(t, "bad."+testCase.name, testCase.content)
+			_, err := f.service.Ingest(context.Background(), source, Options{
+				OriginalName: "bad", Visibility: store.VisibilityPublic,
+			})
+			var apiErr *apierr.Error
+			if !errors.As(err, &apiErr) || apiErr.Status != 415 {
+				t.Fatalf("error = %v", err)
+			}
+		})
 	}
 }
 
@@ -261,8 +410,9 @@ func TestQuota(t *testing.T) {
 	}
 }
 
-func TestVideoIngestGeneratesPoster(t *testing.T) {
+func TestVideoIngestGeneratesPosterTripleAndPendingTranscodes(t *testing.T) {
 	f := newFixture(t)
+	f.engine.probeInfo = videoProbe(true)
 	row, err := f.service.Ingest(context.Background(), f.writeBytes(t, "clip.mp4", minimalMP4), Options{
 		OriginalName: "clip.mp4",
 		Visibility:   store.VisibilityPublic,
@@ -273,34 +423,59 @@ func TestVideoIngestGeneratesPoster(t *testing.T) {
 	if row.Kind != store.KindVideo || row.Mime != "video/mp4" || row.Ext != "mp4" {
 		t.Fatalf("row = %+v", row)
 	}
-	if f.extractor.calls != 1 {
-		t.Fatalf("extractor calls = %d, want 1", f.extractor.calls)
+	if row.Width == nil || *row.Width != 1280 || row.Height == nil || *row.Height != 720 {
+		t.Fatalf("video dims = %v x %v", row.Width, row.Height)
 	}
-	variant, err := f.db.GetVariant(context.Background(), row.BlobID, poster.VariantName, poster.Format)
-	if err != nil || variant == nil {
-		t.Fatalf("poster variant = %+v, %v", variant, err)
+	if row.DurationMs == nil || *row.DurationMs != 5000 {
+		t.Fatalf("duration = %v", row.DurationMs)
 	}
-	if variant.Width != 640 || variant.Height != 360 || variant.Size == 0 {
-		t.Fatalf("poster variant = %+v", variant)
+	if f.engine.extractCalls != 1 {
+		t.Fatalf("extract calls = %d, want 1", f.engine.extractCalls)
 	}
-	path, err := f.storage.VariantPath(row.BlobID, poster.VariantName, poster.Format)
+	rows, err := f.db.ListDerivatives(context.Background(), row.BlobID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("poster file: %v", err)
+	if len(rows) != 5 {
+		t.Fatalf("derivative rows = %d: %+v", len(rows), rows)
 	}
-	original, err := f.storage.OriginalPath(row.BlobID, row.Ext)
-	if err != nil {
-		t.Fatal(err)
+	for _, format := range derivatives.ImageFormats {
+		posterRow, err := f.db.GetDerivative(context.Background(), row.BlobID, "poster", string(format))
+		if err != nil || posterRow == nil {
+			t.Fatalf("poster %s = %+v, %v", format, posterRow, err)
+		}
+		if posterRow.Role != "poster" || posterRow.Status != "ready" || posterRow.Mime != derivatives.ImageMIME(format) {
+			t.Fatalf("poster %s row = %+v", format, posterRow)
+		}
+		if posterRow.Width == nil || *posterRow.Width != 640 || posterRow.Height == nil || *posterRow.Height != 360 {
+			t.Fatalf("poster %s dims = %+v", format, posterRow)
+		}
+		path, err := f.storage.DerivativePath(row.BlobID, "poster", string(format))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("poster %s file: %v", format, err)
+		}
 	}
+	for _, variant := range []struct{ name, format string }{{"av1", "webm"}, {"h264", "mp4"}} {
+		row, err := f.db.GetDerivative(context.Background(), row.BlobID, variant.name, variant.format)
+		if err != nil || row == nil || row.Role != "video" || row.Status != "pending" {
+			t.Fatalf("transcode row %s = %+v, %v", variant.name, row, err)
+		}
+		if row.VideoCodec == nil || *row.VideoCodec != variant.name || row.AudioCodec == nil {
+			t.Fatalf("transcode codecs = %+v", row)
+		}
+	}
+	original, _ := f.storage.OriginalPath(row.BlobID, row.Ext)
 	if _, err := os.Stat(original); err != nil {
 		t.Fatalf("original file: %v", err)
 	}
 }
 
-func TestDuplicateVideoReusesPoster(t *testing.T) {
+func TestDuplicateVideoSharesDerivativesAndPosters(t *testing.T) {
 	f := newFixture(t)
+	f.engine.probeInfo = videoProbe(false)
 	first, err := f.service.Ingest(context.Background(), f.writeBytes(t, "a.mp4", minimalMP4), Options{
 		OriginalName: "a.mp4", Visibility: store.VisibilityPublic,
 	})
@@ -316,12 +491,9 @@ func TestDuplicateVideoReusesPoster(t *testing.T) {
 	if first.ID == second.ID || first.BlobID != second.BlobID {
 		t.Fatalf("assets = %+v / %+v", first, second)
 	}
-	if f.extractor.calls != 1 {
-		t.Fatalf("identical bytes must not be decoded twice, calls = %d", f.extractor.calls)
-	}
-	variants, err := f.db.ListVariants(context.Background(), first.BlobID)
-	if err != nil || len(variants) != 1 {
-		t.Fatalf("variants = %+v, %v", variants, err)
+	rows, err := f.db.ListDerivatives(context.Background(), first.BlobID)
+	if err != nil || len(rows) != 5 {
+		t.Fatalf("derivatives = %+v, %v", rows, err)
 	}
 }
 
@@ -331,13 +503,14 @@ func TestVideoPosterFailureRejectsUpload(t *testing.T) {
 		err    error
 		status int
 	}{
-		{name: "decode", err: poster.ErrDecode, status: 422},
-		{name: "unavailable", err: poster.ErrUnavailable, status: 503},
+		{name: "decode", err: transcode.ErrDecode, status: 422},
+		{name: "unavailable", err: transcode.ErrUnavailable, status: 503},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			f := newFixture(t)
-			f.extractor.err = testCase.err
+			f.engine.probeInfo = videoProbe(false)
+			f.engine.extractErr = testCase.err
 			source := f.writeBytes(t, "broken.mp4", minimalMP4)
 			hash, err := storage.HashFile(source)
 			if err != nil {
@@ -361,8 +534,57 @@ func TestVideoPosterFailureRejectsUpload(t *testing.T) {
 	}
 }
 
-func TestAudioIngestDoesNotGeneratePoster(t *testing.T) {
+func TestVideoLimitsAndHDRRejection(t *testing.T) {
+	cases := []struct {
+		name   string
+		modify func(*transcode.MediaInfo)
+		code   string
+	}{
+		{
+			name: "too-long",
+			modify: func(info *transcode.MediaInfo) {
+				info.Duration = 121 * time.Second
+			},
+			code: "video_too_long",
+		},
+		{
+			name: "too-large",
+			modify: func(info *transcode.MediaInfo) {
+				info.Video.Width = 3841
+				info.Video.Height = 2160
+			},
+			code: "video_too_large",
+		},
+		{
+			name: "hdr-without-filters",
+			modify: func(info *transcode.MediaInfo) {
+				info.Video.ColorTransfer = "smpte2084"
+			},
+			code: "video_hdr_unsupported",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.engine.probeInfo = videoProbe(false)
+			if testCase.name == "hdr-without-filters" {
+				f.engine.hdrReady = false
+			}
+			testCase.modify(&f.engine.probeInfo)
+			_, err := f.service.Ingest(context.Background(), f.writeBytes(t, "clip.mp4", minimalMP4), Options{
+				OriginalName: "clip.mp4", Visibility: store.VisibilityPublic,
+			})
+			var apiErr *apierr.Error
+			if !errors.As(err, &apiErr) || apiErr.Status != 422 || apiErr.Message != testCase.code {
+				t.Fatalf("error = %v, want 422 %s", err, testCase.code)
+			}
+		})
+	}
+}
+
+func TestAudioIngestValidatesAndPlansAudioTranscodes(t *testing.T) {
 	f := newFixture(t)
+	f.engine.probeInfo = audioProbe()
 	row, err := f.service.Ingest(context.Background(), f.writeBytes(t, "sound.wav", minimalWAV), Options{
 		OriginalName: "sound.wav",
 		Visibility:   store.VisibilityPublic,
@@ -370,14 +592,54 @@ func TestAudioIngestDoesNotGeneratePoster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.Kind != store.KindAudio {
-		t.Fatalf("kind = %s, want audio", row.Kind)
+	if row.Kind != store.KindAudio || row.Mime != "audio/wav" || row.Ext != "wav" {
+		t.Fatalf("row = %+v", row)
 	}
-	if f.extractor.calls != 0 {
-		t.Fatalf("audio must not be decoded, calls = %d", f.extractor.calls)
+	if f.engine.extractCalls != 0 || f.engine.validateCalls != 1 {
+		t.Fatalf("extract=%d validate=%d", f.engine.extractCalls, f.engine.validateCalls)
 	}
-	if variants, err := f.db.ListVariants(context.Background(), row.BlobID); err != nil || len(variants) != 0 {
-		t.Fatalf("audio variants = %+v, %v", variants, err)
+	rows, err := f.db.ListDerivatives(context.Background(), row.BlobID)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("audio derivatives = %+v, %v", rows, err)
+	}
+	for _, expected := range []struct{ variant, format, mime string }{
+		{"opus", "opus", "audio/ogg"},
+		{"aac", "m4a", "audio/mp4"},
+	} {
+		derivative, err := f.db.GetDerivative(context.Background(), row.BlobID, expected.variant, expected.format)
+		if err != nil || derivative == nil || derivative.Role != "audio" ||
+			derivative.Status != "pending" || derivative.Mime != expected.mime {
+			t.Fatalf("audio row %s = %+v, %v", expected.variant, derivative, err)
+		}
+	}
+}
+
+func TestAudioDecodeFailureRejects(t *testing.T) {
+	f := newFixture(t)
+	f.engine.probeInfo = audioProbe()
+	f.engine.validateErr = transcode.ErrDecode
+	_, err := f.service.Ingest(context.Background(), f.writeBytes(t, "bad.wav", minimalWAV), Options{
+		OriginalName: "bad.wav", Visibility: store.VisibilityPublic,
+	})
+	var apiErr *apierr.Error
+	if !errors.As(err, &apiErr) || apiErr.Status != 422 || apiErr.Message != "audio_decode_failed" {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestAudioOnlyQuickTimeIsRejected(t *testing.T) {
+	f := newFixture(t)
+	f.engine.probeInfo = transcode.MediaInfo{
+		FormatName: "mov,mp4,m4a,3gp,3g2,mj2",
+		Duration:   4 * time.Second,
+		Audio:      &transcode.Stream{Index: 0, CodecType: "audio", CodecName: "aac"},
+	}
+	_, err := f.service.Ingest(context.Background(), f.writeBytes(t, "audio.mov", []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  ")), Options{
+		OriginalName: "audio.mov", Visibility: store.VisibilityPublic,
+	})
+	var apiErr *apierr.Error
+	if !errors.As(err, &apiErr) || apiErr.Status != 415 {
+		t.Fatalf("error = %v", err)
 	}
 }
 
@@ -414,4 +676,138 @@ func repeat(value string, count int) string {
 		out += value
 	}
 	return out
+}
+
+func TestAudioOnlyMP4IsCanonicalizedAsAudio(t *testing.T) {
+	f := newFixture(t)
+	info := audioProbe()
+	info.FormatName = "mov,mp4,m4a,3gp,3g2,mj2"
+	f.engine.probeInfo = info
+	row, err := f.service.Ingest(context.Background(), f.writeBytes(t, "sound.mp4", minimalMP4), Options{
+		OriginalName: "sound.mp4",
+		Visibility:   store.VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Kind != store.KindAudio || row.Mime != "audio/mp4" || row.Ext != "m4a" {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+func TestQueueFullRejectsBeforePublishingFiles(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		kind    string
+		first   []byte
+		second  []byte
+		code    string
+		probe   transcode.MediaInfo
+		name1   string
+		name2   string
+		setting string
+	}{
+		{
+			name: "video", kind: "video", first: minimalMP4, second: append(append([]byte{}, minimalMP4...), 'x', 'y'),
+			code: "video_transcode_queue_full", probe: videoProbe(false),
+			name1: "one.mp4", name2: "two.mp4", setting: "video_transcode_queue",
+		},
+		{
+			name: "audio", kind: "audio", first: minimalWAV, second: append(append([]byte{}, minimalWAV...), 'x', 'y'),
+			code: "audio_transcode_queue_full", probe: audioProbe(),
+			name1: "one.wav", name2: "two.wav", setting: "audio_transcode_queue",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.engine.probeInfo = testCase.probe
+			update := settings.Patch{testCase.setting: []byte("2")}
+			if _, err := f.policy.Update(context.Background(), update); err != nil {
+				t.Fatal(err)
+			}
+			first, err := f.service.Ingest(context.Background(), f.writeBytes(t, testCase.name1, testCase.first), Options{
+				OriginalName: testCase.name1, Visibility: store.VisibilityPublic,
+			})
+			if err != nil {
+				t.Fatalf("first ingest: %v", err)
+			}
+			source := f.writeBytes(t, testCase.name2, testCase.second)
+			hash, err := storage.HashFile(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = f.service.Ingest(context.Background(), source, Options{
+				OriginalName: testCase.name2, Visibility: store.VisibilityPublic,
+			})
+			var apiErr *apierr.Error
+			if !errors.As(err, &apiErr) || apiErr.Status != 503 || apiErr.Message != testCase.code {
+				t.Fatalf("queue full error = %v", err)
+			}
+			if blob, _ := f.db.GetBlob(context.Background(), hash); blob != nil {
+				t.Fatal("rejected upload must not record blob metadata")
+			}
+			original, _ := f.storage.OriginalPath(hash, "mp4")
+			if testCase.kind == "audio" {
+				original, _ = f.storage.OriginalPath(hash, "wav")
+			}
+			if _, statErr := os.Stat(original); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("rejected upload must not publish original: %v", statErr)
+			}
+			rows, _ := f.db.ListDerivatives(context.Background(), first.BlobID)
+			transcodes := 0
+			for _, row := range rows {
+				if row.Role == testCase.kind {
+					transcodes++
+				}
+			}
+			if transcodes != 2 {
+				t.Fatalf("first upload transcode rows = %d: %+v", transcodes, rows)
+			}
+		})
+	}
+}
+
+func TestDuplicateUploadResetsFailedTranscodes(t *testing.T) {
+	f := newFixture(t)
+	f.engine.probeInfo = videoProbe(false)
+	first, err := f.service.Ingest(context.Background(), f.writeBytes(t, "a.mp4", minimalMP4), Options{
+		OriginalName: "a.mp4", Visibility: store.VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		claimed, err := f.db.ClaimDerivative(context.Background(), "video", 3)
+		if err != nil || claimed == nil {
+			t.Fatalf("claim = %+v, %v", claimed, err)
+		}
+		if err := f.db.FailDerivative(context.Background(), claimed.ID, *claimed.ClaimToken, "failed"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	second, err := f.service.Ingest(context.Background(), f.writeBytes(t, "b.mp4", minimalMP4), Options{
+		OriginalName: "b.mp4", Visibility: store.VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID == first.ID || second.BlobID != first.BlobID {
+		t.Fatalf("assets = %+v / %+v", first, second)
+	}
+	rows, err := f.db.ListDerivatives(context.Background(), first.BlobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	videoCount := 0
+	for _, row := range rows {
+		if row.Role == "video" {
+			videoCount++
+			if row.Status != "pending" || row.Attempts != 0 || row.LastError != nil {
+				t.Fatalf("reset row = %+v", row)
+			}
+		}
+	}
+	if videoCount != 2 {
+		t.Fatalf("video rows = %d: %+v", videoCount, rows)
+	}
 }

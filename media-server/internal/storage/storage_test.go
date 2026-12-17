@@ -41,7 +41,7 @@ func TestShardedPaths(t *testing.T) {
 	if original != want {
 		t.Fatalf("original path = %q, want %q", original, want)
 	}
-	variant, err := storage.VariantPath(sampleHash, "thumb", "avif")
+	variant, err := storage.DerivativePath(sampleHash, "thumb", "avif")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestRelPathsAndAbsPathRejectEscapes(t *testing.T) {
 	if absolute != want {
 		t.Fatalf("abs path = %q, want %q", absolute, want)
 	}
-	variant, err := storage.VariantRelPath(sampleHash, "lg", "webp")
+	variant, err := storage.DerivativeRelPath(sampleHash, "lg", "webp")
 	if err != nil {
 		t.Fatal(err)
 	}

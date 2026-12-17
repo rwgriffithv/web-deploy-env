@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bzip2 \
     pkg-config \
     libvips-dev \
+    libheif-plugin-aomenc \
     libopus-dev \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*

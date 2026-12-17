@@ -8,29 +8,35 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/derivatives"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
 )
 
 var posterBytes = []byte("RIFF0000WEBP")
 
 // insertVideoAsset writes a video asset directly. Poster generation itself is
-// covered by the ingest and poster package tests; these tests exercise serving
-// an already-stored poster without requiring ffmpeg.
+// covered by the ingest and variants package tests; these tests exercise
+// serving an already-stored poster without requiring ffmpeg.
 func (e *env) insertVideoAsset(t *testing.T, assetID, blobID string, visibility store.Visibility, withPoster bool) {
 	t.Helper()
-	var variant *store.VariantRow
+	width, height := 640, 360
+	size := int64(len(posterBytes))
+	var posters []store.NewDerivative
 	if withPoster {
-		variant = &store.VariantRow{
-			BlobID: blobID, Variant: poster.VariantName, Format: poster.Format,
-			Width: 640, Height: 360, Size: int64(len(posterBytes)),
-		}
+		posters = append(posters, store.NewDerivative{
+			Variant: "poster", Format: "webp", Role: "poster", Status: "ready",
+			Mime: "image/webp", Width: &width, Height: &height, Size: &size,
+		})
 	}
-	if _, err := e.server.db.IngestAssetWithVariant(context.Background(), store.NewBlob{
-		ID: blobID, Mime: "video/mp4", Ext: "mp4", Size: 11, Kind: store.KindVideo,
-	}, store.NewAsset{
-		ID: assetID, BlobID: blobID, OriginalName: "clip.mp4", Visibility: visibility,
-	}, variant); err != nil {
+	if _, err := e.server.db.AdmitIngest(context.Background(), store.IngestRequest{
+		Blob: store.NewBlob{
+			ID: blobID, Mime: "video/mp4", Ext: "mp4", Size: 11, Kind: store.KindVideo,
+		},
+		Asset: store.NewAsset{
+			ID: assetID, BlobID: blobID, OriginalName: "clip.mp4", Visibility: visibility,
+		},
+		Posters: posters,
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -40,11 +46,11 @@ func (e *env) insertVideoAsset(t *testing.T, assetID, blobID string, visibility 
 	}
 	e.writeStored(t, original, []byte("video-bytes"))
 	if withPoster {
-		variantPath, err := e.server.storage.VariantPath(blobID, poster.VariantName, poster.Format)
+		posterPath, err := e.server.storage.DerivativePath(blobID, "poster", string(derivatives.FormatWebP))
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.writeStored(t, variantPath, posterBytes)
+		e.writeStored(t, posterPath, posterBytes)
 	}
 }
 
@@ -98,13 +104,17 @@ func TestVideoPosterPublicRead(t *testing.T) {
 func TestPosterOnlyExistsForVideo(t *testing.T) {
 	e := newEnv(t)
 
-	// A video whose poster was never generated (older upload) is not readable
-	// as a poster; the read path must not generate one.
+	// A video whose poster was never generated is not readable as a poster;
+	// the read path must not generate one.
 	videoID := strings.Repeat("f", 64)
 	e.insertVideoAsset(t, videoID, strings.Repeat("a", 64), store.VisibilityPublic, false)
 	e.referenceAsset(t, videoID)
-	if response, _ := e.request(t, http.MethodGet, "/media/public/"+videoID+"/poster.webp", nil, nil); response.StatusCode != http.StatusNotFound {
+	response, _ := e.request(t, http.MethodGet, "/media/public/"+videoID+"/poster.webp", nil, nil)
+	if response.StatusCode != http.StatusNotFound {
 		t.Fatalf("video without poster = %d", response.StatusCode)
+	}
+	if response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing derivative no-store = %q", response.Header.Get("Cache-Control"))
 	}
 
 	// Documents never have posters, even if a derivative row existed.

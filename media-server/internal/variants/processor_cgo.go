@@ -9,6 +9,7 @@ import (
 
 	"github.com/davidbyttow/govips/v2/vips"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/derivatives"
 )
 
 var startupOnce sync.Once
@@ -72,11 +73,11 @@ func exportParams(format Format) *vips.ExportParams {
 		return nil
 	case FormatWebP:
 		params := vips.NewDefaultWEBPExportParams()
-		params.Quality = 80
+		params.Quality = derivatives.QualityFor(FormatWebP, false)
 		return params
 	case FormatJPEG:
 		params := vips.NewDefaultJPEGExportParams()
-		params.Quality = 82
+		params.Quality = derivatives.QualityFor(FormatJPEG, false)
 		params.Interlaced = false
 		return params
 	default:
@@ -108,7 +109,7 @@ func (vipsProcessor) Sanitize(inputPath, outputPath, mime string, maxPixels int)
 	case "image/jpeg":
 		ext = "jpg"
 		params := vips.NewDefaultJPEGExportParams()
-		params.Quality = 90
+		params.Quality = derivatives.QualityFor(FormatJPEG, false)
 		params.Interlaced = false
 		bytes, _, err = image.Export(params)
 	case "image/png":
@@ -119,14 +120,14 @@ func (vipsProcessor) Sanitize(inputPath, outputPath, mime string, maxPixels int)
 	case "image/webp":
 		ext = "webp"
 		params := vips.NewDefaultWEBPExportParams()
-		params.Quality = 90
+		params.Quality = derivatives.QualityFor(FormatWebP, false)
 		bytes, _, err = image.Export(params)
 	case "image/avif":
 		ext = "avif"
 		var png []byte
 		png, _, err = image.Export(vips.NewDefaultPNGExportParams())
 		if err == nil {
-			err = encodeAVIFBuffer(png, outputPath, 60)
+			err = encodeAVIFBuffer(png, outputPath, derivatives.QualityFor(FormatAVIF, false))
 		}
 		if err != nil {
 			return SanitizeResult{}, fmt.Errorf("sanitize avif: %w", err)
@@ -151,6 +152,14 @@ func (vipsProcessor) Sanitize(inputPath, outputPath, mime string, maxPixels int)
 }
 
 func (vipsProcessor) Generate(sourcePath, outputPath string, width int, format Format, maxPixels int) (GenerateResult, error) {
+	return generateImage(sourcePath, outputPath, width, format, maxPixels, false)
+}
+
+func (vipsProcessor) GeneratePoster(sourcePath, outputPath string, width int, format Format, maxPixels int) (GenerateResult, error) {
+	return generateImage(sourcePath, outputPath, width, format, maxPixels, true)
+}
+
+func generateImage(sourcePath, outputPath string, width int, format Format, maxPixels int, poster bool) (GenerateResult, error) {
 	image, err := loadImage(sourcePath)
 	if err != nil {
 		return GenerateResult{}, err
@@ -180,7 +189,7 @@ func (vipsProcessor) Generate(sourcePath, outputPath string, width int, format F
 		var png []byte
 		png, _, err = image.Export(vips.NewDefaultPNGExportParams())
 		if err == nil {
-			err = encodeAVIFBuffer(png, outputPath, 55)
+			err = encodeAVIFBuffer(png, outputPath, derivatives.QualityFor(format, poster))
 		}
 		if err != nil {
 			return GenerateResult{}, fmt.Errorf("generate avif: %w", err)
@@ -189,6 +198,11 @@ func (vipsProcessor) Generate(sourcePath, outputPath string, width int, format F
 		params := exportParams(format)
 		if params == nil {
 			return GenerateResult{}, apierr.New(415, "unsupported_variant_format")
+		}
+		if format == FormatWebP {
+			params.Quality = derivatives.QualityFor(format, poster)
+		} else if format == FormatJPEG {
+			params.Quality = derivatives.QualityFor(format, poster)
 		}
 		bytes, _, err = image.Export(params)
 		if err != nil {

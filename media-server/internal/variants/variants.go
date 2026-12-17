@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/derivatives"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/semaphore"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
@@ -13,7 +15,7 @@ import (
 )
 
 type Result struct {
-	Row  store.VariantRow
+	Row  store.DerivativeRow
 	Path string
 }
 
@@ -62,15 +64,15 @@ func NewGenerator(
 }
 
 func (g *Generator) Get(ctx context.Context, media *store.MediaRow, variant string, width int, format Format) (Result, error) {
-	filePath, err := g.storage.VariantPath(media.BlobID, variant, string(format))
+	filePath, err := g.storage.DerivativePath(media.BlobID, variant, string(format))
 	if err != nil {
 		return Result{}, err
 	}
-	existing, err := g.db.GetVariant(ctx, media.BlobID, variant, string(format))
+	existing, err := g.db.GetDerivative(ctx, media.BlobID, variant, string(format))
 	if err != nil {
 		return Result{}, err
 	}
-	if existing != nil && g.storage.Exists(filePath) {
+	if existing != nil && existing.Status == "ready" && g.storage.Exists(filePath) {
 		return Result{Row: *existing, Path: filePath}, nil
 	}
 
@@ -124,9 +126,12 @@ func (g *Generator) generate(
 	if blob == nil {
 		return Result{}, errors.New("media blob no longer exists")
 	}
-	if existing, err := g.db.GetVariant(ctx, media.BlobID, variant, string(format)); err != nil {
+	if blob.Kind != store.KindImage {
+		return Result{}, errors.New("derivative generation requires an image blob")
+	}
+	if existing, err := g.db.GetDerivative(ctx, media.BlobID, variant, string(format)); err != nil {
 		return Result{}, err
-	} else if existing != nil && g.storage.Exists(filePath) {
+	} else if existing != nil && existing.Status == "ready" && g.storage.Exists(filePath) {
 		return Result{Row: *existing, Path: filePath}, nil
 	}
 
@@ -140,31 +145,41 @@ func (g *Generator) generate(
 		_ = g.storage.Remove(temp)
 		return Result{}, err
 	}
-	if err := g.storage.PutFromTemp(temp, filePath); err != nil {
-		_ = g.storage.Remove(temp)
+	maxTotalBytes := int64(0)
+	if maxGB := g.settings.Get("max_total_gb"); maxGB > 0 {
+		maxTotalBytes = int64(maxGB) * 1024 * 1024 * 1024
+	}
+	published := false
+	err = g.db.PublishImageDerivative(ctx, store.PublishImageDerivativeRequest{
+		BlobID: media.BlobID, Variant: variant, Format: string(format),
+		Mime: derivatives.ImageMIME(format), Width: generated.Width, Height: generated.Height,
+		Size: generated.Size, MaxTotalBytes: maxTotalBytes,
+		Publish: func() error {
+			if err := g.storage.PutFromTemp(temp, filePath); err != nil {
+				return err
+			}
+			published = true
+			return nil
+		},
+	})
+	if err != nil {
+		if !published {
+			_ = g.storage.Remove(temp)
+		} else {
+			_ = g.storage.Remove(filePath)
+		}
+		if errors.Is(err, store.ErrStorageQuotaExceeded) {
+			return Result{}, apierr.New(507, "storage_quota_exceeded")
+		}
 		return Result{}, err
 	}
 	g.counters.Transforms().Add(1)
-	if err := g.db.UpsertVariant(ctx, store.VariantRow{
-		BlobID:  media.BlobID,
-		Variant: variant,
-		Format:  string(format),
-		Width:   generated.Width,
-		Height:  generated.Height,
-		Size:    generated.Size,
-	}); err != nil {
-		// The metadata did not commit, so the derivative on disk has no owner.
-		// Remove it now; reconciliation would otherwise keep it forever while
-		// the blob row exists.
-		_ = g.storage.Remove(filePath)
-		return Result{}, err
-	}
-	row, err := g.db.GetVariant(ctx, media.BlobID, variant, string(format))
+	row, err := g.db.GetDerivative(ctx, media.BlobID, variant, string(format))
 	if err != nil {
 		return Result{}, err
 	}
 	if row == nil {
-		return Result{}, errors.New("variant row missing after generation")
+		return Result{}, errors.New("derivative row missing after generation")
 	}
 	return Result{Row: *row, Path: filePath}, nil
 }

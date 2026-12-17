@@ -8,52 +8,18 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcontract"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/poster"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/derivatives"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/serve"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
-var (
-	originalPattern = regexp.MustCompile(`^original\.([a-z0-9]+)$`)
-	variantPattern  = regexp.MustCompile(`^([a-z][a-z0-9_-]*)\.([a-z0-9]+)$`)
-)
+var originalPattern = regexp.MustCompile(`^original\.([a-z0-9]+)$`)
 
-type parsedFile struct {
-	variant string
-	format  variants.Format
-	ext     string
-}
-
-func hasVariant(cfg config.Config, name string) bool {
-	for _, entry := range cfg.Variants {
-		if entry.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-func parseReadFile(file string, cfg config.Config) (parsedFile, error) {
-	if match := originalPattern.FindStringSubmatch(file); match != nil {
-		return parsedFile{variant: "original", ext: match[1]}, nil
-	}
-	// Posters live in the variant namespace but are generated at ingest, not
-	// on demand, so they are matched before the configured image variants.
-	if file == poster.FileName {
-		return parsedFile{variant: poster.VariantName, format: variants.FormatWebP}, nil
-	}
-	match := variantPattern.FindStringSubmatch(file)
-	if match == nil {
-		return parsedFile{}, apierr.New(404, "not_found")
-	}
-	variant, format := match[1], match[2]
-	if !variants.ValidFormat(format) || !hasVariant(cfg, variant) {
-		return parsedFile{}, apierr.New(404, "not_found")
-	}
-	return parsedFile{variant: variant, format: variants.Format(format)}, nil
+func derivativeNotFound(w http.ResponseWriter) error {
+	w.Header().Set("Cache-Control", "no-store")
+	return apierr.New(404, "not_found")
 }
 
 func (s *Server) authorizeReadScope(r *http.Request, grant *authcap.ReadGrant, media *store.MediaRow, file string) error {
@@ -90,6 +56,34 @@ func (s *Server) authorizeReadScope(r *http.Request, grant *authcap.ReadGrant, m
 	return nil
 }
 
+func (s *Server) serveDerivative(
+	w http.ResponseWriter,
+	r *http.Request,
+	private bool,
+	media *store.MediaRow,
+	row *store.DerivativeRow,
+) error {
+	if row == nil || row.Status != "ready" {
+		return derivativeNotFound(w)
+	}
+	path, err := s.storage.DerivativePath(media.BlobID, row.Variant, row.Format)
+	if err != nil {
+		return err
+	}
+	if !s.storage.Exists(path) {
+		return derivativeNotFound(w)
+	}
+	relative, err := filepath.Rel(s.storage.BaseDir(), path)
+	if err != nil {
+		return err
+	}
+	serve.ServeStoredFile(w, r, s.storage.BaseDir(), relative, serve.Options{
+		Private:     private,
+		ContentType: row.Mime,
+	})
+	return nil
+}
+
 func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool) error {
 	mediaID := r.PathValue("mediaId")
 	file := r.PathValue("file")
@@ -123,13 +117,10 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 		}
 	}
 
-	parsed, err := parseReadFile(file, s.cfg)
-	if err != nil {
-		return err
-	}
-
-	if parsed.variant == "original" {
-		if parsed.ext != media.Ext {
+	if match := originalPattern.FindStringSubmatch(file); match != nil {
+		ext := match[1]
+		if ext != media.Ext {
+			w.Header().Set("Cache-Control", "no-store")
 			return apierr.New(404, "not_found")
 		}
 		original, err := s.storage.OriginalPath(media.BlobID, media.Ext)
@@ -141,7 +132,7 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 			return err
 		}
 		isDocument := media.Kind == store.KindDocument
-		options := serve.Options{Private: private, Sandbox: isDocument}
+		options := serve.Options{Private: private, Sandbox: isDocument, ContentType: media.Mime}
 		if isDocument {
 			options.DownloadName = media.OriginalName
 		}
@@ -149,52 +140,89 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 		return nil
 	}
 
-	if parsed.variant == poster.VariantName {
-		if media.Kind != store.KindVideo {
-			return apierr.New(404, "not_found")
+	parsed, ok := derivatives.ParseDerivativeFile(file)
+	if !ok {
+		return derivativeNotFound(w)
+	}
+	switch parsed.Role {
+	case derivatives.RoleImage:
+		if media.Kind != store.KindImage || media.Width == nil || media.Height == nil {
+			return derivativeNotFound(w)
 		}
-		row, err := s.db.GetVariant(r.Context(), media.BlobID, poster.VariantName, poster.Format)
+		variantsCfg := make([]derivatives.Variant, 0, len(s.cfg.Variants))
+		for _, entry := range s.cfg.Variants {
+			variantsCfg = append(variantsCfg, derivatives.Variant{Name: entry.Name, Width: entry.Width})
+		}
+		effective := derivatives.EffectiveVariants(variantsCfg, *media.Width, *media.Height)
+		plannedWidth := 0
+		for _, entry := range effective {
+			if entry.Name == parsed.Variant {
+				plannedWidth = entry.Width
+				break
+			}
+		}
+		if plannedWidth == 0 {
+			return derivativeNotFound(w)
+		}
+		generated, err := s.variants.Get(
+			r.Context(), media, parsed.Variant, plannedWidth, variants.Format(parsed.Format),
+		)
 		if err != nil {
 			return err
 		}
-		if row == nil {
-			// Existing videos without a poster stay readable as originals; the
-			// read path never generates one.
-			return apierr.New(404, "not_found")
+		if generated.Row.Role != string(derivatives.RoleImage) || generated.Row.Status != "ready" {
+			return derivativeNotFound(w)
 		}
-		path, err := s.storage.VariantPath(media.BlobID, poster.VariantName, poster.Format)
+		relative, err := filepath.Rel(s.storage.BaseDir(), generated.Path)
 		if err != nil {
 			return err
 		}
-		relative, err := filepath.Rel(s.storage.BaseDir(), path)
-		if err != nil {
-			return err
-		}
-		serve.ServeStoredFile(w, r, s.storage.BaseDir(), relative, serve.Options{Private: private})
+		serve.ServeStoredFile(w, r, s.storage.BaseDir(), relative, serve.Options{
+			Private:     private,
+			ContentType: generated.Row.Mime,
+		})
 		return nil
-	}
 
-	if media.Kind != store.KindImage {
-		return apierr.New(404, "not_found")
-	}
-	width := 0
-	for _, entry := range s.cfg.Variants {
-		if entry.Name == parsed.variant {
-			width = entry.Width
-			break
+	case derivatives.RolePoster:
+		if media.Kind != store.KindVideo {
+			return derivativeNotFound(w)
 		}
+		row, err := s.db.GetDerivative(r.Context(), media.BlobID, "poster", parsed.Format)
+		if err != nil {
+			return err
+		}
+		if row == nil || row.Role != string(derivatives.RolePoster) {
+			return derivativeNotFound(w)
+		}
+		return s.serveDerivative(w, r, private, media, row)
+
+	case derivatives.RoleVideo:
+		if media.Kind != store.KindVideo {
+			return derivativeNotFound(w)
+		}
+		row, err := s.db.GetDerivative(r.Context(), media.BlobID, parsed.Variant, parsed.Format)
+		if err != nil {
+			return err
+		}
+		if row == nil || row.Role != string(derivatives.RoleVideo) {
+			return derivativeNotFound(w)
+		}
+		return s.serveDerivative(w, r, private, media, row)
+
+	case derivatives.RoleAudio:
+		if media.Kind != store.KindAudio {
+			return derivativeNotFound(w)
+		}
+		row, err := s.db.GetDerivative(r.Context(), media.BlobID, parsed.Variant, parsed.Format)
+		if err != nil {
+			return err
+		}
+		if row == nil || row.Role != string(derivatives.RoleAudio) {
+			return derivativeNotFound(w)
+		}
+		return s.serveDerivative(w, r, private, media, row)
+
+	default:
+		return derivativeNotFound(w)
 	}
-	if width == 0 {
-		return apierr.New(404, "not_found")
-	}
-	generated, err := s.variants.Get(r.Context(), media, parsed.variant, width, parsed.format)
-	if err != nil {
-		return err
-	}
-	relative, err := filepath.Rel(s.storage.BaseDir(), generated.Path)
-	if err != nil {
-		return err
-	}
-	serve.ServeStoredFile(w, r, s.storage.BaseDir(), relative, serve.Options{Private: private})
-	return nil
 }
