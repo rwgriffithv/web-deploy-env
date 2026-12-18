@@ -143,9 +143,11 @@ parent-project/
 │   ├── media/              # HOST_MEDIA_DATA_DIR: media volume (./data/media:/app/data/media)
 │   │   ├── db/             # Media metadata SQLite database
 │   │   ├── originals/      # Uploaded originals
-│   │   └── derivatives/    # Generated image/poster/video/audio derivatives
+│   │   ├── derivatives/    # Generated image/poster/video/audio derivatives
+│   │   └── tmp/            # Uploads in progress and transcode temp files
 │   ├── auth/               # HOST_AUTH_DATA_DIR: auth volume (./data/auth:/app/data/auth)
-│   │   └── db/             # Auth accounts SQLite database
+│   │   ├── db/             # Auth accounts SQLite database
+│   │   └── keys/           # Ed25519 signing keys (0700 directory, 0600 files)
 │   └── speech/             # HOST_SPEECH_DATA_DIR: speech volume (./data/speech:/app/data/speech)
 │       └── db/             # Speech settings and phrase-profile config SQLite database
 ├── backups/                # Backup snapshots (outside Docker volume)
