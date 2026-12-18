@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -36,10 +35,6 @@ const (
 	VisibilityPublic  Visibility = "public"
 	VisibilityPrivate Visibility = "private"
 )
-
-// SchemaVersion is the current fresh-data schema version stored in
-// PRAGMA user_version. Older/unknown schemas are rejected without migration.
-const SchemaVersion = 1
 
 var ErrIncompatibleSchema = errors.New("incompatible media database schema")
 
@@ -243,11 +238,22 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 ) STRICT;
-CREATE TABLE IF NOT EXISTS upload_grants (
-  jti TEXT PRIMARY KEY,
-  upload_id TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+CREATE TABLE IF NOT EXISTS upload_sessions (
+  upload_id TEXT PRIMARY KEY,
+  grant_jti TEXT UNIQUE,
+  principal TEXT NOT NULL,
+  declared_bytes INTEGER NOT NULL CHECK (declared_bytes >= 0),
+  bytes_received INTEGER NOT NULL DEFAULT 0 CHECK (bytes_received >= 0),
+  state TEXT NOT NULL CHECK (state IN ('active','completed','failed','aborted','expired')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_principal_active
+  ON upload_sessions(principal, created_at) WHERE state = 'active';
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_state_created
+  ON upload_sessions(state, created_at);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_state_updated
+  ON upload_sessions(state, updated_at);
 CREATE TABLE IF NOT EXISTS file_deletions (
   path TEXT PRIMARY KEY,
   blob_id TEXT NOT NULL,
@@ -290,46 +296,56 @@ func Open(dbPath string) (*Store, error) {
 			return nil, err
 		}
 	}
-	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+	expectedTables := map[string]bool{
+		"blobs": true, "assets": true, "asset_refs": true, "derivatives": true,
+		"settings": true, "upload_sessions": true, "file_deletions": true,
+	}
+	rows, err := db.Query(
+		`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
+	)
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	switch version {
-	case 0:
-		var tables int
-		if err := db.QueryRow(
-			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
-		).Scan(&tables); err != nil {
+	tables := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
 			_ = db.Close()
 			return nil, err
 		}
-		if tables > 0 {
+		tables = append(tables, name)
+	}
+	if err := rows.Close(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if len(tables) > 0 {
+		compatible := len(tables) == len(expectedTables)
+		if compatible {
+			for _, table := range tables {
+				if !expectedTables[table] {
+					compatible = false
+					break
+				}
+			}
+		}
+		if !compatible {
 			_ = db.Close()
 			return nil, fmt.Errorf(
-				"%w: old media database has user_version=0 and %d tables; fresh media data required — wipe the media data directory and restart",
-				ErrIncompatibleSchema, tables,
+				"%w: media database tables %v do not match the current schema (%d required tables); fresh media data required — wipe the media data directory and restart",
+				ErrIncompatibleSchema, tables, len(expectedTables),
 			)
 		}
-		if _, err := db.Exec(schema); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
-		if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
-	case SchemaVersion:
-		if _, err := db.Exec(schema); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
-	default:
+	}
+	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf(
-			"%w: media database user_version=%d is not supported (want %d); fresh media data required — wipe the media data directory and restart",
-			ErrIncompatibleSchema, version, SchemaVersion,
-		)
+		return nil, err
 	}
 	return &Store{db: db}, nil
 }
@@ -655,27 +671,6 @@ func (s *Store) CountReferencedAssets(ctx context.Context) (int, error) {
 	return count, err
 }
 
-func (s *Store) ClaimUploadGrant(ctx context.Context, jti, uploadID string) (bool, error) {
-	result, err := s.db.ExecContext(ctx,
-		"INSERT INTO upload_grants (jti, upload_id) VALUES (?, ?) ON CONFLICT(jti) DO NOTHING",
-		jti, uploadID,
-	)
-	if err != nil {
-		return false, err
-	}
-	changed, err := result.RowsAffected()
-	return changed > 0, err
-}
-
-func (s *Store) GetUploadGrant(ctx context.Context, jti string) (string, bool, error) {
-	var uploadID string
-	err := s.db.QueryRowContext(ctx, "SELECT upload_id FROM upload_grants WHERE jti = ?", jti).Scan(&uploadID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	return uploadID, err == nil, err
-}
-
 // ListOrphanedBlobsOlderThan returns blobs with no asset rows. The age filter
 // is the shared upload grace period, independent of asset retention.
 func (s *Store) ListOrphanedBlobsOlderThan(ctx context.Context, grace time.Duration) ([]BlobRow, error) {
@@ -699,17 +694,6 @@ func (s *Store) ListOrphanedBlobsOlderThan(ctx context.Context, grace time.Durat
 		items = append(items, *row)
 	}
 	return items, rows.Err()
-}
-
-func (s *Store) CleanupUploadGrants(ctx context.Context, seconds int) (int64, error) {
-	result, err := s.db.ExecContext(ctx,
-		"DELETE FROM upload_grants WHERE created_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?)",
-		"-"+strconv.Itoa(seconds)+" seconds",
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
 }
 
 func (s *Store) GetSetting(ctx context.Context, key string) (*string, error) {

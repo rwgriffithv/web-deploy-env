@@ -31,7 +31,7 @@ type GcResult struct {
 	RemovedFiles       int   `json:"removedFiles"`
 	FailedFiles        int   `json:"failedFiles"`
 	RemovedOrphanFiles int   `json:"removedOrphanFiles"`
-	RemovedGrants      int64 `json:"removedGrants"`
+	RemovedSessions    int64 `json:"removedSessions"`
 	RemovedUploads     int   `json:"removedUploads"`
 	RemovedTmp         int   `json:"removedTmp"`
 	MissingFiles       int   `json:"missingFiles"`
@@ -47,13 +47,14 @@ type Status struct {
 }
 
 type Deps struct {
-	DB                    *store.Store
-	Storage               *storage.FileStorage
-	Settings              *settings.Store
-	Flight                *singleflight.Flight
-	Locks                 *storage.HashLocks
-	CleanUpExpiredUploads func() (int, error)
-	Logger                *slog.Logger
+	DB                   *store.Store
+	Storage              *storage.FileStorage
+	Settings             *settings.Store
+	Flight               *singleflight.Flight
+	Locks                *storage.HashLocks
+	SweepUploads         func(context.Context) (int, error)
+	AuthClockSkewSeconds int
+	Logger               *slog.Logger
 	// RemoveFile overrides Storage.RemoveFileAndSync when set. It exists so
 	// tests can inject unlink failures without weakening the production path.
 	RemoveFile func(path string) error
@@ -130,10 +131,17 @@ func ReclaimOrphanBlobs(ctx context.Context, deps Deps) (int, error) {
 	return purged, errors.Join(errs...)
 }
 
-// SweepGrants removes stale upload grants after the configured grace.
-func SweepGrants(ctx context.Context, deps Deps) (int64, error) {
-	seconds := int(hours(deps.Settings.Get("upload_grant_grace_hours")).Seconds())
-	return deps.DB.CleanupUploadGrants(ctx, seconds)
+// SweepSessions removes stale terminal upload session rows after the
+// retention window required to preserve single-use capability bindings.
+func SweepSessions(ctx context.Context, deps Deps) (int64, error) {
+	retention := hours(deps.Settings.Get("upload_session_retention_hours"))
+	binding := time.Duration(
+		deps.Settings.Get("upload_grant_max_ttl")+deps.AuthClockSkewSeconds,
+	) * time.Second
+	if binding > retention {
+		retention = binding
+	}
+	return deps.DB.CleanupTerminalUploadSessions(ctx, retention+time.Second, time.Now())
 }
 
 // SweepTemp removes abandoned non-tus temporary files.
@@ -179,20 +187,20 @@ func RunGC(ctx context.Context, deps Deps) (GcResult, error) {
 		errs = append(errs, err)
 	}
 
-	grantCount, err := SweepGrants(ctx, deps)
-	result.RemovedGrants += grantCount
-	if err != nil {
-		errs = append(errs, err)
-	}
-
 	uploadCount := 0
-	if deps.CleanUpExpiredUploads != nil {
-		uploadCount, err = deps.CleanUpExpiredUploads()
+	if deps.SweepUploads != nil {
+		uploadCount, err = deps.SweepUploads(ctx)
 		if err != nil {
 			errs = append(errs, err)
 		}
 	}
 	result.RemovedUploads += uploadCount
+
+	sessionCount, err := SweepSessions(ctx, deps)
+	result.RemovedSessions += sessionCount
+	if err != nil {
+		errs = append(errs, err)
+	}
 
 	tmpCount, tmpFailed, err := SweepTemp(deps)
 	result.RemovedTmp += tmpCount
@@ -316,6 +324,15 @@ func (r *Runner) workerLoop(ctx context.Context) {
 }
 
 func (r *Runner) drain(ctx context.Context) {
+	if r.deps.SweepUploads != nil {
+		removed, err := r.deps.SweepUploads(ctx)
+		if removed > 0 {
+			r.logger.Info("upload session sweep", "removedUploads", removed)
+		}
+		if err != nil {
+			r.logger.Warn("upload session sweep failed", "err", err, "removedUploads", removed)
+		}
+	}
 	removed, failed, err := DrainFileDeletions(ctx, r.deps)
 	if removed > 0 {
 		r.logger.Info("file deletion drain", "removed", removed, "failed", failed)
@@ -360,7 +377,7 @@ func (r *Runner) gcLoop(ctx context.Context) {
 			"removedFiles", result.RemovedFiles,
 			"failedFiles", result.FailedFiles,
 			"removedOrphanFiles", result.RemovedOrphanFiles,
-			"removedGrants", result.RemovedGrants,
+			"removedSessions", result.RemovedSessions,
 			"removedUploads", result.RemovedUploads,
 			"removedTmp", result.RemovedTmp,
 			"missingFiles", result.MissingFiles,

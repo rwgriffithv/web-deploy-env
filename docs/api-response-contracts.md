@@ -92,7 +92,7 @@ structs, their contract tests, and the web client guards together.
 | Handler / route | Envelope type |
 |---|---|
 | `GET /healthz` | `healthResponse` |
-| API errors, 413, 429 | `errorResponse` |
+| API errors (including upload/session 403, 404, 410, 413, 429, 503, 507) | `errorResponse` |
 | unknown route / method | `notFoundResponse` |
 | `uploadMedia`, `getMedia` | `store.MediaRow` |
 | `listMedia` | `mediaListResponse` |
@@ -106,7 +106,7 @@ structs, their contract tests, and the web client guards together.
 | `getSettings` | `mediaSettingsResponse` |
 | `patchSettings` | `settingsUpdateResponse` |
 | `stats` | `mediaStatsResponse` (`storageStats` including `derivatives` status counts/bytes, `metrics.CounterSnapshot`, `maintenance.Status`) |
-| `maintenanceGC` (success) | `maintenance.GcResult` |
+| `maintenanceGC` (success) | `maintenance.GcResult` (`removedSessions` replaces `removedGrants`; `removedUploads` is unchanged) |
 | `maintenanceGC` (partial) | `gcPartialResponse` |
 
 Both manifest endpoints set `Cache-Control: no-store`, return no URLs,
@@ -121,6 +121,15 @@ Successful tus completion is not JSON: the final response carries
 `X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. These are
 metadata, not credentials; the asset remains unreferenced until the app writes a
 reference.
+
+Upload concurrency, expiry, and capability-binding errors reuse the existing
+`errorResponse` (`{"error":"..."}`) envelope with no additional fields: session
+caps return `429 too_many_active_uploads`, global session/stream capacity
+returns `503 upload_capacity_exhausted`, and capability-binding/expiry errors
+return `403 upload_grant_reused`, `403 upload_grant_mismatch`, `410
+upload_expired`, `400 concatenation_unsupported`, or `404 not_found`. Capacity
+responses may include an integer delta-seconds `Retry-After` header (at least
+`1`, capped at `300`; the internal service profile uses `1`).
 
 ### Allowed dynamic maps
 

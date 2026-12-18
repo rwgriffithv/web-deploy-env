@@ -691,6 +691,9 @@ func TestTusExpirationSweep(t *testing.T) {
 	if err := os.Chtimes(infoPath, old, old); err != nil {
 		t.Fatal(err)
 	}
+	if err := e.server.db.BackdateUploadSessionCreated(context.Background(), id, old); err != nil {
+		t.Fatal(err)
+	}
 
 	response, payload := e.api(t, http.MethodPost, "/media/api/v1/maintenance/gc", nil)
 	if response.StatusCode != http.StatusOK {
@@ -699,6 +702,9 @@ func TestTusExpirationSweep(t *testing.T) {
 	body := decode(t, payload)
 	if body["removedUploads"].(float64) < 1 {
 		t.Fatalf("removedUploads = %v", body["removedUploads"])
+	}
+	if _, ok := body["removedSessions"]; !ok {
+		t.Fatalf("removedSessions missing: %v", body)
 	}
 	if _, err := os.Stat(infoPath); !os.IsNotExist(err) {
 		t.Fatalf("expired info file remains: %v", err)
@@ -765,7 +771,7 @@ func TestStatsAndGC(t *testing.T) {
 		t.Fatalf("gc = %d %s", response.StatusCode, payload)
 	}
 	gc := decode(t, payload)
-	for _, key := range []string{"purgedAssets", "purgedBlobs", "removedFiles", "removedGrants", "removedUploads", "removedTmp", "missingFiles"} {
+	for _, key := range []string{"purgedAssets", "purgedBlobs", "removedFiles", "removedSessions", "removedUploads", "removedTmp", "missingFiles"} {
 		if _, ok := gc[key]; !ok {
 			t.Fatalf("gc missing %q: %v", key, gc)
 		}

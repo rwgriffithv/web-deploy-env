@@ -166,3 +166,56 @@ func TestSeedsOnlyFirstBoot(t *testing.T) {
 		t.Fatal("existing setting was overwritten by a seed")
 	}
 }
+
+func TestUploadLimitDefaultsAndSeeds(t *testing.T) {
+	policy, _ := newSettings(t, nil, nil)
+	defaults := map[string]int{
+		"tus_expiration_hours":           1,
+		"upload_sessions_per_subject":    3,
+		"upload_sessions_total":          128,
+		"upload_stream_concurrency":      8,
+		"upload_rate_mb_per_min":         120,
+		"upload_rate_burst_mb":           32,
+		"upload_service_sessions":        4,
+		"upload_service_rate_mb_per_min": 240,
+		"upload_service_rate_burst_mb":   64,
+		"upload_session_retention_hours": 168,
+	}
+	for key, want := range defaults {
+		if got := policy.Get(key); got != want {
+			t.Fatalf("default %s = %d, want %d", key, got, want)
+		}
+	}
+	if _, ok := definition("upload_grant_grace_hours"); ok {
+		t.Fatal("removed grant grace setting is still defined")
+	}
+
+	seeded, _ := newSettings(t, nil, map[string]string{
+		"tus_expiration_hours":           "2",
+		"upload_sessions_per_subject":    "5",
+		"upload_sessions_total":          "200",
+		"upload_stream_concurrency":      "4",
+		"upload_rate_mb_per_min":         "90",
+		"upload_rate_burst_mb":           "10",
+		"upload_service_sessions":        "6",
+		"upload_service_rate_mb_per_min": "180",
+		"upload_service_rate_burst_mb":   "20",
+		"upload_session_retention_hours": "24",
+	})
+	for key, want := range map[string]int{
+		"tus_expiration_hours":           2,
+		"upload_sessions_per_subject":    5,
+		"upload_sessions_total":          200,
+		"upload_stream_concurrency":      4,
+		"upload_rate_mb_per_min":         90,
+		"upload_rate_burst_mb":           10,
+		"upload_service_sessions":        6,
+		"upload_service_rate_mb_per_min": 180,
+		"upload_service_rate_burst_mb":   20,
+		"upload_session_retention_hours": 24,
+	} {
+		if got := seeded.Get(key); got != want {
+			t.Fatalf("seed %s = %d, want %d", key, got, want)
+		}
+	}
+}

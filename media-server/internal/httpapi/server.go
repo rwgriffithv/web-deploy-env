@@ -31,6 +31,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/token"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/transcode"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/tus"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/uploadguard"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
 )
 
@@ -43,6 +44,7 @@ type Server struct {
 	variants *variants.Generator
 	ingest   *ingest.Service
 	tus      *tus.Service
+	guard    *uploadguard.Guard
 	limiter  *ratelimit.Limiter
 	counters *metrics.Counters
 	locks    *storage.HashLocks
@@ -89,8 +91,13 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	engine := transcode.NewEngine()
 	ingestService := ingest.New(fileStorage, db, cfg, policy, sem, locks, engine)
 	ingestService.SetLogger(logger)
-	tusService, err := tus.New(cfg, db, fileStorage, policy, ingestService, counters, verifier, logger)
+	guard := uploadguard.New(db, policy)
+	tusService, err := tus.New(cfg, db, fileStorage, policy, ingestService, counters, guard, verifier, logger)
 	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := tusService.ReconcileStartup(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -120,6 +127,7 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 		variants:      variants.NewGenerator(fileStorage, db, cfg.MaxPixels, policy, sem, counters, locks),
 		ingest:        ingestService,
 		tus:           tusService,
+		guard:         guard,
 		limiter:       ratelimit.New(),
 		counters:      counters,
 		locks:         locks,
@@ -157,13 +165,14 @@ func (s *Server) Capabilities() transcode.Capabilities {
 // loop. The worker runs even when gc_interval_hours=0.
 func (s *Server) StartMaintenance(ctx context.Context) {
 	s.runner = maintenance.Start(ctx, maintenance.Deps{
-		DB:                    s.db,
-		Storage:               s.storage,
-		Settings:              s.settings,
-		Flight:                s.flight,
-		Locks:                 s.locks,
-		CleanUpExpiredUploads: s.tus.CleanUpExpiredUploads,
-		Logger:                s.logger,
+		DB:                   s.db,
+		Storage:              s.storage,
+		Settings:             s.settings,
+		Flight:               s.flight,
+		Locks:                s.locks,
+		SweepUploads:         s.tus.SweepUploads,
+		AuthClockSkewSeconds: s.cfg.AuthClockSkewSeconds,
+		Logger:               s.logger,
 	}, s.logger)
 }
 
@@ -352,6 +361,9 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.As(err, &apiErr) {
 		if apiErr.Status == http.StatusServiceUnavailable {
 			s.counters.Overloaded().Add(1)
+		}
+		if apiErr.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfter))
 		}
 		s.writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Message})
 		return

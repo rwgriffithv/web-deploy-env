@@ -114,10 +114,11 @@ Every service — auth, media, speech, and the parent app alike — initializes 
 | **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
 | **3. Seed content** | The parent project | Application-meaningful initial data: the first-party client and capability-contract registrations, the first admin account + app roles from `.env.seed` credentials, and the optional active interrupt profile, created by a one-shot seed job. `deploy.sh` runs it after auth, media, and speech health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
 
-The media service schema is **fresh-data only**: the unified `derivatives`
-schema checks `PRAGMA user_version` at startup and rejects old/unknown media
-databases with an explicit fresh-data message (no migration or backfill). Wipe
-`HOST_MEDIA_DATA_DIR` or restore a backup created in the new shape before
+The media service schema is **fresh-data only**: startup validates the exact
+current user-table set (including `upload_sessions`) with no schema version
+tracking, and rejects old/unknown media databases with an explicit fresh-data
+message (no migration or backfill). Wipe
+`HOST_MEDIA_DATA_DIR` or restore a backup created in the current shape before
 deploying a revision that changes the media schema.
 
 The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping the first-party client, contracts, first admin and roles, and optional active profile from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.

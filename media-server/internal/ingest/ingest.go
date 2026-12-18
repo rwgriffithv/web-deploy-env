@@ -46,6 +46,9 @@ type Options struct {
 	OriginalName string
 	Visibility   store.Visibility
 	AllowedKinds []store.MediaKind
+	// UploadSessionID is the durable upload ledger row completed by this
+	// ingest. Empty keeps the legacy direct-ingest path for internal tests.
+	UploadSessionID string
 }
 
 type Service struct {
@@ -700,12 +703,15 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 			OriginalName: cleanName(options.OriginalName),
 			Visibility:   options.Visibility,
 		},
-		Transcodes:     transcodes,
-		Posters:        posterPlans(posters),
-		PublishPosters: publishPosterKeys,
-		Publish:        publish,
-		QueueLimits:    queueLimits,
-		MaxTotalBytes:  maxTotalBytes,
+		Transcodes:       transcodes,
+		Posters:          posterPlans(posters),
+		PublishPosters:   publishPosterKeys,
+		Publish:          publish,
+		QueueLimits:      queueLimits,
+		MaxTotalBytes:    maxTotalBytes,
+		SessionID:        options.UploadSessionID,
+		UploadExpiration: time.Duration(s.settings.Get("tus_expiration_hours")) * time.Hour,
+		Now:              time.Now(),
 	})
 	if err != nil {
 		for _, destination := range published {

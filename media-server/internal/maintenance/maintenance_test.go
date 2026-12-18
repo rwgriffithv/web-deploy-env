@@ -270,7 +270,7 @@ func TestReclaimsOrphanedBlob(t *testing.T) {
 func TestRunsUploadSweep(t *testing.T) {
 	deps := newDeps(t)
 	calls := 0
-	deps.CleanUpExpiredUploads = func() (int, error) {
+	deps.SweepUploads = func(context.Context) (int, error) {
 		calls++
 		return 3, nil
 	}
@@ -285,7 +285,7 @@ func TestRunsUploadSweep(t *testing.T) {
 
 func TestTaskFailureDoesNotStopOthers(t *testing.T) {
 	deps := newDeps(t)
-	deps.CleanUpExpiredUploads = func() (int, error) {
+	deps.SweepUploads = func(context.Context) (int, error) {
 		return 0, errors.New("tus unavailable")
 	}
 	stale := deps.Storage.CreateTempPath(".upload")
@@ -445,4 +445,116 @@ func TestStartStopsWithContext(t *testing.T) {
 	runner := Start(ctx, deps, deps.Logger)
 	cancel()
 	runner.Stop()
+}
+
+func admitTerminalSession(
+	t *testing.T,
+	deps Deps,
+	uploadID, jti string,
+	terminalAt time.Time,
+) {
+	t.Helper()
+	if _, err := deps.DB.AdmitUploadSession(context.Background(), store.UploadAdmissionRequest{
+		UploadID: uploadID, GrantJTI: &jti, Principal: "user:retention",
+		DeclaredBytes: 10, MaxPrincipalSessions: 10, MaxTotalSessions: 10,
+		Expiration: time.Hour, Now: terminalAt.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := deps.DB.TransitionActiveUploadSession(
+		context.Background(), uploadID, store.UploadCompleted, terminalAt,
+	); err != nil || !changed {
+		t.Fatalf("terminal transition = %v, %v", changed, err)
+	}
+}
+
+func TestSweepSessionsUsesMaxRetentionOrBindingWindow(t *testing.T) {
+	deps := newDeps(t)
+	deps.AuthClockSkewSeconds = 7200
+	if _, err := deps.Settings.Update(context.Background(), settings.Patch{
+		"upload_session_retention_hours": json.RawMessage("1"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+
+	kept := "upload-kept"
+	admitTerminalSession(t, deps, kept, "jti-kept", now.Add(-2*time.Hour))
+	removed := "upload-removed"
+	admitTerminalSession(t, deps, removed, "jti-removed", now.Add(-3*time.Hour-10*time.Second))
+
+	count, err := SweepSessions(context.Background(), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("removed sessions = %d", count)
+	}
+	if session, _ := deps.DB.GetUploadSession(context.Background(), kept); session == nil {
+		t.Fatal("session inside max(retention, ttl+skew)+1s was removed")
+	}
+	if session, _ := deps.DB.GetUploadSession(context.Background(), removed); session != nil {
+		t.Fatal("session past max(retention, ttl+skew)+1s was kept")
+	}
+}
+
+func TestSweepSessionsKeepsActiveRows(t *testing.T) {
+	deps := newDeps(t)
+	now := time.Now().UTC()
+	active := "upload-active"
+	if _, err := deps.DB.AdmitUploadSession(context.Background(), store.UploadAdmissionRequest{
+		UploadID: active, GrantJTI: nil, Principal: "service:management",
+		DeclaredBytes: 0, MaxPrincipalSessions: 4, MaxTotalSessions: 128,
+		Expiration: time.Hour, Now: now.Add(-30 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	count, err := SweepSessions(context.Background(), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("removed sessions = %d", count)
+	}
+	if session, _ := deps.DB.GetUploadSession(context.Background(), active); session == nil {
+		t.Fatal("active session was removed by retention")
+	}
+}
+
+func TestRunGCReportsSessionAndUploadRemovals(t *testing.T) {
+	deps := newDeps(t)
+	now := time.Now().UTC()
+	admitTerminalSession(t, deps, "upload-old", "jti-old", now.Add(-30*24*time.Hour))
+	deps.SweepUploads = func(context.Context) (int, error) { return 2, nil }
+
+	result, err := RunGC(context.Background(), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RemovedSessions != 1 || result.RemovedUploads != 2 {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestWorkerRunsUploadSweepWithoutWaitingForGC(t *testing.T) {
+	deps := newDeps(t)
+	calls := make(chan struct{}, 1)
+	deps.SweepUploads = func(context.Context) (int, error) {
+		select {
+		case calls <- struct{}{}:
+		default:
+		}
+		return 0, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runner := Start(ctx, deps, deps.Logger)
+	defer func() {
+		cancel()
+		runner.Stop()
+	}()
+	select {
+	case <-calls:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker loop did not run the upload sweep at startup")
+	}
 }

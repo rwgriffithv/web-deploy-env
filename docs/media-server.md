@@ -4,13 +4,16 @@ The shared media service for every site deployed with `web-deploy-env`. One cont
 
 ## Fresh data requirement
 
-This revision replaces the old `variants`/single-file schema with a unified
-`derivatives` job/plan model and canonical blob metadata. The service owns a
-fresh current schema (`PRAGMA user_version = 1`) and checks it at startup. An
-old or unknown media database is rejected with an explicit "fresh media data
-required" error; there is no migration, compatibility read, or backfill. Deploy
-against a fresh `HOST_MEDIA_DATA_DIR` (or restore a backup created in the new
-shape) before starting this revision.
+The media service owns a fresh current schema with no schema version tracking.
+At startup it queries the user-table set
+(`sqlite_master` excluding `sqlite_%`): an empty database is initialized, and a
+database with exactly the current tables (`blobs`, `assets`, `asset_refs`,
+`derivatives`, `settings`, `upload_sessions`, `file_deletions`) is accepted. Any
+other shape — an old table such as `upload_grants`, a missing table, or an
+unexpected extra user table — is rejected with an explicit "fresh media data
+required" error. There is no migration, compatibility read, alias, or backfill.
+Deploy against a fresh `HOST_MEDIA_DATA_DIR` (or restore a backup created in the
+current shape) before starting a revision that changes the media schema.
 
 ## Quick start
 
@@ -133,8 +136,18 @@ New or changed first-boot settings seeds:
 | `MEDIA_VIDEO_MAX_LONG_EDGE` | `video_max_long_edge` | 3840 | 320–7680 | pixels | Max input video display long edge (post-rotation) |
 | `MEDIA_VIDEO_MAX_SHORT_EDGE` | `video_max_short_edge` | 2160 | 240–4320 | pixels | Max input video display short edge (post-rotation) |
 | `MEDIA_AUDIO_MAX_DURATION_SECONDS` | `audio_max_duration_seconds` | 600 | 1–3600 | seconds | Input audio duration cap |
+| `MEDIA_TUS_EXPIRATION_HOURS` | `tus_expiration_hours` | 1 | 1–720 | hours | Upload-session lifetime from creation |
+| `MEDIA_UPLOAD_SESSIONS_PER_SUBJECT` | `upload_sessions_per_subject` | 3 | 1–64 | sessions | Active capability uploads per `grant.Subject` |
+| `MEDIA_UPLOAD_SESSIONS_TOTAL` | `upload_sessions_total` | 128 | 1–100000 | sessions | Active upload sessions across all principals |
+| `MEDIA_UPLOAD_STREAM_CONCURRENCY` | `upload_stream_concurrency` | 8 | 1–256 | streams | Concurrent byte-transfer bodies |
+| `MEDIA_UPLOAD_RATE_MB_PER_MIN` | `upload_rate_mb_per_min` | 120 | 1–10240 | MB/min | Sustained capability byte rate per subject |
+| `MEDIA_UPLOAD_RATE_BURST_MB` | `upload_rate_burst_mb` | 32 | 1–10240 | MB | Capability burst allowance |
+| `MEDIA_UPLOAD_SERVICE_SESSIONS` | `upload_service_sessions` | 4 | 1–64 | sessions | Active internal service uploads |
+| `MEDIA_UPLOAD_SERVICE_RATE_MB_PER_MIN` | `upload_service_rate_mb_per_min` | 240 | 1–10240 | MB/min | Sustained internal service byte rate |
+| `MEDIA_UPLOAD_SERVICE_RATE_BURST_MB` | `upload_service_rate_burst_mb` | 64 | 1–10240 | MB | Internal service burst allowance |
+| `MEDIA_UPLOAD_SESSION_RETENTION_HOURS` | `upload_session_retention_hours` | 168 | 1–8760 | hours | Terminal session/binding retention |
 
-The settings API reports each setting's effective default/range and unit, and seeds remain documented in `.env.media.example`.
+The settings API reports each setting's effective default/range and unit, and seeds remain documented in `.env.media.example`. Upload limits use two fixed, code-owned profiles: capability subjects (keyed by the verified `grant.Subject`) and the fixed internal principal `service:management`. There is no configurable principal-pattern matching or per-principal override; service-profile values never alter capability limits, and buckets are independent.
 
 `MEDIA_MAX_UPLOAD_MB` appears in two files with two scopes:
 
@@ -151,7 +164,7 @@ Capability verification configuration:
 - `AUTH_JWKS_URL` optionally overrides the internal JWKS URL. The default is `${AUTH_SERVICE_URL}/auth/api/v1/jwks.json`, not the issuer-derived `jwksUrl`.
 - `MEDIA_AUTH_CLOCK_SKEW_SECONDS` defaults to `60` (range 0–300).
 - `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. Set the same value in `.env.seed`; the deployment seed fails before registration when a purpose requires introspection and the verifier secret is absent. The current media contract verifies locally.
-- The read lifetime cap is the live `private_url_ttl` setting. The upload lifetime cap is `upload_grant_max_ttl`. `upload_grant_grace_hours` controls binding-row cleanup. Environment values seed these settings on first boot; the database wins afterwards. Lowering either TTL cap immediately invalidates already-issued tokens whose original lifetime exceeds the new cap, even before their `exp`.
+- The read lifetime cap is the live `private_url_ttl` setting. The upload lifetime cap is `upload_grant_max_ttl`. Terminal upload-session rows (including consumed capability `jti` bindings) are retained for `max(upload_session_retention_hours, upload_grant_max_ttl + MEDIA_AUTH_CLOCK_SKEW_SECONDS) + 1 s`; active rows are never removed by retention. Environment values seed these settings on first boot; the database wins afterwards. Lowering either TTL cap immediately invalidates already-issued tokens whose original lifetime exceeds the new cap, even before their `exp`.
 
 Media starts and serves public reads even when auth is down. Capability-protected operations fail closed with `503 auth_unavailable` until issuer/JWKS discovery succeeds; a warm JWKS cache continues to verify until it expires.
 
@@ -178,9 +191,13 @@ of derivative plans/rows/file names/statuses; each row carries blob id,
 variant, format, role (`image`, `poster`, `video`, `audio`), status
 (`pending`, `running`, `ready`, `failed`), MIME, video/audio codecs, nullable
 dimensions/duration/size, attempts, last error, claim token/timestamp, and
-timestamps. `file_deletions` is the durable unlink outbox with kinds `original`
-and `derivative`; only ready rows enqueue derivative deletions. `PRAGMA
-user_version` is checked at open before any schema access.
+timestamps. `upload_sessions` is the durable upload ledger: `upload_id`, nullable unique
+`grant_jti` (internal service uploads store `NULL`), principal, declared and
+received bytes, state (`active`, `completed`, `failed`, `aborted`, `expired`),
+and timestamps. `file_deletions` is the durable unlink outbox with kinds
+`original` and `derivative`; only ready rows enqueue derivative deletions.
+Startup validates the exact current user-table set before any schema access; no
+schema version number is read or written.
 
 ### Blobs, assets, and references
 
@@ -268,11 +285,17 @@ Upload metadata (`Upload-Metadata`): `filename`, required `visibility`, and opti
 
 - Media rejects a length above the lower of the claim's `max_bytes` and the live `max_upload_mb` setting (`413 upload_too_large`).
 - `visibility` must be present and must equal the claim; `kind`, when claimed, must be present and match. A mismatch returns `403 upload_claim_mismatch` before ingest. The claimed kind is also enforced against the resolved sniffed/probed kind during ingest (`415 unsupported_media_kind`).
-- The capability is verified on every create/PATCH/HEAD/DELETE request. Its `jti` is claimed by the first upload it creates and bound to that upload; reuse returns `403 upload_grant_reused`, and a different `jti` on an existing upload returns `403 upload_grant_mismatch`.
-- A capability must cover the whole upload session. Resuming after expiry requires a fresh upload, not a silently extended token.
+- The capability is verified on every create/PATCH/HEAD/DELETE request. Its `jti` is claimed by the first upload it creates and bound to that upload; reuse returns `403 upload_grant_reused`, and a different/absent binding on an existing upload returns `403 upload_grant_mismatch`.
+- A capability must cover the whole upload session. Resuming after expiry requires a fresh upload, not a silently extended token. An active session at or past `tus_expiration_hours` (measured from `created_at`), or a session already marked `expired`, returns `410 upload_expired`; terminal `completed`/`failed`/`aborted` rows return `404 not_found`.
+- Admission enforces three durable caps before the tus resource is created: `upload_sessions_per_subject` per capability `grant.Subject` (`429 too_many_active_uploads`, bounded `Retry-After`), `upload_sessions_total` (`503 upload_capacity_exhausted`), and storage quota including other active reservations (`507 storage_quota_exceeded`). The internal route uses the fixed `service:management` profile (`upload_service_sessions`; `429` with `Retry-After: 1`). Expired-by-time rows stop counting immediately even while a deferred transition or in-flight request keeps their state `active`.
+- Byte transfers share `upload_stream_concurrency` nonblocking slots; a full slot returns `503 upload_capacity_exhausted` with `Retry-After: 1` before any session row is inserted for creation-with-upload. Body reads are capped at 32 KiB and paced by a per-profile FIFO token bucket (`upload_rate_mb_per_min`/`upload_rate_burst_mb` for capability subjects, service values for internal uploads) with read-deadline refresh. HEAD, DELETE, and metadata-only POSTs take no stream slot and no tokens. The slot is released at body EOF/error before synchronous ingest.
+- Only `creation`, `creation-with-upload`, and `termination` are advertised. Any POST carrying `Upload-Concat` is rejected as `400 concatenation_unsupported`; concatenation and deferred length are not registered.
+- tusd uses a completion-safe in-memory locker: a competing same-upload request can interrupt an in-progress PATCH (`400 ERR_UPLOAD_INTERRUPTED`, resumable from the reported offset), but `requestRelease` is suppressed once the finish/ingest hook starts, so completion cannot be canceled mid-ingest. Lock acquisition waits up to 60 s (`500 ERR_LOCK_TIMEOUT` after that).
+- Failed creates burn the capability: if tusd cannot create the resource after the session row is inserted, the row is CASed `active -> failed`; retrying the same `jti` returns `403 upload_grant_reused`. Ingest failure CASes the session `failed`; successful ingest CASes `active -> completed` and releases its reservation atomically. DELETE transitions `active -> aborted` only after tusd returns `204`.
+- **Quota-squatting risk (accepted):** a capability client can create sessions declaring up to `max_upload_mb` and send zero bytes. The worst case is bounded by `upload_sessions_total × max_upload_mb` (12.8 GB at defaults) for at most `tus_expiration_hours` (1 h at defaults). No extra mitigation is implemented; expiry and the global session cap bound it.
 - Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized/probed, hashed, and stored; video posters are generated synchronously. Slow video/audio derivatives are enqueued behind the bounded worker classes.
 - Successful completion returns the created asset metadata as `X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. The asset is still unreferenced; the app publishes it by creating a reference through the management API.
-- A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 24), measured from upload creation (the tus `.info` file's mtime), not from the last chunk; an upload paused or resumed across that window can be reaped. The maintenance sweep also removes orphan tus binaries without `.info`.
+- A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 1), measured from upload-session creation (`created_at`), not from the last chunk; an upload paused or resumed across that window can be reaped. Expiry and file removal require an exclusive per-upload claim, so an in-flight request is never expired or unlinked underneath; a request admitted before expiry may finish and complete. The maintenance sweep also removes orphan tus binaries without `.info` and terminal session files.
 
 Accepted input formats are images (JPEG, PNG, WebP, AVIF), video containers (MP4, WebM, QuickTime), audio (MP3, Ogg, WAV, audio-only WebM, MP4/M4A, FLAC), and documents on the built-in allowlist (PDF, plain text). `MEDIA_ALLOWED_MIME` overrides the allowlist but never permits SVG or GIF. Ingest errors are typed:
 
@@ -435,12 +458,12 @@ The maintenance tasks are independent; one failure does not stop the others:
 | Reclaim orphan blobs | Crash leftovers with no asset rows | `orphan_grace_hours` |
 | Drain file deletions | Retry durable unlinks with bounded backoff; cancel the unlink if the hash was re-ingested | outbox backoff |
 | Reconcile files | Walk originals and derivatives; remove invalid-path derivative files immediately and unowned derivative files regardless of mtime; remove original files with no blob row older than the grace | `orphan_grace_hours` |
-| Sweep uploads | Expired tus uploads (measured from creation) and orphan tus binaries without `.info` | `tus_expiration_hours` |
-| Sweep grants | Stale single-upload capability bindings | `upload_grant_grace_hours` |
+| Sweep uploads | Expire abandoned sessions, reconcile missing `.info` past a 60 s grace, and remove terminal/expired tus files under exclusive per-upload claims; orphan tus binaries without a session are removed after the expiry window | `tus_expiration_hours` |
+| Sweep sessions | Delete terminal `upload_sessions` rows past `max(upload_session_retention_hours, upload_grant_max_ttl + clock skew) + 1 s`; active rows are never deleted | `upload_session_retention_hours` |
 | Sweep temp files | Abandoned non-tus temporary files | `temp_file_grace_hours` |
 | Diagnose missing files | Report live assets whose original is absent; mark ready derivative rows whose file is missing as `failed` with diagnostics; never deletes metadata | — |
 
-The result reports `failedFiles`, `removedOrphanFiles`, and `missingFiles` (plus purged counts, removed files/grants/uploads/temp). `GET /media/api/v1/stats` exposes the last run, last success, failure count, derivative status counts/bytes, pending file deletions, and reference count. `POST /media/api/v1/maintenance/gc` remains available on the internal API for manual runs and returns partial results with errors.
+The result reports `failedFiles`, `removedOrphanFiles`, `removedSessions`, `removedUploads`, and `missingFiles` (plus purged counts and removed files/temp). The upload sweep also runs on the deletion worker's 45 s cadence (immediately at startup and on each tick), so abandoned uploads do not wait for `gc_interval_hours`. `GET /media/api/v1/stats` exposes the last run, last success, failure count, derivative status counts/bytes, pending file deletions, and reference count. `POST /media/api/v1/maintenance/gc` remains available on the internal API for manual runs and returns partial results with errors.
 
 ### Durability
 
@@ -476,8 +499,8 @@ JWT/JWKS/capability/contract primitives used by the Go services.
 7. **Use tus for uploads that may exceed the edge limit.** Ask auth for a `media_upload` capability with the byte cap, visibility, and optional kind, then let the client send chunks.
 8. **Reference assets explicitly.** Persist an `asset_refs` key for every place the asset is used, with your own ownership/ACL fields in the opaque payload if useful. An upload without a reference is unpublished and expires. Replacing a reference is atomic; removing the last reference starts retention instead of deleting bytes immediately.
 9. **Fetch manifests server-side and validate them.** Use `GET /media/api/v1/manifests/:id` or the bounded batch endpoint, map the plan to `<picture>`, `<video>`, `<audio>`, or download UI, and pass private URL-builder callbacks that share one capability. Do not call the media management API from browser components.
-10. **Handle backpressure explicitly.** `429` (rate limit), `503` (transform/transcode queue full, pipeline unavailable, or auth unavailable), `507` (storage quota), `422` (validation/limits/HDR/decode), and `413` (too large) are expected states; show a clear error and retry later rather than crashing the request.
-11. **Rate-limit per user, not only per IP.** The media server sees every request from your app as one IP, so per-IP limits there are a backstop. Apply per-user/per-account limits in your app before requesting capabilities.
+10. **Handle backpressure explicitly.** `429` (rate limit or `too_many_active_uploads`), `503` (transform/transcode queue full, `upload_capacity_exhausted`, pipeline unavailable, or auth unavailable), `507` (storage quota), `422` (validation/limits/HDR/decode), and `413` (too large) are expected states; show a clear error and respect `Retry-After` on 429/503 capacity errors rather than crashing the request.
+11. **Rate-limit per user, not only per IP.** The media server enforces fixed-profile upload session and byte-rate limits keyed by the verified capability `Subject` (plus the fixed `service:management` internal profile), with no configurable per-principal patterns. Your app still authorizes uploads and applies its own per-user/per-account quotas; the media per-IP request limiter remains a flood backstop.
 
 A minimal server-side flow:
 
@@ -567,8 +590,10 @@ or dual-read mode.
 
 - **Schema:** `variants` is replaced by `derivatives` (row identity, role,
   status, MIME/codecs, metadata, attempts, claim identity), blobs carry
-  canonical MIME/ext/dimensions/duration/kind, and outbox deletion kinds are
-  `original`/`derivative`. `PRAGMA user_version` rejects old/unknown databases
+  canonical MIME/ext/dimensions/duration/kind, outbox deletion kinds are
+  `original`/`derivative`, and `upload_grants` is replaced by
+  `upload_sessions`. Startup validates the exact current user-table set (no
+  schema version number or version tracking) and rejects old/unknown databases
   with a fresh-data message. Wipe `HOST_MEDIA_DATA_DIR` or restore a matching
   backup before deploying.
 - **Media formats:** image/posters are AVIF → WebP → JPEG (responsive variants
@@ -587,10 +612,12 @@ or dual-read mode.
   no URLs/tokens/paths). Pending/running/failed/missing derivative reads return
   `404 not_found` with `no-store`. Stats expose derivative status counts/bytes.
   Reference payloads remain opaque and app-owned; the demo stores `{}`.
-- **Config:** `MEDIA_POSTER_QUALITY` is removed; quality comes from a fixed
-  code-owned profile table. New first-boot seeds configure video/audio workers,
-  queue caps, duration/edge limits, and transform labels. Old settings keys
-  from prior schemas are not migrated.
+- **Config:** `MEDIA_POSTER_QUALITY` and `MEDIA_UPLOAD_GRANT_GRACE_HOURS` are
+  removed; quality comes from a fixed code-owned profile table and session
+  retention uses `MEDIA_UPLOAD_SESSION_RETENTION_HOURS`. New first-boot seeds
+  configure video/audio workers, queue caps, duration/edge limits, transform
+  labels, upload session/stream limits, and capability/service byte pacing.
+  Old settings keys from prior schemas are not migrated.
 - **Client:** manifests + strict runtime guards replace reference payload file
   selection; server-first `<picture>`/`<video>`/`<audio>` components render
   responsive/fallback sources, poster chains, statuses, and bounded status

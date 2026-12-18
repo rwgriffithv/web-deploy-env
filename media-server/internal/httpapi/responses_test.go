@@ -202,13 +202,13 @@ func TestMediaReferenceAndGCResponseStructs(t *testing.T) {
 
 	t.Run("gcPartialResponse", func(t *testing.T) {
 		object := marshalToObject(t, gcPartialResponse{
-			Result: maintenance.GcResult{PurgedAssets: 1, RemovedGrants: 2},
+			Result: maintenance.GcResult{PurgedAssets: 1, RemovedSessions: 2},
 			Errors: []string{"boom"},
 		})
 		wantKeys(t, "gcPartialResponse", object, "result", "errors")
 		wantKeys(t, "result", decodeObjectRaw(t, object["result"]),
 			"purgedAssets", "purgedBlobs", "removedFiles", "failedFiles",
-			"removedOrphanFiles", "removedGrants", "removedUploads", "removedTmp",
+			"removedOrphanFiles", "removedSessions", "removedUploads", "removedTmp",
 			"missingFiles")
 		if got := rawKind(object["errors"]); got != "array" {
 			t.Fatalf("errors kind = %s, want array", got)
@@ -219,7 +219,7 @@ func TestMediaReferenceAndGCResponseStructs(t *testing.T) {
 		object := marshalToObject(t, maintenance.GcResult{})
 		wantKeys(t, "GcResult", object,
 			"purgedAssets", "purgedBlobs", "removedFiles", "failedFiles",
-			"removedOrphanFiles", "removedGrants", "removedUploads", "removedTmp",
+			"removedOrphanFiles", "removedSessions", "removedUploads", "removedTmp",
 			"missingFiles")
 	})
 }

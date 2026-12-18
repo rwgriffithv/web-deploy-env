@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 var (
@@ -337,14 +338,17 @@ func (s *Store) PublishImageDerivative(ctx context.Context, request PublishImage
 // lock. If the transaction later fails, the caller removes any files published
 // by its callback.
 type IngestRequest struct {
-	Blob           NewBlob
-	Asset          NewAsset
-	Transcodes     []NewDerivative
-	Posters        []NewDerivative
-	PublishPosters map[string]bool
-	Publish        func() error
-	QueueLimits    map[string]int
-	MaxTotalBytes  int64
+	Blob             NewBlob
+	Asset            NewAsset
+	Transcodes       []NewDerivative
+	Posters          []NewDerivative
+	PublishPosters   map[string]bool
+	Publish          func() error
+	QueueLimits      map[string]int
+	MaxTotalBytes    int64
+	SessionID        string
+	UploadExpiration time.Duration
+	Now              time.Time
 }
 
 // DerivativeKey is the stable map key for one blob's (variant, format) row.
@@ -358,8 +362,31 @@ func posterKey(variant, format string) string {
 
 // AdmitIngest atomically admits an asset and its planned derivatives.
 func (s *Store) AdmitIngest(ctx context.Context, request IngestRequest) (*MediaRow, error) {
+	now := request.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
 	var row *MediaRow
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if request.SessionID != "" {
+			result, err := tx.ExecContext(ctx,
+				`UPDATE upload_sessions
+				 SET state = 'completed', updated_at = ?
+				 WHERE upload_id = ? AND state = 'active'`,
+				formatUploadTimestamp(now), request.SessionID,
+			)
+			if err != nil {
+				return err
+			}
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if changed == 0 {
+				return ErrUploadSessionNotActive
+			}
+		}
+
 		existingBlob, err := getBlobTx(ctx, tx, request.Blob.ID)
 		if err != nil {
 			return err
@@ -437,7 +464,19 @@ func (s *Store) AdmitIngest(ctx context.Context, request IngestRequest) (*MediaR
 			if err != nil {
 				return err
 			}
-			if usage+additions > request.MaxTotalBytes {
+			var reserved int64
+			if request.UploadExpiration > 0 {
+				reserved, err = reservedUploadBytesTx(ctx, tx,
+					formatUploadTimestamp(now.Add(-request.UploadExpiration)))
+			} else {
+				err = tx.QueryRowContext(ctx,
+					"SELECT COALESCE(SUM(declared_bytes), 0) FROM upload_sessions WHERE state = 'active'",
+				).Scan(&reserved)
+			}
+			if err != nil {
+				return err
+			}
+			if usage+reserved+additions > request.MaxTotalBytes {
 				return ErrStorageQuotaExceeded
 			}
 		}

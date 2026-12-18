@@ -459,32 +459,6 @@ func TestConcurrentReferenceReplacementConverges(t *testing.T) {
 	}
 }
 
-func TestUploadGrants(t *testing.T) {
-	db := openTestStore(t)
-	claimed, err := db.ClaimUploadGrant(context.Background(), "jti-1", "upload-1")
-	if err != nil || !claimed {
-		t.Fatalf("claim: %v, %v", claimed, err)
-	}
-	again, err := db.ClaimUploadGrant(context.Background(), "jti-1", "upload-2")
-	if err != nil || again {
-		t.Fatalf("second claim should fail: %v, %v", again, err)
-	}
-	bound, found, err := db.GetUploadGrant(context.Background(), "jti-1")
-	if err != nil || !found || bound != "upload-1" {
-		t.Fatalf("get grant: %q, %v, %v", bound, found, err)
-	}
-	if _, found, _ := db.GetUploadGrant(context.Background(), "missing"); found {
-		t.Fatal("missing grant reported found")
-	}
-	if _, err := db.db.Exec("UPDATE upload_grants SET created_at = '2000-01-01T00:00:00.000Z'"); err != nil {
-		t.Fatal(err)
-	}
-	removed, err := db.CleanupUploadGrants(context.Background(), 7)
-	if err != nil || removed != 1 {
-		t.Fatalf("cleanup: %d, %v", removed, err)
-	}
-}
-
 func TestSettingsAndCounters(t *testing.T) {
 	db := openTestStore(t)
 	if value, err := db.GetSetting(context.Background(), "missing"); err != nil || value != nil {

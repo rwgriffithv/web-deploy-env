@@ -205,3 +205,45 @@ func TestWhitespaceAndBoolNormalization(t *testing.T) {
 		t.Fatal("expected unknown boolean to fall back to the default")
 	}
 }
+
+func TestUploadSessionSeedEnvNames(t *testing.T) {
+	cfg, err := Load(getenv(map[string]string{
+		"MEDIA_DATA_DIR":                       "/data/media",
+		"MEDIA_DB_PATH":                        "/data/media.db",
+		"MEDIA_TUS_DIR":                        "/data/tus",
+		"MEDIA_TUS_EXPIRATION_HOURS":           "2",
+		"MEDIA_UPLOAD_SESSIONS_PER_SUBJECT":    "5",
+		"MEDIA_UPLOAD_SESSIONS_TOTAL":          "200",
+		"MEDIA_UPLOAD_STREAM_CONCURRENCY":      "4",
+		"MEDIA_UPLOAD_RATE_MB_PER_MIN":         "90",
+		"MEDIA_UPLOAD_RATE_BURST_MB":           "10",
+		"MEDIA_UPLOAD_SERVICE_SESSIONS":        "6",
+		"MEDIA_UPLOAD_SERVICE_RATE_MB_PER_MIN": "180",
+		"MEDIA_UPLOAD_SERVICE_RATE_BURST_MB":   "20",
+		"MEDIA_UPLOAD_SESSION_RETENTION_HOURS": "24",
+		"MEDIA_UPLOAD_GRANT_GRACE_HOURS":       "60",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"tus_expiration_hours":           "2",
+		"upload_sessions_per_subject":    "5",
+		"upload_sessions_total":          "200",
+		"upload_stream_concurrency":      "4",
+		"upload_rate_mb_per_min":         "90",
+		"upload_rate_burst_mb":           "10",
+		"upload_service_sessions":        "6",
+		"upload_service_rate_mb_per_min": "180",
+		"upload_service_rate_burst_mb":   "20",
+		"upload_session_retention_hours": "24",
+	}
+	for key, value := range want {
+		if cfg.SettingsSeeds[key] != value {
+			t.Fatalf("seed %s = %q, want %q", key, cfg.SettingsSeeds[key], value)
+		}
+	}
+	if _, ok := cfg.SettingsSeeds["upload_grant_grace_hours"]; ok {
+		t.Fatal("removed grant grace env must not be seeded")
+	}
+}

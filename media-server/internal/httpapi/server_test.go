@@ -30,16 +30,26 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+	return newEnvWith(t, nil)
+}
+
+func newEnvWith(t *testing.T, overrides map[string]string) *env {
+	t.Helper()
 	dir := t.TempDir()
 	values := map[string]string{
-		"MEDIA_DATA_DIR":      filepath.Join(dir, "media"),
-		"MEDIA_DB_PATH":       filepath.Join(dir, "sqlite", "media.db"),
-		"MEDIA_TUS_DIR":       filepath.Join(dir, "tus"),
-		"MEDIA_API_TOKEN":     apiToken,
-		"MEDIA_MAX_UPLOAD_MB": "1",
+		"MEDIA_DATA_DIR":          filepath.Join(dir, "media"),
+		"MEDIA_DB_PATH":           filepath.Join(dir, "sqlite", "media.db"),
+		"MEDIA_TUS_DIR":           filepath.Join(dir, "tus"),
+		"MEDIA_API_TOKEN":         apiToken,
+		"MEDIA_MAX_UPLOAD_MB":     "1",
+		"MEDIA_RATE_LIMIT_UPLOAD": "1000",
+		"MEDIA_RATE_LIMIT_API":    "1000",
 		// Keep uploads independent of the optional native image pipeline.
 		"MEDIA_STRIP_METADATA": "false",
 		"LOG_LEVEL":            "silent",
+	}
+	for key, value := range overrides {
+		values[key] = value
 	}
 	cfg, err := config.Load(func(name string) string { return values[name] })
 	if err != nil {
@@ -203,12 +213,29 @@ func TestSettingsContract(t *testing.T) {
 	if len(body["definitions"].([]any)) == 0 {
 		t.Fatal("missing definitions")
 	}
+	values := body["settings"].(map[string]any)
+	for key, want := range map[string]float64{
+		"tus_expiration_hours":           1,
+		"upload_sessions_per_subject":    3,
+		"upload_sessions_total":          128,
+		"upload_stream_concurrency":      8,
+		"upload_rate_mb_per_min":         120,
+		"upload_rate_burst_mb":           32,
+		"upload_service_sessions":        4,
+		"upload_service_rate_mb_per_min": 240,
+		"upload_service_rate_burst_mb":   64,
+		"upload_session_retention_hours": 168,
+	} {
+		if values[key] != want {
+			t.Fatalf("setting %s = %v, want %v", key, values[key], want)
+		}
+	}
 	definitionKeys := map[string]bool{}
 	for _, entry := range body["definitions"].([]any) {
 		definitionKeys[entry.(map[string]any)["key"].(string)] = true
 	}
 	for _, key := range []string{
-		"unreferenced_retention_days", "orphan_grace_hours", "temp_file_grace_hours", "upload_grant_grace_hours",
+		"unreferenced_retention_days", "orphan_grace_hours", "temp_file_grace_hours", "upload_session_retention_hours",
 		"video_transcode_concurrency", "video_transcode_queue", "audio_transcode_concurrency", "audio_transcode_queue",
 		"video_max_duration_seconds", "video_max_long_edge", "video_max_short_edge", "audio_max_duration_seconds",
 	} {
@@ -434,7 +461,7 @@ func assertReferenceObject(t testing.TB, label string, object map[string]json.Ra
 
 var gcResultKeys = []string{
 	"purgedAssets", "purgedBlobs", "removedFiles", "failedFiles",
-	"removedOrphanFiles", "removedGrants", "removedUploads", "removedTmp",
+	"removedOrphanFiles", "removedSessions", "removedUploads", "removedTmp",
 	"missingFiles",
 }
 

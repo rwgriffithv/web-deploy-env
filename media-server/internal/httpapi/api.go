@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/store"
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/uploadguard"
 )
 
 // maxPaginateOffset matches the TS helper's 2^53 bound in spirit but stays
@@ -96,36 +98,105 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 	default:
 		return apierr.New(400, "invalid_visibility")
 	}
+
+	uploadID, err := uploadguard.NewUploadID()
+	if err != nil {
+		return err
+	}
+	releaseRequest := s.guard.BeginRequest(uploadID)
+	defer releaseRequest()
+
+	releaseSlot, ok := s.guard.TryAcquireStream()
+	if !ok {
+		return apierr.NewRetryAfter(503, "upload_capacity_exhausted", 1)
+	}
+	paced := s.guard.Pace(
+		r.Context(), r.Body, uploadguard.ServicePrincipal, releaseSlot, refreshResponseDeadlines(w),
+	)
+	defer paced.Finish()
+
+	session, err := s.guard.AdmitInternal(r.Context(), uploadID)
+	if err != nil {
+		var apiErr *apierr.Error
+		if errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests {
+			s.counters.RateLimited().Add(1)
+		}
+		return err
+	}
+
+	failed := true
+	defer func() {
+		if failed {
+			s.failInternalUpload(r.Context(), session.UploadID)
+		}
+	}()
+
 	temp := s.storage.CreateTempPath(".upload")
 	limit := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
 	file, err := os.Create(temp)
 	if err != nil {
 		return err
 	}
-	written, copyErr := io.Copy(file, io.LimitReader(r.Body, limit+1))
+	written, copyErr := io.Copy(file, io.LimitReader(paced, limit+1))
 	closeErr := file.Close()
+	paced.Finish()
+	s.recordInternalBytes(r.Context(), session.UploadID, paced.BytesRead())
 	if copyErr != nil {
 		_ = s.storage.Remove(temp)
+		s.failInternalUpload(r.Context(), session.UploadID)
 		return copyErr
 	}
 	if closeErr != nil {
 		_ = s.storage.Remove(temp)
+		s.failInternalUpload(r.Context(), session.UploadID)
 		return closeErr
 	}
 	if written > limit {
 		_ = s.storage.Remove(temp)
+		s.failInternalUpload(r.Context(), session.UploadID)
 		return apierr.New(413, "payload_too_large")
 	}
 	media, err := s.ingest.Ingest(r.Context(), temp, ingest.Options{
-		OriginalName: filename,
-		Visibility:   visibility,
-		AllowedKinds: parseAllowedKinds(r.Header.Get("X-Allowed-Kinds")),
+		OriginalName:    filename,
+		Visibility:      visibility,
+		AllowedKinds:    parseAllowedKinds(r.Header.Get("X-Allowed-Kinds")),
+		UploadSessionID: session.UploadID,
 	})
 	if err != nil {
+		s.failInternalUpload(r.Context(), session.UploadID)
 		return err
 	}
+	failed = false
 	s.writeJSON(w, http.StatusOK, media)
 	return nil
+}
+
+func (s *Server) failInternalUpload(ctx context.Context, uploadID string) {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := s.guard.FailSession(writeCtx, uploadID); err != nil {
+		s.logger.Warn("internal upload session cleanup failed", "id", uploadID, "err", err)
+	}
+}
+
+func (s *Server) recordInternalBytes(ctx context.Context, uploadID string, delivered int64) {
+	if delivered <= 0 {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.guard.AddBytes(writeCtx, uploadID, delivered); err != nil {
+		s.logger.Warn("internal upload bytes accounting failed", "id", uploadID, "err", err)
+	}
+}
+
+func refreshResponseDeadlines(w http.ResponseWriter) func() {
+	return func() {
+		controller := http.NewResponseController(w)
+		now := time.Now()
+		_ = controller.SetReadDeadline(now.Add(60 * time.Second))
+		_ = controller.SetWriteDeadline(now.Add(120 * time.Second))
+	}
 }
 
 func (s *Server) listMedia(w http.ResponseWriter, r *http.Request) error {
