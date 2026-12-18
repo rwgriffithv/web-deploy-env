@@ -259,7 +259,7 @@ func (cache *Cache) Refresh(ctx context.Context, force bool) error {
 	if err != nil {
 		return fmt.Errorf("%w: fetch", ErrUnavailable)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusNotModified {
 		cache.mu.Lock()
 		cache.fetchedAt = now
