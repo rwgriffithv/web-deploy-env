@@ -53,12 +53,13 @@ credential.
 | `edge-anonymous` | Public reads, versioned assets | None | Immutable (content-addressed) or revalidated public cache | `/media/public/*`, `/speech/client/v1/*` |
 | `edge-capability` | Real-time media, private reads/uploads | Short-lived capability | `no-store` for private data; streaming flush | `/speech/recognition`, `/speech/synthesis`, `/media/private/*`, `/media/uploads*` |
 | `edge-public-key` | Verification keys only | None | Short public cache | `/.well-known/jwks.json` |
-| `backend-only` | Management, settings, health, refs | Service/management token | No public cache | `/auth/api/*`, `/media/api/*`, `/speech/api/*`, service `/healthz` |
+| `backend-only` | Management, settings, health, refs, message inbox/admin APIs | Service/management token and/or verified capability | No public cache | `/auth/api/*`, `/media/api/*`, `/speech/api/*`, `/message/api/*`, service `/healthz` |
 | `app/BFF` | Browser application and control plane | Session cookie + CSRF | App-owned | `/*` to the app |
 
 Exact route paths and protocol behavior belong to the service docs:
-[`auth-server.md`](auth-server.md), [`media-server.md`](media-server.md), and
-[`speech-server.md`](speech-server.md).
+[`auth-server.md`](auth-server.md), [`media-server.md`](media-server.md),
+[`speech-server.md`](speech-server.md), and
+[`message-server.md`](message-server.md).
 
 ## Decision framework
 
@@ -134,6 +135,7 @@ service-side token check, origin policy, and abuse limits.
 | **auth** | `backend-only` control plane, plus `edge-public-key` for JWKS | Owns credentials, sessions, management, and signing keys; browsers must never call it directly. Verifiers need public keys for local JWT validation. | The app is the only path for login/session actions, adding an app hop and coupling to app availability; in exchange auth has no public API or CORS surface. |
 | **media** | `edge-anonymous` public reads; `edge-capability` private reads/uploads; `backend-only` management | Public media needs CDN caching, `Range`, `HEAD`, and immutable URLs. Private media needs scoped access without the app proxying bytes. Management, references, and settings stay internal. | The public namespace is inherently public and larger than an app-only route; private access relies on capability TTL/scope and `no-store`. The app stays out of the byte path; auth remains the only signer. |
 | **speech** | `edge-capability` recognition/synthesis; `edge-anonymous` versioned client assets; `backend-only` management/health | Browser WebCodecs/WebSocket audio needs a direct, low-latency data path; the service owns the shared browser client. Management and health must stay internal. | Public WebSocket/POST and static assets broaden the edge surface; short-lived session-bound capabilities, origin checks, size/duration/rate caps, no content retention, and hidden management routes bound it. This is not a multi-tenant public API. |
+| **message** | `backend-only` capability-gated user routes and service-token admin/system routes; `/message/*` edge block returns 404 | Inbox/outbox content, forwarding addresses, and email jobs are private user data with no browser-native transport need. The app BFF calls it over the backend network and mints narrow `message_read`, `message_send`, and `message_address` capabilities. No CORS or browser client exists. | The app is the only browser path, adding an app hop for inbox/admin actions. In exchange the service has no edge surface; capabilities bound user operations per subject, the service token is admin-only, auth outage fails closed, and fixed-window principal rate limits plus body limits bound abuse. A future edge route requires a new exposure review. |
 | **app** | `app/BFF` | Owns roles, session cookies, CSRF, and capability minting; it is the browser's trusted origin and the only place that should hold service tokens. | A control-plane hop for login and capability minting; the app is not in media/audio byte paths. Availability matters for those control actions. |
 | **caddy** | Edge gateway, not an application service | Sole ingress; Cloudflare terminates TLS, while Caddy routes, applies header policy, and hides internal paths. | A misroute or header mistake affects every service; route changes need the exposure checklist. |
 | **tunnel** | Edge transport, not an application service | Outbound-only connection from the host to Cloudflare; no inbound host port. | The tunnel is the only ingress, so its health and route target are deployment-critical. |
@@ -161,5 +163,5 @@ Before adding or changing an edge-public route:
   lineage.
 - [`cloudflare-setup.md`](cloudflare-setup.md) — tunnel, TLS, and edge setup.
 - [`auth-server.md`](auth-server.md), [`media-server.md`](media-server.md),
-  [`speech-server.md`](speech-server.md) — service-specific routes, protocols,
-  limits, and exposure rationale.
+  [`speech-server.md`](speech-server.md), [`message-server.md`](message-server.md)
+  — service-specific routes, protocols, limits, and exposure rationale.

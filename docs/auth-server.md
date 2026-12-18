@@ -37,12 +37,12 @@ The current design is session-rooted and asymmetric:
    ./deploy.sh
    ```
 
-   `deploy.sh` starts auth, media, and speech, waits for their health checks,
-   runs the app image's one-shot seed service, then starts the rest of the
-   stack. The seed registers the app's first-party client through
+   `deploy.sh` starts auth, media, speech, and message, waits for their health
+   checks, runs the app image's one-shot seed service, then starts the rest of
+   the stack. The seed registers the app's first-party client through
    `PUT /auth/api/v1/admin/clients/{clientId}`, reconciles the configured
-   account through the management API, and registers the media/speech capability
-   contracts. It never writes the auth database directly.
+   account through the management API, and registers the media/speech/message
+   capability contracts. It never writes the auth database directly.
 
 3. From the app's server code, log in and resolve the session:
 
@@ -577,7 +577,7 @@ lost):
    `data/auth/keys`.
 2. Stop the deployment (`./down.sh`).
 3. Move or remove `HOST_AUTH_DATA_DIR`.
-4. Run `./deploy.sh` (or start auth, media, and speech and run the seed job) so
+4. Run `./deploy.sh` (or start auth, media, speech, and message and run the seed job) so
    auth initializes a fresh database and key set and the seed registers the
    first-party client, capability contracts, and configured admin.
 5. Reconcile app-owned data keyed by `auth_sub` (for example `user_roles`) for

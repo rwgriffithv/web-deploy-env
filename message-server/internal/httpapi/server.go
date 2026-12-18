@@ -1,0 +1,428 @@
+// Package httpapi registers the message service's routes and translates
+// errors into the {"error": code} JSON contract. Every response carries
+// Cache-Control: no-store and is encoded through writeJSON from a named struct.
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/email"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/metrics"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/ratelimit"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/settings"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/token"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/worker"
+)
+
+const servicePrincipal = "service:api"
+
+type Server struct {
+	cfg       config.Config
+	verifier  authcap.ServiceVerifier
+	db        *store.Store
+	settings  *settings.Store
+	limiter   *ratelimit.Limiter
+	counters  *metrics.Counters
+	logger    *slog.Logger
+	mux       *http.ServeMux
+	started   time.Time
+	now       func() time.Time
+	gcPoll    time.Duration
+	lifecycle sync.Mutex
+	gcCancel  context.CancelFunc
+	gcDone    chan struct{}
+	worker    *worker.Worker
+}
+
+func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
+	if verifier == nil {
+		return nil, errors.New("capability verifier is required")
+	}
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := settings.New(context.Background(), db, cfg.SettingsSeeds)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	s := &Server{
+		cfg:      cfg,
+		verifier: verifier,
+		db:       db,
+		settings: policy,
+		limiter:  ratelimit.New(),
+		counters: &metrics.Counters{},
+		logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		mux:      http.NewServeMux(),
+		started:  time.Now(),
+		now:      time.Now,
+		gcPoll:   time.Minute,
+	}
+	s.routes()
+	return s, nil
+}
+
+func (s *Server) SetLogger(logger *slog.Logger) {
+	if logger != nil {
+		s.logger = logger
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.counters.Requests().Add(1)
+		w.Header().Set("Cache-Control", "no-store")
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+type handlerFunc func(http.ResponseWriter, *http.Request) error
+
+func (s *Server) wrap(fn handlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := fn(w, r); err != nil {
+			s.writeError(w, r, err)
+		}
+	}
+}
+
+func (s *Server) routes() {
+	api := "/message/api/v1"
+	s.mux.HandleFunc("/healthz", s.wrap(s.health))
+	s.mux.HandleFunc(api+"/capability-contract", s.wrap(s.contract))
+	s.mux.HandleFunc(api+"/messages", s.wrap(s.sendCapabilityMessage))
+	s.mux.HandleFunc(api+"/inbox", s.wrap(s.inboxList))
+	s.mux.HandleFunc(api+"/inbox/{id}", s.wrap(s.inboxItem))
+	s.mux.HandleFunc(api+"/outbox", s.wrap(s.outboxList))
+	s.mux.HandleFunc(api+"/outbox/{id}", s.wrap(s.outboxItem))
+	s.mux.HandleFunc(api+"/addresses", s.wrap(s.addresses))
+	s.mux.HandleFunc(api+"/addresses/confirm", s.wrap(s.confirmAddress))
+	s.mux.HandleFunc(api+"/preferences", s.wrap(s.preferences))
+	s.mux.HandleFunc(api+"/service/messages", s.wrap(s.sendServiceMessage))
+	s.mux.HandleFunc(api+"/admin/stats", s.wrap(s.adminStats))
+	s.mux.HandleFunc(api+"/admin/settings", s.wrap(s.adminSettings))
+	s.mux.HandleFunc(api+"/admin/email/{job_id}/retry", s.wrap(s.adminRetryEmail))
+	s.mux.HandleFunc(api+"/admin/maintenance/gc", s.wrap(s.adminGC))
+	s.mux.HandleFunc("/", s.wrap(func(w http.ResponseWriter, r *http.Request) error {
+		return apierr.New(404, "not_found")
+	}))
+}
+
+func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
+	header := w.Header()
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	header.Set("Cache-Control", "no-store")
+	if payload == nil {
+		w.WriteHeader(status)
+		return
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		s.logger.Error("encode response failed", "err", err, "status", status)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"internal_error"}`))
+		return
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(encoded)
+}
+
+func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	var apiErr *apierr.Error
+	if errors.As(err, &apiErr) {
+		if apiErr.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfter))
+		}
+		if apiErr.Status == http.StatusTooManyRequests {
+			s.counters.RateLimited().Add(1)
+		}
+		s.writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Message})
+		return
+	}
+	var cooldown *store.CooldownError
+	if errors.As(err, &cooldown) {
+		s.counters.RateLimited().Add(1)
+		retry := cooldown.RetryAfter
+		if retry < 1 {
+			retry = 1
+		}
+		// A resend cooldown is independent of the per-route fixed window;
+		// drop the bucket headers already set by acquire.
+		w.Header().Del("RateLimit-Limit")
+		w.Header().Del("RateLimit-Remaining")
+		w.Header().Del("RateLimit-Reset")
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "rate_limited"})
+		return
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		s.writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "payload_too_large"})
+		return
+	}
+	switch {
+	case errors.Is(err, store.ErrIdempotencyConflict):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "idempotency_conflict"})
+		return
+	case errors.Is(err, store.ErrIdempotencyExpired):
+		s.writeJSON(w, http.StatusGone, errorResponse{Error: "idempotency_expired"})
+		return
+	case errors.Is(err, store.ErrNotFound):
+		s.writeJSON(w, http.StatusNotFound, errorResponse{Error: "not_found"})
+		return
+	case errors.Is(err, store.ErrInvalidState):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "invalid_state"})
+		return
+	case errors.Is(err, store.ErrInvalidEmailState):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "invalid_email_state"})
+		return
+	case errors.Is(err, store.ErrInvalidVerification):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_verification"})
+		return
+	}
+	s.logger.Error("request failed", "err", err, "method", r.Method, "path", r.URL.Path)
+	s.writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
+}
+
+func (s *Server) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *Server) nowUnix() int64 { return s.nowTime().Unix() }
+
+func secondsUntil(at, now time.Time) int {
+	seconds := at.Sub(now).Seconds()
+	if seconds <= 0 {
+		return 0
+	}
+	return int(math.Ceil(seconds))
+}
+
+func setRateHeaders(header http.Header, result ratelimit.Result, now time.Time) {
+	header.Set("RateLimit-Limit", strconv.Itoa(result.Limit))
+	header.Set("RateLimit-Remaining", strconv.Itoa(result.Remaining))
+	header.Set("RateLimit-Reset", strconv.Itoa(secondsUntil(result.ResetAt, now)))
+}
+
+func (s *Server) hitBucketed(w http.ResponseWriter, key string, limit int, now time.Time) (ratelimit.Result, bool) {
+	window := time.Duration(s.settings.Get("rate_limit_window_seconds")) * time.Second
+	maxEntries := s.settings.Get("rate_limit_max_entries")
+	result := s.limiter.Hit(key, limit, window, maxEntries, now)
+	return result, result.Allowed
+}
+
+func (s *Server) rateLimited(w http.ResponseWriter, result ratelimit.Result, now time.Time) error {
+	setRateHeaders(w.Header(), result, now)
+	retry := secondsUntil(result.ResetAt, now)
+	if retry < 1 {
+		retry = 1
+	}
+	return apierr.NewRetryAfter(http.StatusTooManyRequests, "rate_limited", retry)
+}
+
+// acquire applies one class bucket keyed by verified principal.
+func (s *Server) acquire(w http.ResponseWriter, class, principal string) error {
+	now := s.nowTime()
+	limit := s.settings.Get("rate_limit_" + class)
+	result, allowed := s.hitBucketed(w, class+":"+principal, limit, now)
+	if !allowed {
+		return s.rateLimited(w, result, now)
+	}
+	setRateHeaders(w.Header(), result, now)
+	return nil
+}
+
+// acquireSend applies the per-principal send bucket and the shared global send
+// bucket. Successful responses advertise the per-principal bucket; a refusal
+// advertises whichever bucket refused.
+func (s *Server) acquireSend(w http.ResponseWriter, principal string) error {
+	now := s.nowTime()
+	limit := s.settings.Get("rate_limit_send")
+	result, allowed := s.hitBucketed(w, "send:"+principal, limit, now)
+	if !allowed {
+		return s.rateLimited(w, result, now)
+	}
+	globalLimit := s.settings.Get("rate_limit_send_global")
+	globalResult, globalAllowed := s.hitBucketed(w, "send_global", globalLimit, now)
+	if !globalAllowed {
+		return s.rateLimited(w, globalResult, now)
+	}
+	setRateHeaders(w.Header(), result, now)
+	return nil
+}
+
+func (s *Server) requireService(r *http.Request) error {
+	return token.RequireAPIToken(r, s.cfg.APIToken)
+}
+
+// cursorPayload is the opaque base64url JSON cursor.
+type cursorPayload struct {
+	CreatedAt *int64  `json:"createdAt"`
+	ID        *string `json:"id"`
+}
+
+func encodeCursor(cursor store.Cursor) string {
+	raw, _ := json.Marshal(cursorPayload{CreatedAt: &cursor.CreatedAt, ID: &cursor.ID})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodeCursor(raw string) (*store.Cursor, error) {
+	if raw == "" || len(raw) > 2048 {
+		return nil, apierr.New(400, "invalid_cursor")
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, apierr.New(400, "invalid_cursor")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(decoded))
+	decoder.DisallowUnknownFields()
+	var payload cursorPayload
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, apierr.New(400, "invalid_cursor")
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, apierr.New(400, "invalid_cursor")
+	}
+	if payload.CreatedAt == nil || *payload.CreatedAt <= 0 || payload.ID == nil ||
+		!visibleString(*payload.ID, 128) {
+		return nil, apierr.New(400, "invalid_cursor")
+	}
+	return &store.Cursor{CreatedAt: *payload.CreatedAt, ID: *payload.ID}, nil
+}
+
+// RunGC executes one retention pass using the live settings. It is called by
+// the admin route and the periodic maintenance loop.
+func (s *Server) RunGC(ctx context.Context) (store.GcResult, error) {
+	policy := store.GcPolicy{
+		SoftDeleteRetentionDays: s.settings.Get("soft_delete_retention_days"),
+		DeliveryMaxAgeDays:      s.settings.Get("delivery_max_age_days"),
+		TombstoneDays:           s.settings.Get("idempotency_tombstone_days"),
+		EmailJobRetentionDays:   s.settings.Get("email_job_retention_days"),
+	}
+	return s.db.RunGC(ctx, policy, s.nowUnix())
+}
+
+// StartMaintenance launches the periodic GC loop. A gc_interval_hours value of
+// 0 skips periodic runs while leaving the admin GC route enabled.
+func (s *Server) StartMaintenance(ctx context.Context) {
+	s.lifecycle.Lock()
+	if s.gcCancel != nil {
+		s.lifecycle.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.gcCancel = cancel
+	s.gcDone = done
+	s.lifecycle.Unlock()
+	go func() {
+		defer close(done)
+		poll := s.gcPoll
+		if poll <= 0 {
+			poll = time.Minute
+		}
+		ticker := time.NewTicker(poll)
+		defer ticker.Stop()
+		var lastRun time.Time
+		for {
+			interval := time.Duration(s.settings.Get("gc_interval_hours")) * time.Hour
+			now := s.nowTime()
+			if interval > 0 && (lastRun.IsZero() || now.Sub(lastRun) >= interval) {
+				if _, err := s.RunGC(loopCtx); err != nil && !errors.Is(err, context.Canceled) {
+					s.logger.Warn("periodic gc failed", "error", "gc_error")
+				}
+				lastRun = now
+			}
+			if interval <= 0 {
+				lastRun = time.Time{}
+			}
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+func (s *Server) ShutdownMaintenance(ctx context.Context) error {
+	s.lifecycle.Lock()
+	cancel := s.gcCancel
+	done := s.gcDone
+	s.gcCancel = nil
+	s.gcDone = nil
+	s.lifecycle.Unlock()
+	if cancel == nil {
+		return nil
+	}
+	cancel()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// StartWorkers launches the durable email worker with the given sender (nil
+// when SMTP is not configured, in which case pending jobs become skipped).
+func (s *Server) StartWorkers(ctx context.Context, sender email.Sender) {
+	s.lifecycle.Lock()
+	if s.worker != nil {
+		s.lifecycle.Unlock()
+		return
+	}
+	w := worker.New(worker.Deps{
+		DB:       s.db,
+		Settings: s.settings,
+		Sender:   sender,
+		Logger:   s.logger,
+		Now:      s.nowTime,
+	})
+	s.worker = w
+	s.lifecycle.Unlock()
+	w.Start(ctx)
+}
+
+func (s *Server) ShutdownWorkers(ctx context.Context) error {
+	s.lifecycle.Lock()
+	w := s.worker
+	s.lifecycle.Unlock()
+	if w == nil {
+		return nil
+	}
+	err := w.Shutdown(ctx)
+	if err == nil {
+		s.lifecycle.Lock()
+		if s.worker == w {
+			s.worker = nil
+		}
+		s.lifecycle.Unlock()
+	}
+	return err
+}
+
+func (s *Server) CloseDB() error {
+	return s.db.Close()
+}

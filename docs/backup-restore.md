@@ -6,7 +6,7 @@
 ./backup.sh
 ```
 
-`backup.sh` resolves the parent project root, so it can be run from any directory (including cron). This creates a compressed tarball of the app data, media storage, auth storage, and speech config at `./backups/` with a timestamped filename:
+`backup.sh` resolves the parent project root, so it can be run from any directory (including cron). This creates a compressed tarball of the app data, media storage, auth storage, speech config, and message data at `./backups/` with a timestamped filename:
 
 ```
 backups/
@@ -23,6 +23,7 @@ The archive mirrors the host layout:
 - `data/media/` → `HOST_MEDIA_DATA_DIR` (media files plus a consistent `db/media.db`; `tmp/` excluded)
 - `data/auth/` → `HOST_AUTH_DATA_DIR` (a consistent `db/auth.db` plus the `keys/` signing-key directory)
 - `data/speech/` → `HOST_SPEECH_DATA_DIR` (a consistent `db/speech.db` holding only settings and phrase-profile configuration; no audio, transcripts, or TTS text is stored). Included only when the directory exists, so backups from deployments without the speech service still restore.
+- `data/message/` → `HOST_MESSAGE_DATA_DIR` (a consistent `db/message.db` holding messages, deliveries, forwarding addresses, email jobs, settings, and idempotency tombstones). Included only when the directory exists, so backups from deployments without the message service still restore. Message bodies and addresses purged from the live DB remain in backups until rotation (see [Message Server](message-server.md#backups-and-retention-limits)).
 
 Auth signing keys are credentials material: losing them invalidates outstanding access and capability tokens, and leaking them lets an attacker mint tokens. They are included in the archive and restored with the key directory at mode `0700` and private files at `0600`; the auth service refuses to start if those permissions are wrong.
 
@@ -73,10 +74,11 @@ to `.env` by `deploy.sh`; run them from the project root.
    ```
 
 2. **Move or empty the configured data directories**. `restore.sh` refuses to
-   run if `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`, or
-   `HOST_SPEECH_DATA_DIR` exists and is non-empty, so keep the old data until
-   the restore is verified. A backup that contains no `data/speech` skips the
-   speech directory check and leaves it untouched.
+   run if `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`,
+   `HOST_SPEECH_DATA_DIR`, or `HOST_MESSAGE_DATA_DIR` exists and is non-empty,
+   so keep the old data until the restore is verified. A backup that contains
+   no `data/speech` skips the speech directory check and leaves it untouched;
+   the same applies to `data/message`.
    With the default layout:
 
    ```bash
@@ -84,8 +86,8 @@ to `.env` by `deploy.sh`; run them from the project root.
    ```
 
    If you overrode `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`,
-   `HOST_AUTH_DATA_DIR`, or `HOST_SPEECH_DATA_DIR`, move those directories
-   instead.
+   `HOST_AUTH_DATA_DIR`, `HOST_SPEECH_DATA_DIR`, or `HOST_MESSAGE_DATA_DIR`,
+   move those directories instead.
 
 3. **Restore** the newest backup, or pass a specific file. A relative path is
    resolved against the directory you run the command from:
@@ -99,8 +101,8 @@ to `.env` by `deploy.sh`; run them from the project root.
    The script requires Docker and fails if the daemon is unavailable, requires
    and verifies the `.sha256` checksum (a backup without one cannot be
    verified), checks that no containers for `DEPLOYMENT_NAME` are running, and
-   extracts `data/{app,media,auth}` (plus `data/speech` when present) into the
-   configured `HOST_*_DATA_DIR` paths. When `sqlite3` is available, it also runs `PRAGMA integrity_check` on
+   extracts `data/{app,media,auth}` (plus `data/speech` and `data/message` when
+   present) into the configured `HOST_*_DATA_DIR` paths. When `sqlite3` is available, it also runs `PRAGMA integrity_check` on
    every restored database and fails on anything other than `ok`.
 
    If the script cannot chown the restored files to UID 1000, run
@@ -126,6 +128,7 @@ to `.env` by `deploy.sh`; run them from the project root.
    sqlite3 ./data/media/db/media.db "PRAGMA integrity_check;"
    sqlite3 ./data/auth/db/auth.db "PRAGMA integrity_check;"
    sqlite3 ./data/speech/db/speech.db "PRAGMA integrity_check;"
+   sqlite3 ./data/message/db/message.db "PRAGMA integrity_check;"
    ```
 
    Each must print `ok`.
@@ -138,7 +141,8 @@ to `.env` by `deploy.sh`; run them from the project root.
 
 ## Notes
 
-- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR/db`, `HOST_AUTH_DATA_DIR/db`, and `HOST_SPEECH_DATA_DIR/db` using `sqlite3 .backup` when available, plus media files and other app data. The speech database holds configuration only; no audio, transcript, or TTS text is persisted.
+- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR/db`, `HOST_AUTH_DATA_DIR/db`, `HOST_SPEECH_DATA_DIR/db`, and `HOST_MESSAGE_DATA_DIR/db` using `sqlite3 .backup` when available, plus media files and other app data. The speech database holds configuration only; no audio, transcript, or TTS text is persisted.
+- The message database holds private message content, recipients, forwarding addresses, and email job metadata. Live GC purges bodies according to `soft_delete_retention_days`, optional `delivery_max_age_days`, and tombstone expiry, but backups retain purged rows until `BACKUP_ROTATION_KEEP` removes the archive. Choose backup rotation and off-host retention to match your data-retention policy.
 - `HOST_MEDIA_DATA_DIR/tmp` (in-progress uploads) is intentionally excluded.
 - Store `./backups/` off-host (encrypted) for disaster recovery.
 - Test restore periodically; a backup that has never been restored is untrusted.

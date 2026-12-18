@@ -1,0 +1,301 @@
+package authcap_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
+
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcaptest"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcontract"
+)
+
+func wantAPIError(t *testing.T, err error, status int, code string) {
+	t.Helper()
+	var apiErr *apierr.Error
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("error = %v (%T), want apierr %d %s", err, err, status, code)
+	}
+	if apiErr.Status != status || apiErr.Message != code {
+		t.Fatalf("error = %d %s, want %d %s", apiErr.Status, apiErr.Message, status, code)
+	}
+}
+
+func TestVerifyGrantsAndClaims(t *testing.T) {
+	harness := authcaptest.New(t)
+	ctx := context.Background()
+
+	for _, box := range []string{"inbox", "outbox", "both"} {
+		token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": box}, func(c *authkitjwt.Claims) {
+			c.Subject = "user:alice"
+			c.ClientID = "app-client"
+			c.SessionID = ""
+		})
+		grant, err := harness.Verifier.VerifyRead(ctx, token)
+		if err != nil {
+			t.Fatalf("box %s: %v", box, err)
+		}
+		if grant.AuthSub != "alice" || grant.Principal != "user:alice" ||
+			grant.SourceApp != "app-client" || grant.Box != box ||
+			grant.Purpose != authcontract.PurposeRead || grant.JTI == "" ||
+			grant.IssuedAt == 0 || grant.ExpiresAt <= grant.IssuedAt {
+			t.Fatalf("read grant = %+v", grant)
+		}
+		if grant.AllowsInbox() != (box == "inbox" || box == "both") {
+			t.Fatalf("box %s inbox scope = %v", box, grant.AllowsInbox())
+		}
+		if grant.AllowsOutbox() != (box == "outbox" || box == "both") {
+			t.Fatalf("box %s outbox scope = %v", box, grant.AllowsOutbox())
+		}
+	}
+
+	sendToken := harness.Sign(authcontract.PurposeSend, map[string]any{"max_recipients": 25}, func(c *authkitjwt.Claims) {
+		c.Subject = "user:alice"
+		c.ClientID = "app-client"
+	})
+	sendGrant, err := harness.Verifier.VerifySend(ctx, sendToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sendGrant.AuthSub != "alice" || sendGrant.Principal != "user:alice" ||
+		sendGrant.MaxRecipients != 25 || sendGrant.SourceApp != "app-client" ||
+		sendGrant.Purpose != authcontract.PurposeSend {
+		t.Fatalf("send grant = %+v", sendGrant)
+	}
+
+	addressToken := harness.Sign(authcontract.PurposeAddress, map[string]any{"action": "manage"}, func(c *authkitjwt.Claims) {
+		c.Subject = "user:alice"
+		c.ClientID = "app-client"
+	})
+	addressGrant, err := harness.Verifier.VerifyAddress(ctx, addressToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addressGrant.AuthSub != "alice" || addressGrant.Principal != "user:alice" ||
+		addressGrant.Action != "manage" || addressGrant.SourceApp != "app-client" {
+		t.Fatalf("address grant = %+v", addressGrant)
+	}
+}
+
+func TestCapabilityHeader(t *testing.T) {
+	if _, err := authcap.CapabilityFromHeader(""); err == nil {
+		t.Fatal("empty header accepted")
+	} else {
+		wantAPIError(t, err, 401, "capability_required")
+	}
+	if _, err := authcap.CapabilityFromHeader("Bearer service-token"); err == nil {
+		t.Fatal("Bearer service token accepted as capability")
+	} else {
+		wantAPIError(t, err, 401, "capability_required")
+	}
+	if _, err := authcap.CapabilityFromHeader("Capability"); err == nil {
+		t.Fatal("missing token accepted")
+	} else {
+		wantAPIError(t, err, 401, "invalid_capability")
+	}
+	if _, err := authcap.CapabilityFromHeader("Capability a b"); err == nil {
+		t.Fatal("extra field accepted")
+	} else {
+		wantAPIError(t, err, 401, "invalid_capability")
+	}
+	token, err := authcap.CapabilityFromHeader("capability abc.def.ghi")
+	if err != nil || token != "abc.def.ghi" {
+		t.Fatalf("header parse = %q, %v", token, err)
+	}
+}
+
+func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
+	harness := authcaptest.New(t)
+	ctx := context.Background()
+	readToken := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "inbox"}, nil)
+	sendToken := harness.Sign(authcontract.PurposeSend, map[string]any{"max_recipients": 1}, nil)
+
+	if _, err := harness.Verifier.VerifySend(ctx, readToken); err == nil {
+		t.Fatal("read token accepted as send")
+	} else {
+		wantAPIError(t, err, 401, "invalid_capability")
+	}
+	if _, err := harness.Verifier.VerifyRead(ctx, sendToken); err == nil {
+		t.Fatal("send token accepted as read")
+	} else {
+		wantAPIError(t, err, 401, "invalid_capability")
+	}
+	if _, err := harness.Verifier.VerifyAddress(ctx, readToken); err == nil {
+		t.Fatal("read token accepted as address")
+	} else {
+		wantAPIError(t, err, 401, "invalid_capability")
+	}
+
+	badClaimCases := []struct {
+		name    string
+		purpose string
+		claims  map[string]any
+		verify  func(context.Context, string) error
+	}{
+		{"read missing box", authcontract.PurposeRead, map[string]any{}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			return err
+		}},
+		{"read bad box", authcontract.PurposeRead, map[string]any{"box": "spam"}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			return err
+		}},
+		{"read extra claim", authcontract.PurposeRead, map[string]any{"box": "inbox", "admin": true}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			return err
+		}},
+		{"send missing claim", authcontract.PurposeSend, map[string]any{}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifySend(ctx, token)
+			return err
+		}},
+		{"send zero recipients", authcontract.PurposeSend, map[string]any{"max_recipients": float64(0)}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifySend(ctx, token)
+			return err
+		}},
+		{"send too many recipients", authcontract.PurposeSend, map[string]any{"max_recipients": float64(101)}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifySend(ctx, token)
+			return err
+		}},
+		{"send fractional recipients", authcontract.PurposeSend, map[string]any{"max_recipients": 1.5}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifySend(ctx, token)
+			return err
+		}},
+		{"address missing action", authcontract.PurposeAddress, map[string]any{}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyAddress(ctx, token)
+			return err
+		}},
+		{"address wrong action", authcontract.PurposeAddress, map[string]any{"action": "read"}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyAddress(ctx, token)
+			return err
+		}},
+		{"client subject", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			return err
+		}},
+	}
+	for _, tc := range badClaimCases {
+		t.Run(tc.name, func(t *testing.T) {
+			token := harness.Sign(tc.purpose, tc.claims, func(c *authkitjwt.Claims) {
+				if tc.name == "client subject" {
+					c.Subject = "client:other"
+				}
+			})
+			wantAPIError(t, tc.verify(ctx, token), 401, "invalid_capability")
+		})
+	}
+
+	// Identity limits and malformed identity fields.
+	identities := []struct {
+		name      string
+		configure func(*authkitjwt.Claims)
+	}{
+		{"empty auth sub", func(c *authkitjwt.Claims) { c.Subject = "user:" }},
+		{"whitespace auth sub", func(c *authkitjwt.Claims) { c.Subject = "user:bad sub" }},
+		{"long auth sub", func(c *authkitjwt.Claims) { c.Subject = "user:" + strings.Repeat("a", 129) }},
+		{"empty client id", func(c *authkitjwt.Claims) { c.ClientID = "" }},
+		{"long client id", func(c *authkitjwt.Claims) { c.ClientID = strings.Repeat("c", 129) }},
+		{"long session id", func(c *authkitjwt.Claims) { c.SessionID = strings.Repeat("s", 129) }},
+	}
+	for _, tc := range identities {
+		t.Run(tc.name, func(t *testing.T) {
+			token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "inbox"}, tc.configure)
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			wantAPIError(t, err, 401, "invalid_capability")
+		})
+	}
+
+	// Wrong audience, purpose, use, header type, issuer, or expiry are invalid.
+	tokenCases := []struct {
+		name      string
+		purpose   string
+		claims    map[string]any
+		configure func(*authkitjwt.Claims)
+	}{
+		{"wrong audience", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.Audience = "media" }},
+		{"wrong token use", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.TokenUse = "session" }},
+		{"wrong issuer", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.Issuer = "http://evil.example" }},
+		{"expired", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
+			now := time.Now().Unix()
+			c.IssuedAt = now - 7200
+			c.NotBefore = now - 7200
+			c.ExpiresAt = now - 120
+		}},
+		{"not yet valid", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
+			now := time.Now().Unix()
+			c.IssuedAt = now + 3600
+			c.NotBefore = now + 3600
+			c.ExpiresAt = now + 7200
+		}},
+	}
+	for _, tc := range tokenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			token := harness.Sign(tc.purpose, tc.claims, tc.configure)
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			wantAPIError(t, err, 401, "invalid_capability")
+		})
+	}
+
+	// Clock-skew leeway still accepts a just-expired token.
+	skewed := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
+		now := time.Now().Unix()
+		c.IssuedAt = now - 120
+		c.NotBefore = now - 120
+		c.ExpiresAt = now - 30
+	})
+	if _, err := harness.Verifier.VerifyRead(ctx, skewed); err != nil {
+		t.Fatalf("within clock skew rejected: %v", err)
+	}
+
+	// Non-capability JOSE type is rejected.
+	jwtTyped := harness.SignWithHeader(authkitjwt.Header{Typ: "JWT"}, authkitjwt.Claims{
+		Subject: "user:alice", Audience: authcontract.Audience, ClientID: "app", Purpose: authcontract.PurposeRead,
+		TokenUse: "capability", Claims: map[string]any{"box": "inbox"},
+	})
+	_, err := harness.Verifier.VerifyRead(ctx, jwtTyped)
+	wantAPIError(t, err, 401, "invalid_capability")
+
+	// Untrusted key, unknown kid, and junk strings are invalid.
+	for name, token := range map[string]string{
+		"untrusted key": harness.SignWithKey(authcontract.PurposeRead, map[string]any{"box": "inbox"}),
+		"unknown kid":   harness.SignUnknownKID(authcontract.PurposeRead, map[string]any{"box": "inbox"}),
+		"junk":          "not-a-jwt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			wantAPIError(t, err, 401, "invalid_capability")
+		})
+	}
+}
+
+func TestVerifyAuthUnavailableFailsClosed(t *testing.T) {
+	harness := authcaptest.New(t)
+	token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "inbox"}, nil)
+	verifier, err := authcap.New(authcap.Options{
+		AuthServiceURL: "http://127.0.0.1:1",
+		JWKSURL:        "http://127.0.0.1:1/auth/api/v1/jwks.json",
+		ClockSkew:      60 * time.Second,
+		HTTPClient:     &http.Client{Timeout: 200 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = verifier.VerifyRead(context.Background(), token)
+	wantAPIError(t, err, 503, "auth_unavailable")
+}
+
+func TestNewValidatesOptions(t *testing.T) {
+	if _, err := authcap.New(authcap.Options{}); err == nil {
+		t.Fatal("missing URLs accepted")
+	}
+	if _, err := authcap.New(authcap.Options{
+		AuthServiceURL: "http://auth", JWKSURL: "http://auth/jwks", ClockSkew: -time.Second,
+	}); err == nil {
+		t.Fatal("negative skew accepted")
+	}
+}

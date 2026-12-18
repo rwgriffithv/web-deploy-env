@@ -26,6 +26,8 @@ jobs:
         run: bash scripts/tests/env_test.sh
       - name: Test Docker helpers
         run: bash scripts/tests/docker_test.sh
+      - name: Test Compose and script wiring
+        run: bash scripts/tests/compose_test.sh
 
   images:
     runs-on: ubuntu-latest
@@ -59,6 +61,7 @@ jobs:
       media: ${{ steps.filter.outputs.media }}
       auth: ${{ steps.filter.outputs.auth }}
       speech: ${{ steps.filter.outputs.speech }}
+      message: ${{ steps.filter.outputs.message }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -71,6 +74,8 @@ jobs:
               - 'auth-server/**'
             speech:
               - 'speech-server/**'
+            message:
+              - 'message-server/**'
 
   media-server:
     needs: changes
@@ -112,6 +117,29 @@ jobs:
         with:
           go-version: '1.27.5'
           cache-dependency-path: auth-server/go.sum
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - name: Static analysis
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          staticcheck ./...
+      - run: go test -race ./...
+      - run: go build ./...
+
+  message-server:
+    needs: changes
+    if: needs.changes.outputs.message == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: message-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: message-server/go.sum
       - name: Format
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...

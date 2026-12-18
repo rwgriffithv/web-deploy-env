@@ -1,0 +1,262 @@
+// Package config loads deployment configuration from the environment.
+// Runtime-tunable policy lives in the database-backed settings store, seeded
+// from these values on first boot.
+package config
+
+import (
+	"fmt"
+	"net"
+	"net/mail"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// JSONBodyLimit bounds JSON request bodies (1 MiB).
+const JSONBodyLimit = 1024 * 1024
+
+type SMTPConfig struct {
+	Host           string
+	Port           int
+	Username       string
+	Password       string
+	From           string
+	TLSMode        string
+	AllowedOrigins []string
+}
+
+func (s SMTPConfig) Enabled() bool { return s.Host != "" }
+
+type Config struct {
+	Host                 string
+	Port                 int
+	DataDir              string
+	DBPath               string
+	APIToken             string
+	AuthServiceURL       string
+	AuthJWKSURL          string
+	AuthClockSkewSeconds int
+	SMTP                 SMTPConfig
+	LogLevel             string
+	SettingsSeeds        map[string]string
+}
+
+func stringEnv(getenv func(string) string, name, fallback string) string {
+	if raw := strings.TrimSpace(getenv(name)); raw != "" {
+		return raw
+	}
+	return fallback
+}
+
+func intRangeEnv(getenv func(string) string, name string, fallback, minValue, maxValue int) (int, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < minValue || value > maxValue {
+		return 0, fmt.Errorf("%s must be an integer between %d and %d", name, minValue, maxValue)
+	}
+	return value, nil
+}
+
+// trimmedEnv normalizes a raw setting seed at the environment boundary.
+func trimmedEnv(getenv func(string) string, name string) string {
+	return strings.TrimSpace(getenv(name))
+}
+
+func originEnv(name, raw string) (string, error) {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
+		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return "", fmt.Errorf("%s must be an absolute http(s) origin with no path, query, or fragment", name)
+	}
+	return raw, nil
+}
+
+func absoluteURLEnv(name, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
+		parsed.Fragment != "" {
+		return "", fmt.Errorf("%s must be an absolute http(s) URL with no query, fragment, or credentials", name)
+	}
+	return raw, nil
+}
+
+func parseOrigins(getenv func(string) string, name string) ([]string, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	origins := []string{}
+	for _, entry := range strings.Split(raw, ",") {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		origin, err := originEnv(name, entry)
+		if err != nil {
+			return nil, err
+		}
+		if seen[origin] {
+			continue
+		}
+		seen[origin] = true
+		origins = append(origins, origin)
+	}
+	return origins, nil
+}
+
+func validFrom(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("MESSAGE_SMTP_FROM is required when MESSAGE_SMTP_HOST is set")
+	}
+	if strings.ContainsAny(raw, "\r\n") {
+		return "", fmt.Errorf("MESSAGE_SMTP_FROM must not contain CR or LF")
+	}
+	parsed, err := mail.ParseAddress(raw)
+	if err != nil || parsed.Address != raw || parsed.Name != "" {
+		return "", fmt.Errorf("MESSAGE_SMTP_FROM must be a bare email address")
+	}
+	return raw, nil
+}
+
+func privateRelayHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+func loadSMTP(getenv func(string) string) (SMTPConfig, error) {
+	host := strings.TrimSpace(getenv("MESSAGE_SMTP_HOST"))
+	if host == "" {
+		return SMTPConfig{}, nil
+	}
+	if strings.ContainsAny(host, "/ \t\r\n") {
+		return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_HOST must be a hostname or IP address")
+	}
+	if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+		return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_HOST must not include a port")
+	}
+	port, err := intRangeEnv(getenv, "MESSAGE_SMTP_PORT", 587, 1, 65535)
+	if err != nil {
+		return SMTPConfig{}, err
+	}
+	from, err := validFrom(getenv("MESSAGE_SMTP_FROM"))
+	if err != nil {
+		return SMTPConfig{}, err
+	}
+	tlsMode := strings.ToLower(stringEnv(getenv, "MESSAGE_SMTP_TLS", "starttls"))
+	switch tlsMode {
+	case "starttls", "implicit", "none":
+	default:
+		return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_TLS must be starttls, implicit, or none")
+	}
+	username := strings.TrimSpace(getenv("MESSAGE_SMTP_USERNAME"))
+	password := getenv("MESSAGE_SMTP_PASSWORD")
+	if (username == "") != (password == "") {
+		return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_USERNAME and MESSAGE_SMTP_PASSWORD must be set together")
+	}
+	if tlsMode == "none" {
+		if username != "" || password != "" {
+			return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_TLS=none requires SMTP authentication to be disabled")
+		}
+		if !privateRelayHost(host) {
+			return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_TLS=none is allowed only for a loopback or private relay")
+		}
+	}
+	origins, err := parseOrigins(getenv, "MESSAGE_EMAIL_ALLOWED_ORIGINS")
+	if err != nil {
+		return SMTPConfig{}, err
+	}
+	if len(origins) == 0 {
+		return SMTPConfig{}, fmt.Errorf("MESSAGE_EMAIL_ALLOWED_ORIGINS is required when MESSAGE_SMTP_HOST is set")
+	}
+	return SMTPConfig{
+		Host:           host,
+		Port:           port,
+		Username:       username,
+		Password:       password,
+		From:           from,
+		TLSMode:        tlsMode,
+		AllowedOrigins: origins,
+	}, nil
+}
+
+func Load(getenv func(string) string) (Config, error) {
+	port, err := intRangeEnv(getenv, "MESSAGE_PORT", 8084, 1, 65535)
+	if err != nil {
+		return Config{}, err
+	}
+	dataDir, err := filepath.Abs(stringEnv(getenv, "MESSAGE_DATA_DIR", "./data/message"))
+	if err != nil {
+		return Config{}, err
+	}
+	dbPath, err := filepath.Abs(stringEnv(getenv, "MESSAGE_DB_PATH", "./data/message/db/message.db"))
+	if err != nil {
+		return Config{}, err
+	}
+	authServiceURL, err := originEnv("AUTH_SERVICE_URL", stringEnv(getenv, "AUTH_SERVICE_URL", "http://auth:8082"))
+	if err != nil {
+		return Config{}, err
+	}
+	authJWKSURL, err := absoluteURLEnv(
+		"AUTH_JWKS_URL",
+		stringEnv(getenv, "AUTH_JWKS_URL", authServiceURL+"/auth/api/v1/jwks.json"),
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	clockSkew, err := intRangeEnv(getenv, "MESSAGE_AUTH_CLOCK_SKEW_SECONDS", 60, 0, 300)
+	if err != nil {
+		return Config{}, err
+	}
+	smtp, err := loadSMTP(getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	return Config{
+		Host:                 stringEnv(getenv, "MESSAGE_HOST", "0.0.0.0"),
+		Port:                 port,
+		DataDir:              dataDir,
+		DBPath:               dbPath,
+		APIToken:             strings.TrimSpace(getenv("MESSAGE_API_TOKEN")),
+		AuthServiceURL:       authServiceURL,
+		AuthJWKSURL:          authJWKSURL,
+		AuthClockSkewSeconds: clockSkew,
+		SMTP:                 smtp,
+		LogLevel:             stringEnv(getenv, "LOG_LEVEL", "info"),
+		SettingsSeeds: map[string]string{
+			"rate_limit_send":                      trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_SEND"),
+			"rate_limit_send_global":               trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_SEND_GLOBAL"),
+			"rate_limit_read":                      trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_READ"),
+			"rate_limit_address":                   trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_ADDRESS"),
+			"rate_limit_gc":                        trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_GC"),
+			"rate_limit_settings_write":            trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_SETTINGS_WRITE"),
+			"rate_limit_window_seconds":            trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_WINDOW_SECONDS"),
+			"rate_limit_max_entries":               trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_MAX_ENTRIES"),
+			"soft_delete_retention_days":           trimmedEnv(getenv, "MESSAGE_SOFT_DELETE_RETENTION_DAYS"),
+			"delivery_max_age_days":                trimmedEnv(getenv, "MESSAGE_DELIVERY_MAX_AGE_DAYS"),
+			"idempotency_tombstone_days":           trimmedEnv(getenv, "MESSAGE_IDEMPOTENCY_TOMBSTONE_DAYS"),
+			"email_job_retention_days":             trimmedEnv(getenv, "MESSAGE_EMAIL_JOB_RETENTION_DAYS"),
+			"gc_interval_hours":                    trimmedEnv(getenv, "MESSAGE_GC_INTERVAL_HOURS"),
+			"verification_resend_cooldown_seconds": trimmedEnv(getenv, "MESSAGE_VERIFICATION_RESEND_COOLDOWN_SECONDS"),
+			"email_max_attempts":                   trimmedEnv(getenv, "MESSAGE_EMAIL_MAX_ATTEMPTS"),
+			"email_backoff_base_seconds":           trimmedEnv(getenv, "MESSAGE_EMAIL_BACKOFF_BASE_SECONDS"),
+			"email_backoff_max_seconds":            trimmedEnv(getenv, "MESSAGE_EMAIL_BACKOFF_MAX_SECONDS"),
+			"email_global_per_minute":              trimmedEnv(getenv, "MESSAGE_EMAIL_GLOBAL_PER_MINUTE"),
+			"email_per_recipient_per_hour":         trimmedEnv(getenv, "MESSAGE_EMAIL_PER_RECIPIENT_PER_HOUR"),
+		},
+	}, nil
+}

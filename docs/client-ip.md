@@ -13,8 +13,9 @@ browser
   → Caddy :80
       ├─ /media/*  → media:${MEDIA_PORT:-8081}   (edge-facing, backend network)
       ├─ /speech/* → speech:${SPEECH_PORT:-8083} (edge-facing, backend network)
-      ├─ /auth/*   → 404         (backend-only; no public route)
-      └─ /*        → app:${APP_PORT:-3000}   (APP_PORT from PORT)
+      ├─ /auth/*    → 404         (backend-only; no public route)
+      ├─ /message/* → 404         (backend-only; no public route)
+      └─ /*         → app:${APP_PORT:-3000}   (APP_PORT from PORT)
                        └─ X-Client-IP ─→ auth:${AUTH_PORT:-8082}  (backend-only)
 ```
 
@@ -22,9 +23,9 @@ browser
 
 | Header | Set by | Trusted | Never trusted |
 |---|---|---|---|
-| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | app via Caddy-only exposure (no socket peer check); media and auth only from a private peer — always a validated IP literal; speech does not use it for identity | any public peer |
+| `CF-Connecting-IP` | Cloudflare edge (overwrites client values) | app via Caddy-only exposure (no socket peer check); media and auth only from a private peer — always a validated IP literal; speech and message do not use it for identity | any public peer |
 | `X-Forwarded-For` | Proxies, append semantics | **nowhere** | everywhere |
-| `X-Client-IP` | The app (app tier) | auth only — from a private peer, validated | app, media, anything reaching Caddy |
+| `X-Client-IP` | The app (app tier) | auth only — from a private peer, validated | app, media, speech, message, anything reaching Caddy |
 
 Why `X-Forwarded-For` is never used: Cloudflare preserves an incoming value and appends to it, so its leftmost entry is client-controlled and can rotate rate-limit buckets. Why `X-Client-IP` is not an edge header: Cloudflare does not set it and a browser can send it, so only a service with no edge route may accept it from the app tier.
 
@@ -48,7 +49,7 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 - removes `X-Forwarded-For` on every public route (`header_up -X-Forwarded-For`), so neither a client-supplied chain nor Caddy's default peer entry reaches any service — it is never trusted as identity or used for rate limiting;
 - deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the app, media, and speech routes;
 - answers `404` for `/auth/*`, except the exact public `/.well-known/jwks.json`
-  verification-keys path;
+  verification-keys path, and for `/message/*`;
 
 ## Services
 
@@ -58,6 +59,7 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 | **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
 | **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
 | **speech** | edge-facing | does not resolve client IP; limits are keyed on capability/session identity (`speech-server/internal/httpapi/synthesis_limits.go`, `speech-server/internal/session`) | no per-IP buckets; short-lived capability TTL/scope and per-JTI/per-subject limits bound use |
+| **message** | backend-only | does not read `CF-Connecting-IP`, `X-Client-IP`, `X-Forwarded-For`, or the socket; rate limits key on the verified principal (`user:<auth_sub>` or `service:<source_app>`) (`message-server/internal/httpapi/server.go`) | no per-IP buckets; capabilities, the service token, and fixed-window principal limits bound use; an edge route would need a new exposure review |
 
 Auth's per-identifier login limit counts **failed** attempts only and is cleared by a successful login, so a known username cannot be locked out. Per-IP buckets remain the per-client control.
 

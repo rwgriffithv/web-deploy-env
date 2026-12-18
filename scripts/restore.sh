@@ -47,6 +47,7 @@ HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data/app}"
 HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
 HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
 HOST_SPEECH_DATA_DIR="${HOST_SPEECH_DATA_DIR:-./data/speech}"
+HOST_MESSAGE_DATA_DIR="${HOST_MESSAGE_DATA_DIR:-./data/message}"
 ASSUME_YES=false
 
 ########################################
@@ -176,6 +177,9 @@ fi
 if ! HOST_SPEECH_DATA_DIR="$(validate_or_fail HOST_SPEECH_DATA_DIR "$HOST_SPEECH_DATA_DIR")"; then
     fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
 fi
+if ! HOST_MESSAGE_DATA_DIR="$(validate_or_fail HOST_MESSAGE_DATA_DIR "$HOST_MESSAGE_DATA_DIR")"; then
+    fail "Refusing to use HOST_MESSAGE_DATA_DIR as a data directory."
+fi
 check_empty "$HOST_APP_DATA_DIR" "HOST_APP_DATA_DIR"
 check_empty "$HOST_MEDIA_DATA_DIR" "HOST_MEDIA_DATA_DIR"
 check_empty "$HOST_AUTH_DATA_DIR" "HOST_AUTH_DATA_DIR"
@@ -213,12 +217,22 @@ if [[ -d "$STAGING_DIR/data/speech" ]]; then
 else
     warn "Backup has no data/speech; skipping speech config restore."
 fi
+HAS_MESSAGE=false
+if [[ -d "$STAGING_DIR/data/message" ]]; then
+    HAS_MESSAGE=true
+    check_empty "$HOST_MESSAGE_DATA_DIR" "HOST_MESSAGE_DATA_DIR"
+else
+    warn "Backup has no data/message; skipping message data restore."
+fi
 
 if [[ "$ASSUME_YES" != true ]]; then
     printf 'Restore %s into:\n  %s\n  %s\n  %s\n' \
         "$BACKUP_FILE" "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR"
     if [[ "$HAS_SPEECH" == true ]]; then
         printf '  %s\n' "$HOST_SPEECH_DATA_DIR"
+    fi
+    if [[ "$HAS_MESSAGE" == true ]]; then
+        printf '  %s\n' "$HOST_MESSAGE_DATA_DIR"
     fi
     printf 'Continue? [y/N] '
     read -r reply || fail "No confirmation received; use --yes to run non-interactively."
@@ -264,6 +278,9 @@ restore_dir "$STAGING_DIR/data/auth" "$HOST_AUTH_DATA_DIR" "auth data"
 if [[ "$HAS_SPEECH" == true ]]; then
     restore_dir "$STAGING_DIR/data/speech" "$HOST_SPEECH_DATA_DIR" "speech config"
 fi
+if [[ "$HAS_MESSAGE" == true ]]; then
+    restore_dir "$STAGING_DIR/data/message" "$HOST_MESSAGE_DATA_DIR" "message data"
+fi
 secure_auth_keys
 
 integrity_check() {
@@ -287,6 +304,7 @@ restored_dbs=(
     "$HOST_MEDIA_DATA_DIR"/db/*.db
     "$HOST_AUTH_DATA_DIR"/db/*.db
     "$HOST_SPEECH_DATA_DIR"/db/*.db
+    "$HOST_MESSAGE_DATA_DIR"/db/*.db
 )
 shopt -u nullglob
 if (( ${#restored_dbs[@]} > 0 )); then

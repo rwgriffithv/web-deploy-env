@@ -132,6 +132,7 @@ HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data/app}"
 HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
 HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
 HOST_SPEECH_DATA_DIR="${HOST_SPEECH_DATA_DIR:-./data/speech}"
+HOST_MESSAGE_DATA_DIR="${HOST_MESSAGE_DATA_DIR:-./data/message}"
 
 # Keep data paths inside the operator's own account. The validator explains the
 # small, user-scoped rule; it is not a system-directory blocklist.
@@ -151,8 +152,11 @@ fi
 if ! HOST_SPEECH_DATA_DIR="$(validate_or_fail HOST_SPEECH_DATA_DIR "$HOST_SPEECH_DATA_DIR")"; then
     fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
 fi
+if ! HOST_MESSAGE_DATA_DIR="$(validate_or_fail HOST_MESSAGE_DATA_DIR "$HOST_MESSAGE_DATA_DIR")"; then
+    fail "Refusing to use HOST_MESSAGE_DATA_DIR as a data directory."
+fi
 
-mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_AUTH_DATA_DIR}/keys" "${HOST_SPEECH_DATA_DIR}"
+mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_AUTH_DATA_DIR}/keys" "${HOST_SPEECH_DATA_DIR}" "${HOST_MESSAGE_DATA_DIR}"
 
 set_data_permissions() {
     local dir
@@ -169,12 +173,12 @@ secure_auth_keys() {
     find "${HOST_AUTH_DATA_DIR}/keys" -type f -exec chmod 600 {} +
 }
 
-if chown -R 1000:1000 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}" 2>/dev/null; then
-    set_data_permissions "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}"
+if chown -R 1000:1000 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}" "${HOST_MESSAGE_DATA_DIR}" 2>/dev/null; then
+    set_data_permissions "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}" "${HOST_MESSAGE_DATA_DIR}"
 else
-    warn "Could not chown ${HOST_APP_DATA_DIR}, ${HOST_MEDIA_DATA_DIR}, ${HOST_AUTH_DATA_DIR}, and ${HOST_SPEECH_DATA_DIR} to 1000:1000."
-    warn "Run: sudo chown -R 1000:1000 ${HOST_APP_DATA_DIR} ${HOST_MEDIA_DATA_DIR} ${HOST_AUTH_DATA_DIR} ${HOST_SPEECH_DATA_DIR}"
-    set_data_permissions "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}"
+    warn "Could not chown ${HOST_APP_DATA_DIR}, ${HOST_MEDIA_DATA_DIR}, ${HOST_AUTH_DATA_DIR}, ${HOST_SPEECH_DATA_DIR}, and ${HOST_MESSAGE_DATA_DIR} to 1000:1000."
+    warn "Run: sudo chown -R 1000:1000 ${HOST_APP_DATA_DIR} ${HOST_MEDIA_DATA_DIR} ${HOST_AUTH_DATA_DIR} ${HOST_SPEECH_DATA_DIR} ${HOST_MESSAGE_DATA_DIR}"
+    set_data_permissions "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}" "${HOST_MESSAGE_DATA_DIR}"
 fi
 secure_auth_keys
 
@@ -188,6 +192,7 @@ SEED_ENV_FILE="${PROJECT_DIR}/.env.seed"
 MEDIA_ENV_FILE="${PROJECT_DIR}/.env.media"
 AUTH_ENV_FILE="${PROJECT_DIR}/.env.auth"
 SPEECH_ENV_FILE="${PROJECT_DIR}/.env.speech"
+MESSAGE_ENV_FILE="${PROJECT_DIR}/.env.message"
 
 # Real env files are provisioned from the authoritative examples on first run.
 # Existing files are never overwritten, blanked, or merged.
@@ -197,10 +202,12 @@ init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.seed.example" "$SEED
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.media.example" "$MEDIA_ENV_FILE"
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.auth.example" "$AUTH_ENV_FILE"
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.speech.example" "$SPEECH_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.message.example" "$MESSAGE_ENV_FILE"
 
 ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
 ensure_env_secret "$ENV_FILE" AUTH_API_TOKEN
 ensure_env_secret "$ENV_FILE" SPEECH_API_TOKEN
+ensure_env_secret "$ENV_FILE" MESSAGE_API_TOKEN
 
 for var in DOMAIN TUNNEL_TOKEN; do
     # Use the same parser as the services: `VAR= # comment` is unset.

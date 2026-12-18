@@ -60,11 +60,14 @@ services:
       - MEDIA_SERVICE_URL=http://media:${MEDIA_PORT:-8081}
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
       - SPEECH_SERVICE_URL=http://speech:${SPEECH_PORT:-8083}
+      - MESSAGE_SERVICE_URL=http://message:${MESSAGE_PORT:-8084}
       # Shared service tokens: forwarded explicitly instead of loading .env
-      # into every container. The app calls all three services, so it needs all three.
+      # into every container. The app calls all four backend services, so it
+      # needs all four tokens.
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
       - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
+      - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
     networks:
       - backend
     # deploy.sh runs the seed job after the backend services are healthy and
@@ -92,9 +95,10 @@ services:
       retries: 3
       start_period: 15s
 
-  # One-shot initialization (profile: seed). deploy.sh starts auth, media, and
-  # speech, waits for their health checks, runs this to completion, then starts
-  # the new app release; a previously running release keeps serving until then.
+  # One-shot initialization (profile: seed). deploy.sh starts auth, media,
+  # speech, and message, waits for their health checks, runs this to completion,
+  # then starts the new app release; a previously running release keeps serving
+  # until then.
   # It loads the app runtime file plus .env.seed, so seed-only credentials
   # remain available to this job only. The app service never loads .env.seed.
   # The starter app defines build:seed. Remove this service if your app has no
@@ -121,9 +125,11 @@ services:
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
       - MEDIA_SERVICE_URL=http://media:${MEDIA_PORT:-8081}
       - SPEECH_SERVICE_URL=http://speech:${SPEECH_PORT:-8083}
+      - MESSAGE_SERVICE_URL=http://message:${MESSAGE_PORT:-8084}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
       - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
       - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
+      - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
     networks:
       - backend
     depends_on:
@@ -132,6 +138,8 @@ services:
       media:
         condition: service_healthy
       speech:
+        condition: service_healthy
+      message:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
@@ -174,6 +182,56 @@ services:
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
     networks:
       - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/app/server", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # The Message Server (backend-only inbox/outbox, optional email forwarding;
+  # capability- and service-token-gated; no Caddy route, no public surface)
+  message:
+    build:
+      context: ./web-deploy-env
+      dockerfile: templates/Dockerfile.go-service
+      args:
+        - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
+        - SERVICE_DIR=message-server
+    image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-message:latest"
+    restart: unless-stopped
+    # HTTP drain (10 s) + worker wait (40 s) + maintenance stop (5 s).
+    stop_grace_period: 60s
+    logging: *default-logging
+    labels:
+      <<: *deployment-labels
+      com.web-deploy-env.role: "message"
+    volumes:
+      # All message-service state: messages, deliveries, addresses, email jobs,
+      # settings, and idempotency tombstones.
+      - ${HOST_MESSAGE_DATA_DIR:-./data/message}:/app/data/message
+    env_file:
+      - .env.message
+    environment:
+      - MESSAGE_PORT=${MESSAGE_PORT:-8084}
+      - MESSAGE_DATA_DIR=/app/data/message
+      - MESSAGE_DB_PATH=/app/data/message/db/message.db
+      - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
+      # Backend-only auth base URL used for issuer discovery and JWKS.
+      # Compose owns this value.
+      - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
+    networks:
+      - backend
+    depends_on:
+      auth:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     cap_drop:

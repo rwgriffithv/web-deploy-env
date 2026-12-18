@@ -93,6 +93,12 @@ http://{$DOMAIN} {
 		respond "not found" 404
 	}
 
+	# The message service is backend-only: capability- and service-token-gated
+	# APIs stay on the internal backend network. No browser route exists.
+	handle /message/* {
+		respond "not found" 404
+	}
+
 	# Reverse proxy to the internal application container.
 	# Preserve Cloudflare's CF-Connecting-IP (the verified real client IP).
 	# Strip X-Forwarded-For explicitly: its leftmost entry is

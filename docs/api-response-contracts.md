@@ -2,9 +2,10 @@
 
 - **Date:** 2026-12-17
 - **Status:** Active.
-- **Scope:** `auth-server/internal/httpapi` and `media-server/internal/httpapi`.
-- **Consumers:** `src/lib/auth-client.ts`, `src/lib/media-client.ts`, and
-  `src/lib/media-manifest.ts` (client-safe manifest guards shared with status
+- **Scope:** `auth-server/internal/httpapi`, `media-server/internal/httpapi`,
+  and `message-server/internal/httpapi`.
+- **Consumers:** `src/lib/auth-client.ts`, `src/lib/media-client.ts`,
+  `src/lib/media-manifest.ts`, and (Phase 1 contract) `src/lib/message-contract.ts` (client-safe manifest guards shared with status
   polling; `media-client.ts` imports them and re-exports the single-manifest
   guard and types; runtime guards validate the full envelope for every
   endpoint the app calls), plus any backend caller of the management APIs.
@@ -131,6 +132,34 @@ upload_expired`, `400 concatenation_unsupported`, or `404 not_found`. Capacity
 responses may include an integer delta-seconds `Retry-After` header (at least
 `1`, capped at `300`; the internal service profile uses `1`).
 
+### Message server
+
+| Handler / route | Envelope type |
+|---|---|
+| `GET /healthz` | `healthResponse` |
+| API errors | `errorResponse` |
+| `GET /capability-contract` | `contract.Contract` from `go-authkit/contract` |
+| `sendMessage`, `sendServiceMessage` | `sendResponse` (`message`, `deliveries`, `idempotentReplay`) |
+| `listInbox` | `inboxListResponse` (`items` of `inboxItemResponse`, optional `nextCursor`) |
+| `getInboxItem` | `inboxDetailResponse` |
+| `patchInboxItem` | `deliveryResponse` |
+| `deleteInboxItem`, `confirmAddress`, `putAddress`, `deleteAddress` | `successResponse` |
+| `listOutbox` | `outboxListResponse` (`items`, optional `nextCursor`) |
+| `getOutboxItem` | `outboxDetailResponse` (`message`, `deliveries`, `emailJobs`) |
+| `getAddress` | `addressResponse` (`address` nullable string, `verified`, `forwardToEmail`) |
+| `patchPreferences` | `preferencesResponse` (`success`, `forwardToEmail`) |
+| `getSettings` | `settingsListResponse` (`settings` map, `definitions`) |
+| `patchSettings` | `settingsUpdateResponse` (`settings` map) |
+| `stats` | `statsResponse` (`uptimeSeconds`, `metrics.CounterSnapshot`, `messageStorageStats`, `store.EmailJobStats`) |
+| `retryEmail` | `retryEmailResponse` (`success`, `emailJob`) |
+| `maintenanceGC` | `gcResponse` (`result` of `store.GcResult`) |
+
+`store.EmailJob` serializes only public state fields; `toAddress`,
+`verificationUrl`, `claimToken`, and `requestHash` are internal (`json:"-"`).
+Internal fields on `store.Message`, `store.Delivery`, and `store.EmailAddress`
+are likewise omitted. Empty delivery and message lists marshal as `[]`, and
+`nextCursor` is omitted on the last page.
+
 ### Allowed dynamic maps
 
 Only data keyed by a caller-defined name stays a map:
@@ -173,7 +202,8 @@ client type and guard.
 
 ## Compliance
 
-Each service's `internal/httpapi/responses_test.go` contains:
+Each service's `internal/httpapi/responses_test.go` (auth, media, and message)
+contains:
 
 - unit marshal tests for every envelope (key sets, JSON kinds, branch shapes,
   empty arrays, pointer-empty-string);

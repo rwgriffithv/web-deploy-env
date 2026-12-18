@@ -1,4 +1,4 @@
-# Multi-stage build for Go backend services (used by auth-server).
+# Multi-stage build for Go backend services (used by auth-server and message-server).
 # Build context: web-deploy-env/ (the service and go-authkit are siblings).
 #
 # Compose tags the built service as

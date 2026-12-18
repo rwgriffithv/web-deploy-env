@@ -186,8 +186,11 @@ fi
 if ! HOST_AUTH_DATA_DIR="$(validate_data_dir_or_fail HOST_AUTH_DATA_DIR "${HOST_AUTH_DATA_DIR:-./data/auth}")"; then
     fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
 fi
+if ! HOST_MESSAGE_DATA_DIR="$(validate_data_dir_or_fail HOST_MESSAGE_DATA_DIR "${HOST_MESSAGE_DATA_DIR:-./data/message}")"; then
+    fail "Refusing to use HOST_MESSAGE_DATA_DIR as a data directory."
+fi
 
-for dir in "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR"; do
+for dir in "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR" "$HOST_MESSAGE_DATA_DIR"; do
     if [[ ! -d "$dir" ]]; then
         fail "Data directory '$dir' does not exist. Run ./web-deploy-env/scripts/bootstrap.sh first."
     fi
@@ -218,9 +221,9 @@ if grep -qx seed <<<"$seed_services"; then
 fi
 
 if [[ "$SEED_SERVICE" == true ]]; then
-    info "Starting auth, media, and speech and waiting for them to become healthy..."
-    if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 300 auth media speech; then
-        fail "Auth, media, or speech did not become healthy; the seed job was not run."
+    info "Starting auth, media, speech, and message and waiting for them to become healthy..."
+    if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 300 auth media speech message; then
+        fail "Auth, media, speech, or message did not become healthy; the seed job was not run."
     fi
 
     info "Initializing the configured account and capability contracts..."

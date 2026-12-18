@@ -32,9 +32,9 @@ Four shapes replace the old "everything is an idempotent stage" assumption:
 
 Backup/restore keep their semantics and prefixed cron loggers. The orchestrator
 keeps a minimal local logger because it runs before submodules are available.
-`deploy.sh` starts auth, media, and speech, waits for their health checks, and
-runs the optional one-shot `seed` service before starting the rest of the new
-stack; on a redeploy, the previous release keeps serving until then, and a seed
+`deploy.sh` starts auth, media, speech, and message, waits for their health
+checks, and runs the optional one-shot `seed` service before starting the rest
+of the new stack; on a redeploy, the previous release keeps serving until then, and a seed
 failure leaves it serving.
 
 ### Shared libraries
@@ -116,7 +116,7 @@ also runs the shared library tests.
 
 - `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down}.sh`
 - `web-deploy-env/scripts/lib/*.sh` (see the library table above)
-- `web-deploy-env/scripts/tests/{env_test,docker_test,health_test}.sh`
+- `web-deploy-env/scripts/tests/{env_test,docker_test,health_test,compose_test}.sh`
 - `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
 - `agent-dev-env/scripts/lib/paths.sh`
 - `setup.sh` (`--check`, stage contract)

@@ -27,8 +27,8 @@ cd ../my-app-dup
 git submodule update --init --recursive
 
 # 2. Copy and edit the env files
-cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth ../my-app/.env.speech .
-chmod 600 .env .env.app .env.seed .env.media .env.auth .env.speech
+cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth ../my-app/.env.speech ../my-app/.env.message .
+chmod 600 .env .env.app .env.seed .env.media .env.auth .env.speech .env.message
 sed -i '/^DEPLOYMENT_NAME=/d' .env
 ${EDITOR:-vi} .env    # set DOMAIN and TUNNEL_TOKEN
 
@@ -84,8 +84,8 @@ creates missing env files from the examples with required values blank; the copy
 procedure below remains the way to inherit the primary's settings.)
 
 ```bash
-cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth ../my-app/.env.speech .
-chmod 600 .env .env.app .env.seed .env.media .env.auth .env.speech
+cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth ../my-app/.env.speech ../my-app/.env.message .
+chmod 600 .env .env.app .env.seed .env.media .env.auth .env.speech .env.message
 sed -i '/^DEPLOYMENT_NAME=/d' .env
 ```
 
@@ -199,7 +199,7 @@ grep '^DEPLOYMENT_NAME=' .env
 Expected:
 
 - Two Compose projects with distinct names.
-- Six containers per deployment, each labelled with its own deployment name.
+- Seven containers per deployment, each labelled with its own deployment name.
 - Four networks total (two per deployment: `_frontend`, `_backend`).
 - Distinct `DEPLOYMENT_NAME` values.
 

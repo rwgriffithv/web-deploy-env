@@ -5,8 +5,9 @@
 contract primitives so every backend verifies credentials the same way.
 
 It is a general library, not an internal helper of `auth-server`: `auth-server`,
-`media-server`, `speech-server`, and any other Go backend in a deployment that
-consumes `auth-server` can import it. The library is backend-only. It does not
+`media-server`, `speech-server`, `message-server`, and any other Go backend in
+a deployment that consumes `auth-server` can import it. The library is
+backend-only. It does not
 issue credentials, store private keys, manage sessions, or make application
 authorization decisions; callers decide which roles, scopes, or operations a
 verified identity may use.
