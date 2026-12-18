@@ -199,9 +199,8 @@ func generateImage(sourcePath, outputPath string, width int, format Format, maxP
 		if params == nil {
 			return GenerateResult{}, apierr.New(415, "unsupported_variant_format")
 		}
-		if format == FormatWebP {
-			params.Quality = derivatives.QualityFor(format, poster)
-		} else if format == FormatJPEG {
+		switch format {
+		case FormatWebP, FormatJPEG:
 			params.Quality = derivatives.QualityFor(format, poster)
 		}
 		bytes, _, err = image.Export(params)
