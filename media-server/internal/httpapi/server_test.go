@@ -3,8 +3,9 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -467,12 +468,13 @@ var gcResultKeys = []string{
 
 func testPNG(t testing.TB) []byte {
 	t.Helper()
-	// 1x1 transparent PNG.
-	raw, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
-	if err != nil {
+	// Generate a valid 1x1 transparent PNG instead of embedding bytes: strict
+	// libvips builds reject fixtures whose chunk CRCs are wrong.
+	var buffer bytes.Buffer
+	if err := png.Encode(&buffer, image.NewNRGBA(image.Rect(0, 0, 1, 1))); err != nil {
 		t.Fatal(err)
 	}
-	return raw
+	return buffer.Bytes()
 }
 
 func TestContractMediaCoreEnvelopes(t *testing.T) {
