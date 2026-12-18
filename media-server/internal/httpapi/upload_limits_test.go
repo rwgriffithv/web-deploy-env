@@ -805,6 +805,48 @@ func TestTusSweepSkipsInFlightUploadsAndCleansExpired(t *testing.T) {
 	}
 }
 
+func TestTusSweepRemovesOrphanFilesPastExpiry(t *testing.T) {
+	e := newEnv(t)
+	e.server.StopMaintenance()
+	ctx := context.Background()
+	old := time.Now().Add(-2 * time.Hour)
+	current := time.Now()
+	writeOrphan := func(name, content string, modTime time.Time) string {
+		t.Helper()
+		path := filepath.Join(e.cfg.TusDir, name)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	oldInfo := writeOrphan("orphan-old.info", "{}", old)
+	oldBinary := writeOrphan("orphan-old", "bytes", old)
+	infoOnly := writeOrphan("orphan-info.info", "{}", old)
+	freshInfo := writeOrphan("orphan-fresh.info", "{}", current)
+	freshBinary := writeOrphan("orphan-fresh", "bytes", current)
+
+	removed, err := e.server.tus.SweepUploads(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{oldInfo, oldBinary, infoOnly} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("expired orphan %s remains after sweep (removed=%d): %v", path, removed, err)
+		}
+	}
+	if removed != 2 {
+		t.Fatalf("orphan sweep removed %d, want 2", removed)
+	}
+	for _, path := range []string{freshInfo, freshBinary} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("fresh orphan %s removed: %v", path, err)
+		}
+	}
+}
+
 func TestTusConcurrentPatchInterruptsAndResumes(t *testing.T) {
 	e := newEnv(t)
 	token := e.uploadToken(1024*1024, "public", "")

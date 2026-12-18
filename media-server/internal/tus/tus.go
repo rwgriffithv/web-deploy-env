@@ -574,6 +574,7 @@ func (s *Service) expireClaimed(ctx context.Context, uploadID string) {
 	if session != nil && session.State == store.UploadActive {
 		if _, err := s.guard.Transition(ctx, uploadID, store.UploadExpired); err != nil {
 			s.logger.Warn("upload expiry transition failed", "id", uploadID, "err", err)
+			return
 		}
 	}
 	if _, err := s.removeUploadFiles(uploadID); err != nil {
@@ -666,9 +667,11 @@ func (s *Service) ReconcileStartup(ctx context.Context) error {
 }
 
 // SweepUploads expires abandoned sessions, reconciles missing tus metadata,
-// and removes terminal/expired upload files. Every transition or unlink runs
-// under the per-upload exclusive claim, so an in-flight request is never
-// expired or deleted underneath.
+// and removes terminal/expired upload files plus orphan tus files past expiry.
+// Every transition or unlink runs under the per-upload exclusive claim, so an
+// in-flight request is never expired or deleted underneath. File cleanup is
+// driven by tus directory entries instead of scanning every retained terminal
+// session row on each worker tick.
 func (s *Service) SweepUploads(ctx context.Context) (int, error) {
 	removed := 0
 	errs := []error{}
@@ -731,62 +734,50 @@ func (s *Service) SweepUploads(ctx context.Context) (int, error) {
 		claim()
 	}
 
-	terminal, err := s.db.ListTerminalUploadSessions(ctx)
+	entries, err := os.ReadDir(s.cfg.TusDir)
 	if err != nil {
 		return removed, errors.Join(append(errs, err)...)
 	}
-	for _, session := range terminal {
-		claim, ok := s.guard.TryClaimExclusive(session.UploadID)
+	cutoff := s.guard.Now().Add(-s.guard.Expiration())
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		uploadID := strings.TrimSuffix(entry.Name(), ".info")
+		if uploadID == "" || seen[uploadID] {
+			continue
+		}
+		seen[uploadID] = true
+		session, err := s.db.GetUploadSession(ctx, uploadID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if session != nil && !session.State.Terminal() {
+			continue
+		}
+		if session == nil {
+			info, err := entry.Info()
+			if err != nil {
+				errs = append(errs, fmt.Errorf("stat %s: %w", entry.Name(), err))
+				continue
+			}
+			if info.ModTime().After(cutoff) {
+				continue
+			}
+		}
+		claim, ok := s.guard.TryClaimExclusive(uploadID)
 		if !ok {
 			continue
 		}
-		fileRemoved, removeErr := s.removeUploadFiles(session.UploadID)
+		fileRemoved, removeErr := s.removeUploadFiles(uploadID)
 		if removeErr != nil {
 			errs = append(errs, removeErr)
 		}
 		if fileRemoved {
 			removed++
 		}
-		claim()
-	}
-
-	entries, err := os.ReadDir(s.cfg.TusDir)
-	if err != nil {
-		return removed, errors.Join(append(errs, err)...)
-	}
-	cutoff := s.guard.Now().Add(-s.guard.Expiration())
-	for _, entry := range entries {
-		if entry.IsDir() || strings.HasSuffix(entry.Name(), ".info") {
-			continue
-		}
-		uploadID := entry.Name()
-		session, err := s.db.GetUploadSession(ctx, uploadID)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if session != nil {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("stat %s: %w", uploadID, err))
-			continue
-		}
-		if info.ModTime().After(cutoff) {
-			continue
-		}
-		claim, ok := s.guard.TryClaimExclusive(uploadID)
-		if !ok {
-			continue
-		}
-		path := filepath.Join(s.cfg.TusDir, uploadID)
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			errs = append(errs, fmt.Errorf("remove %s: %w", path, err))
-			claim()
-			continue
-		}
-		removed++
 		claim()
 	}
 	return removed, errors.Join(errs...)

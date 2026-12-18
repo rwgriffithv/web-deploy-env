@@ -298,27 +298,6 @@ func (s *Store) ListActiveUploadSessions(ctx context.Context) ([]UploadSession, 
 	return items, rows.Err()
 }
 
-// ListTerminalUploadSessions returns every terminal row ordered by update time.
-func (s *Store) ListTerminalUploadSessions(ctx context.Context) ([]UploadSession, error) {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT "+uploadSessionColumns+` FROM upload_sessions
-		 WHERE state != 'active' ORDER BY updated_at ASC, upload_id ASC`,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	items := []UploadSession{}
-	for rows.Next() {
-		item, err := scanUploadSession(rows)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, *item)
-	}
-	return items, rows.Err()
-}
-
 // TransitionActiveUploadSession is the single CAS transition for an active
 // session. Terminal rows are never overwritten.
 func (s *Store) TransitionActiveUploadSession(
@@ -375,59 +354,24 @@ func (s *Store) ReconcileActiveServiceSessions(ctx context.Context, principal st
 
 // CleanupTerminalUploadSessions deletes terminal rows only when
 // now > updated_at + requiredRetention (strict). Active rows are never touched.
+// The fixed UTC millisecond timestamp layout makes lexical comparison
+// chronological; truncating the cutoff to milliseconds can delay deletion by
+// less than a millisecond but never deletes early.
 func (s *Store) CleanupTerminalUploadSessions(
 	ctx context.Context,
 	requiredRetention time.Duration,
 	now time.Time,
 ) (int64, error) {
-	now = now.UTC()
-	var removed int64
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx,
-			`SELECT `+uploadSessionColumns+` FROM upload_sessions WHERE state != 'active'`,
-		)
-		if err != nil {
-			return err
-		}
-		deletable := []string{}
-		for rows.Next() {
-			session, err := scanUploadSession(rows)
-			if err != nil {
-				_ = rows.Close()
-				return err
-			}
-			updated, err := ParseUploadTimestamp(session.UpdatedAt)
-			if err != nil {
-				_ = rows.Close()
-				return err
-			}
-			if now.After(updated.Add(requiredRetention)) {
-				deletable = append(deletable, session.UploadID)
-			}
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, uploadID := range deletable {
-			result, err := tx.ExecContext(ctx,
-				`DELETE FROM upload_sessions WHERE upload_id = ? AND state != 'active'`,
-				uploadID,
-			)
-			if err != nil {
-				return err
-			}
-			changed, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			removed += changed
-		}
-		return nil
-	})
-	return removed, err
+	cutoff := formatUploadTimestamp(now.Add(-requiredRetention))
+	result, err := s.db.ExecContext(ctx,
+		`DELETE FROM upload_sessions
+		 WHERE state != 'active' AND updated_at < ?`,
+		cutoff,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 // BackdateUploadSessionCreated moves a session's creation timestamp for

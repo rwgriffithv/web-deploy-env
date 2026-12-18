@@ -125,11 +125,14 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	failed := true
-	defer func() {
-		if failed {
-			s.failInternalUpload(r.Context(), session.UploadID)
+	failSession := func() {
+		if !failed {
+			return
 		}
-	}()
+		failed = false
+		s.failInternalUpload(r.Context(), session.UploadID)
+	}
+	defer failSession()
 
 	temp := s.storage.CreateTempPath(".upload")
 	limit := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
@@ -143,17 +146,17 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 	s.recordInternalBytes(r.Context(), session.UploadID, paced.BytesRead())
 	if copyErr != nil {
 		_ = s.storage.Remove(temp)
-		s.failInternalUpload(r.Context(), session.UploadID)
+		failSession()
 		return copyErr
 	}
 	if closeErr != nil {
 		_ = s.storage.Remove(temp)
-		s.failInternalUpload(r.Context(), session.UploadID)
+		failSession()
 		return closeErr
 	}
 	if written > limit {
 		_ = s.storage.Remove(temp)
-		s.failInternalUpload(r.Context(), session.UploadID)
+		failSession()
 		return apierr.New(413, "payload_too_large")
 	}
 	media, err := s.ingest.Ingest(r.Context(), temp, ingest.Options{
@@ -163,7 +166,7 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 		UploadSessionID: session.UploadID,
 	})
 	if err != nil {
-		s.failInternalUpload(r.Context(), session.UploadID)
+		failSession()
 		return err
 	}
 	failed = false
