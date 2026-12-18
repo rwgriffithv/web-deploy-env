@@ -64,6 +64,9 @@ surface; visibility checks, capability TTL/scope, `no-store` on private
 responses, and rate/upload limits bound it. Auth remains the only signer, and
 the app stays out of the media byte path.
 
+**Browser client:** none. Playback uses native media elements and uploads use
+the official tus client; see [Browser Client Assets](client-assets.md).
+
 ## Architecture
 
 The service lives in this repository rather than a separate submodule because it is coupled to the deployment assets (Compose mounts, Caddyfile routes, backup script, base images) and ships on the same bootstrap/update cycle.

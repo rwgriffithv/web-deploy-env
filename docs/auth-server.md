@@ -73,6 +73,9 @@ The trade-off is an app hop for session actions and coupling to app
 availability, in exchange for no public auth API, no CORS surface, and one
 browser cookie owned by the app.
 
+**Browser client:** none. The app BFF is the browser's only auth surface; see
+[Browser Client Assets](client-assets.md).
+
 ## Architecture
 
 ```
