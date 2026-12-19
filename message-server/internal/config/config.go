@@ -74,7 +74,15 @@ func originEnv(name, raw string) (string, error) {
 		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
 		return "", fmt.Errorf("%s must be an absolute http(s) origin with no path, query, or fragment", name)
 	}
-	return raw, nil
+	// Canonicalize like the app's APP_ORIGIN: lowercase scheme/host and omit an
+	// explicit default port so equivalent operator spellings compare equal.
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Host)
+	if (scheme == "http" && strings.HasSuffix(host, ":80")) ||
+		(scheme == "https" && strings.HasSuffix(host, ":443")) {
+		host = host[:strings.LastIndex(host, ":")]
+	}
+	return scheme + "://" + host, nil
 }
 
 func absoluteURLEnv(name, raw string) (string, error) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"sort"
 )
 
 const (
@@ -675,37 +674,4 @@ func insertEmailJobIgnoreConflict(ctx context.Context, tx *sql.Tx, job EmailJob)
 		job.CreatedAt, job.UpdatedAt,
 	)
 	return err
-}
-
-// RemainingFanoutSnapshotSorted is a diagnostic helper ordering snapshot rows
-// for tests and benchmarks.
-func (s *Store) RemainingFanoutSnapshotSorted(ctx context.Context, job *FanoutJob, limit int) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT gm.auth_sub FROM group_memberships gm
-		 JOIN messages m ON m.id = ?
-		 WHERE gm.group_id = ? AND gm.added_version <= ?
-		   AND (gm.removed_version IS NULL OR gm.removed_version > ?)
-		   AND (? IS NULL OR gm.auth_sub > ?)
-		   AND (m.sender_auth_sub IS NULL OR gm.auth_sub <> m.sender_auth_sub)
-		 ORDER BY gm.auth_sub ASC LIMIT ?`,
-		job.MessageID, job.GroupID, job.MembershipVersion, job.MembershipVersion,
-		nullString(job.CursorAuthSub), nullString(job.CursorAuthSub), limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := []string{}
-	for rows.Next() {
-		var authSub string
-		if err := rows.Scan(&authSub); err != nil {
-			return nil, err
-		}
-		out = append(out, authSub)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.Strings(out)
-	return out, nil
 }

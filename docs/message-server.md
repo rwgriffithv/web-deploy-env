@@ -323,8 +323,8 @@ in the source app; soft-deleted groups appear only with `includeDeleted=true`.
 `GET /groups/{id}` applies the same scope rules and returns metadata including
 `deletedAt` for soft-deleted groups.
 
-`GET /groups/{id}/members` accepts `limit` 1–200 (default 50) and `auth_sub`
-keyset cursor; entries are `{authSub, role, addedAt}`. Under `group_scope=all`
+`GET /groups/{id}/members` accepts `limit` 1–200 (default 50) and an opaque
+`cursor` over `auth_sub` order; entries are `{authSub, role, addedAt}`. Under `group_scope=all`
 any group in the source app is readable; under `member` the caller must have
 an active membership and either the group has `memberVisibility=members` or
 the caller is an owner — a non-owner active member in an owners-only directory

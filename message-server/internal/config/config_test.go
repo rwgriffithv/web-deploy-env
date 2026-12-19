@@ -106,6 +106,25 @@ func TestLoadCustomEnv(t *testing.T) {
 	}
 }
 
+func TestLoadCanonicalizesAllowedOrigins(t *testing.T) {
+	values := validSMTPEnv()
+	values["MESSAGE_EMAIL_ALLOWED_ORIGINS"] =
+		"https://App.Example.com:443/,http://localhost:80,https://app.example.com"
+	cfg, err := loadEnv(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"https://app.example.com", "http://localhost"}
+	if len(cfg.SMTP.AllowedOrigins) != len(want) {
+		t.Fatalf("allowed origins = %+v, want %+v", cfg.SMTP.AllowedOrigins, want)
+	}
+	for i := range want {
+		if cfg.SMTP.AllowedOrigins[i] != want[i] {
+			t.Fatalf("allowed origins = %+v, want %+v", cfg.SMTP.AllowedOrigins, want)
+		}
+	}
+}
+
 func TestLoadSMTPTLSModes(t *testing.T) {
 	// starttls without auth and no explicit port defaults to 587.
 	values := map[string]string{
