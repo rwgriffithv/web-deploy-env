@@ -89,7 +89,7 @@ for pattern in '# MESSAGE_PORT=8084' '# HOST_MESSAGE_DATA_DIR=\./data/message' '
     assert_grep "$pattern" "$env_example" "templates/.env.example"
 done
 
-# Message env template carries all 19 first-boot settings seeds and no active
+# Message env template carries all 34 first-boot settings seeds and no active
 # MESSAGE_API_TOKEN assignment (the token is owned by .env).
 message_example="${ROOT}/templates/.env.message.example"
 for var in \
@@ -111,7 +111,22 @@ for var in \
     MESSAGE_EMAIL_BACKOFF_BASE_SECONDS \
     MESSAGE_EMAIL_BACKOFF_MAX_SECONDS \
     MESSAGE_EMAIL_GLOBAL_PER_MINUTE \
-    MESSAGE_EMAIL_PER_RECIPIENT_PER_HOUR; do
+    MESSAGE_EMAIL_PER_RECIPIENT_PER_HOUR \
+    MESSAGE_MAX_GROUP_MEMBERS \
+    MESSAGE_MAX_GROUP_RECIPIENTS \
+    MESSAGE_MAX_GROUP_BATCH_RECIPIENTS \
+    MESSAGE_MAX_SYNC_RECIPIENTS \
+    MESSAGE_FANOUT_BATCH_SIZE \
+    MESSAGE_FANOUT_MAX_ATTEMPTS \
+    MESSAGE_FANOUT_RETRY_BASE_SECONDS \
+    MESSAGE_FANOUT_RETRY_MAX_SECONDS \
+    MESSAGE_FANOUT_FAILED_RETENTION_DAYS \
+    MESSAGE_FANOUT_MAX_PENDING_DELIVERIES \
+    MESSAGE_FANOUT_MAX_PENDING_JOBS_PER_PRINCIPAL \
+    MESSAGE_GROUP_MEMBERSHIP_RETENTION_DAYS \
+    MESSAGE_RATE_LIMIT_GROUP_MANAGE \
+    MESSAGE_RATE_LIMIT_GROUP_SEND \
+    MESSAGE_RATE_LIMIT_GROUP_SEND_GLOBAL; do
     assert_grep "^# ${var}=" "$message_example" "templates/.env.message.example (${var})"
 done
 if grep -Eq '^MESSAGE_API_TOKEN=' "$message_example"; then

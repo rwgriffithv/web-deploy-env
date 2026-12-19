@@ -47,6 +47,7 @@ type Server struct {
 	gcCancel  context.CancelFunc
 	gcDone    chan struct{}
 	worker    *worker.Worker
+	fanout    *worker.FanoutWorker
 }
 
 func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
@@ -119,7 +120,18 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(api+"/admin/stats", s.wrap(s.adminStats))
 	s.mux.HandleFunc(api+"/admin/settings", s.wrap(s.adminSettings))
 	s.mux.HandleFunc(api+"/admin/email/{job_id}/retry", s.wrap(s.adminRetryEmail))
+	s.mux.HandleFunc(api+"/admin/fanout", s.wrap(s.adminFanoutList))
+	s.mux.HandleFunc(api+"/admin/fanout/{message_id}/retry", s.wrap(s.adminRetryFanout))
 	s.mux.HandleFunc(api+"/admin/maintenance/gc", s.wrap(s.adminGC))
+	s.mux.HandleFunc(api+"/groups", s.wrap(s.groups))
+	s.mux.HandleFunc(api+"/groups/{id}", s.wrap(s.groupItem))
+	s.mux.HandleFunc(api+"/groups/{id}/members", s.wrap(s.groupMembers))
+	s.mux.HandleFunc(api+"/groups/{id}/members/{auth_sub}", s.wrap(s.groupMemberItem))
+	s.mux.HandleFunc(api+"/groups/{id}/messages", s.wrap(s.groupMessages))
+	s.mux.HandleFunc(api+"/threads", s.wrap(s.createThreads))
+	s.mux.HandleFunc(api+"/threads/{id}", s.wrap(s.threadItem))
+	s.mux.HandleFunc(api+"/threads/{id}/messages", s.wrap(s.threadMessages))
+	s.mux.HandleFunc(api+"/threads/{id}/participants", s.wrap(s.threadParticipants))
 	s.mux.HandleFunc("/", s.wrap(func(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "not_found")
 	}))
@@ -196,6 +208,51 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrInvalidVerification):
 		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_verification"})
 		return
+	case errors.Is(err, store.ErrInvalidRequest):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_request"})
+		return
+	case errors.Is(err, store.ErrInvalidCursor):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_cursor"})
+		return
+	case errors.Is(err, store.ErrCapabilityScope):
+		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "capability_scope"})
+		return
+	case errors.Is(err, store.ErrGroupLabelTaken):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "group_label_taken"})
+		return
+	case errors.Is(err, store.ErrGroupDirectoryForbidden):
+		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "group_directory_forbidden"})
+		return
+	case errors.Is(err, store.ErrGroupOwnerRequired):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "group_owner_required"})
+		return
+	case errors.Is(err, store.ErrGroupMemberLimit):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "group_member_limit"})
+		return
+	case errors.Is(err, store.ErrGroupPostForbidden):
+		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "group_post_forbidden"})
+		return
+	case errors.Is(err, store.ErrRecipientNotMember):
+		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "recipient_not_member"})
+		return
+	case errors.Is(err, store.ErrRecipientLimit):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "recipient_limit"})
+		return
+	case errors.Is(err, store.ErrNoRecipients):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "no_recipients"})
+		return
+	case errors.Is(err, store.ErrThreadExists):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "thread_exists"})
+		return
+	case errors.Is(err, store.ErrThreadParticipantLimit):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "thread_participant_limit"})
+		return
+	case errors.Is(err, store.ErrFanoutNotRetryable):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "fanout_not_retryable"})
+		return
+	case errors.Is(err, store.ErrFanoutBacklogFull):
+		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "fanout_backlog_full"})
+		return
 	}
 	s.logger.Error("request failed", "err", err, "method", r.Method, "path", r.URL.Path)
 	s.writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
@@ -271,54 +328,185 @@ func (s *Server) acquireSend(w http.ResponseWriter, principal string) error {
 	return nil
 }
 
+// acquireGroupSend isolates groups/threads from direct sends with their own
+// per-principal and shared global buckets.
+func (s *Server) acquireGroupSend(w http.ResponseWriter, principal string) error {
+	now := s.nowTime()
+	limit := s.settings.Get("rate_limit_group_send")
+	result, allowed := s.hitBucketed(w, "group_send:"+principal, limit, now)
+	if !allowed {
+		return s.rateLimited(w, result, now)
+	}
+	globalLimit := s.settings.Get("rate_limit_group_send_global")
+	globalResult, globalAllowed := s.hitBucketed(w, "group_send_global", globalLimit, now)
+	if !globalAllowed {
+		return s.rateLimited(w, globalResult, now)
+	}
+	setRateHeaders(w.Header(), result, now)
+	return nil
+}
+
 func (s *Server) requireService(r *http.Request) error {
 	return token.RequireAPIToken(r, s.cfg.APIToken)
 }
 
-// cursorPayload is the opaque base64url JSON cursor.
+const cursorVersion = 1
+
+// cursorPayload is the opaque base64url JSON cursor envelope. Every route
+// validates the version, discriminator, and expected key shape.
 type cursorPayload struct {
-	CreatedAt *int64  `json:"createdAt"`
-	ID        *string `json:"id"`
+	Version   int     `json:"v"`
+	Route     string  `json:"route"`
+	CreatedAt *int64  `json:"createdAt,omitempty"`
+	ID        *string `json:"id,omitempty"`
+	AuthSub   *string `json:"authSub,omitempty"`
+	Mode      *string `json:"mode,omitempty"`
+	MessageID *string `json:"messageId,omitempty"`
 }
 
-func encodeCursor(cursor store.Cursor) string {
-	raw, _ := json.Marshal(cursorPayload{CreatedAt: &cursor.CreatedAt, ID: &cursor.ID})
+func encodeCursorPayload(payload cursorPayload) string {
+	payload.Version = cursorVersion
+	raw, _ := json.Marshal(payload)
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-func decodeCursor(raw string) (*store.Cursor, error) {
+func decodeCursorPayload(route, raw string) (cursorPayload, error) {
 	if raw == "" || len(raw) > 2048 {
-		return nil, apierr.New(400, "invalid_cursor")
+		return cursorPayload{}, apierr.New(400, "invalid_cursor")
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
-		return nil, apierr.New(400, "invalid_cursor")
+		return cursorPayload{}, apierr.New(400, "invalid_cursor")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(decoded))
 	decoder.DisallowUnknownFields()
 	var payload cursorPayload
 	if err := decoder.Decode(&payload); err != nil {
-		return nil, apierr.New(400, "invalid_cursor")
+		return cursorPayload{}, apierr.New(400, "invalid_cursor")
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, apierr.New(400, "invalid_cursor")
+		return cursorPayload{}, apierr.New(400, "invalid_cursor")
 	}
-	if payload.CreatedAt == nil || *payload.CreatedAt <= 0 || payload.ID == nil ||
-		!visibleString(*payload.ID, 128) {
+	if payload.Version != cursorVersion || payload.Route != route {
+		return cursorPayload{}, apierr.New(400, "invalid_cursor")
+	}
+	return payload, nil
+}
+
+func encodeCreatedCursor(route string, cursor store.Cursor) string {
+	return encodeCursorPayload(cursorPayload{
+		Route: route, CreatedAt: &cursor.CreatedAt, ID: &cursor.ID,
+	})
+}
+
+func decodeCreatedCursor(route, raw string) (*store.Cursor, error) {
+	payload, err := decodeCursorPayload(route, raw)
+	if err != nil {
+		return nil, err
+	}
+	if payload.CreatedAt == nil || payload.ID == nil || payload.AuthSub != nil ||
+		payload.Mode != nil || payload.MessageID != nil ||
+		*payload.CreatedAt <= 0 || !visibleString(*payload.ID, 128) {
 		return nil, apierr.New(400, "invalid_cursor")
 	}
 	return &store.Cursor{CreatedAt: *payload.CreatedAt, ID: *payload.ID}, nil
+}
+
+func encodeAuthSubCursor(route, authSub string) string {
+	return encodeCursorPayload(cursorPayload{Route: route, AuthSub: &authSub})
+}
+
+func decodeAuthSubCursor(route, raw string) (string, error) {
+	payload, err := decodeCursorPayload(route, raw)
+	if err != nil {
+		return "", err
+	}
+	if payload.AuthSub == nil || payload.CreatedAt != nil || payload.ID != nil ||
+		payload.Mode != nil || payload.MessageID != nil ||
+		!visibleString(*payload.AuthSub, 128) {
+		return "", apierr.New(400, "invalid_cursor")
+	}
+	return *payload.AuthSub, nil
+}
+
+func encodeOutboxCursor(route, messageID string, pos store.OutboxCursorPosition) string {
+	payload := cursorPayload{
+		Route: route, MessageID: &messageID, Mode: &pos.Mode,
+	}
+	if pos.Mode == "auth_sub" {
+		payload.AuthSub = &pos.AuthSub
+	} else {
+		payload.CreatedAt = &pos.CreatedAt
+		payload.ID = &pos.ID
+	}
+	return encodeCursorPayload(payload)
+}
+
+func decodeOutboxCursor(route, messageID, raw string) (*store.OutboxCursorPosition, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	payload, err := decodeCursorPayload(route, raw)
+	if err != nil {
+		return nil, err
+	}
+	if payload.MessageID == nil || *payload.MessageID != messageID ||
+		payload.Mode == nil {
+		return nil, apierr.New(400, "invalid_cursor")
+	}
+	switch *payload.Mode {
+	case "auth_sub":
+		if payload.AuthSub == nil || !visibleString(*payload.AuthSub, 128) ||
+			payload.CreatedAt != nil || payload.ID != nil {
+			return nil, apierr.New(400, "invalid_cursor")
+		}
+		return &store.OutboxCursorPosition{
+			Mode: "auth_sub", AuthSub: *payload.AuthSub,
+		}, nil
+	case "created":
+		if payload.CreatedAt == nil || payload.ID == nil ||
+			*payload.CreatedAt <= 0 || !visibleString(*payload.ID, 128) ||
+			payload.AuthSub != nil {
+			return nil, apierr.New(400, "invalid_cursor")
+		}
+		return &store.OutboxCursorPosition{
+			Mode: "created", CreatedAt: *payload.CreatedAt, ID: *payload.ID,
+		}, nil
+	default:
+		return nil, apierr.New(400, "invalid_cursor")
+	}
+}
+
+func encodeFanoutCursor(pos store.FanoutJobCursor) string {
+	return encodeCursorPayload(cursorPayload{
+		Route: "admin_fanout", CreatedAt: &pos.CreatedAt, MessageID: &pos.MessageID,
+	})
+}
+
+func decodeFanoutCursor(raw string) (*store.FanoutJobCursor, error) {
+	payload, err := decodeCursorPayload("admin_fanout", raw)
+	if err != nil {
+		return nil, err
+	}
+	if payload.CreatedAt == nil || payload.MessageID == nil ||
+		*payload.CreatedAt <= 0 || !visibleString(*payload.MessageID, 128) ||
+		payload.ID != nil || payload.AuthSub != nil || payload.Mode != nil {
+		return nil, apierr.New(400, "invalid_cursor")
+	}
+	return &store.FanoutJobCursor{CreatedAt: *payload.CreatedAt, MessageID: *payload.MessageID}, nil
 }
 
 // RunGC executes one retention pass using the live settings. It is called by
 // the admin route and the periodic maintenance loop.
 func (s *Server) RunGC(ctx context.Context) (store.GcResult, error) {
 	policy := store.GcPolicy{
-		SoftDeleteRetentionDays: s.settings.Get("soft_delete_retention_days"),
-		DeliveryMaxAgeDays:      s.settings.Get("delivery_max_age_days"),
-		TombstoneDays:           s.settings.Get("idempotency_tombstone_days"),
-		EmailJobRetentionDays:   s.settings.Get("email_job_retention_days"),
+		SoftDeleteRetentionDays:      s.settings.Get("soft_delete_retention_days"),
+		DeliveryMaxAgeDays:           s.settings.Get("delivery_max_age_days"),
+		TombstoneDays:                s.settings.Get("idempotency_tombstone_days"),
+		EmailJobRetentionDays:        s.settings.Get("email_job_retention_days"),
+		GroupMembershipRetentionDays: s.settings.Get("group_membership_retention_days"),
+		FanoutFailedRetentionDays:    s.settings.Get("fanout_failed_retention_days"),
 	}
 	return s.db.RunGC(ctx, policy, s.nowUnix())
 }
@@ -389,7 +577,7 @@ func (s *Server) ShutdownMaintenance(ctx context.Context) error {
 // when SMTP is not configured, in which case pending jobs become skipped).
 func (s *Server) StartWorkers(ctx context.Context, sender email.Sender) {
 	s.lifecycle.Lock()
-	if s.worker != nil {
+	if s.worker != nil || s.fanout != nil {
 		s.lifecycle.Unlock()
 		return
 	}
@@ -400,27 +588,50 @@ func (s *Server) StartWorkers(ctx context.Context, sender email.Sender) {
 		Logger:   s.logger,
 		Now:      s.nowTime,
 	})
+	f := worker.NewFanout(worker.FanoutDeps{
+		DB:           s.db,
+		Settings:     s.settings,
+		Logger:       s.logger,
+		Now:          s.nowTime,
+		EmailEnabled: sender != nil,
+	})
 	s.worker = w
+	s.fanout = f
 	s.lifecycle.Unlock()
 	w.Start(ctx)
+	f.Start(ctx)
 }
 
 func (s *Server) ShutdownWorkers(ctx context.Context) error {
 	s.lifecycle.Lock()
 	w := s.worker
+	f := s.fanout
 	s.lifecycle.Unlock()
-	if w == nil {
+	if w == nil && f == nil {
 		return nil
 	}
-	err := w.Shutdown(ctx)
-	if err == nil {
+	var firstErr error
+	if w != nil {
+		if err := w.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if f != nil {
+		if err := f.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
 		s.lifecycle.Lock()
 		if s.worker == w {
 			s.worker = nil
 		}
+		if s.fanout == f {
+			s.fanout = nil
+		}
 		s.lifecycle.Unlock()
 	}
-	return err
+	return firstErr
 }
 
 func (s *Server) CloseDB() error {

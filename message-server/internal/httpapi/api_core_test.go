@@ -36,11 +36,11 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 	}
 	contract := decodeJSON(t, payload)
 	wantKeys(t, "contract", contract, "version", "audience", "purposes")
-	if contract["version"] != float64(1) || contract["audience"] != "message" {
+	if contract["version"] != float64(2) || contract["audience"] != "message" {
 		t.Fatalf("contract header = %s", payload)
 	}
 	purposes, ok := contract["purposes"].([]any)
-	if !ok || len(purposes) != 3 {
+	if !ok || len(purposes) != 4 {
 		t.Fatalf("purposes = %v", contract["purposes"])
 	}
 	names := map[string]bool{}
@@ -57,7 +57,7 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 			t.Fatalf("requireIntrospection = %v", purpose["requireIntrospection"])
 		}
 	}
-	for _, name := range []string{"message_read", "message_send", "message_address"} {
+	for _, name := range []string{"message_read", "message_send", "message_address", "message_group_manage"} {
 		if !names[name] {
 			t.Fatalf("missing purpose %s in %v", name, names)
 		}

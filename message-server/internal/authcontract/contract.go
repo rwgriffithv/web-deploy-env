@@ -11,30 +11,34 @@ import (
 
 const (
 	// Version is the wire version of the message capability contract.
-	Version = 1
+	Version = 2
 	// Audience is the JWT audience for every message capability.
 	Audience = "message"
 
-	PurposeRead    = "message_read"
-	PurposeSend    = "message_send"
-	PurposeAddress = "message_address"
+	PurposeRead        = "message_read"
+	PurposeSend        = "message_send"
+	PurposeAddress     = "message_address"
+	PurposeGroupManage = "message_group_manage"
 
-	// MaxRecipients is the absolute schema bound for a send request.
-	MaxRecipients = 100
+	// MaxRecipients is the absolute schema bound for the unified send budget.
+	MaxRecipients = 1_000_000
+	// MaxGroupMembers is the absolute schema bound for group membership limits.
+	MaxGroupMembers = 1_000_000
 )
 
 const (
 	readSchema = `{
 		"required": ["box"],
 		"properties": {
-			"box": {"type": "string", "enum": ["inbox", "outbox", "both"]}
+			"box": {"type": "string", "enum": ["inbox", "outbox", "both", "none"]},
+			"group_scope": {"type": "string", "enum": ["member", "all"]}
 		}
 	}`
 
 	sendSchema = `{
 		"required": ["max_recipients"],
 		"properties": {
-			"max_recipients": {"type": "integer", "minimum": 1, "maximum": 100}
+			"max_recipients": {"type": "integer", "minimum": 1, "maximum": 1000000}
 		}
 	}`
 
@@ -44,12 +48,20 @@ const (
 			"action": {"type": "string", "enum": ["manage"]}
 		}
 	}`
+
+	groupManageSchema = `{
+		"required": ["scope", "max_members"],
+		"properties": {
+			"scope": {"type": "string", "enum": ["owned", "all"]},
+			"max_members": {"type": "integer", "minimum": 1, "maximum": 1000000}
+		}
+	}`
 )
 
 var purposes = []contract.Purpose{
 	{
 		Name:                 PurposeRead,
-		Description:          "List, read, update, and soft-delete the subject's own inbox and outbox.",
+		Description:          "List, read, update, and soft-delete the subject's own inbox/outbox and read durable groups and threads within the granted scope.",
 		Audience:             Audience,
 		DefaultTTLSeconds:    600,
 		MaxTTLSeconds:        3600,
@@ -60,7 +72,7 @@ var purposes = []contract.Purpose{
 	},
 	{
 		Name:                 PurposeSend,
-		Description:          "Send messages to up to max_recipients recipients as the subject.",
+		Description:          "Send one logical message to explicit recipients or a group/thread with a total delivery budget of max_recipients.",
 		Audience:             Audience,
 		DefaultTTLSeconds:    900,
 		MaxTTLSeconds:        3600,
@@ -76,6 +88,17 @@ var purposes = []contract.Purpose{
 		DefaultTTLSeconds:    600,
 		MaxTTLSeconds:        3600,
 		ClaimSchema:          json.RawMessage(addressSchema),
+		Revocable:            false,
+		RequireIntrospection: false,
+		MaxMintsPerMinute:    600,
+	},
+	{
+		Name:                 PurposeGroupManage,
+		Description:          "Create, update, delete, and manage members of durable groups within scope and max_members.",
+		Audience:             Audience,
+		DefaultTTLSeconds:    900,
+		MaxTTLSeconds:        3600,
+		ClaimSchema:          json.RawMessage(groupManageSchema),
 		Revocable:            false,
 		RequireIntrospection: false,
 		MaxMintsPerMinute:    600,

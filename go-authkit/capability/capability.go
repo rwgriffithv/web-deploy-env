@@ -22,9 +22,13 @@ const (
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+// scope is intentionally not reserved here: capability custom claims live in
+// the nested claims object, so resource contracts may define a scoped "scope"
+// claim (for example message_group_manage) without colliding with the JWT
+// envelope's top-level scope field.
 var reservedClaims = map[string]struct{}{
 	"iss": {}, "sub": {}, "aud": {}, "exp": {}, "nbf": {}, "iat": {}, "jti": {},
-	"scope": {}, "client_id": {}, "sid": {}, "purpose": {}, "token_use": {},
+	"client_id": {}, "sid": {}, "purpose": {}, "token_use": {},
 	"typ": {}, "alg": {}, "kid": {},
 }
 

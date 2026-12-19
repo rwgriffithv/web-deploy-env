@@ -325,6 +325,13 @@ func (w *Worker) buildEmail(ctx context.Context, job *store.EmailJob) (email.Ema
 			return message, fmt.Errorf("%w: forward content missing", errInvalidJob)
 		}
 		message.Subject = content.Subject
+		if content.Threaded {
+			message.MessageID = content.MessageID
+			if content.InReplyTo != nil {
+				message.InReplyTo = *content.InReplyTo
+			}
+			message.References = append([]string(nil), content.References...)
+		}
 		text := content.Body
 		if content.ActionURL != nil && *content.ActionURL != "" {
 			text += "\n\nOpen: " + *content.ActionURL

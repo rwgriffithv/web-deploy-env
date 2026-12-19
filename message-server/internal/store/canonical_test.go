@@ -191,3 +191,151 @@ func TestCanonicalizeDataJSON(t *testing.T) {
 		t.Fatal("trailing data accepted")
 	}
 }
+
+func strPtr(value string) *string { return &value }
+
+func TestConversationRequestHashGoldenVectors(t *testing.T) {
+	t.Run("group message with label", func(t *testing.T) {
+		hash, err := ConversationRequestHash(ConversationHashPayload{
+			Op: "group_message", GroupID: "g1", Label: strPtr("general"),
+			Kind: "announcement", Subject: "Maintenance", Body: "Read-only for 30 minutes.",
+			ForwardToEmail: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "8718590f1a41320dc1c93860c85f32a7553b637e5032fef5daaa8f59d73a6fbb"
+		if hash != want {
+			t.Fatalf("hash = %s, want %s", hash, want)
+		}
+	})
+
+	t.Run("group message with data and optionals", func(t *testing.T) {
+		hash, err := ConversationRequestHash(ConversationHashPayload{
+			Op: "group_message", GroupID: "g1",
+			Kind: "demo_note", Subject: "Hi", Body: "Body",
+			Data:      []byte(`{ "b": [1, true, null], "a": { "z": 100 } }`),
+			ActionURL: "https://app.example/x", SourceRef: "ref-1", ForwardToEmail: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "adfc10b6391f1181895b38bc710cfe5ce2ef6463ac925355ad7f2d7766fb7bb3"
+		if hash != want {
+			t.Fatalf("hash = %s, want %s", hash, want)
+		}
+	})
+
+	t.Run("thread create from root", func(t *testing.T) {
+		hash, err := ConversationRequestHash(ConversationHashPayload{
+			Op: "thread_create_root", RootMessageID: "m1", Label: strPtr("general"),
+			Recipients: []string{"bob", "alice"},
+			Kind:       "qa_reply", Subject: "Re: Topic", Body: "Reply body",
+			Data: []byte(`{"x":1}`), ForwardToEmail: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "50f4f96b8d64b08be29414c8071aac45a59df4f5e1c0ccd4ca164245cb1da8ef"
+		if hash != want {
+			t.Fatalf("hash = %s, want %s", hash, want)
+		}
+	})
+
+	t.Run("standalone thread", func(t *testing.T) {
+		hash, err := ConversationRequestHash(ConversationHashPayload{
+			Op: "thread_create_standalone", Recipients: []string{"carol", "bob"},
+			Kind: "demo_note", Subject: "Topic", Body: "Body", ForwardToEmail: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const want = "09b68a9f9d16352094089a25469a5ef619bf69f4ad737bcc745210e35dedf23a"
+		if hash != want {
+			t.Fatalf("hash = %s, want %s", hash, want)
+		}
+		// Recipient order is normalized.
+		reordered, err := ConversationRequestHash(ConversationHashPayload{
+			Op: "thread_create_standalone", Recipients: []string{"bob", "carol"},
+			Kind: "demo_note", Subject: "Topic", Body: "Body", ForwardToEmail: false,
+		})
+		if err != nil || reordered != want {
+			t.Fatalf("reordered hash = %s, %v", reordered, err)
+		}
+	})
+
+	t.Run("thread reply omitted recipients and present recipients", func(t *testing.T) {
+		omitted, err := ConversationRequestHash(ConversationHashPayload{
+			Op: "thread_reply", ThreadID: "t1", ReplyToMessageID: strPtr("m1"),
+			Kind: "demo_note", Subject: "Re: Topic", Body: "Specific reply",
+			ActionURL: "https://app.example/y", ForwardToEmail: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const wantOmitted = "8d750a6803bb2ecd18c805feac328a522855d343472006ea4bacafdd18def3a3"
+		if omitted != wantOmitted {
+			t.Fatalf("omitted hash = %s, want %s", omitted, wantOmitted)
+		}
+		supplied, err := ConversationRequestHash(ConversationHashPayload{
+			Op: "thread_reply", ThreadID: "t1", Recipients: []string{"dave", "bob"},
+			Kind: "qa_reply", Subject: "Re: Topic", Body: "Body", ForwardToEmail: false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const wantSupplied = "3ceeef0d2e0bcbc73097f062c9c066563da9b9fe81a7c7c270d3c53c410def19"
+		if supplied != wantSupplied {
+			t.Fatalf("supplied hash = %s, want %s", supplied, wantSupplied)
+		}
+		if omitted == supplied {
+			t.Fatal("omitted and supplied recipients hashed identically")
+		}
+		// Absent optional fields equal explicit empty/null/zero optional inputs.
+		normalized, err := ConversationRequestHash(ConversationHashPayload{
+			Op: "thread_reply", ThreadID: "t1", ReplyToMessageID: strPtr("m1"),
+			Kind: "demo_note", Subject: "Re: Topic", Body: "Specific reply",
+			Data: []byte(`null`), ActionURL: "https://app.example/y", ForwardToEmail: true,
+		})
+		if err != nil || normalized != omitted {
+			t.Fatalf("normalized hash = %s, %v", normalized, err)
+		}
+	})
+
+	t.Run("route discriminant and field rejection", func(t *testing.T) {
+		base := ConversationHashPayload{
+			Op: "group_message", GroupID: "g1", Kind: "notice", Subject: "Hi", Body: "Body",
+		}
+		groupHash, err := ConversationRequestHash(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherOp := ConversationHashPayload{
+			Op: "thread_create_standalone", Recipients: []string{"alice"},
+			Kind: "notice", Subject: "Hi", Body: "Body",
+		}
+		otherHash, err := ConversationRequestHash(otherOp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if groupHash == otherHash {
+			t.Fatal("different operations hashed identically")
+		}
+		bad := []ConversationHashPayload{
+			{Op: "unknown"},
+			{Op: "group_message", Kind: "k"},
+			{Op: "group_message", GroupID: "g", Recipients: []string{"alice"}, Kind: "k"},
+			{Op: "group_message", GroupID: "g", ThreadID: "t", Kind: "k"},
+			{Op: "thread_create_root", Kind: "k"},
+			{Op: "thread_create_standalone", Kind: "k"},
+			{Op: "thread_create_standalone", RootMessageID: "m", Recipients: []string{"a"}, Kind: "k"},
+			{Op: "thread_reply", Kind: "k"},
+			{Op: "thread_reply", ThreadID: "t", Label: strPtr("x"), Kind: "k"},
+		}
+		for _, payload := range bad {
+			if _, err := ConversationRequestHash(payload); err == nil {
+				t.Fatalf("invalid payload accepted: %+v", payload)
+			}
+		}
+	})
+}

@@ -44,6 +44,21 @@ var definitions = []Definition{
 	{Key: "email_backoff_max_seconds", Label: "Email retry backoff cap", Default: 3600, Min: 1, Max: 86400, Unit: "seconds"},
 	{Key: "email_global_per_minute", Label: "Global email sends per minute", Default: 60, Min: 1, Max: 100000, Unit: "emails/min"},
 	{Key: "email_per_recipient_per_hour", Label: "Email sends per recipient per hour", Default: 20, Min: 1, Max: 100000, Unit: "emails/hour"},
+	{Key: "max_group_members", Label: "Maximum active members per group", Default: 100000, Min: 1, Max: 1000000, Unit: "members"},
+	{Key: "max_group_recipients", Label: "Maximum deliveries per group or thread send", Default: 100000, Min: 1, Max: 1000000, Unit: "recipients"},
+	{Key: "max_group_batch_recipients", Label: "Maximum entries in a membership batch or explicit recipient list", Default: 1000, Min: 1, Max: 10000, Unit: "entries"},
+	{Key: "max_sync_recipients", Label: "Maximum deliveries in a synchronous conversation send", Default: 1000, Min: 1, Max: 10000, Unit: "recipients"},
+	{Key: "fanout_batch_size", Label: "Fan-out deliveries inserted per batch", Default: 1000, Min: 1, Max: 10000, Unit: "deliveries"},
+	{Key: "fanout_max_attempts", Label: "Maximum fan-out attempts before failed", Default: 5, Min: 1, Max: 20, Unit: "attempts"},
+	{Key: "fanout_retry_base_seconds", Label: "Fan-out retry backoff base", Default: 30, Min: 1, Max: 3600, Unit: "seconds"},
+	{Key: "fanout_retry_max_seconds", Label: "Fan-out retry backoff cap", Default: 3600, Min: 1, Max: 86400, Unit: "seconds"},
+	{Key: "fanout_failed_retention_days", Label: "Failed fan-out retry retention", Default: 7, Min: 1, Max: 365, Unit: "days"},
+	{Key: "fanout_max_pending_deliveries", Label: "Global pending fan-out delivery cap (0 = disabled)", Default: 1000000, Min: 0, Max: 100000000, Unit: "deliveries"},
+	{Key: "fanout_max_pending_jobs_per_principal", Label: "Pending fan-out jobs per principal (0 = disabled)", Default: 10, Min: 0, Max: 10000, Unit: "jobs"},
+	{Key: "group_membership_retention_days", Label: "Removed membership interval retention", Default: 90, Min: 1, Max: 3650, Unit: "days"},
+	{Key: "rate_limit_group_manage", Label: "Group management writes per principal", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_group_send", Label: "Group/thread sends per principal", Default: 30, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_group_send_global", Label: "Group/thread sends globally", Default: 300, Min: 1, Max: 100000, Unit: "req/window"},
 }
 
 func definition(key string) (Definition, bool) {

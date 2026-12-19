@@ -31,7 +31,7 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 	harness := authcaptest.New(t)
 	ctx := context.Background()
 
-	for _, box := range []string{"inbox", "outbox", "both"} {
+	for _, box := range []string{"inbox", "outbox", "both", "none"} {
 		token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": box}, func(c *authkitjwt.Claims) {
 			c.Subject = "user:alice"
 			c.ClientID = "app-client"
@@ -69,6 +69,20 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 		t.Fatalf("send grant = %+v", sendGrant)
 	}
 
+	for _, scope := range []string{"member", "all"} {
+		token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "none", "group_scope": scope}, func(c *authkitjwt.Claims) {
+			c.Subject = "user:alice"
+			c.ClientID = "app-client"
+		})
+		grant, err := harness.Verifier.VerifyRead(ctx, token)
+		if err != nil {
+			t.Fatalf("group scope %s: %v", scope, err)
+		}
+		if grant.Box != "none" || grant.GroupScope != scope || grant.AllowsInbox() || grant.AllowsOutbox() {
+			t.Fatalf("group read grant = %+v", grant)
+		}
+	}
+
 	addressToken := harness.Sign(authcontract.PurposeAddress, map[string]any{"action": "manage"}, func(c *authkitjwt.Claims) {
 		c.Subject = "user:alice"
 		c.ClientID = "app-client"
@@ -80,6 +94,20 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 	if addressGrant.AuthSub != "alice" || addressGrant.Principal != "user:alice" ||
 		addressGrant.Action != "manage" || addressGrant.SourceApp != "app-client" {
 		t.Fatalf("address grant = %+v", addressGrant)
+	}
+
+	groupToken := harness.Sign(authcontract.PurposeGroupManage, map[string]any{"scope": "owned", "max_members": 25}, func(c *authkitjwt.Claims) {
+		c.Subject = "user:alice"
+		c.ClientID = "app-client"
+	})
+	groupGrant, err := harness.Verifier.VerifyGroupManage(ctx, groupToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if groupGrant.AuthSub != "alice" || groupGrant.Principal != "user:alice" ||
+		groupGrant.Scope != "owned" || groupGrant.MaxMembers != 25 ||
+		groupGrant.SourceApp != "app-client" || groupGrant.Purpose != authcontract.PurposeGroupManage {
+		t.Fatalf("group manage grant = %+v", groupGrant)
 	}
 }
 
@@ -158,7 +186,7 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 			_, err := harness.Verifier.VerifySend(ctx, token)
 			return err
 		}},
-		{"send too many recipients", authcontract.PurposeSend, map[string]any{"max_recipients": float64(101)}, func(ctx context.Context, token string) error {
+		{"send too many recipients", authcontract.PurposeSend, map[string]any{"max_recipients": float64(1000001)}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifySend(ctx, token)
 			return err
 		}},
@@ -172,6 +200,30 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 		}},
 		{"address wrong action", authcontract.PurposeAddress, map[string]any{"action": "read"}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyAddress(ctx, token)
+			return err
+		}},
+		{"read bad group scope", authcontract.PurposeRead, map[string]any{"box": "none", "group_scope": "global"}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			return err
+		}},
+		{"group missing scope", authcontract.PurposeGroupManage, map[string]any{"max_members": float64(10)}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
+			return err
+		}},
+		{"group bad scope", authcontract.PurposeGroupManage, map[string]any{"scope": "member", "max_members": float64(10)}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
+			return err
+		}},
+		{"group zero members", authcontract.PurposeGroupManage, map[string]any{"scope": "all", "max_members": float64(0)}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
+			return err
+		}},
+		{"group too many members", authcontract.PurposeGroupManage, map[string]any{"scope": "all", "max_members": float64(1000001)}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
+			return err
+		}},
+		{"group fractional members", authcontract.PurposeGroupManage, map[string]any{"scope": "all", "max_members": 1.5}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
 			return err
 		}},
 		{"client subject", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(ctx context.Context, token string) error {

@@ -53,9 +53,19 @@ type outboxListResponse struct {
 }
 
 type outboxDetailResponse struct {
-	Message    store.Message    `json:"message"`
-	Deliveries []store.Delivery `json:"deliveries"`
-	EmailJobs  []store.EmailJob `json:"emailJobs"`
+	Message              store.Message          `json:"message"`
+	Deliveries           []store.Delivery       `json:"deliveries"`
+	EmailJobs            []store.EmailJob       `json:"emailJobs"`
+	Group                *store.GroupRef        `json:"group,omitempty"`
+	Thread               *store.ThreadRef       `json:"thread,omitempty"`
+	Fanout               *store.FanoutSummary   `json:"fanout,omitempty"`
+	RecipientLimit       int                    `json:"recipientLimit"`
+	DeliverySummary      *store.DeliverySummary `json:"deliverySummary,omitempty"`
+	EmailJobSummary      *store.EmailJobSummary `json:"emailJobSummary,omitempty"`
+	NextDeliveriesCursor *string                `json:"nextDeliveriesCursor,omitempty"`
+	NextEmailJobsCursor  *string                `json:"nextEmailJobsCursor,omitempty"`
+	DeliveriesHasMore    bool                   `json:"deliveriesHasMore"`
+	EmailJobsHasMore     bool                   `json:"emailJobsHasMore"`
 }
 
 type addressResponse struct {
@@ -104,4 +114,100 @@ type retryEmailResponse struct {
 
 type gcResponse struct {
 	Result store.GcResult `json:"result"`
+}
+
+type groupResponse struct {
+	Group store.Group `json:"group"`
+}
+
+type createGroupResponse struct {
+	Group   store.Group `json:"group"`
+	Created bool        `json:"created"`
+}
+
+type groupListResponse struct {
+	Groups     []store.Group `json:"groups"`
+	NextCursor *string       `json:"nextCursor,omitempty"`
+}
+
+type groupMembersResponse struct {
+	Members    []store.GroupMember `json:"members"`
+	NextCursor *string             `json:"nextCursor,omitempty"`
+}
+
+type groupMemberResponse struct {
+	Member store.GroupMember `json:"member"`
+}
+
+type membershipBatchResponse struct {
+	Added             int `json:"added"`
+	Removed           int `json:"removed"`
+	Unchanged         int `json:"unchanged"`
+	MemberCount       int `json:"memberCount"`
+	MembershipVersion int `json:"membershipVersion"`
+}
+
+type messageItemResponse struct {
+	Message  store.Message             `json:"message"`
+	Delivery *store.DeliveryProjection `json:"delivery,omitempty"`
+	Thread   *store.ThreadSummary      `json:"thread,omitempty"`
+}
+
+type groupMessagesResponse struct {
+	Messages   []messageItemResponse `json:"messages"`
+	NextCursor *string               `json:"nextCursor,omitempty"`
+}
+
+type threadResponse struct {
+	Thread store.Thread `json:"thread"`
+}
+
+type threadMessagesResponse struct {
+	Messages   []messageItemResponse `json:"messages"`
+	NextCursor *string               `json:"nextCursor,omitempty"`
+}
+
+type threadParticipantsResponse struct {
+	Participants []store.ThreadParticipant `json:"participants"`
+	NextCursor   *string                   `json:"nextCursor,omitempty"`
+}
+
+type fanoutView struct {
+	State             string `json:"state"`
+	MembershipVersion int    `json:"membershipVersion"`
+	RecipientLimit    int    `json:"recipientLimit"`
+	TargetCount       int    `json:"targetCount"`
+	DeliveredCount    int    `json:"deliveredCount"`
+	Attempts          int    `json:"attempts"`
+}
+
+type conversationResponse struct {
+	Message          store.Message `json:"message"`
+	Thread           *store.Thread `json:"thread,omitempty"`
+	Fanout           *fanoutView   `json:"fanout,omitempty"`
+	IdempotentReplay bool          `json:"idempotentReplay"`
+}
+
+type fanoutAdminJob struct {
+	MessageID         string  `json:"messageId"`
+	GroupID           string  `json:"groupId"`
+	State             string  `json:"state"`
+	MembershipVersion int     `json:"membershipVersion"`
+	TargetCount       int     `json:"targetCount"`
+	DeliveredCount    int     `json:"deliveredCount"`
+	Attempts          int     `json:"attempts"`
+	LastError         *string `json:"lastError,omitempty"`
+	FailedAt          *int64  `json:"failedAt,omitempty"`
+	CreatedAt         int64   `json:"createdAt"`
+	UpdatedAt         int64   `json:"updatedAt"`
+}
+
+type fanoutListResponse struct {
+	Jobs       []fanoutAdminJob `json:"jobs"`
+	NextCursor *string          `json:"nextCursor,omitempty"`
+}
+
+type fanoutRetryResponse struct {
+	Success bool           `json:"success"`
+	Job     fanoutAdminJob `json:"job"`
 }

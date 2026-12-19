@@ -19,13 +19,16 @@ import (
 	"time"
 )
 
-// Email is one text/plain message. MessageID is the stable per-job identifier;
-// the sender derives the RFC 5322 Message-ID from it.
+// Email is one text/plain message. MessageID is the stable Message-ID token
+// (the logical message id for threaded forwards, otherwise the per-job id);
+// InReplyTo/References carry optional bounded threading tokens.
 type Email struct {
-	To        string
-	Subject   string
-	Text      string
-	MessageID string
+	To         string
+	Subject    string
+	Text       string
+	MessageID  string
+	InReplyTo  string
+	References []string
 }
 
 // Sender delivers one email. Implementations return a sanitized error; the
@@ -223,6 +226,24 @@ func buildMessage(from, to string, message Email) ([]byte, string, error) {
 	if at := strings.LastIndex(from, "@"); at >= 0 && at < len(from)-1 {
 		domain = from[at+1:]
 	}
+	if err := validateMessageToken(message.MessageID); err != nil {
+		return nil, "", err
+	}
+	if message.InReplyTo != "" {
+		if err := validateMessageToken(message.InReplyTo); err != nil {
+			return nil, "", err
+		}
+	}
+	if len(message.References) > maxReferences {
+		return nil, "", errors.New("too many reference headers")
+	}
+	references := make([]string, 0, len(message.References))
+	for _, token := range message.References {
+		if err := validateMessageToken(token); err != nil {
+			return nil, "", err
+		}
+		references = append(references, fmt.Sprintf("<%s@%s>", token, domain))
+	}
 	messageID := fmt.Sprintf("<%s@%s>", message.MessageID, domain)
 
 	var body bytes.Buffer
@@ -231,6 +252,12 @@ func buildMessage(from, to string, message Email) ([]byte, string, error) {
 	body.WriteString("Subject: " + subject + "\r\n")
 	body.WriteString("Date: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\n")
 	body.WriteString("Message-ID: " + messageID + "\r\n")
+	if message.InReplyTo != "" {
+		body.WriteString("In-Reply-To: <" + message.InReplyTo + "@" + domain + ">\r\n")
+	}
+	if len(references) > 0 {
+		body.WriteString("References: " + strings.Join(references, " ") + "\r\n")
+	}
 	body.WriteString("MIME-Version: 1.0\r\n")
 	body.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
 	body.WriteString("Content-Transfer-Encoding: quoted-printable\r\n")
@@ -246,6 +273,20 @@ func buildMessage(from, to string, message Email) ([]byte, string, error) {
 		return nil, "", err
 	}
 	return body.Bytes(), messageID, nil
+}
+
+const maxReferences = 20
+
+func validateMessageToken(token string) error {
+	if token == "" || len(token) > 512 {
+		return errors.New("invalid message id token")
+	}
+	for _, r := range token {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' || r == '\r' || r == '\n' {
+			return errors.New("invalid message id token")
+		}
+	}
+	return nil
 }
 
 func encodeHeader(value string) (string, error) {

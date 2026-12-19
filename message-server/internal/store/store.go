@@ -23,8 +23,8 @@ import (
 // migrates an old database at runtime (migration-standards.md).
 const SchemaVersion = 1
 
-const schema = `
-CREATE TABLE messages (
+var schemaObjects = []string{
+	`CREATE TABLE messages (
   id TEXT PRIMARY KEY,
   source_app TEXT NOT NULL,
   sender_principal TEXT NOT NULL,
@@ -39,13 +39,21 @@ CREATE TABLE messages (
   request_hash TEXT NOT NULL,
   idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 8 AND 128),
   created_at INTEGER NOT NULL,
-  CONSTRAINT uq_messages_idempotency UNIQUE (source_app, sender_principal, idempotency_key),
+  group_id TEXT REFERENCES groups(id) ON DELETE RESTRICT,
+  thread_id TEXT REFERENCES threads(id) ON DELETE RESTRICT,
+  reply_to_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+  forward_to_email INTEGER NOT NULL DEFAULT 0 CHECK (forward_to_email IN (0, 1)),
+  recipient_limit INTEGER NOT NULL DEFAULT 1 CHECK (recipient_limit BETWEEN 1 AND 1000000),
   CHECK (sender_kind <> 'user' OR sender_auth_sub IS NOT NULL),
   CHECK (sender_kind <> 'service' OR sender_auth_sub IS NULL)
-) STRICT;
-CREATE INDEX idx_messages_sender_created ON messages(sender_principal, created_at, id);
+) STRICT`,
+	`CREATE UNIQUE INDEX uq_messages_idempotency ON messages(source_app, sender_principal, idempotency_key)`,
+	`CREATE INDEX idx_messages_sender_created ON messages(sender_principal, created_at, id)`,
+	`CREATE INDEX idx_messages_group_created ON messages(group_id, created_at, id)`,
+	`CREATE INDEX idx_messages_thread_created ON messages(thread_id, created_at, id)`,
+	`CREATE INDEX idx_messages_source_created ON messages(source_app, created_at, id)`,
 
-CREATE TABLE idempotency_tombstones (
+	`CREATE TABLE idempotency_tombstones (
   source_app TEXT NOT NULL,
   sender_principal TEXT NOT NULL,
   idempotency_key TEXT NOT NULL,
@@ -54,10 +62,10 @@ CREATE TABLE idempotency_tombstones (
   purged_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   PRIMARY KEY (source_app, sender_principal, idempotency_key)
-) STRICT;
-CREATE INDEX idx_idempotency_tombstones_expires ON idempotency_tombstones(expires_at);
+) STRICT`,
+	`CREATE INDEX idx_idempotency_tombstones_expires ON idempotency_tombstones(expires_at)`,
 
-CREATE TABLE deliveries (
+	`CREATE TABLE deliveries (
   id TEXT PRIMARY KEY,
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   recipient_auth_sub TEXT NOT NULL CHECK (length(recipient_auth_sub) BETWEEN 1 AND 128),
@@ -66,13 +74,16 @@ CREATE TABLE deliveries (
   archived_at INTEGER,
   deleted_at INTEGER,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  CONSTRAINT uq_deliveries_message_recipient UNIQUE (message_id, recipient_auth_sub)
-) STRICT;
-CREATE INDEX idx_deliveries_recipient_state_created ON deliveries(recipient_auth_sub, state, created_at, id);
-CREATE INDEX idx_deliveries_message ON deliveries(message_id);
+  updated_at INTEGER NOT NULL
+) STRICT`,
+	`CREATE UNIQUE INDEX uq_deliveries_message_recipient ON deliveries(message_id, recipient_auth_sub)`,
+	`CREATE INDEX idx_deliveries_recipient_state_created ON deliveries(recipient_auth_sub, state, created_at, id)`,
+	`CREATE INDEX idx_deliveries_message ON deliveries(message_id)`,
+	`CREATE INDEX idx_deliveries_recipient_message ON deliveries(recipient_auth_sub, message_id)`,
+	`CREATE INDEX idx_deliveries_message_recipient ON deliveries(message_id, recipient_auth_sub)`,
+	`CREATE INDEX idx_deliveries_message_state_deleted ON deliveries(message_id, state, deleted_at)`,
 
-CREATE TABLE email_jobs (
+	`CREATE TABLE email_jobs (
   id TEXT PRIMARY KEY,
   purpose TEXT NOT NULL CHECK (purpose IN ('verification','forward')),
   auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
@@ -91,12 +102,12 @@ CREATE TABLE email_jobs (
   updated_at INTEGER NOT NULL,
   CHECK (purpose <> 'forward' OR delivery_id IS NOT NULL),
   CHECK (purpose <> 'verification' OR delivery_id IS NULL)
-) STRICT;
-CREATE INDEX idx_email_jobs_state_next ON email_jobs(state, next_attempt_at);
-CREATE INDEX idx_email_jobs_auth_sub ON email_jobs(auth_sub);
-CREATE UNIQUE INDEX uq_email_jobs_forward_delivery ON email_jobs(delivery_id) WHERE delivery_id IS NOT NULL;
+) STRICT`,
+	`CREATE INDEX idx_email_jobs_state_next ON email_jobs(state, next_attempt_at)`,
+	`CREATE INDEX idx_email_jobs_auth_sub ON email_jobs(auth_sub)`,
+	`CREATE UNIQUE INDEX uq_email_jobs_forward_delivery ON email_jobs(delivery_id) WHERE delivery_id IS NOT NULL`,
 
-CREATE TABLE email_addresses (
+	`CREATE TABLE email_addresses (
   auth_sub TEXT PRIMARY KEY,
   address TEXT NOT NULL COLLATE NOCASE CHECK (length(address) BETWEEN 3 AND 254),
   verified_at INTEGER,
@@ -105,30 +116,140 @@ CREATE TABLE email_addresses (
   last_verification_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
-) STRICT;
+) STRICT`,
 
-CREATE TABLE email_preferences (
+	`CREATE TABLE email_preferences (
   auth_sub TEXT PRIMARY KEY,
   forward_to_email INTEGER NOT NULL DEFAULT 0 CHECK (forward_to_email IN (0, 1)),
   updated_at INTEGER NOT NULL
-) STRICT;
+) STRICT`,
 
-CREATE TABLE settings (
+	`CREATE TABLE settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
   updated_at INTEGER NOT NULL
-) STRICT;
-`
+) STRICT`,
+
+	`CREATE TABLE groups (
+  id TEXT PRIMARY KEY,
+  source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
+  label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 64 AND substr(label, 1, 1) GLOB '[a-z]' AND label NOT GLOB '*[^a-z0-9._-]*'),
+  kind TEXT NOT NULL CHECK (kind IN ('list','room')),
+  post_policy TEXT NOT NULL CHECK (post_policy IN ('members','owners')),
+  member_visibility TEXT NOT NULL CHECK (member_visibility IN ('members','owners')),
+  member_limit INTEGER NOT NULL CHECK (member_limit BETWEEN 1 AND 1000000),
+  membership_version INTEGER NOT NULL CHECK (membership_version >= 1),
+  created_by_auth_sub TEXT NOT NULL CHECK (length(created_by_auth_sub) BETWEEN 1 AND 128),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  deleted_at INTEGER
+) STRICT`,
+	`CREATE UNIQUE INDEX uq_groups_source_label ON groups(source_app, label)`,
+	`CREATE INDEX idx_groups_source_created ON groups(source_app, created_at, id)`,
+
+	`CREATE TABLE group_memberships (
+  group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
+  role TEXT NOT NULL CHECK (role IN ('owner','member')),
+  added_version INTEGER NOT NULL CHECK (added_version >= 1),
+  removed_version INTEGER CHECK (removed_version IS NULL OR (removed_version >= 1 AND removed_version > added_version)),
+  added_by_auth_sub TEXT NOT NULL CHECK (length(added_by_auth_sub) BETWEEN 1 AND 128),
+  added_at INTEGER NOT NULL,
+  removed_at INTEGER,
+  PRIMARY KEY (group_id, auth_sub, added_version),
+  CHECK ((removed_version IS NULL AND removed_at IS NULL) OR (removed_version IS NOT NULL AND removed_at IS NOT NULL AND removed_at >= added_at))
+) STRICT`,
+	`CREATE UNIQUE INDEX uq_group_memberships_active ON group_memberships(group_id, auth_sub) WHERE removed_version IS NULL`,
+	`CREATE INDEX idx_group_memberships_snapshot ON group_memberships(group_id, auth_sub, added_version, removed_version)`,
+
+	`CREATE TABLE threads (
+  id TEXT PRIMARY KEY,
+  source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
+  group_id TEXT REFERENCES groups(id) ON DELETE RESTRICT,
+  label TEXT CHECK (label IS NULL OR (length(label) BETWEEN 1 AND 64 AND substr(label, 1, 1) GLOB '[a-z]' AND label NOT GLOB '*[^a-z0-9._-]*')),
+  root_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+  created_by_auth_sub TEXT NOT NULL CHECK (length(created_by_auth_sub) BETWEEN 1 AND 128),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT`,
+	`CREATE UNIQUE INDEX uq_threads_root_message ON threads(root_message_id) WHERE root_message_id IS NOT NULL`,
+	`CREATE INDEX idx_threads_group_created ON threads(group_id, created_at, id)`,
+	`CREATE INDEX idx_threads_source_created ON threads(source_app, created_at, id)`,
+
+	`CREATE TABLE thread_members (
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
+  added_at INTEGER NOT NULL,
+  added_by_auth_sub TEXT NOT NULL CHECK (length(added_by_auth_sub) BETWEEN 1 AND 128),
+  PRIMARY KEY (thread_id, auth_sub)
+) STRICT`,
+	`CREATE INDEX idx_thread_members_auth_thread ON thread_members(auth_sub, thread_id)`,
+
+	`CREATE TABLE fanout_jobs (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE RESTRICT,
+  membership_version INTEGER NOT NULL CHECK (membership_version >= 1),
+  cursor_auth_sub TEXT CHECK (cursor_auth_sub IS NULL OR length(cursor_auth_sub) BETWEEN 1 AND 128),
+  target_count INTEGER NOT NULL CHECK (target_count BETWEEN 1 AND 1000000),
+  delivered_count INTEGER NOT NULL DEFAULT 0 CHECK (delivered_count >= 0 AND delivered_count <= target_count),
+  state TEXT NOT NULL CHECK (state IN ('pending','sending','complete','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_attempt_at INTEGER,
+  leased_until INTEGER,
+  claim_token TEXT,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  failed_at INTEGER,
+  completed_at INTEGER
+) STRICT`,
+	`CREATE INDEX idx_fanout_jobs_state_next ON fanout_jobs(state, next_attempt_at)`,
+	`CREATE INDEX idx_fanout_jobs_group_state_version ON fanout_jobs(group_id, state, membership_version)`,
+	`CREATE INDEX idx_fanout_jobs_created ON fanout_jobs(created_at, message_id)`,
+}
+
+var schema = strings.Join(schemaObjects, ";\n") + ";\n"
 
 var expectedTables = []string{
 	"deliveries",
 	"email_addresses",
 	"email_jobs",
 	"email_preferences",
+	"fanout_jobs",
+	"group_memberships",
+	"groups",
 	"idempotency_tombstones",
 	"messages",
 	"settings",
+	"thread_members",
+	"threads",
 }
+
+// Domain errors mapped to the documented HTTP error codes by httpapi.
+var (
+	ErrIdempotencyConflict     = errors.New("idempotency conflict")
+	ErrIdempotencyExpired      = errors.New("idempotency expired")
+	ErrNotFound                = errors.New("not found")
+	ErrInvalidState            = errors.New("invalid state")
+	ErrInvalidEmailState       = errors.New("invalid email state")
+	ErrInvalidVerification     = errors.New("invalid verification")
+	ErrClaimLost               = errors.New("claim lost")
+	ErrInvalidRequest          = errors.New("invalid_request")
+	ErrCapabilityScope         = errors.New("capability_scope")
+	ErrGroupLabelTaken         = errors.New("group_label_taken")
+	ErrGroupDirectoryForbidden = errors.New("group_directory_forbidden")
+	ErrGroupOwnerRequired      = errors.New("group_owner_required")
+	ErrGroupMemberLimit        = errors.New("group_member_limit")
+	ErrGroupPostForbidden      = errors.New("group_post_forbidden")
+	ErrRecipientNotMember      = errors.New("recipient_not_member")
+	ErrRecipientLimit          = errors.New("recipient_limit")
+	ErrNoRecipients            = errors.New("no_recipients")
+	ErrThreadExists            = errors.New("thread_exists")
+	ErrThreadParticipantLimit  = errors.New("thread_participant_limit")
+	ErrFanoutNotRetryable      = errors.New("fanout_not_retryable")
+	ErrFanoutBacklogFull       = errors.New("fanout_backlog_full")
+	ErrInvalidCursor           = errors.New("invalid_cursor")
+)
 
 type Store struct {
 	db *sql.DB
@@ -198,6 +319,97 @@ func validateTableSet(found map[string]bool) error {
 	return nil
 }
 
+func normalizeSQL(sql string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(sql))), " ")
+}
+
+func schemaObjectKey(ddl string) (string, error) {
+	fields := strings.Fields(ddl)
+	if len(fields) < 3 || !strings.EqualFold(fields[0], "CREATE") {
+		return "", fmt.Errorf("unrecognized schema statement")
+	}
+	index := 1
+	kind := ""
+	if strings.EqualFold(fields[index], "UNIQUE") {
+		index++
+	}
+	if index+1 >= len(fields) {
+		return "", fmt.Errorf("unrecognized schema statement")
+	}
+	switch strings.ToUpper(fields[index]) {
+	case "TABLE":
+		kind = "table"
+	case "INDEX":
+		kind = "index"
+	default:
+		return "", fmt.Errorf("unrecognized schema statement")
+	}
+	name := strings.Trim(fields[index+1], "`\"")
+	return kind + ":" + name, nil
+}
+
+func expectedSchemaObjects() (map[string]string, error) {
+	out := map[string]string{}
+	for _, ddl := range schemaObjects {
+		key, err := schemaObjectKey(ddl)
+		if err != nil {
+			return nil, err
+		}
+		out[key] = normalizeSQL(ddl)
+	}
+	return out, nil
+}
+
+func validateSchemaShape(db *sql.DB) error {
+	expected, err := expectedSchemaObjects()
+	if err != nil {
+		return err
+	}
+	rows, err := db.Query(
+		`SELECT type, name, COALESCE(sql, '') FROM sqlite_master
+		 WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY type, name`,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var objectType, name, ddl string
+		if err := rows.Scan(&objectType, &name, &ddl); err != nil {
+			return err
+		}
+		key := objectType + ":" + name
+		seen[key] = true
+		want, ok := expected[key]
+		if !ok {
+			return fmt.Errorf(
+				"message database contains unexpected %s %q; back up and recreate the message data directory (see docs/message-server.md)",
+				objectType, name,
+			)
+		}
+		if normalizeSQL(ddl) != want {
+			return fmt.Errorf(
+				"message database %s %q does not match this release; back up and recreate the message data directory (see docs/message-server.md)",
+				objectType, name,
+			)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for key := range expected {
+		if !seen[key] {
+			parts := strings.SplitN(key, ":", 2)
+			return fmt.Errorf(
+				"message database is missing %s %q; back up and recreate the message data directory (see docs/message-server.md)",
+				parts[0], parts[1],
+			)
+		}
+	}
+	return nil
+}
+
 func initSchema(db *sql.DB) error {
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -233,7 +445,10 @@ func initSchema(db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	return validateTableSet(found)
+	if err := validateTableSet(found); err != nil {
+		return err
+	}
+	return validateSchemaShape(db)
 }
 
 func (s *Store) Close() error {

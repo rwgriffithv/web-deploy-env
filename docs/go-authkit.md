@@ -177,7 +177,10 @@ decisions.
 Supported property types are `string`, `integer`, `number`, and `boolean`, with
 optional `enum`, `minimum`, `maximum`, `minLength`, `maxLength`, `pattern`, and
 `format` constraints. Formats are `uuid`, `date-time`, and `uri`. Reserved JWT
-claims cannot be declared as custom claims.
+claims cannot be declared as custom claims; `scope` is intentionally **not**
+reserved because capability custom claims live in the nested `claims` object,
+so resource contracts such as message's `message_group_manage` may define a
+scoped `scope` claim (`owned`/`all`).
 
 The capability protocol and purpose rules are owned by
 [Capability tokens](auth-server.md#capability-tokens).
@@ -191,6 +194,10 @@ auth and fails on drift. The package performs no file or network I/O.
 `Contract.Validate()` requires version 1, a non-empty audience, at least one
 purpose, unique purpose names, purpose audiences matching the contract
 audience, valid TTL bounds, a positive mint rate, and a parseable claim schema.
+Resource services may version their published purpose contract separately (for
+example `message-server` publishes contract version **2** with four purposes
+and validates that envelope locally in `internal/authcap`; the shared
+`contract.Validate` version pin remains 1).
 
 Media's contract is the worked example; see
 [Media Server](media-server.md).

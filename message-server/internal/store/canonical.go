@@ -187,3 +187,115 @@ func RequestHash(payload CanonicalSendPayload) (string, error) {
 	sum := sha256.Sum256([]byte("v1:" + canonical.String()))
 	return hex.EncodeToString(sum[:]), nil
 }
+
+// ConversationHashPayload is the normalized v2 conversation operation object.
+// Recipients are sorted by the hasher; nil/empty optional strings are omitted.
+type ConversationHashPayload struct {
+	Op               string
+	GroupID          string
+	ThreadID         string
+	RootMessageID    string
+	ReplyToMessageID *string
+	Label            *string
+	Recipients       []string
+	Kind             string
+	Subject          string
+	Body             string
+	Data             []byte
+	ActionURL        string
+	SourceRef        string
+	ForwardToEmail   bool
+}
+
+// ConversationRequestHash returns sha256("v2:" + canonicalJSON) over the
+// route-discriminated conversation operation. The idempotency key, source app,
+// and sender identity are excluded.
+func ConversationRequestHash(payload ConversationHashPayload) (string, error) {
+	object := map[string]any{
+		"op":             payload.Op,
+		"kind":           payload.Kind,
+		"subject":        payload.Subject,
+		"body":           payload.Body,
+		"forwardToEmail": payload.ForwardToEmail,
+	}
+	switch payload.Op {
+	case "group_message":
+		if payload.GroupID == "" {
+			return "", errors.New("group_message requires groupId")
+		}
+		object["groupId"] = payload.GroupID
+		if payload.ThreadID != "" || payload.RootMessageID != "" || payload.ReplyToMessageID != nil {
+			return "", errors.New("group_message has invalid target fields")
+		}
+		if len(payload.Recipients) > 0 {
+			return "", errors.New("group_message does not accept recipients")
+		}
+	case "thread_create_root":
+		if payload.RootMessageID == "" {
+			return "", errors.New("thread_create_root requires rootMessageId")
+		}
+		object["rootMessageId"] = payload.RootMessageID
+		if payload.GroupID != "" || payload.ThreadID != "" || payload.ReplyToMessageID != nil {
+			return "", errors.New("thread_create_root has invalid target fields")
+		}
+	case "thread_create_standalone":
+		if payload.GroupID != "" || payload.ThreadID != "" || payload.RootMessageID != "" ||
+			payload.ReplyToMessageID != nil {
+			return "", errors.New("thread_create_standalone has no target")
+		}
+		if len(payload.Recipients) == 0 {
+			return "", errors.New("thread_create_standalone requires recipients")
+		}
+	case "thread_reply":
+		if payload.ThreadID == "" {
+			return "", errors.New("thread_reply requires threadId")
+		}
+		object["threadId"] = payload.ThreadID
+		if payload.GroupID != "" || payload.RootMessageID != "" || payload.Label != nil {
+			return "", errors.New("thread_reply has invalid target fields")
+		}
+	default:
+		return "", fmt.Errorf("unknown conversation op %q", payload.Op)
+	}
+	if payload.Label != nil {
+		object["label"] = *payload.Label
+	}
+	if len(payload.Recipients) > 0 {
+		recipients := append([]string(nil), payload.Recipients...)
+		sort.Strings(recipients)
+		values := make([]any, len(recipients))
+		for i, recipient := range recipients {
+			values[i] = recipient
+		}
+		object["recipients"] = values
+	}
+	if payload.ReplyToMessageID != nil {
+		object["replyToMessageId"] = *payload.ReplyToMessageID
+	}
+	if len(payload.Data) > 0 {
+		trimmed := bytes.TrimSpace(payload.Data)
+		if len(trimmed) > 0 && string(trimmed) != "null" {
+			canonical, err := CanonicalizeDataJSON(trimmed)
+			if err != nil {
+				return "", err
+			}
+			value, err := decodeCanonicalInput(canonical)
+			if err != nil {
+				return "", err
+			}
+			object["data"] = value
+		}
+	}
+	if payload.ActionURL != "" {
+		object["actionUrl"] = payload.ActionURL
+	}
+	if payload.SourceRef != "" {
+		object["sourceRef"] = payload.SourceRef
+	}
+	var canonical bytes.Buffer
+	if err := writeCanonicalJSON(&canonical, object); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte("v2:" + canonical.String()))
+	return hex.EncodeToString(sum[:]), nil
+}

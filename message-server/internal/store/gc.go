@@ -10,10 +10,12 @@ const gcBatchSize = 100
 
 // GcPolicy is the retention window subset passed from the settings store.
 type GcPolicy struct {
-	SoftDeleteRetentionDays int
-	DeliveryMaxAgeDays      int
-	TombstoneDays           int
-	EmailJobRetentionDays   int
+	SoftDeleteRetentionDays      int
+	DeliveryMaxAgeDays           int
+	TombstoneDays                int
+	EmailJobRetentionDays        int
+	GroupMembershipRetentionDays int
+	FanoutFailedRetentionDays    int
 }
 
 // GcResult reports what one retention pass removed or cleared.
@@ -26,28 +28,77 @@ type GcResult struct {
 	VerificationHashesCleared int `json:"verificationHashesCleared"`
 }
 
-// RunGC applies the R9-B retention rules in short, idempotent transactions.
-// Deliveries with pending or sending forward jobs are skipped until a later
-// run. A message whose last delivery is purged leaves an idempotency tombstone
-// carrying the request hash.
+// RunGC applies the retention rules in short, idempotent transactions.
+// Deliveries of messages with pending/sending fan-out jobs (or failed jobs
+// still inside their retry retention) are skipped. Messages whose last
+// delivery is purged leave an idempotency tombstone carrying the request hash;
+// expired failed fan-out messages are purged and tombstoned even with zero
+// deliveries.
 func (s *Store) RunGC(ctx context.Context, policy GcPolicy, now int64) (GcResult, error) {
 	result := GcResult{}
 	softCutoff := now - int64(policy.SoftDeleteRetentionDays)*86400
 	maxAgeEnabled := policy.DeliveryMaxAgeDays > 0
 	maxAgeCutoff := now - int64(policy.DeliveryMaxAgeDays)*86400
 
+	if policy.FanoutFailedRetentionDays > 0 {
+		failedCutoff := now - int64(policy.FanoutFailedRetentionDays)*86400
+		for {
+			batch, err := s.gcExpiredFailedFanout(ctx, failedCutoff, policy.TombstoneDays, now)
+			if err != nil {
+				return result, err
+			}
+			result.DeliveriesPurged += batch.deliveries
+			result.MessagesPurged += batch.messages
+			result.EmailJobsPurged += batch.jobs
+			result.TombstonesCreated += batch.tombstones
+			if batch.messages == 0 {
+				break
+			}
+		}
+	}
+
 	for {
 		batch, err := s.gcDeliveryBatch(ctx, policy, softCutoff, maxAgeEnabled, maxAgeCutoff, now)
 		if err != nil {
 			return result, err
 		}
-		if batch.deliveries == 0 {
+		if batch.deliveries == 0 && batch.messages == 0 {
 			break
 		}
 		result.DeliveriesPurged += batch.deliveries
 		result.MessagesPurged += batch.messages
 		result.EmailJobsPurged += batch.jobs
 		result.TombstonesCreated += batch.tombstones
+	}
+
+	if policy.GroupMembershipRetentionDays > 0 {
+		if err := s.gcMembershipIntervals(ctx, policy.GroupMembershipRetentionDays,
+			policy.FanoutFailedRetentionDays, now); err != nil {
+			return result, err
+		}
+	}
+
+	// Empty threads are removed after message purges; thread_members cascade.
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM threads
+		 WHERE NOT EXISTS (SELECT 1 FROM messages WHERE messages.thread_id = threads.id)`,
+	); err != nil {
+		return result, err
+	}
+
+	// Soft-deleted groups are hard-purged only when empty and past retention.
+	if policy.GroupMembershipRetentionDays > 0 {
+		groupCutoff := now - int64(policy.GroupMembershipRetentionDays)*86400
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM groups
+			 WHERE deleted_at IS NOT NULL AND deleted_at <= ?
+			   AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.group_id = groups.id)
+			   AND NOT EXISTS (SELECT 1 FROM threads WHERE threads.group_id = groups.id)
+			   AND NOT EXISTS (SELECT 1 FROM fanout_jobs WHERE fanout_jobs.group_id = groups.id)`,
+			groupCutoff,
+		); err != nil {
+			return result, err
+		}
 	}
 
 	if policy.EmailJobRetentionDays > 0 {
@@ -91,6 +142,100 @@ type gcBatchCounts struct {
 	tombstones int
 }
 
+// gcExpiredFailedFanout purges messages whose failed fan-out retention window
+// has expired, including messages with zero remaining deliveries.
+func (s *Store) gcExpiredFailedFanout(ctx context.Context, failedCutoff int64, tombstoneDays int, now int64) (gcBatchCounts, error) {
+	counts := gcBatchCounts{}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return counts, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx,
+		`SELECT message_id FROM fanout_jobs
+		 WHERE state = 'failed' AND failed_at IS NOT NULL AND failed_at < ?
+		 ORDER BY message_id ASC LIMIT ?`,
+		failedCutoff, gcBatchSize,
+	)
+	if err != nil {
+		return counts, err
+	}
+	messageIDs := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return counts, err
+		}
+		messageIDs = append(messageIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return counts, err
+	}
+	_ = rows.Close()
+	if len(messageIDs) == 0 {
+		return counts, nil
+	}
+	for _, messageID := range messageIDs {
+		deliveries, err := countTx(ctx, tx,
+			`SELECT COUNT(*) FROM deliveries WHERE message_id = ?`, messageID)
+		if err != nil {
+			return counts, err
+		}
+		jobs, err := countTx(ctx, tx,
+			`SELECT COUNT(*) FROM email_jobs
+			 WHERE delivery_id IN (SELECT id FROM deliveries WHERE message_id = ?)`,
+			messageID,
+		)
+		if err != nil {
+			return counts, err
+		}
+		var sourceApp, principal, key, requestHash string
+		err = tx.QueryRowContext(ctx,
+			`SELECT source_app, sender_principal, idempotency_key, request_hash
+			 FROM messages WHERE id = ?`, messageID,
+		).Scan(&sourceApp, &principal, &key, &requestHash)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return counts, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM deliveries WHERE message_id = ?`, messageID,
+		); err != nil {
+			return counts, err
+		}
+		expiresAt := now + int64(tombstoneDays)*86400
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO idempotency_tombstones
+			 (source_app, sender_principal, idempotency_key, request_hash,
+			  message_id, purged_at, expires_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(source_app, sender_principal, idempotency_key) DO UPDATE SET
+			   request_hash = excluded.request_hash,
+			   message_id = excluded.message_id,
+			   purged_at = excluded.purged_at,
+			   expires_at = excluded.expires_at`,
+			sourceApp, principal, key, requestHash, messageID, now, expiresAt,
+		); err != nil {
+			return counts, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, messageID); err != nil {
+			return counts, err
+		}
+		counts.deliveries += int(deliveries)
+		counts.jobs += int(jobs)
+		counts.messages++
+		counts.tombstones++
+	}
+	if err := tx.Commit(); err != nil {
+		return gcBatchCounts{}, err
+	}
+	return counts, nil
+}
+
 func (s *Store) gcDeliveryBatch(ctx context.Context, policy GcPolicy, softCutoff int64, maxAgeEnabled bool, maxAgeCutoff, now int64) (gcBatchCounts, error) {
 	counts := gcBatchCounts{}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -109,7 +254,20 @@ func (s *Store) gcDeliveryBatch(ctx context.Context, policy GcPolicy, softCutoff
 	query += `) AND NOT EXISTS (
 		SELECT 1 FROM email_jobs j
 		WHERE j.delivery_id = d.id AND j.state IN ('pending', 'sending')
+	) AND NOT EXISTS (
+		SELECT 1 FROM fanout_jobs fj
+		WHERE fj.message_id = d.message_id AND (
+			fj.state IN ('pending', 'sending') OR (
+				fj.state = 'failed' AND fj.failed_at IS NOT NULL AND
+				fj.failed_at >= ?
+			)
+		)
 	) ORDER BY d.id LIMIT ?`
+	if policy.FanoutFailedRetentionDays > 0 {
+		args = append(args, now-int64(policy.FanoutFailedRetentionDays)*86400)
+	} else {
+		args = append(args, now)
+	}
 	args = append(args, gcBatchSize)
 
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -160,6 +318,19 @@ func (s *Store) gcDeliveryBatch(ctx context.Context, policy GcPolicy, softCutoff
 			continue
 		}
 		seenMessages[item.messageID] = true
+		// A message with pending/sending fan-out is exempt; do not create a
+		// tombstone or delete it.
+		var activeJob int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM fanout_jobs
+			 WHERE message_id = ? AND state IN ('pending', 'sending')`,
+			item.messageID,
+		).Scan(&activeJob); err != nil {
+			return counts, err
+		}
+		if activeJob > 0 {
+			continue
+		}
 		var (
 			sourceApp   string
 			principal   string
@@ -202,6 +373,48 @@ func (s *Store) gcDeliveryBatch(ctx context.Context, policy GcPolicy, softCutoff
 		return gcBatchCounts{}, err
 	}
 	return counts, nil
+}
+
+func (s *Store) gcMembershipIntervals(ctx context.Context, retentionDays, failedRetentionDays int, now int64) error {
+	cutoff := now - int64(retentionDays)*86400
+	for {
+		var args []any
+		query := `DELETE FROM group_memberships
+			WHERE rowid IN (
+				SELECT gm.rowid FROM group_memberships gm
+				WHERE gm.removed_version IS NOT NULL AND gm.removed_at IS NOT NULL
+				  AND gm.removed_at <= ?
+				  AND NOT EXISTS (
+					SELECT 1 FROM fanout_jobs fj
+					WHERE fj.group_id = gm.group_id
+					  AND (`
+		args = append(args, cutoff)
+		if failedRetentionDays > 0 {
+			query += `fj.state IN ('pending', 'sending') OR (
+							fj.state = 'failed' AND fj.failed_at IS NOT NULL AND
+							fj.failed_at >= ?)
+					  )`
+			args = append(args, now-int64(failedRetentionDays)*86400)
+		} else {
+			query += `fj.state IN ('pending', 'sending'))`
+		}
+		query += ` AND gm.added_version <= fj.membership_version
+					  AND fj.membership_version < gm.removed_version
+				  )
+				ORDER BY gm.rowid LIMIT ?)`
+		args = append(args, gcBatchSize*10)
+		res, err := s.db.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return nil
+		}
+	}
 }
 
 func execCount(ctx context.Context, db *sql.DB, query string, args ...any) (int64, error) {

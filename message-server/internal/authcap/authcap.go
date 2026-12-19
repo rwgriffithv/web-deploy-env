@@ -1,7 +1,7 @@
 // Package authcap verifies message capabilities with go-authkit. It adapts
-// issuer discovery and the shared JWKS cache to the service's three narrow
-// purposes: message_read, message_send, and message_address. It never signs
-// tokens and never reads auth data.
+// issuer discovery and the shared JWKS cache to the service's four narrow
+// purposes: message_read, message_send, message_address, and
+// message_group_manage. It never signs tokens and never reads auth data.
 package authcap
 
 import (
@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 	authkitcap "github.com/rwgriffithv/web-deploy-env/go-authkit/capability"
 	authkitclient "github.com/rwgriffithv/web-deploy-env/go-authkit/client"
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
 	authkitjwks "github.com/rwgriffithv/web-deploy-env/go-authkit/jwks"
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
 
@@ -59,26 +61,33 @@ type AddressVerifier interface {
 	VerifyAddress(ctx context.Context, token string) (*AddressGrant, error)
 }
 
+// GroupManageVerifier verifies message_group_manage capabilities.
+type GroupManageVerifier interface {
+	VerifyGroupManage(ctx context.Context, token string) (*GroupManageGrant, error)
+}
+
 // ServiceVerifier is the full verifier port consumed by the HTTP handlers.
 type ServiceVerifier interface {
 	ReadVerifier
 	SendVerifier
 	AddressVerifier
+	GroupManageVerifier
 }
 
 // ReadGrant is a verified message_read capability.
 type ReadGrant struct {
-	Purpose   string
-	AuthSub   string
-	Box       string
-	Principal string
-	SourceApp string
-	JTI       string
-	Subject   string
-	ClientID  string
-	SessionID string
-	IssuedAt  int64
-	ExpiresAt int64
+	Purpose    string
+	AuthSub    string
+	Box        string
+	GroupScope string
+	Principal  string
+	SourceApp  string
+	JTI        string
+	Subject    string
+	ClientID   string
+	SessionID  string
+	IssuedAt   int64
+	ExpiresAt  int64
 }
 
 // AllowsInbox reports whether the box claim covers inbox operations.
@@ -115,6 +124,22 @@ type AddressGrant struct {
 	SessionID string
 	IssuedAt  int64
 	ExpiresAt int64
+}
+
+// GroupManageGrant is a verified message_group_manage capability.
+type GroupManageGrant struct {
+	Purpose    string
+	AuthSub    string
+	Scope      string
+	MaxMembers int
+	Principal  string
+	SourceApp  string
+	JTI        string
+	Subject    string
+	ClientID   string
+	SessionID  string
+	IssuedAt   int64
+	ExpiresAt  int64
 }
 
 // Options configures the verifier.
@@ -154,7 +179,7 @@ func New(options Options) (*Verifier, error) {
 		httpClient = &http.Client{Timeout: 5 * time.Second}
 	}
 	contract := authcontract.Contract()
-	if err := contract.Validate(); err != nil {
+	if err := validateContract(contract); err != nil {
 		return nil, err
 	}
 	schemas := make(map[string]*authkitcap.Schema, len(contract.Purposes))
@@ -175,6 +200,40 @@ func New(options Options) (*Verifier, error) {
 	}, nil
 }
 
+// validateContract validates the resource-owned contract envelope and purpose
+// metadata. The shared go-authkit contract envelope currently pins only
+// version 1, while resource services version their own purpose contracts;
+// message uses version 2.
+func validateContract(value contract.Contract) error {
+	if value.Version != authcontract.Version {
+		return fmt.Errorf("unexpected message contract version %d", value.Version)
+	}
+	if value.Audience != authcontract.Audience {
+		return fmt.Errorf("unexpected message contract audience %q", value.Audience)
+	}
+	if len(value.Purposes) == 0 {
+		return errors.New("message contract has no purposes")
+	}
+	seen := map[string]bool{}
+	for _, purpose := range value.Purposes {
+		if purpose.Name == "" || seen[purpose.Name] {
+			return fmt.Errorf("invalid or duplicate purpose %q", purpose.Name)
+		}
+		seen[purpose.Name] = true
+		if purpose.Audience != value.Audience {
+			return fmt.Errorf("purpose %q audience mismatch", purpose.Name)
+		}
+		if purpose.DefaultTTLSeconds < 1 || purpose.MaxTTLSeconds < purpose.DefaultTTLSeconds ||
+			purpose.MaxMintsPerMinute < 1 {
+			return fmt.Errorf("purpose %q metadata invalid", purpose.Name)
+		}
+		if _, err := authkitcap.ParseSchema(string(purpose.ClaimSchema)); err != nil {
+			return fmt.Errorf("purpose %q claim schema: %w", purpose.Name, err)
+		}
+	}
+	return nil
+}
+
 // VerifyRead verifies a message_read capability.
 func (v *Verifier) VerifyRead(ctx context.Context, token string) (*ReadGrant, error) {
 	purpose, err := peekPurpose(token)
@@ -190,21 +249,30 @@ func (v *Verifier) VerifyRead(ctx context.Context, token string) (*ReadGrant, er
 		return nil, err
 	}
 	box, ok := claims.Claims["box"].(string)
-	if !ok || (box != "inbox" && box != "outbox" && box != "both") {
+	if !ok || (box != "inbox" && box != "outbox" && box != "both" && box != "none") {
 		return nil, ErrInvalid
 	}
+	groupScope := ""
+	if raw, exists := claims.Claims["group_scope"]; exists {
+		value, ok := raw.(string)
+		if !ok || (value != "member" && value != "all") {
+			return nil, ErrInvalid
+		}
+		groupScope = value
+	}
 	return &ReadGrant{
-		Purpose:   purpose,
-		AuthSub:   authSub,
-		Box:       box,
-		Principal: "user:" + authSub,
-		SourceApp: claims.ClientID,
-		JTI:       claims.JTI,
-		Subject:   claims.Subject,
-		ClientID:  claims.ClientID,
-		SessionID: claims.SessionID,
-		IssuedAt:  claims.IssuedAt,
-		ExpiresAt: claims.ExpiresAt,
+		Purpose:    purpose,
+		AuthSub:    authSub,
+		Box:        box,
+		GroupScope: groupScope,
+		Principal:  "user:" + authSub,
+		SourceApp:  claims.ClientID,
+		JTI:        claims.JTI,
+		Subject:    claims.Subject,
+		ClientID:   claims.ClientID,
+		SessionID:  claims.SessionID,
+		IssuedAt:   claims.IssuedAt,
+		ExpiresAt:  claims.ExpiresAt,
 	}, nil
 }
 
@@ -273,6 +341,46 @@ func (v *Verifier) VerifyAddress(ctx context.Context, token string) (*AddressGra
 		SessionID: claims.SessionID,
 		IssuedAt:  claims.IssuedAt,
 		ExpiresAt: claims.ExpiresAt,
+	}, nil
+}
+
+// VerifyGroupManage verifies a message_group_manage capability.
+func (v *Verifier) VerifyGroupManage(ctx context.Context, token string) (*GroupManageGrant, error) {
+	purpose, err := peekPurpose(token)
+	if err != nil || purpose != authcontract.PurposeGroupManage {
+		return nil, ErrInvalid
+	}
+	claims, err := v.verify(ctx, purpose, token)
+	if err != nil {
+		return nil, err
+	}
+	authSub, err := userAuthSub(claims)
+	if err != nil {
+		return nil, err
+	}
+	scope, ok := claims.Claims["scope"].(string)
+	if !ok || (scope != "owned" && scope != "all") {
+		return nil, ErrInvalid
+	}
+	number, ok := claims.Claims["max_members"].(float64)
+	if !ok || math.IsNaN(number) || math.IsInf(number, 0) ||
+		number < 1 || number > authcontract.MaxGroupMembers ||
+		math.Trunc(number) != number {
+		return nil, ErrInvalid
+	}
+	return &GroupManageGrant{
+		Purpose:    purpose,
+		AuthSub:    authSub,
+		Scope:      scope,
+		MaxMembers: int(number),
+		Principal:  "user:" + authSub,
+		SourceApp:  claims.ClientID,
+		JTI:        claims.JTI,
+		Subject:    claims.Subject,
+		ClientID:   claims.ClientID,
+		SessionID:  claims.SessionID,
+		IssuedAt:   claims.IssuedAt,
+		ExpiresAt:  claims.ExpiresAt,
 	}, nil
 }
 

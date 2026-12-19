@@ -499,3 +499,239 @@ func TestWorkerBuildEmailErrorClassification(t *testing.T) {
 }
 
 func ptr(value string) *string { return &value }
+
+func verifyWorkerAddress(t *testing.T, db *store.Store, authSub, address string, now int64) {
+	t.Helper()
+	ctx := context.Background()
+	_, _, err := db.UpsertAddressAndEnqueueVerification(ctx, store.AddressUpsertInput{
+		AuthSub: authSub, Address: address, VerificationHash: "verify-" + authSub,
+		VerificationURL: "https://app.example/confirm?token=" + authSub,
+		Now:             now, ExpiresAt: now + 3600,
+	})
+	if err != nil {
+		t.Fatalf("upsert address %s: %v", authSub, err)
+	}
+	if ok, err := db.ConfirmAddress(ctx, authSub, "verify-"+authSub, now+1); err != nil || !ok {
+		t.Fatalf("confirm %s = %v, %v", authSub, ok, err)
+	}
+	if err := db.SetPreference(ctx, authSub, true, now+2); err != nil {
+		t.Fatalf("preference %s: %v", authSub, err)
+	}
+}
+
+func TestWorkerForwardThreadHeadersLogicalMessageIDs(t *testing.T) {
+	ctx := context.Background()
+	db := openStore(t)
+	clock := int64(20_000)
+	verifyWorkerAddress(t, db, "alice", "alice@example.com", clock)
+	verifyWorkerAddress(t, db, "bob", "bob@example.com", clock)
+	limits := store.ConversationLimits{
+		GrantMaxRecipients: 10, RuntimeMaxGroupRecipients: 100,
+		RuntimeMaxSyncRecipients: 100, MaxGroupBatchRecipients: 100,
+		EmailEnabled: true, Now: clock,
+	}
+	content := store.ConversationContent{
+		Kind: "demo_note", Subject: "Thread subject", Body: "Root body",
+		ForwardToEmail: true,
+	}
+	bobList := []string{"bob"}
+	rootHash, err := store.ConversationRequestHash(store.ConversationHashPayload{
+		Op: "thread_create_standalone", Kind: content.Kind, Subject: content.Subject,
+		Body: content.Body, ForwardToEmail: content.ForwardToEmail, Recipients: bobList,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := db.CreateThread(ctx, store.CreateThreadInput{
+		SourceApp: "app-client", SenderPrincipal: "user:alice", SenderAuthSub: "alice",
+		IdempotencyKey: "worker-thread-root", RequestHash: rootHash, Recipients: &bobList,
+		Content: content, Limits: limits,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replyLimits := limits
+	replyLimits.Now = clock + 10
+	replyContent := content
+	replyContent.Subject = "Re: Thread subject"
+	replyContent.Body = "Reply body"
+	rootMessageID := root.Message.ID
+	replyHash, err := store.ConversationRequestHash(store.ConversationHashPayload{
+		Op: "thread_reply", ThreadID: root.Thread.ID,
+		ReplyToMessageID: &rootMessageID, Kind: replyContent.Kind,
+		Subject: replyContent.Subject, Body: replyContent.Body,
+		ForwardToEmail: replyContent.ForwardToEmail,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := db.SendThreadMessage(ctx, store.ThreadMessageInput{
+		SourceApp: "app-client", SenderPrincipal: "user:bob", SenderAuthSub: "bob",
+		IdempotencyKey: "worker-thread-reply", RequestHash: replyHash,
+		ThreadID: root.Thread.ID, ReplyToMessageID: &rootMessageID,
+		Content: replyContent, Limits: replyLimits,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clock = clock + 10
+	sender := &fakeSender{}
+	w, logs := newTestWorker(db, testPolicy(), sender, &clock)
+	for i := 0; i < 10; i++ {
+		claimed, err := w.ProcessNext(ctx)
+		if err != nil {
+			t.Fatalf("ProcessNext %d: %v", i, err)
+		}
+		if !claimed {
+			break
+		}
+	}
+	if len(sender.calls) != 2 {
+		t.Fatalf("sender calls = %d, want 2: %+v", len(sender.calls), sender.calls)
+	}
+	byTo := map[string]email.Email{}
+	for _, call := range sender.calls {
+		byTo[call.To] = call
+	}
+	rootEmail, ok := byTo["bob@example.com"]
+	if !ok {
+		t.Fatalf("missing root forward email: %+v", sender.calls)
+	}
+	replyEmail, ok := byTo["alice@example.com"]
+	if !ok {
+		t.Fatalf("missing reply forward email: %+v", sender.calls)
+	}
+	if rootEmail.MessageID != root.Message.ID || rootEmail.InReplyTo != "" ||
+		len(rootEmail.References) != 0 || rootEmail.Subject != "Thread subject" ||
+		!strings.Contains(rootEmail.Text, "Root body") {
+		t.Fatalf("root forward email = %+v", rootEmail)
+	}
+	if replyEmail.MessageID != reply.Message.ID || replyEmail.InReplyTo != root.Message.ID ||
+		len(replyEmail.References) != 1 || replyEmail.References[0] != root.Message.ID ||
+		replyEmail.Subject != "Re: Thread subject" ||
+		!strings.Contains(replyEmail.Text, "Reply body") {
+		t.Fatalf("reply forward email = %+v", replyEmail)
+	}
+	for _, secret := range []string{"Root body", "Reply body", "alice@example.com", "bob@example.com"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatalf("worker log leaked %q: %s", secret, logs.String())
+		}
+	}
+}
+
+func TestFanoutWorkerBoundedBatchesReleasesAndForwards(t *testing.T) {
+	ctx := context.Background()
+	db := openStore(t)
+	clock := int64(30_000)
+	verifyWorkerAddress(t, db, "m01", "m01@example.com", clock)
+	now := clock
+	created, err := db.CreateOrGetGroup(ctx, store.CreateGroupInput{
+		SourceApp: "app-client", ActorAuthSub: "alice", Label: "fanout-worker",
+		Kind: store.GroupKindRoom, PostPolicy: store.GroupPostPolicyMembers,
+		MemberVisibility: store.GroupVisibilityMembers, MemberLimit: 100,
+		Scope: store.GroupManageScopeOwned, GrantMaxMembers: 100,
+		RuntimeMaxGroupSize: 100, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	members := []string{"m01", "m02", "m03", "m04", "m05", "m06",
+		"m07", "m08", "m09", "m10", "m11"}
+	if _, err := db.BatchMembers(ctx, store.MembershipBatchInput{
+		SourceApp: "app-client", GroupID: created.Group.ID, ActorAuthSub: "alice",
+		Scope: store.GroupManageScopeOwned, Add: members,
+		GrantMaxMembers: 100, RuntimeMaxGroupSize: 100, MaxBatchEntries: 100, Now: now + 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	content := store.ConversationContent{
+		Kind: "announcement", Subject: "Bounded fanout", Body: "Body",
+		ForwardToEmail: true,
+	}
+	hash, err := store.ConversationRequestHash(store.ConversationHashPayload{
+		Op: "group_message", GroupID: created.Group.ID, Kind: content.Kind,
+		Subject: content.Subject, Body: content.Body, ForwardToEmail: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := db.SendGroupMessage(ctx, store.GroupMessageInput{
+		SourceApp: "app-client", SenderPrincipal: "user:alice", SenderAuthSub: "alice",
+		IdempotencyKey: "worker-fanout-key", RequestHash: hash, GroupID: created.Group.ID,
+		Content: content,
+		Limits: store.ConversationLimits{
+			GrantMaxRecipients: 100, RuntimeMaxGroupRecipients: 100,
+			RuntimeMaxSyncRecipients: 100, MaxGroupBatchRecipients: 100,
+			EmailEnabled: true, Now: now + 2,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := testPolicy()
+	policy["fanout_max_attempts"] = 3
+	policy["fanout_batch_size"] = 1
+	policy["fanout_retry_base_seconds"] = 10
+	policy["fanout_retry_max_seconds"] = 60
+	clock = now + 3
+	f := NewFanout(FanoutDeps{
+		DB: db, Settings: policy, Now: func() time.Time { return time.Unix(clock, 0).UTC() },
+		Interval: 2 * time.Second, Jitter: func(int64) int64 { return 0 },
+		EmailEnabled: true,
+	})
+
+	// One claim processes at most 10 batches (10 deliveries) and releases the
+	// job to pending without consuming a retry attempt.
+	processed, err := f.ProcessNext(ctx)
+	if err != nil || !processed {
+		t.Fatalf("first ProcessNext = %v, %v", processed, err)
+	}
+	job, err := db.GetFanoutJob(ctx, sent.Message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != store.FanoutStatePending || job.Attempts != 0 || job.DeliveredCount != 10 ||
+		job.TargetCount != 11 || job.CursorAuthSub == nil || *job.CursorAuthSub != "m10" ||
+		job.NextAttemptAt == nil || *job.NextAttemptAt != clock+2 {
+		t.Fatalf("released fanout job = %+v", job)
+	}
+	deliveries, err := db.GetDeliveriesForMessage(ctx, sent.Message.ID)
+	if err != nil || len(deliveries) != 10 {
+		t.Fatalf("after first claim deliveries = %d, %v", len(deliveries), err)
+	}
+	forwardJobs, err := db.GetEmailJobsForMessage(ctx, sent.Message.ID)
+	if err != nil || len(forwardJobs) != 1 || forwardJobs[0].AuthSub != "m01" ||
+		forwardJobs[0].Purpose != store.EmailPurposeForward {
+		t.Fatalf("forward jobs after first claim = %+v, %v", forwardJobs, err)
+	}
+	// Not due yet at the same clock.
+	if processed, err := f.ProcessNext(ctx); err != nil || processed {
+		t.Fatalf("early ProcessNext = %v, %v", processed, err)
+	}
+
+	// Next tick completes the final recipient, reconciles, and finishes.
+	clock = *job.NextAttemptAt
+	if err := f.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	job, err = db.GetFanoutJob(ctx, sent.Message.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != store.FanoutStateComplete || job.DeliveredCount != 11 ||
+		job.CompletedAt == nil || job.ClaimToken != nil || job.LeasedUntil != nil {
+		t.Fatalf("completed fanout job = %+v", job)
+	}
+	deliveries, err = db.GetDeliveriesForMessage(ctx, sent.Message.ID)
+	if err != nil || len(deliveries) != 11 {
+		t.Fatalf("completed deliveries = %d, %v", len(deliveries), err)
+	}
+	forwardJobs, err = db.GetEmailJobsForMessage(ctx, sent.Message.ID)
+	if err != nil || len(forwardJobs) != 1 {
+		t.Fatalf("completed forward jobs = %+v, %v", forwardJobs, err)
+	}
+	if err := f.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -56,8 +56,8 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 		t.Fatalf("default settings = %v", values)
 	}
 	defs := list["definitions"].([]any)
-	if len(defs) != 19 {
-		t.Fatalf("definitions = %d, want 19", len(defs))
+	if len(defs) != 34 {
+		t.Fatalf("definitions = %d, want 34", len(defs))
 	}
 	def := defs[0].(map[string]any)
 	for _, key := range []string{"key", "label", "default", "min", "max"} {

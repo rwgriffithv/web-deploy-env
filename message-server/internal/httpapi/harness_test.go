@@ -170,6 +170,20 @@ func (e *env) signSend(subject string, maxRecipients int) string {
 	})
 }
 
+func (e *env) signReadGroupScope(subject, scope string) string {
+	return e.auth.Sign("message_read", map[string]any{"box": "none", "group_scope": scope}, func(c *authkitjwt.Claims) {
+		c.Subject = "user:" + subject
+		c.ClientID = "app-client"
+	})
+}
+
+func (e *env) signGroupManage(subject, scope string, maxMembers int) string {
+	return e.auth.Sign("message_group_manage", map[string]any{"scope": scope, "max_members": maxMembers}, func(c *authkitjwt.Claims) {
+		c.Subject = "user:" + subject
+		c.ClientID = "app-client"
+	})
+}
+
 func (e *env) signAddress(subject string) string {
 	return e.auth.Sign("message_address", map[string]any{"action": "manage"}, func(c *authkitjwt.Claims) {
 		c.Subject = "user:" + subject

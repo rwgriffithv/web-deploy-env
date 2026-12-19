@@ -146,8 +146,10 @@ func TestMessageListAndDetailResponseStructs(t *testing.T) {
 	t.Run("outboxDetailResponse hides internal email job fields", func(t *testing.T) {
 		object := marshalToRaw(t, outboxDetailResponse{
 			Message: message, Deliveries: []store.Delivery{delivery}, EmailJobs: []store.EmailJob{job},
+			RecipientLimit: 1,
 		})
-		wantRawKeys(t, "outboxDetailResponse", object, "message", "deliveries", "emailJobs")
+		wantRawKeys(t, "outboxDetailResponse", object, "message", "deliveries", "emailJobs",
+			"recipientLimit", "deliveriesHasMore", "emailJobsHasMore")
 		var jobs []json.RawMessage
 		if err := json.Unmarshal(object["emailJobs"], &jobs); err != nil {
 			t.Fatal(err)
@@ -328,4 +330,170 @@ func f() {
 	if got := len(mapWriteJSONCalls(file)); got != 1 {
 		t.Fatalf("map literal findings = %d, want 1", got)
 	}
+}
+
+func TestConversationGroupThreadFanoutResponseStructs(t *testing.T) {
+	threadID := "thread-1"
+	groupID := "group-1"
+	rootID := "message-root"
+	label := "general"
+	lastError := "db_error"
+	failedAt := int64(123)
+	cursor := "cursor-1"
+
+	t.Run("groupResponseAndCreate", func(t *testing.T) {
+		group := store.Group{
+			ID: "group-1", Label: "room", Kind: "room", PostPolicy: "members",
+			MemberVisibility: "members", MemberLimit: 10, MembershipVersion: 2,
+			Role: &label, CreatedAt: 1, UpdatedAt: 2,
+		}
+		wantRawKeys(t, "group", marshalToRaw(t, group),
+			"id", "label", "kind", "postPolicy", "memberVisibility", "memberLimit",
+			"membershipVersion", "role", "createdAt", "updatedAt")
+		create := marshalToRaw(t, createGroupResponse{Group: group, Created: true})
+		wantRawKeys(t, "createGroupResponse", create, "group", "created")
+		if string(create["created"]) != "true" {
+			t.Fatalf("created = %s", create["created"])
+		}
+		wantRawKeys(t, "groupResponse", marshalToRaw(t, groupResponse{Group: group}), "group")
+		wantRawKeys(t, "groupListResponse", marshalToRaw(t, groupListResponse{
+			Groups: []store.Group{group}, NextCursor: &cursor,
+		}), "groups", "nextCursor")
+		wantRawKeys(t, "groupMembersResponse", marshalToRaw(t, groupMembersResponse{
+			Members:    []store.GroupMember{{AuthSub: "alice", Role: "owner", AddedAt: 1}},
+			NextCursor: &cursor,
+		}), "members", "nextCursor")
+		wantRawKeys(t, "groupMemberResponse", marshalToRaw(t, groupMemberResponse{
+			Member: store.GroupMember{AuthSub: "alice", Role: "owner", AddedAt: 1},
+		}), "member")
+		wantRawKeys(t, "membershipBatchResponse", marshalToRaw(t, membershipBatchResponse{
+			Added: 1, Removed: 2, Unchanged: 3, MemberCount: 4, MembershipVersion: 5,
+		}), "added", "removed", "unchanged", "memberCount", "membershipVersion")
+	})
+
+	t.Run("messageListAndThreadResponses", func(t *testing.T) {
+		delivery := &store.DeliveryProjection{ID: "delivery-1", State: "unread", CreatedAt: 1, UpdatedAt: 1}
+		threadSummary := &store.ThreadSummary{ID: threadID, Label: &label, RootMessageID: &rootID}
+		item := messageItemResponse{
+			Message:  store.Message{ID: "m1", GroupID: &groupID, ThreadID: &threadID},
+			Delivery: delivery,
+			Thread:   threadSummary,
+		}
+		itemObject := marshalToRaw(t, item)
+		wantRawKeys(t, "messageItemResponse", itemObject, "message", "delivery", "thread")
+		wantRawKeys(t, "threadSummary", decodeRawObject(t, itemObject["thread"]),
+			"id", "label", "rootMessageId")
+		wantRawKeys(t, "deliveryProjection", decodeRawObject(t, itemObject["delivery"]),
+			"id", "state", "createdAt", "updatedAt")
+		wantRawKeys(t, "groupMessagesResponse", marshalToRaw(t, groupMessagesResponse{
+			Messages: []messageItemResponse{item}, NextCursor: &cursor,
+		}), "messages", "nextCursor")
+		thread := store.Thread{
+			ID: threadID, GroupID: &groupID, Label: &label, RootMessageID: &rootID,
+			CreatedAt: 1, UpdatedAt: 2,
+		}
+		threadObject := marshalToRaw(t, threadResponse{Thread: thread})
+		wantRawKeys(t, "threadResponse", threadObject, "thread")
+		wantRawKeys(t, "thread", decodeRawObject(t, threadObject["thread"]),
+			"id", "groupId", "label", "rootMessageId", "createdAt", "updatedAt")
+		wantRawKeys(t, "threadMessagesResponse", marshalToRaw(t, threadMessagesResponse{
+			Messages: []messageItemResponse{item}, NextCursor: &cursor,
+		}), "messages", "nextCursor")
+		wantRawKeys(t, "threadParticipantsResponse", marshalToRaw(t, threadParticipantsResponse{
+			Participants: []store.ThreadParticipant{{AuthSub: "alice", AddedAt: 1}},
+			NextCursor:   &cursor,
+		}), "participants", "nextCursor")
+	})
+
+	t.Run("conversationResponse", func(t *testing.T) {
+		thread := &store.Thread{ID: threadID, GroupID: &groupID, Label: &label, RootMessageID: &rootID, CreatedAt: 1, UpdatedAt: 2}
+		fanout := &fanoutView{State: "pending", MembershipVersion: 2, RecipientLimit: 10,
+			TargetCount: 3, DeliveredCount: 1, Attempts: 1}
+		async := marshalToRaw(t, conversationResponse{
+			Message: store.Message{ID: "m1", GroupID: &groupID, ThreadID: &threadID},
+			Thread:  thread, Fanout: fanout, IdempotentReplay: false,
+		})
+		wantRawKeys(t, "async conversationResponse", async,
+			"message", "thread", "fanout", "idempotentReplay")
+		if _, present := async["deliveries"]; present {
+			t.Fatal("conversationResponse exposes deliveries")
+		}
+		wantRawKeys(t, "fanoutView", decodeRawObject(t, async["fanout"]),
+			"state", "membershipVersion", "recipientLimit", "targetCount",
+			"deliveredCount", "attempts")
+		sync := marshalToRaw(t, conversationResponse{
+			Message: store.Message{ID: "m2"}, IdempotentReplay: true,
+		})
+		wantRawKeys(t, "sync conversationResponse", sync, "message", "idempotentReplay")
+	})
+
+	t.Run("adminFanoutResponses", func(t *testing.T) {
+		job := fanoutAdminJob{
+			MessageID: "m1", GroupID: "g1", State: "complete", MembershipVersion: 2,
+			TargetCount: 3, DeliveredCount: 3, Attempts: 1, CreatedAt: 1, UpdatedAt: 2,
+		}
+		wantRawKeys(t, "fanoutAdminJob", marshalToRaw(t, job),
+			"messageId", "groupId", "state", "membershipVersion", "targetCount",
+			"deliveredCount", "attempts", "createdAt", "updatedAt")
+		failed := job
+		failed.State = "failed"
+		failed.LastError = &lastError
+		failed.FailedAt = &failedAt
+		failedObject := marshalToRaw(t, failed)
+		wantRawKeys(t, "failed fanoutAdminJob", failedObject,
+			"messageId", "groupId", "state", "membershipVersion", "targetCount",
+			"deliveredCount", "attempts", "lastError", "failedAt", "createdAt", "updatedAt")
+		wantRawKeys(t, "fanoutListResponse", marshalToRaw(t, fanoutListResponse{
+			Jobs: []fanoutAdminJob{job}, NextCursor: &cursor,
+		}), "jobs", "nextCursor")
+		wantRawKeys(t, "fanoutRetryResponse", marshalToRaw(t, fanoutRetryResponse{
+			Success: true, Job: job,
+		}), "success", "job")
+	})
+
+	t.Run("outboxDetailExtendedMetadata", func(t *testing.T) {
+		message := store.Message{
+			ID: "m1", SourceApp: "app", SenderPrincipal: "user:alice", SenderKind: "user",
+			Kind: "kind", Subject: "s", Body: "b", IdempotencyKey: "key-12345", CreatedAt: 1,
+			GroupID: &groupID, ThreadID: &threadID, ReplyToMessageID: &rootID,
+		}
+		groupRef := &store.GroupRef{ID: groupID, Label: "room", Kind: "room",
+			PostPolicy: "members", MemberVisibility: "members"}
+		threadRef := &store.ThreadRef{ID: threadID, Label: &label, RootMessageID: &rootID}
+		fanout := &store.FanoutSummary{State: "failed", MembershipVersion: 2,
+			RecipientLimit: 10, TargetCount: 10001, DeliveredCount: 5, Attempts: 3,
+			LastError: &lastError, FailedAt: &failedAt}
+		deliverySummary := &store.DeliverySummary{Unread: 2, Read: 1, Archived: 1, Deleted: 1, Total: 5}
+		jobSummary := &store.EmailJobSummary{Pending: 1, Sending: 1, Sent: 1, Failed: 1, Skipped: 1, Total: 5}
+		detail := outboxDetailResponse{
+			Message: message, Deliveries: []store.Delivery{}, EmailJobs: []store.EmailJob{},
+			Group: groupRef, Thread: threadRef, Fanout: fanout, RecipientLimit: 10,
+			DeliverySummary: deliverySummary, EmailJobSummary: jobSummary,
+			NextDeliveriesCursor: &cursor, NextEmailJobsCursor: &cursor,
+			DeliveriesHasMore: true, EmailJobsHasMore: true,
+		}
+		object := marshalToRaw(t, detail)
+		wantRawKeys(t, "outboxDetailResponse extended", object,
+			"message", "deliveries", "emailJobs", "group", "thread", "fanout",
+			"recipientLimit", "deliverySummary", "emailJobSummary",
+			"nextDeliveriesCursor", "nextEmailJobsCursor",
+			"deliveriesHasMore", "emailJobsHasMore")
+		wantRawKeys(t, "groupRef", decodeRawObject(t, object["group"]),
+			"id", "label", "kind", "postPolicy", "memberVisibility")
+		wantRawKeys(t, "threadRef", decodeRawObject(t, object["thread"]),
+			"id", "label", "rootMessageId")
+		wantRawKeys(t, "outbox fanout", decodeRawObject(t, object["fanout"]),
+			"state", "membershipVersion", "recipientLimit", "targetCount",
+			"deliveredCount", "attempts", "lastError", "failedAt")
+		wantRawKeys(t, "deliverySummary", decodeRawObject(t, object["deliverySummary"]),
+			"unread", "read", "archived", "deleted", "total")
+		wantRawKeys(t, "emailJobSummary", decodeRawObject(t, object["emailJobSummary"]),
+			"pending", "sending", "sent", "failed", "skipped", "total")
+		if got := string(object["deliveries"]); got != "[]" {
+			t.Fatalf("empty deliveries = %s", got)
+		}
+		if got := string(object["emailJobs"]); got != "[]" {
+			t.Fatalf("empty emailJobs = %s", got)
+		}
+	})
 }

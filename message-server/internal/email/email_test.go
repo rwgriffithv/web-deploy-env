@@ -326,3 +326,88 @@ func TestSMTPSendHonorsContextDeadlineAgainstStalledRelay(t *testing.T) {
 		t.Fatalf("stalled relay classified as %q retry=%v (%v)", code, retry, err)
 	}
 }
+
+func TestBuildMessageThreadHeadersBoundedAndValidated(t *testing.T) {
+	references := []string{"root-id", "parent-id"}
+	payload, messageID, err := buildMessage("noreply@example.com", "alice@example.com", Email{
+		To:         "alice@example.com",
+		Subject:    "Re: Topic",
+		Text:       "Thread body",
+		MessageID:  "reply-logical-id",
+		InReplyTo:  "parent-id",
+		References: references,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if messageID != "<reply-logical-id@example.com>" {
+		t.Fatalf("message id = %q", messageID)
+	}
+	text := string(payload)
+	for _, want := range []string{
+		"Message-ID: <reply-logical-id@example.com>\r\n",
+		"In-Reply-To: <parent-id@example.com>\r\n",
+		"References: <root-id@example.com> <parent-id@example.com>\r\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("threaded email missing %q:\n%s", want, text)
+		}
+	}
+	// Header order: Message-ID before In-Reply-To before References.
+	if !(strings.Index(text, "Message-ID:") < strings.Index(text, "In-Reply-To:") &&
+		strings.Index(text, "In-Reply-To:") < strings.Index(text, "References:")) {
+		t.Fatalf("thread header order unexpected:\n%s", text)
+	}
+
+	// Unthreaded messages emit neither optional header.
+	plain, _, err := buildMessage("noreply@example.com", "alice@example.com", Email{
+		To: "alice@example.com", Subject: "Plain", Text: "Body", MessageID: "job-id",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "In-Reply-To:") || strings.Contains(string(plain), "References:") {
+		t.Fatalf("unthreaded message emitted thread headers:\n%s", plain)
+	}
+
+	// Exactly 20 references are accepted; 21 are rejected.
+	okRefs := make([]string, maxReferences)
+	for i := range okRefs {
+		okRefs[i] = fmt.Sprintf("ref-%d", i)
+	}
+	if _, _, err := buildMessage("noreply@example.com", "alice@example.com", Email{
+		To: "alice@example.com", Subject: "Ok", Text: "Body", MessageID: "reply-id",
+		InReplyTo: "ref-19", References: okRefs,
+	}); err != nil {
+		t.Fatalf("20 references rejected: %v", err)
+	}
+	if _, _, err := buildMessage("noreply@example.com", "alice@example.com", Email{
+		To: "alice@example.com", Subject: "Too many", Text: "Body", MessageID: "reply-id",
+		References: append(append([]string(nil), okRefs...), "ref-20"),
+	}); err == nil {
+		t.Fatal("21 references accepted")
+	}
+
+	// Injection/control/whitespace/empty/oversized tokens are rejected in
+	// Message-ID, In-Reply-To, and References.
+	badTokens := []string{
+		"", "bad\r\nid", "bad\nid", "bad id", "bad\tid", "bad<id>", "<id>",
+		"bad\x00id", strings.Repeat("a", 513),
+	}
+	for _, token := range badTokens {
+		cases := map[string]Email{
+			"message id": {To: "alice@example.com", Subject: "Hi", Text: "x", MessageID: token},
+			"reference": {To: "alice@example.com", Subject: "Hi", Text: "x",
+				MessageID: "ok-id", InReplyTo: "ok-id", References: []string{"root", token}},
+		}
+		if token != "" {
+			cases["in reply to"] = Email{To: "alice@example.com", Subject: "Hi", Text: "x",
+				MessageID: "ok-id", InReplyTo: token}
+		}
+		for name, message := range cases {
+			if _, _, err := buildMessage("noreply@example.com", "alice@example.com", message); err == nil {
+				t.Fatalf("%s accepted invalid token %q", name, token)
+			}
+		}
+	}
+}

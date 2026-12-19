@@ -70,7 +70,7 @@ type listQuery struct {
 	cursor *store.Cursor
 }
 
-func parseListQuery(r *http.Request, withState bool) (listQuery, error) {
+func parseListQuery(r *http.Request, withState bool, cursorRoute string) (listQuery, error) {
 	query := listQuery{limit: 50}
 	values := r.URL.Query()
 	if raw := values.Get("limit"); raw != "" {
@@ -93,7 +93,7 @@ func parseListQuery(r *http.Request, withState bool) (listQuery, error) {
 		}
 	}
 	if raw := values.Get("cursor"); raw != "" {
-		cursor, err := decodeCursor(raw)
+		cursor, err := decodeCreatedCursor(cursorRoute, raw)
 		if err != nil {
 			return query, err
 		}
@@ -102,11 +102,11 @@ func parseListQuery(r *http.Request, withState bool) (listQuery, error) {
 	return query, nil
 }
 
-func cursorPointer(cursor *store.Cursor) *string {
+func cursorPointer(route string, cursor *store.Cursor) *string {
 	if cursor == nil {
 		return nil
 	}
-	encoded := encodeCursor(*cursor)
+	encoded := encodeCreatedCursor(route, *cursor)
 	return &encoded
 }
 
@@ -124,7 +124,7 @@ func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
 	if err := s.acquire(w, "read", grant.Principal); err != nil {
 		return err
 	}
-	query, err := parseListQuery(r, true)
+	query, err := parseListQuery(r, true, "inbox")
 	if err != nil {
 		return err
 	}
@@ -138,7 +138,7 @@ func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.writeJSON(w, http.StatusOK, inboxListResponse{
 		Items:      items,
-		NextCursor: cursorPointer(next),
+		NextCursor: cursorPointer("inbox", next),
 	})
 	return nil
 }
@@ -219,7 +219,7 @@ func (s *Server) outboxList(w http.ResponseWriter, r *http.Request) error {
 	if err := s.acquire(w, "read", grant.Principal); err != nil {
 		return err
 	}
-	query, err := parseListQuery(r, false)
+	query, err := parseListQuery(r, false, "outbox")
 	if err != nil {
 		return err
 	}
@@ -232,9 +232,21 @@ func (s *Server) outboxList(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.writeJSON(w, http.StatusOK, outboxListResponse{
 		Items:      messages,
-		NextCursor: cursorPointer(next),
+		NextCursor: cursorPointer("outbox", next),
 	})
 	return nil
+}
+
+func parseOutboxLimit(values url.Values, name string) (int, error) {
+	raw := values.Get(name)
+	if raw == "" {
+		return 100, nil
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < 1 || parsed > 100 {
+		return 0, apierr.New(400, "invalid_request")
+	}
+	return parsed, nil
 }
 
 func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
@@ -255,28 +267,145 @@ func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
 	if id == "" {
 		return apierr.New(404, "not_found")
 	}
-	message, err := s.db.GetOutboxMessage(r.Context(), grant.Principal, id)
+	values := r.URL.Query()
+	deliveriesLimit, err := parseOutboxLimit(values, "deliveriesLimit")
 	if err != nil {
 		return err
 	}
-	deliveries, err := s.db.GetDeliveriesForMessage(r.Context(), id)
+	emailJobsLimit, err := parseOutboxLimit(values, "emailJobsLimit")
 	if err != nil {
 		return err
 	}
-	jobs, err := s.db.GetEmailJobsForMessage(r.Context(), id)
+	deliveriesCursor, err := decodeOutboxCursor("outbox_deliveries", id, values.Get("deliveriesCursor"))
 	if err != nil {
 		return err
 	}
-	if deliveries == nil {
-		deliveries = []store.Delivery{}
+	emailJobsCursor, err := decodeOutboxCursor("outbox_email_jobs", id, values.Get("emailJobsCursor"))
+	if err != nil {
+		return err
 	}
-	if jobs == nil {
-		jobs = []store.EmailJob{}
+	detail, err := s.db.GetOutboxDetail(r.Context(), grant.Principal, store.OutboxDetailQuery{
+		MessageID:        id,
+		DeliveriesLimit:  deliveriesLimit,
+		DeliveriesCursor: deliveriesCursor,
+		EmailJobsLimit:   emailJobsLimit,
+		EmailJobsCursor:  emailJobsCursor,
+	})
+	if err != nil {
+		return err
 	}
-	s.writeJSON(w, http.StatusOK, outboxDetailResponse{
-		Message:    *message,
-		Deliveries: deliveries,
-		EmailJobs:  jobs,
+	response := outboxDetailResponse{
+		Message:           *detail.Message,
+		Deliveries:        detail.Deliveries,
+		EmailJobs:         detail.EmailJobs,
+		Group:             detail.Group,
+		Thread:            detail.Thread,
+		Fanout:            detail.Fanout,
+		RecipientLimit:    detail.Message.RecipientLimit,
+		DeliverySummary:   detail.DeliverySummary,
+		EmailJobSummary:   detail.EmailJobSummary,
+		DeliveriesHasMore: detail.DeliveriesHasMore,
+		EmailJobsHasMore:  detail.EmailJobsHasMore,
+	}
+	if detail.Deliveries == nil {
+		response.Deliveries = []store.Delivery{}
+	}
+	if detail.EmailJobs == nil {
+		response.EmailJobs = []store.EmailJob{}
+	}
+	if detail.NextDeliveriesCursor != nil {
+		encoded := encodeOutboxCursor("outbox_deliveries", id, *detail.NextDeliveriesCursor)
+		response.NextDeliveriesCursor = &encoded
+	}
+	if detail.NextEmailJobsCursor != nil {
+		encoded := encodeOutboxCursor("outbox_email_jobs", id, *detail.NextEmailJobsCursor)
+		response.NextEmailJobsCursor = &encoded
+	}
+	s.writeJSON(w, http.StatusOK, response)
+	return nil
+}
+
+func (s *Server) adminFanoutList(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodGet {
+		return apierr.New(404, "not_found")
+	}
+	if err := s.requireService(r); err != nil {
+		return err
+	}
+	values := r.URL.Query()
+	limit := 50
+	if raw := values.Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > 100 {
+			return apierr.New(400, "invalid_request")
+		}
+		limit = parsed
+	}
+	state := values.Get("state")
+	if state != "" && state != store.FanoutStatePending && state != store.FanoutStateSending &&
+		state != store.FanoutStateComplete && state != store.FanoutStateFailed {
+		return apierr.New(400, "invalid_request")
+	}
+	var cursor *store.FanoutJobCursor
+	if raw := values.Get("cursor"); raw != "" {
+		decoded, err := decodeFanoutCursor(raw)
+		if err != nil {
+			return err
+		}
+		cursor = decoded
+	}
+	jobs, next, err := s.db.ListFanoutJobs(r.Context(), state, limit, cursor)
+	if err != nil {
+		return err
+	}
+	items := make([]fanoutAdminJob, 0, len(jobs))
+	for _, job := range jobs {
+		items = append(items, fanoutAdminJobFromStore(job))
+	}
+	response := fanoutListResponse{Jobs: items}
+	if next != nil {
+		encoded := encodeFanoutCursor(*next)
+		response.NextCursor = &encoded
+	}
+	s.writeJSON(w, http.StatusOK, response)
+	return nil
+}
+
+func fanoutAdminJobFromStore(job store.FanoutJob) fanoutAdminJob {
+	return fanoutAdminJob{
+		MessageID:         job.MessageID,
+		GroupID:           job.GroupID,
+		State:             job.State,
+		MembershipVersion: job.MembershipVersion,
+		TargetCount:       job.TargetCount,
+		DeliveredCount:    job.DeliveredCount,
+		Attempts:          job.Attempts,
+		LastError:         job.LastError,
+		FailedAt:          job.FailedAt,
+		CreatedAt:         job.CreatedAt,
+		UpdatedAt:         job.UpdatedAt,
+	}
+}
+
+func (s *Server) adminRetryFanout(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodPost {
+		return apierr.New(404, "not_found")
+	}
+	if err := s.requireService(r); err != nil {
+		return err
+	}
+	id := r.PathValue("message_id")
+	if id == "" {
+		return apierr.New(404, "not_found")
+	}
+	job, err := s.db.RetryFailedFanoutJob(r.Context(), id,
+		s.settings.Get("fanout_failed_retention_days"), s.nowUnix())
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, http.StatusOK, fanoutRetryResponse{
+		Success: true,
+		Job:     fanoutAdminJobFromStore(*job),
 	})
 	return nil
 }

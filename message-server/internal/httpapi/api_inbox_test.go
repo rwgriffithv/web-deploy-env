@@ -128,27 +128,27 @@ func TestInboxTransitionsOwnershipAndSoftDelete(t *testing.T) {
 		response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?"+query, aliceRead, nil)
 		wantError(t, response, payload, 400, "invalid_request")
 	}
-	validCursor := base64.RawURLEncoding.EncodeToString([]byte(`{"createdAt":1,"id":"x"}`))
+	validCursor := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x"}`))
 	badCursors := []string{
 		"not-base64!",
 		base64.RawURLEncoding.EncodeToString([]byte(`not-json`)),
-		base64.RawURLEncoding.EncodeToString([]byte(`{"createdAt":1}`)),
-		base64.RawURLEncoding.EncodeToString([]byte(`{"createdAt":1,"id":""}`)),
-		base64.RawURLEncoding.EncodeToString([]byte(`{"createdAt":0,"id":"x"}`)),
-		base64.RawURLEncoding.EncodeToString([]byte(`{"createdAt":1,"id":"x","extra":true}`)),
-		base64.RawURLEncoding.EncodeToString([]byte(`{"createdAt":1,"id":"x"} {}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"createdAt":1,"id":"x"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"outbox","createdAt":1,"id":"x"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":""}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":0,"id":"x"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x","extra":true}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x"} {}`)),
 	}
 	for _, cursor := range badCursors {
 		response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?cursor="+cursor, aliceRead, nil)
 		wantError(t, response, payload, 400, "invalid_cursor")
 	}
 	// A syntactically valid but far-future cursor simply yields no rows.
-	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?cursor="+
-		base64.RawURLEncoding.EncodeToString([]byte(`{"createdAt":1,"id":"x"}`)), aliceRead, nil)
+	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?cursor="+validCursor, aliceRead, nil)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("stale cursor = %d %s", response.StatusCode, payload)
 	}
-	_ = validCursor
 
 	// Soft delete removes the row from every list and operation; repeat is 404.
 	response, payload = e.capability(t, http.MethodDelete, "/message/api/v1/inbox/"+deliveryID, aliceRead, nil)
@@ -209,7 +209,19 @@ func TestOutboxListDetailAndOwnership(t *testing.T) {
 		t.Fatalf("outbox detail = %d %s", response.StatusCode, payload)
 	}
 	detail := decodeJSON(t, payload)
-	wantKeys(t, "outboxDetail", detail, "message", "deliveries", "emailJobs")
+	wantKeys(t, "outboxDetail", detail, "message", "deliveries", "emailJobs",
+		"recipientLimit", "deliverySummary", "emailJobSummary",
+		"deliveriesHasMore", "emailJobsHasMore")
+	if detail["recipientLimit"] != float64(2) || detail["deliveriesHasMore"] != false ||
+		detail["emailJobsHasMore"] != false {
+		t.Fatalf("outbox detail pagination = %v", detail)
+	}
+	if _, present := detail["group"]; present {
+		t.Fatalf("direct outbox has group: %v", detail)
+	}
+	if _, present := detail["fanout"]; present {
+		t.Fatalf("direct outbox has fanout: %v", detail)
+	}
 	if len(detail["deliveries"].([]any)) != 2 {
 		t.Fatalf("outbox deliveries = %v", detail["deliveries"])
 	}

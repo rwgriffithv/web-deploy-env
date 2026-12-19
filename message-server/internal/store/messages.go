@@ -27,32 +27,27 @@ const (
 	EmailStateSkipped = "skipped"
 )
 
-var (
-	ErrIdempotencyConflict = errors.New("idempotency conflict")
-	ErrIdempotencyExpired  = errors.New("idempotency expired")
-	ErrNotFound            = errors.New("not found")
-	ErrInvalidState        = errors.New("invalid state")
-	ErrInvalidEmailState   = errors.New("invalid email state")
-	ErrInvalidVerification = errors.New("invalid verification")
-	ErrClaimLost           = errors.New("email claim lost")
-)
-
 // Message is immutable message content, one row per send.
 type Message struct {
-	ID              string          `json:"id"`
-	SourceApp       string          `json:"sourceApp"`
-	SenderPrincipal string          `json:"senderPrincipal"`
-	SenderAuthSub   *string         `json:"senderAuthSub,omitempty"`
-	SenderKind      string          `json:"senderKind"`
-	Kind            string          `json:"kind"`
-	Subject         string          `json:"subject"`
-	Body            string          `json:"body"`
-	Data            json.RawMessage `json:"data,omitempty"`
-	ActionURL       *string         `json:"actionUrl,omitempty"`
-	SourceRef       *string         `json:"sourceRef,omitempty"`
-	RequestHash     string          `json:"-"`
-	IdempotencyKey  string          `json:"idempotencyKey"`
-	CreatedAt       int64           `json:"createdAt"`
+	ID               string          `json:"id"`
+	SourceApp        string          `json:"sourceApp"`
+	SenderPrincipal  string          `json:"senderPrincipal"`
+	SenderAuthSub    *string         `json:"senderAuthSub,omitempty"`
+	SenderKind       string          `json:"senderKind"`
+	Kind             string          `json:"kind"`
+	Subject          string          `json:"subject"`
+	Body             string          `json:"body"`
+	Data             json.RawMessage `json:"data,omitempty"`
+	ActionURL        *string         `json:"actionUrl,omitempty"`
+	SourceRef        *string         `json:"sourceRef,omitempty"`
+	RequestHash      string          `json:"-"`
+	IdempotencyKey   string          `json:"idempotencyKey"`
+	CreatedAt        int64           `json:"createdAt"`
+	GroupID          *string         `json:"groupId,omitempty"`
+	ThreadID         *string         `json:"threadId,omitempty"`
+	ReplyToMessageID *string         `json:"replyToMessageId,omitempty"`
+	ForwardToEmail   bool            `json:"-"`
+	RecipientLimit   int             `json:"-"`
 }
 
 // Delivery is the per-recipient inbox state.
@@ -148,21 +143,27 @@ type queryer interface {
 
 const messageColumns = `id, source_app, sender_principal, sender_auth_sub,
 	sender_kind, kind, subject, body, data, action_url, source_ref, request_hash,
-	idempotency_key, created_at`
+	idempotency_key, created_at, group_id, thread_id, reply_to_message_id,
+	forward_to_email, recipient_limit`
 
 func scanMessage(row interface{ Scan(dest ...any) error }) (*Message, error) {
 	var (
-		message   Message
-		senderSub sql.NullString
-		data      sql.NullString
-		actionURL sql.NullString
-		sourceRef sql.NullString
+		message       Message
+		senderSub     sql.NullString
+		data          sql.NullString
+		actionURL     sql.NullString
+		sourceRef     sql.NullString
+		groupID       sql.NullString
+		threadID      sql.NullString
+		replyTo       sql.NullString
+		forwardToMail int
 	)
 	if err := row.Scan(
 		&message.ID, &message.SourceApp, &message.SenderPrincipal, &senderSub,
 		&message.SenderKind, &message.Kind, &message.Subject, &message.Body,
 		&data, &actionURL, &sourceRef, &message.RequestHash,
-		&message.IdempotencyKey, &message.CreatedAt,
+		&message.IdempotencyKey, &message.CreatedAt, &groupID, &threadID, &replyTo,
+		&forwardToMail, &message.RecipientLimit,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -184,6 +185,19 @@ func scanMessage(row interface{ Scan(dest ...any) error }) (*Message, error) {
 		value := sourceRef.String
 		message.SourceRef = &value
 	}
+	if groupID.Valid {
+		value := groupID.String
+		message.GroupID = &value
+	}
+	if threadID.Valid {
+		value := threadID.String
+		message.ThreadID = &value
+	}
+	if replyTo.Valid {
+		value := replyTo.String
+		message.ReplyToMessageID = &value
+	}
+	message.ForwardToEmail = forwardToMail == 1
 	return &message, nil
 }
 
@@ -249,6 +263,13 @@ func nullString(value *string) any {
 }
 
 func ptrInt(value int64) *int64 { return &value }
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
 
 func (s *Store) existingSendResult(ctx context.Context, q queryer, sourceApp, principal, key, hash string, now int64) (*SendResult, error) {
 	message, err := scanMessage(q.QueryRowContext(ctx,
@@ -351,12 +372,14 @@ func (s *Store) SendMessage(ctx context.Context, input SendInput) (*SendResult, 
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO messages
 		 (id, source_app, sender_principal, sender_auth_sub, sender_kind, kind,
-		  subject, body, data, action_url, source_ref, request_hash, idempotency_key, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		  subject, body, data, action_url, source_ref, request_hash, idempotency_key, created_at,
+		  forward_to_email, recipient_limit)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		input.ID, input.SourceApp, input.SenderPrincipal, nullString(input.SenderAuthSub),
 		input.SenderKind, input.Kind, input.Subject, input.Body, dataArg,
 		nullString(input.ActionURL), nullString(input.SourceRef),
 		input.RequestHash, input.IdempotencyKey, input.Now,
+		boolInt(input.ForwardToEmail), len(input.Recipients),
 	)
 	if err != nil {
 		if IsUniqueViolation(err) {
@@ -432,13 +455,17 @@ func (s *Store) SendMessage(ctx context.Context, input SendInput) (*SendResult, 
 }
 
 func prepareForwardJob(ctx context.Context, tx *sql.Tx, authSub, deliveryID string, input SendInput) (*EmailJob, error) {
+	return prepareForwardJobForDelivery(ctx, tx, authSub, deliveryID, input.Now, input.EmailEnabled)
+}
+
+func prepareForwardJobForDelivery(ctx context.Context, tx *sql.Tx, authSub, deliveryID string, now int64, emailEnabled bool) (*EmailJob, error) {
 	job := &EmailJob{
 		Purpose:    EmailPurposeForward,
 		AuthSub:    authSub,
 		DeliveryID: &deliveryID,
 		State:      EmailStatePending,
-		CreatedAt:  input.Now,
-		UpdatedAt:  input.Now,
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
 	var address string
 	err := tx.QueryRowContext(ctx,
@@ -463,13 +490,13 @@ func prepareForwardJob(ctx context.Context, tx *sql.Tx, authSub, deliveryID stri
 	}
 	job.ID = NewID()
 	job.ToAddress = address
-	if !input.EmailEnabled {
+	if !emailEnabled {
 		job.State = EmailStateSkipped
 		reason := "email_disabled"
 		job.SkipReason = &reason
 		return job, nil
 	}
-	next := input.Now
+	next := now
 	job.NextAttemptAt = &next
 	return job, nil
 }
@@ -517,20 +544,25 @@ const inboxSelect = `SELECT
 	d.deleted_at, d.created_at, d.updated_at,
 	m.id, m.source_app, m.sender_principal, m.sender_auth_sub, m.sender_kind,
 	m.kind, m.subject, m.body, m.data, m.action_url, m.source_ref, m.request_hash,
-	m.idempotency_key, m.created_at
+	m.idempotency_key, m.created_at, m.group_id, m.thread_id, m.reply_to_message_id,
+	m.forward_to_email, m.recipient_limit
 	FROM deliveries d JOIN messages m ON m.id = d.message_id`
 
 func scanInboxRow(row interface{ Scan(dest ...any) error }) (*InboxRow, error) {
 	var (
-		delivery   Delivery
-		readAt     sql.NullInt64
-		archivedAt sql.NullInt64
-		deletedAt  sql.NullInt64
-		message    Message
-		senderSub  sql.NullString
-		data       sql.NullString
-		actionURL  sql.NullString
-		sourceRef  sql.NullString
+		delivery      Delivery
+		readAt        sql.NullInt64
+		archivedAt    sql.NullInt64
+		deletedAt     sql.NullInt64
+		message       Message
+		senderSub     sql.NullString
+		data          sql.NullString
+		actionURL     sql.NullString
+		sourceRef     sql.NullString
+		groupID       sql.NullString
+		threadID      sql.NullString
+		replyTo       sql.NullString
+		forwardToMail int
 	)
 	if err := row.Scan(
 		&delivery.ID, &delivery.MessageID, &delivery.RecipientAuthSub, &delivery.State,
@@ -538,7 +570,7 @@ func scanInboxRow(row interface{ Scan(dest ...any) error }) (*InboxRow, error) {
 		&message.ID, &message.SourceApp, &message.SenderPrincipal, &senderSub,
 		&message.SenderKind, &message.Kind, &message.Subject, &message.Body,
 		&data, &actionURL, &sourceRef, &message.RequestHash, &message.IdempotencyKey,
-		&message.CreatedAt,
+		&message.CreatedAt, &groupID, &threadID, &replyTo, &forwardToMail, &message.RecipientLimit,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -569,6 +601,19 @@ func scanInboxRow(row interface{ Scan(dest ...any) error }) (*InboxRow, error) {
 		value := sourceRef.String
 		message.SourceRef = &value
 	}
+	if groupID.Valid {
+		value := groupID.String
+		message.GroupID = &value
+	}
+	if threadID.Valid {
+		value := threadID.String
+		message.ThreadID = &value
+	}
+	if replyTo.Valid {
+		value := replyTo.String
+		message.ReplyToMessageID = &value
+	}
+	message.ForwardToEmail = forwardToMail == 1
 	return &InboxRow{Delivery: delivery, Message: message}, nil
 }
 

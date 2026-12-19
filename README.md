@@ -69,7 +69,7 @@ Seven long-running Docker services plus a one-shot seed job, connected over two 
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, tus uploads, capability-gated private reads |
 | **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
 | **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
-| **message** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=message-server` (Go) | backend only | Inbox/outbox, optional email forwarding with double opt-in verification, durable email job queue, and backend-only capability/service-token API; no Caddy route |
+| **message** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=message-server` (Go) | backend only | Inbox/outbox, durable groups/threads with bounded fan-out, optional email forwarding with double opt-in verification and threaded headers, durable email job queue, and backend-only capability/service-token API; no Caddy route |
 | **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration, first-account initialization, media/speech/message capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after auth, media, speech, and message health and before the app is (re)started |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
@@ -118,9 +118,9 @@ Every service — auth, media, speech, message, and the parent app alike — ini
 The media and message schemas are **fresh-data only**: media startup validates
 the exact current user-table set (including `upload_sessions`) with no schema
 version tracking, and message startup requires `PRAGMA user_version` 0 on an
-empty directory or exactly `1` with the expected table set; both reject
-old/unknown databases with an explicit fresh-data message (no migration or
-backfill). Wipe the service's data directory or restore a backup created in the
+empty directory or exactly `1` with the expected 12-table shape (exact
+tables/indexes); both reject old/unknown databases with an explicit
+fresh-data message (no migration or backfill). Wipe the service's data directory or restore a backup created in the
 current shape before deploying a revision that changes its schema.
 
 The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping the first-party client, contracts, first admin and roles, and optional active profile from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Migrations are temporary tooling outside the application lifecycle - never in app code, scripts, or containers. See the parent project's `agent-dev-env/rules/seeding-standards.md` for the general rule.
@@ -239,7 +239,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
 | **Speech service** | Shared speech server (`speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
-| **Message service** | Shared message server (`message-server/`): backend-only inbox/outbox, optional verified email forwarding, durable email job queue, and capability/service-token API. |
+| **Message service** | Shared message server (`message-server/`): backend-only inbox/outbox, durable groups/threads and fan-out worker, optional verified email forwarding with threaded headers, durable email job queue, and capability/service-token API (contract v2, four purposes). |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
