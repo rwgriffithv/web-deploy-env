@@ -242,9 +242,11 @@ The web app models these envelopes in `src/lib/auth-client.ts`,
 `src/lib/message-client.ts`, and `src/lib/message-contract.ts`. Each client
 guards the whole envelope at the boundary, including fields the UI does not
 render yet, and unwraps to a leaf only where the public function intentionally
-returns one. The message contract guard requires version 2 and the four
-purposes (`message_read` with `box`/`group_scope`, unified `message_send`,
-exact `message_address`, `message_group_manage`). The client-safe manifest guards in `src/lib/media-manifest.ts`
+returns one. The message contract guard requires version 2, the `message` audience, valid
+purpose shape, and unique purpose names; the deployment seed additionally
+requires the four purpose names (`message_read`, `message_send`,
+`message_address`, `message_group_manage`) and drift-checks each stored
+definition against the service's published contract. The client-safe manifest guards in `src/lib/media-manifest.ts`
 (shared with status polling) validate `MediaManifest` single/batch responses
 (common fields, branch presence by kind, format/variant order, container MIME,
 nullable sizes and dimensions, enum statuses); the media client imports them

@@ -17,6 +17,19 @@ this service has no separate UI behavior. The app builds verification links
 from its canonical `APP_ORIGIN`, which must be listed in
 `MESSAGE_EMAIL_ALLOWED_ORIGINS` when SMTP is enabled.
 
+## Quick Start
+
+From `message-server/` in this repository:
+
+```bash
+go test ./...
+go build ./...
+```
+
+The service runs as part of the deployment described in the repository
+[`README.md`](../README.md); host checks are listed under
+[Host verification](#host-verification).
+
 ## Storage and schema
 
 Compose mounts `${HOST_MESSAGE_DATA_DIR:-./data/message}` at
@@ -148,7 +161,12 @@ TTL expires. Old app builds reject contract v2 fail-closed, so deploy service,
 app, and seed together. Rollback restores the two version-1 definitions via
 the same auth admin PUT before restarting the old service/app, or resets
 pre-release auth data; `message_group_manage` is additive and can be removed or
-left in place. No message database migration is involved.
+left in place. The version-1 claim schemas are `message_read`
+`{"required":["box"],"properties":{"box":{"type":"string","enum":["inbox","outbox","both"]}}}`
+(no `group_scope`) and `message_send`
+`{"required":["max_recipients"],"properties":{"max_recipients":{"type":"integer","minimum":1,"maximum":100}}}`;
+their TTLs and mint rates are unchanged from the values above. No message
+database migration is involved.
 
 ## API routes
 
@@ -868,9 +886,10 @@ Host checks with Docker and a configured `.env` / `.env.message`:
    purposes under contract v2 (fresh auth DB), or exercise the documented
    auth-admin purpose update on an existing auth DB, including rollback
    restoration and old direct claim compatibility.
-2. Send a service message via the app container on the backend network, then
-   read the outbox with a `message_read` capability; replay the same
-   `idempotencyKey` for `200` and change the body for `409`.
+2. Send a service message via the app container on the backend network and
+   read it from the recipient's inbox. Then send a user-capability message,
+   read it from that user's outbox, replay the same `idempotencyKey` for `200`,
+   and change the body for `409`.
 3. Page the inbox with cursor/limit and confirm every delivery appears once.
 4. Create a group, add/remove members in batches, verify visibility/policy and
    owner rules, send group messages, start a thread, reply to all and to a
@@ -889,9 +908,10 @@ Host checks with Docker and a configured `.env` / `.env.message`:
    and admin retry; force/observe fan-out failure, discover it via
    `/admin/fanout`, retry inside failed retention, and verify GC purge/tombstone
    after retention; restart the stack to verify lease reclaim and persistence.
-8. Run `./backup.sh`, stop, `./restore.sh`, start, and confirm inbox, address,
-   job, group, membership, thread, participant, delivery, and settings rows
-   restored.
+8. Run `./backup.sh`; then follow the stop → move data aside →
+   `./restore.sh` → start sequence in [`backup-restore.md`](backup-restore.md),
+   and confirm inbox, address, job, group, membership, thread, participant,
+   delivery, settings, and email-preference rows restored.
 9. Verify the edge boundary: `curl https://$DOMAIN/message/api/v1/admin/stats`
    and `/message/api/v1/groups` return 404 and no CORS headers appear on any
    response.
