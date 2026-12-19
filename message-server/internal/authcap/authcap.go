@@ -9,7 +9,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"net/http"
 	"strings"
@@ -20,7 +19,6 @@ import (
 
 	authkitcap "github.com/rwgriffithv/web-deploy-env/go-authkit/capability"
 	authkitclient "github.com/rwgriffithv/web-deploy-env/go-authkit/client"
-	"github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
 	authkitjwks "github.com/rwgriffithv/web-deploy-env/go-authkit/jwks"
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
 
@@ -178,12 +176,12 @@ func New(options Options) (*Verifier, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 5 * time.Second}
 	}
-	contract := authcontract.Contract()
-	if err := validateContract(contract); err != nil {
+	messageContract := authcontract.Contract()
+	if err := messageContract.Validate(); err != nil {
 		return nil, err
 	}
-	schemas := make(map[string]*authkitcap.Schema, len(contract.Purposes))
-	for _, purpose := range contract.Purposes {
+	schemas := make(map[string]*authkitcap.Schema, len(messageContract.Purposes))
+	for _, purpose := range messageContract.Purposes {
 		schema, err := authkitcap.ParseSchema(string(purpose.ClaimSchema))
 		if err != nil {
 			return nil, err
@@ -198,40 +196,6 @@ func New(options Options) (*Verifier, error) {
 		skew:    int64(options.ClockSkew / time.Second),
 		schemas: schemas,
 	}, nil
-}
-
-// validateContract validates the resource-owned contract envelope and purpose
-// metadata. The shared go-authkit contract envelope currently pins only
-// version 1, while resource services version their own purpose contracts;
-// message uses version 2.
-func validateContract(value contract.Contract) error {
-	if value.Version != authcontract.Version {
-		return fmt.Errorf("unexpected message contract version %d", value.Version)
-	}
-	if value.Audience != authcontract.Audience {
-		return fmt.Errorf("unexpected message contract audience %q", value.Audience)
-	}
-	if len(value.Purposes) == 0 {
-		return errors.New("message contract has no purposes")
-	}
-	seen := map[string]bool{}
-	for _, purpose := range value.Purposes {
-		if purpose.Name == "" || seen[purpose.Name] {
-			return fmt.Errorf("invalid or duplicate purpose %q", purpose.Name)
-		}
-		seen[purpose.Name] = true
-		if purpose.Audience != value.Audience {
-			return fmt.Errorf("purpose %q audience mismatch", purpose.Name)
-		}
-		if purpose.DefaultTTLSeconds < 1 || purpose.MaxTTLSeconds < purpose.DefaultTTLSeconds ||
-			purpose.MaxMintsPerMinute < 1 {
-			return fmt.Errorf("purpose %q metadata invalid", purpose.Name)
-		}
-		if _, err := authkitcap.ParseSchema(string(purpose.ClaimSchema)); err != nil {
-			return fmt.Errorf("purpose %q claim schema: %w", purpose.Name, err)
-		}
-	}
-	return nil
 }
 
 // VerifyRead verifies a message_read capability.

@@ -160,6 +160,10 @@ type groupMessagesResponse struct {
 
 type threadResponse struct {
 	Thread store.Thread `json:"thread"`
+	// CallerIsParticipant is present only for standalone threads and reports
+	// whether the caller is in the participant set, so clients never have to
+	// scan the participant directory to decide reply eligibility.
+	CallerIsParticipant *bool `json:"callerIsParticipant,omitempty"`
 }
 
 type threadMessagesResponse struct {

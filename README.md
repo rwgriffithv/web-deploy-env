@@ -239,7 +239,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
 | **Speech service** | Shared speech server (`speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
-| **Message service** | Shared message server (`message-server/`): backend-only inbox/outbox, durable groups/threads and fan-out worker, optional verified email forwarding with threaded headers, durable email job queue, and capability/service-token API (contract v2, four purposes). |
+| **Message service** | Shared message server (`message-server/`): backend-only inbox/outbox, durable groups/threads and fan-out worker, optional verified email forwarding with threaded headers, durable email job queue, and capability/service-token API (four purposes). |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 

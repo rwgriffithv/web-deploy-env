@@ -157,7 +157,7 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `patchGroupMember` | `groupMemberResponse` (`member` of `store.GroupMember`) |
 | `listGroupMessages`, `listThreadMessages` | `groupMessagesResponse` / `threadMessagesResponse` (`messages` of `messageItemResponse` with `message` + optional `delivery`/`thread`, optional `nextCursor`) |
 | `sendGroupMessage`, `createThread`, `sendThreadMessage` | `conversationResponse` (`message`, optional `thread`, optional `fanout`, `idempotentReplay`; no `deliveries`) |
-| `getThread` | `threadResponse` (`thread` of `store.Thread`) |
+| `getThread` | `threadResponse` (`thread` of `store.Thread`, optional `callerIsParticipant` for standalone threads) |
 | `listThreadParticipants` | `threadParticipantsResponse` (`participants` of `store.ThreadParticipant`, optional `nextCursor`) |
 | `listFanoutJobs` (service) | `fanoutListResponse` (`jobs` of `fanoutAdminJob`, optional `nextCursor`) |
 | `retryFanoutJob` (service) | `fanoutRetryResponse` (`success`, `job` of `fanoutAdminJob`) |
@@ -242,7 +242,7 @@ The web app models these envelopes in `src/lib/auth-client.ts`,
 `src/lib/message-client.ts`, and `src/lib/message-contract.ts`. Each client
 guards the whole envelope at the boundary, including fields the UI does not
 render yet, and unwraps to a leaf only where the public function intentionally
-returns one. The message contract guard requires version 2, the `message` audience, valid
+returns one. The message contract guard requires the `message` audience, valid
 purpose shape, and unique purpose names; the deployment seed additionally
 requires the four purpose names (`message_read`, `message_send`,
 `message_address`, `message_group_manage`) and drift-checks each stored

@@ -620,14 +620,10 @@ An identity-preserving migration is future operator tooling, not startup logic.
     purpose definitions and exposes them on a management endpoint. The seed
     copies absent purposes through auth's management API, fails on drift, and
     unions in each app's minter. Media's contract is the worked example.
-    Message publishes contract version 2 with four purposes
-    (`message_read`, `message_send`, `message_address`,
-    `message_group_manage`); on an existing auth database the seed fails
-    closed on stored purpose drift and the operator updates `message_read` and
-    `message_send` via the admin capability-purpose PUT before rerunning the
-    seed, which creates the absent `message_group_manage`. The exact schemas
-    and rollback procedure live in
-    [Message Server](message-server.md#stored-purpose-rollout-contract-v2).
+    Message publishes four purposes (`message_read`, `message_send`,
+    `message_address`, `message_group_manage`); the seed registers absent
+    purposes and fails closed on message-owned drift. Exact schemas live in
+    [Message Server](message-server.md#purpose-registration).
 11. **Session UI:** list/revoke by public session id; show client, created,
     last seen, idle/absolute expiry, and the current marker. Admin routes can
     list/revoke another user's sessions.

@@ -133,40 +133,22 @@ No client-IP header is read (`CF-Connecting-IP`, `X-Client-IP`, and
 identity-keyed limits. Every response carries `Cache-Control: no-store` and
 `Content-Type: application/json; charset=utf-8`; no CORS headers are set.
 
-### Stored-purpose rollout (contract v2)
+### Purpose registration
 
-A fresh auth database receives all four purposes from the deployment seed under
-contract version 2 automatically. On an existing auth database the seed remains
-fail-closed on message-owned drift and never rewrites stored purpose
-definitions. Before running the new seed on an existing auth database, the
-operator updates the stored `message_read` and `message_send` definitions via
-the auth management API (`PUT /auth/api/v1/admin/capability-purposes/{name}`,
-`Authorization: Bearer $AUTH_API_TOKEN`) to the v2 claim schemas below; the
-seed then creates the absent `message_group_manage` definition. A fresh
-pre-release auth data reset is the alternative.
+The deployment seed registers the four purposes below in auth on first
+deployment. This is a pre-release system with no existing deployments, so there
+is no version transition, compatibility shim, or rollback path for stored
+purpose definitions: if a definition changes, reset the auth data and redeploy
+the service, app, and seed together. The current definitions are:
 
 - `message_read`: required `box` enum `["inbox","outbox","both","none"]`;
   optional `group_scope` enum `["member","all"]`; TTL 600/3600; 6,000
   mints/min.
 - `message_send`: required `max_recipients` integer 1–1,000,000; TTL 900/3600;
   600 mints/min.
-- `message_address`: exact existing schema (`action: "manage"`); TTL 600/3600;
-  600 mints/min.
+- `message_address`: `action: "manage"`; TTL 600/3600; 600 mints/min.
 - `message_group_manage`: required `scope` enum `["owned","all"]`, required
   `max_members` integer 1–1,000,000; TTL 900/3600; 600 mints/min.
-
-Existing direct token claim values (`box: inbox|outbox|both`,
-`max_recipients: 1..100`) remain valid under the v2 schemas until their ≤1 h
-TTL expires. Old app builds reject contract v2 fail-closed, so deploy service,
-app, and seed together. Rollback restores the two version-1 definitions via
-the same auth admin PUT before restarting the old service/app, or resets
-pre-release auth data; `message_group_manage` is additive and can be removed or
-left in place. The version-1 claim schemas are `message_read`
-`{"required":["box"],"properties":{"box":{"type":"string","enum":["inbox","outbox","both"]}}}`
-(no `group_scope`) and `message_send`
-`{"required":["max_recipients"],"properties":{"max_recipients":{"type":"integer","minimum":1,"maximum":100}}}`;
-their TTLs and mint rates are unchanged from the values above. No message
-database migration is involved.
 
 ## API routes
 
@@ -477,6 +459,11 @@ without missing context.
 | `GET /threads/{id}/messages` | Same base access; delivery-filtered rows; else `404 not_found` | Same base access and delivery filter |
 | `GET /threads/{id}/participants` | Standalone only; participant or sender/non-deleted delivery required; group-bound → `400 invalid_request` | Standalone metadata directory; group-bound → `400 invalid_request` |
 
+`GET /threads/{id}` returns `{thread, callerIsParticipant?}`: the optional
+boolean is present only for standalone threads and reports whether the caller
+is in the participant set (the reply requirement), so clients do not infer it
+from a participant directory page.
+
 `GET /groups/{id}/messages` pages newest first: `(createdAt DESC, id DESC)`,
 `limit` 1–50 default 20; each item is `{message, delivery?, thread?}` where
 `delivery` is the caller's non-deleted delivery projection (`id`, `state`,
@@ -486,6 +473,31 @@ chronologically `(createdAt ASC, id ASC)`, same limit/item shape, and includes
 the root when visible. Both responses are byte-bounded to ≤1 MiB JSON: rows are
 added until the next row would exceed the cap (always at least one row for a
 non-empty page) and `nextCursor` continues from the last included row.
+
+### Thread audiences
+
+A thread's audience is either explicit or by reference. Standalone threads
+(`group_id IS NULL`) own a bounded participant set in `thread_members`: it is
+seeded from the root message's sender/deliveries plus the creator, grows only
+through explicit reply recipients, and caps at
+`min(max_group_batch_recipients, max_sync_recipients)`. Group-bound threads
+store `group_id` and no roster: the audience is the group's versioned
+membership at send time, posting follows `post_policy`, and full-snapshot sends
+fan out asynchronously.
+
+The two are deliberately not merged into one participant table. Group
+membership is external, continuously mutable, role-bearing, and can reach
+1,000,000 rows; a copied per-thread roster would be stale on the next join or
+leave, scale as O(members × threads), and still would not answer the
+`post_policy=owners` rule because a roster holds ids, not roles. The
+participant set is also not reduced to a hash or Bloom filter: a hash of a set
+cannot answer "is X in it" without the set, a probabilistic filter would trade
+an indexed lookup for false positives, and both would lose the participant
+identities the directory returns. Read access for both thread kinds is unified
+in the delivery-filtered matrix above; only the reply requirement differs
+(participant vs. active group membership plus policy), and
+`callerIsParticipant` is returned only for standalone threads because that set
+is the reply requirement the app cannot otherwise derive.
 
 ### Outbox detail pagination, metadata, and summaries
 
@@ -882,10 +894,8 @@ go build ./...
 Host checks with Docker and a configured `.env` / `.env.message`:
 
 1. Start with `./deploy.sh`; confirm `docker compose ps message` is healthy and
-   `./data/message/db/message.db` exists. Verify the seed registered four
-   purposes under contract v2 (fresh auth DB), or exercise the documented
-   auth-admin purpose update on an existing auth DB, including rollback
-   restoration and old direct claim compatibility.
+   `./data/message/db/message.db` exists. Verify the seed registered the four
+   purposes (fresh auth DB) and that the admin settings show 34 fields.
 2. Send a service message via the app container on the backend network and
    read it from the recipient's inbox. Then send a user-capability message,
    read it from that user's outbox, replay the same `idempotencyKey` for `200`,

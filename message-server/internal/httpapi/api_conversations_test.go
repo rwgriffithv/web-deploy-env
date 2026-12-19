@@ -301,10 +301,14 @@ func TestGroupThreadsStandaloneThreadsPrivacyAndParticipants(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("bob get thread = %d %s", response.StatusCode, payload)
 	}
-	threadMeta := decodeJSON(t, payload)["thread"].(map[string]any)
+	threadMetaEnvelope := decodeJSON(t, payload)
+	threadMeta := threadMetaEnvelope["thread"].(map[string]any)
 	if threadMeta["id"] != threadID || threadMeta["groupId"] != groupID ||
 		threadMeta["label"] != "topic" || threadMeta["rootMessageId"] != rootID {
 		t.Fatalf("thread metadata = %v", threadMeta)
+	}
+	if _, present := threadMetaEnvelope["callerIsParticipant"]; present {
+		t.Fatalf("group thread reported callerIsParticipant: %v", threadMetaEnvelope)
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/threads/"+threadID,
 		e.signReadGroupScope("erin", "member"), nil)
@@ -478,6 +482,24 @@ func TestGroupThreadsStandaloneThreadsPrivacyAndParticipants(t *testing.T) {
 	}
 	if _, present := standaloneRes["message"].(map[string]any)["replyToMessageId"]; present {
 		t.Fatalf("standalone root has replyToMessageId: %v", standaloneRes["message"])
+	}
+	response, payload = e.capability(t, http.MethodGet,
+		"/message/api/v1/threads/"+standaloneThreadID, bobGroupRead, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("standalone thread read = %d %s", response.StatusCode, payload)
+	}
+	standaloneRead := decodeJSON(t, payload)
+	wantKeys(t, "standalone thread read", standaloneRead, "thread", "callerIsParticipant")
+	if standaloneRead["callerIsParticipant"] != true {
+		t.Fatalf("bob callerIsParticipant = %v", standaloneRead["callerIsParticipant"])
+	}
+	response, payload = e.capability(t, http.MethodGet,
+		"/message/api/v1/threads/"+standaloneThreadID, e.signReadGroupScope("dave", "all"), nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("all-scope standalone thread read = %d %s", response.StatusCode, payload)
+	}
+	if decodeJSON(t, payload)["callerIsParticipant"] != false {
+		t.Fatalf("dave callerIsParticipant = %v", decodeJSON(t, payload)["callerIsParticipant"])
 	}
 	response, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/threads/"+standaloneThreadID+"/participants", bobGroupRead, nil)

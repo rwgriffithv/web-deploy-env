@@ -11,7 +11,7 @@ import (
 
 const (
 	// Version is the wire version of the message capability contract.
-	Version = 2
+	Version = 1
 	// Audience is the JWT audience for every message capability.
 	Audience = "message"
 

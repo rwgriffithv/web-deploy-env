@@ -140,7 +140,15 @@ func (s *Server) threadItem(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s.writeJSON(w, http.StatusOK, threadResponse{Thread: *thread})
+	response := threadResponse{Thread: *thread}
+	if thread.GroupID == nil {
+		participant, err := s.db.IsThreadParticipant(r.Context(), thread.ID, grant.AuthSub)
+		if err != nil {
+			return err
+		}
+		response.CallerIsParticipant = &participant
+	}
+	s.writeJSON(w, http.StatusOK, response)
 	return nil
 }
 

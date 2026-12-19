@@ -194,10 +194,6 @@ auth and fails on drift. The package performs no file or network I/O.
 `Contract.Validate()` requires version 1, a non-empty audience, at least one
 purpose, unique purpose names, purpose audiences matching the contract
 audience, valid TTL bounds, a positive mint rate, and a parseable claim schema.
-Resource services may version their published purpose contract separately (for
-example `message-server` publishes contract version **2** with four purposes
-and validates that envelope locally in `internal/authcap`; the shared
-`contract.Validate` version pin remains 1).
 
 Media's contract is the worked example; see
 [Media Server](media-server.md).

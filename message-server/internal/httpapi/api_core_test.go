@@ -36,7 +36,7 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 	}
 	contract := decodeJSON(t, payload)
 	wantKeys(t, "contract", contract, "version", "audience", "purposes")
-	if contract["version"] != float64(2) || contract["audience"] != "message" {
+	if contract["version"] != float64(1) || contract["audience"] != "message" {
 		t.Fatalf("contract header = %s", payload)
 	}
 	purposes, ok := contract["purposes"].([]any)

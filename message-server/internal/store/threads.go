@@ -183,6 +183,18 @@ func (s *Store) GetThread(ctx context.Context, sourceApp, threadID, actor, scope
 	return thread, nil
 }
 
+// IsThreadParticipant reports whether authSub is in a standalone thread's
+// participant set. Group-bound threads have no participant rows.
+func (s *Store) IsThreadParticipant(ctx context.Context, threadID, authSub string) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS (
+			SELECT 1 FROM thread_members WHERE thread_id = ? AND auth_sub = ?
+		)`, threadID, authSub,
+	).Scan(&exists)
+	return exists == 1, err
+}
+
 func deliveryProjectionFor(ctx context.Context, q queryer, messageID, actor string) (*DeliveryProjection, error) {
 	var (
 		item       DeliveryProjection

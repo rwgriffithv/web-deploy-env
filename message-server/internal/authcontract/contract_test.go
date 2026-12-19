@@ -11,7 +11,7 @@ import (
 
 func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 	value := authcontract.Contract()
-	if value.Version != 2 || value.Audience != "message" {
+	if value.Version != 1 || value.Audience != "message" {
 		t.Fatalf("contract = %+v", value)
 	}
 	want := []struct {
@@ -107,7 +107,7 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 	}
 	var decoded map[string]any
 	raw, _ := json.Marshal(authcontract.Contract())
-	if err := json.Unmarshal(raw, &decoded); err != nil || decoded["version"] != float64(2) {
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded["version"] != float64(1) {
 		t.Fatalf("contract JSON = %s, %v", raw, err)
 	}
 }
