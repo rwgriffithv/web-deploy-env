@@ -186,11 +186,14 @@ fi
 if ! HOST_AUTH_DATA_DIR="$(validate_data_dir_or_fail HOST_AUTH_DATA_DIR "${HOST_AUTH_DATA_DIR:-./data/auth}")"; then
     fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
 fi
+if ! HOST_SPEECH_DATA_DIR="$(validate_data_dir_or_fail HOST_SPEECH_DATA_DIR "${HOST_SPEECH_DATA_DIR:-./data/speech}")"; then
+    fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
+fi
 if ! HOST_MESSAGE_DATA_DIR="$(validate_data_dir_or_fail HOST_MESSAGE_DATA_DIR "${HOST_MESSAGE_DATA_DIR:-./data/message}")"; then
     fail "Refusing to use HOST_MESSAGE_DATA_DIR as a data directory."
 fi
 
-for dir in "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR" "$HOST_MESSAGE_DATA_DIR"; do
+for dir in "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR" "$HOST_SPEECH_DATA_DIR" "$HOST_MESSAGE_DATA_DIR"; do
     if [[ ! -d "$dir" ]]; then
         fail "Data directory '$dir' does not exist. Run ./web-deploy-env/scripts/bootstrap.sh first."
     fi

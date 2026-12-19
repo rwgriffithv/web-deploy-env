@@ -139,7 +139,7 @@ for pattern in 'HOST_MESSAGE_DATA_DIR' '\.env\.message' 'ensure_env_secret.*MESS
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done
 deploy="${ROOT}/scripts/deploy.sh"
-for pattern in 'HOST_MESSAGE_DATA_DIR' 'up -d --wait --wait-timeout 300 auth media speech message'; do
+for pattern in 'HOST_MESSAGE_DATA_DIR' 'HOST_SPEECH_DATA_DIR' 'up -d --wait --wait-timeout 300 auth media speech message'; do
     assert_grep "$pattern" "$deploy" "scripts/deploy.sh"
 done
 for script in backup.sh restore.sh; do
