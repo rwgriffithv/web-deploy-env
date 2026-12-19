@@ -61,6 +61,8 @@ services:
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
       - SPEECH_SERVICE_URL=http://speech:${SPEECH_PORT:-8083}
       - MESSAGE_SERVICE_URL=http://message:${MESSAGE_PORT:-8084}
+      # Canonical public app origin used to build verification links.
+      - APP_ORIGIN=https://${DOMAIN}
       # Shared service tokens: forwarded explicitly instead of loading .env
       # into every container. The app calls all four backend services, so it
       # needs all four tokens.

@@ -13,7 +13,7 @@ decision and does not restate those rules.
 | speech | Yes | The browser must speak the stateful `speech.v1` protocol: a binary WebSocket, framed Opus over HTTP streaming, WebCodecs, and an AudioWorklet. No maintained ecosystem client covers it, and every consumer would otherwise reimplement capture, playback, reconnect, and capability handling. |
 | media | No | Browser delivery is native `<img>`, `<video>`, and `<audio>` against manifest URLs and capability URLs. Resumable uploads use the official `tus-js-client`; capability minting belongs to the app BFF; the management API is backend-only. |
 | auth | No | Auth is a backend-only identity service. Browsers never call it: the app's BFF owns the session cookie, login, logout, and capability minting. Server consumers use the Go client in `go-authkit`. |
-| message | No | Message is a backend-only JSON API for inbox, outbox, forwarding addresses, and admin settings. There is no browser-native protocol to own; the app BFF calls the service server-side with short-lived capabilities or the service token, and any inbox/admin UI belongs in the TypeScript app (Phase 2). |
+| message | No | Message is a backend-only JSON API for inbox, outbox, forwarding addresses, and admin settings. There is no browser-native protocol to own; the parent app provides `/messages` and `/admin/messages` and calls the service server-side with short-lived capabilities or the service token. |
 
 The speech client is embedded in the speech binary and served same-origin from
 `/speech/client/v1/`. Its source, caching contract, and codec policy are in

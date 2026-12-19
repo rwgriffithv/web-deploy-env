@@ -10,8 +10,11 @@ The service is **backend-only**. It has no Caddy proxy route and no host port:
 client ships. The app BFF or another backend caller on the `backend` network
 calls it with short-lived capabilities or the shared `MESSAGE_API_TOKEN`.
 The deployment seed registers the service's three capability purposes in auth
-(`message_read`, `message_send`, `message_address`); app UI is a separate
-Phase 2 concern.
+(`message_read`, `message_send`, `message_address`). The parent app provides the
+user and admin UI in [`docs/features/messages.md`](../../docs/features/messages.md);
+this service has no separate UI behavior. The app builds verification links
+from its canonical `APP_ORIGIN`, which must be listed in
+`MESSAGE_EMAIL_ALLOWED_ORIGINS` when SMTP is enabled.
 
 ## Storage and schema
 
@@ -257,7 +260,8 @@ forwarding off. The service owns the address and preference; apps never assert
 2. The worker sends a one-time link: the URL is built with `net/url` from the
    app-supplied base with `token` set, preserving an existing query. The token
    is 32 random bytes, base64url encoded; only its SHA-256 hex digest is stored,
-   and it expires in 1 hour. The verification link origin must match
+   and it expires in 1 hour. The verification link origin is supplied by the
+   app from its canonical `APP_ORIGIN` and must match
    `MESSAGE_EMAIL_ALLOWED_ORIGINS` (the configured app origin allowlist).
 3. `POST /addresses/confirm {token}` performs one conditional update matching
    `(auth_sub = caller, verification_hash = sha256(token), expires_at > now)`,

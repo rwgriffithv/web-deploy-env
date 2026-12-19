@@ -5,7 +5,8 @@
 - **Scope:** `auth-server/internal/httpapi`, `media-server/internal/httpapi`,
   and `message-server/internal/httpapi`.
 - **Consumers:** `src/lib/auth-client.ts`, `src/lib/media-client.ts`,
-  `src/lib/media-manifest.ts`, and (Phase 1 contract) `src/lib/message-contract.ts` (client-safe manifest guards shared with status
+  `src/lib/media-manifest.ts`, `src/lib/message-client.ts`,
+  `src/lib/message-contract.ts` (client-safe manifest guards shared with status
   polling; `media-client.ts` imports them and re-exports the single-manifest
   guard and types; runtime guards validate the full envelope for every
   endpoint the app calls), plus any backend caller of the management APIs.
@@ -154,10 +155,15 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `retryEmail` | `retryEmailResponse` (`success`, `emailJob`) |
 | `maintenanceGC` | `gcResponse` (`result` of `store.GcResult`) |
 
-`store.EmailJob` serializes only public state fields; `toAddress`,
-`verificationUrl`, `claimToken`, and `requestHash` are internal (`json:"-"`).
-Internal fields on `store.Message`, `store.Delivery`, and `store.EmailAddress`
-are likewise omitted. Empty delivery and message lists marshal as `[]`, and
+`store.EmailJob` serializes `id`, `purpose`, `authSub`, `deliveryId`, `state`,
+`skipReason`, `attempts`, `nextAttemptAt`, `leasedUntil`, `sentAt`, `lastError`,
+`createdAt`, and `updatedAt`; `toAddress`, `verificationUrl`, and `claimToken`
+are internal (`json:"-"`). The app display-allowlists `purpose`, `state`,
+`attempts`, and optional `skipReason`, `lastError`, `nextAttemptAt`, `sentAt`,
+`createdAt`, and `updatedAt`; `id`, `authSub`, `deliveryId`, and `leasedUntil`
+serialize but are not rendered. `store.Message.requestHash` is internal
+(`json:"-"`); internal fields on `store.Delivery` and `store.EmailAddress` are
+likewise omitted. Empty delivery and message lists marshal as `[]`, and
 `nextCursor` is omitted on the last page.
 
 ### Allowed dynamic maps
@@ -187,18 +193,21 @@ guard; do not add a silent map literal.
 ### Client adherence
 
 The web app models these envelopes in `src/lib/auth-client.ts`,
-`src/lib/media-client.ts`, and `src/lib/media-manifest.ts`. Each client guards
-the whole envelope at the boundary, including fields the UI does not render
-yet, and unwraps to a leaf only where the public function intentionally returns
-one. The client-safe manifest guards in `src/lib/media-manifest.ts` (shared
-with status polling) validate `MediaManifest` single/batch responses (common
-fields, branch presence by kind, format/variant order, container MIME,
+`src/lib/media-client.ts`, `src/lib/media-manifest.ts`,
+`src/lib/message-client.ts`, and `src/lib/message-contract.ts`. Each client
+guards the whole envelope at the boundary, including fields the UI does not
+render yet, and unwraps to a leaf only where the public function intentionally
+returns one. The client-safe manifest guards in `src/lib/media-manifest.ts`
+(shared with status polling) validate `MediaManifest` single/batch responses
+(common fields, branch presence by kind, format/variant order, container MIME,
 nullable sizes and dimensions, enum statuses); the media client imports them
 and guards settings definitions/variants, stats derivative counters, and error
-codes. `getMediaStats()` remains a reference implementation for a read-only
-consumer: it validates the stats envelope and applies a finite timeout. Add a
-field to the Go struct and this record first, then extend the corresponding
-client type and guard.
+codes. `message-client.ts` validates the message list/detail/send/address/
+settings/stats/GC envelopes and display-allowlists rows through view models;
+`message-contract.ts` validates the capability contract. `getMediaStats()`
+remains a reference implementation for a read-only consumer: it validates the
+stats envelope and applies a finite timeout. Add a field to the Go struct and
+this record first, then extend the corresponding client type and guard.
 
 ## Compliance
 
