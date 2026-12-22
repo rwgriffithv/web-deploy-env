@@ -26,6 +26,7 @@ type ConversationLimits struct {
 	MaxGroupBatchRecipients          int
 	FanoutMaxPendingDeliveries       int
 	FanoutMaxPendingJobsPerPrincipal int
+	MaxOpenAudiencesPerPrincipal     int
 	EmailEnabled                     bool
 	Now                              int64
 }
@@ -300,8 +301,10 @@ func checkFanoutAdmission(ctx context.Context, tx *sql.Tx, principal string, tar
 	if limits.FanoutMaxPendingDeliveries > 0 {
 		var remaining int64
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(SUM(fj.target_count - fj.delivered_count), 0)
-			 FROM fanout_jobs fj WHERE fj.state IN ('pending', 'sending')`,
+			`SELECT COALESCE(SUM(MAX(a.target_count - fj.delivered_count, 0)), 0)
+			 FROM fanout_jobs fj
+			 JOIN audiences a ON a.id = fj.audience_id
+			 WHERE fj.state IN ('pending', 'sending')`,
 		).Scan(&remaining); err != nil {
 			return err
 		}
@@ -312,15 +315,65 @@ func checkFanoutAdmission(ctx context.Context, tx *sql.Tx, principal string, tar
 	return nil
 }
 
-func insertFanoutJobRow(ctx context.Context, tx *sql.Tx, messageID, groupID string, version, target int, now int64) error {
+// groupFanoutPlan is the prepared group-snapshot audience and budget shared
+// by all asynchronous group fan-out send sites.
+type groupFanoutPlan struct {
+	AudienceID        string
+	TargetCount       int
+	RecipientLimit    int
+	MembershipVersion int
+}
+
+// prepareGroupFanout resolves a group membership snapshot, enforces the
+// budget and fan-out admission, and inserts a group audience directly in sent
+// state inside the caller's transaction. It runs before message construction.
+func prepareGroupFanout(ctx context.Context, tx *sql.Tx, group *Group,
+	senderAuthSub, senderPrincipal string, limits ConversationLimits) (*groupFanoutPlan, error) {
+	now := limits.nowOr()
+	target, err := groupSnapshotCount(ctx, tx, group.ID, group.MembershipVersion, senderAuthSub)
+	if err != nil {
+		return nil, err
+	}
+	recipientLimit, err := evaluateConversationBudget(target, false, limits)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkFanoutAdmission(ctx, tx, senderPrincipal, target, limits); err != nil {
+		return nil, err
+	}
+	audienceID := NewID()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO audiences
+		 (id, source_app, client_key, kind, group_id, membership_version,
+		  state, target_count, created_by_auth_sub, created_at,
+		  sealed_at, sent_at, updated_at)
+		 VALUES (?, ?, NULL, 'group', ?, ?, 'sent', ?, ?, ?, ?, ?, ?)`,
+		audienceID, group.SourceApp, group.ID, group.MembershipVersion,
+		target, senderAuthSub, now, now, now, now,
+	); err != nil {
+		return nil, err
+	}
+	return &groupFanoutPlan{
+		AudienceID:        audienceID,
+		TargetCount:       target,
+		RecipientLimit:    recipientLimit,
+		MembershipVersion: group.MembershipVersion,
+	}, nil
+}
+
+// finalizeGroupFanout inserts the single fan-out job after the message row.
+func finalizeGroupFanout(ctx context.Context, tx *sql.Tx, plan *groupFanoutPlan, messageID string, now int64) error {
+	return insertAudienceFanoutJob(ctx, tx, messageID, plan.AudienceID, now)
+}
+
+func insertAudienceFanoutJob(ctx context.Context, tx *sql.Tx, messageID, audienceID string, now int64) error {
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO fanout_jobs
-		 (message_id, group_id, membership_version, cursor_auth_sub,
-		  target_count, delivered_count, state, attempts, next_attempt_at,
-		  leased_until, claim_token, last_error, created_at, updated_at,
-		  failed_at, completed_at)
-		 VALUES (?, ?, ?, NULL, ?, 0, 'pending', 0, ?, NULL, NULL, NULL, ?, ?, NULL, NULL)`,
-		messageID, groupID, version, target, now, now, now,
+		 (message_id, audience_id, cursor_auth_sub, delivered_count,
+		  state, attempts, next_attempt_at, leased_until, claim_token,
+		  last_error, created_at, updated_at, failed_at, completed_at)
+		 VALUES (?, ?, NULL, 0, 'pending', 0, ?, NULL, NULL, NULL, ?, ?, NULL, NULL)`,
+		messageID, audienceID, now, now, now,
 	)
 	return err
 }
@@ -359,6 +412,7 @@ func insertSyncDeliveries(ctx context.Context, tx *sql.Tx, message *Message, rec
 func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (*ConversationResult, error) {
 	input.Limits = normalizeConversationLimits(input.Limits)
 	now := input.Limits.nowOr()
+	input.Limits.Now = now
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -390,15 +444,8 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 	if group.PostPolicy == GroupPostPolicyOwners && *role != GroupRoleOwner {
 		return nil, ErrGroupPostForbidden
 	}
-	target, err := groupSnapshotCount(ctx, tx, group.ID, group.MembershipVersion, input.SenderAuthSub)
+	plan, err := prepareGroupFanout(ctx, tx, group, input.SenderAuthSub, input.SenderPrincipal, input.Limits)
 	if err != nil {
-		return nil, err
-	}
-	recipientLimit, err := evaluateConversationBudget(target, false, input.Limits)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkFanoutAdmission(ctx, tx, input.SenderPrincipal, target, input.Limits); err != nil {
 		return nil, err
 	}
 	messageID := NewID()
@@ -422,13 +469,16 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 	}
 	message := makeConversationMessage(messageID, input.SourceApp, input.SenderPrincipal,
 		input.SenderAuthSub, input.IdempotencyKey, input.RequestHash, input.Content,
-		&group.ID, threadID, nil, recipientLimit, now)
+		&group.ID, threadID, nil, plan.RecipientLimit, now)
 	if err := insertMessageRow(ctx, tx, message); err != nil {
 		if IsUniqueViolation(err) {
 			_ = tx.Rollback()
 			return s.existingConversationAfterConflict(ctx, input.SourceApp, input.SenderPrincipal,
 				input.IdempotencyKey, input.RequestHash, now)
 		}
+		return nil, err
+	}
+	if err := finalizeGroupFanout(ctx, tx, plan, messageID, now); err != nil {
 		return nil, err
 	}
 	if thread != nil {
@@ -439,9 +489,6 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 			return nil, err
 		}
 		thread.RootMessageID = &messageID
-	}
-	if err := insertFanoutJobRow(ctx, tx, messageID, group.ID, group.MembershipVersion, target, now); err != nil {
-		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -468,6 +515,7 @@ func (s *Store) existingConversationAfterConflict(ctx context.Context, sourceApp
 func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*ConversationResult, error) {
 	input.Limits = normalizeConversationLimits(input.Limits)
 	now := input.Limits.nowOr()
+	input.Limits.Now = now
 	if input.Recipients != nil {
 		if err := validateRecipientList(*input.Recipients, input.SenderAuthSub, input.Limits.MaxGroupBatchRecipients); err != nil {
 			return nil, err
@@ -724,29 +772,22 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 func (s *Store) createGroupThreadWithRoot(ctx context.Context, tx *sql.Tx, input CreateThreadInput,
 	group *Group, root *Message, now int64, async bool) (*ConversationResult, error) {
 	var (
-		target         int
+		plan           *groupFanoutPlan
 		recipientLimit int
 		deliveries     []string
 		fanoutJob      *FanoutJob
 	)
 	if async {
 		var err error
-		target, err = groupSnapshotCount(ctx, tx, group.ID, group.MembershipVersion, input.SenderAuthSub)
+		plan, err = prepareGroupFanout(ctx, tx, group, input.SenderAuthSub, input.SenderPrincipal, input.Limits)
 		if err != nil {
 			return nil, err
 		}
-		recipientLimit, err = evaluateConversationBudget(target, false, input.Limits)
-		if err != nil {
-			return nil, err
-		}
-		if err := checkFanoutAdmission(ctx, tx, input.SenderPrincipal, target, input.Limits); err != nil {
-			return nil, err
-		}
+		recipientLimit = plan.RecipientLimit
 	} else {
 		deliveries = append([]string(nil), (*input.Recipients)...)
-		target = len(deliveries)
 		var err error
-		recipientLimit, err = evaluateConversationBudget(target, true, input.Limits)
+		recipientLimit, err = evaluateConversationBudget(len(deliveries), true, input.Limits)
 		if err != nil {
 			return nil, err
 		}
@@ -780,6 +821,11 @@ func (s *Store) createGroupThreadWithRoot(ctx context.Context, tx *sql.Tx, input
 		}
 		return nil, err
 	}
+	if async {
+		if err := finalizeGroupFanout(ctx, tx, plan, messageID, now); err != nil {
+			return nil, err
+		}
+	}
 	if err := attachRootMessage(ctx, tx, root.ID, threadID); err != nil {
 		return nil, err
 	}
@@ -789,11 +835,7 @@ func (s *Store) createGroupThreadWithRoot(ctx context.Context, tx *sql.Tx, input
 	); err != nil {
 		return nil, err
 	}
-	if async {
-		if err := insertFanoutJobRow(ctx, tx, messageID, group.ID, group.MembershipVersion, target, now); err != nil {
-			return nil, err
-		}
-	} else {
+	if !async {
 		if err := insertSyncDeliveries(ctx, tx, &message, deliveries, input.Limits, now); err != nil {
 			return nil, err
 		}
@@ -850,6 +892,7 @@ func messageVisibleTo(ctx context.Context, q queryer, message *Message, actor st
 func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput) (*ConversationResult, error) {
 	input.Limits = normalizeConversationLimits(input.Limits)
 	now := input.Limits.nowOr()
+	input.Limits.Now = now
 	if input.Recipients != nil {
 		if err := validateRecipientList(*input.Recipients, input.SenderAuthSub, input.Limits.MaxGroupBatchRecipients); err != nil {
 			return nil, err
@@ -927,10 +970,11 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 	}
 
 	var (
+		plan           *groupFanoutPlan
 		recipientLimit int
 		deliveries     []string
-		target         int
 	)
+	asyncGroup := thread.GroupID != nil && input.Recipients == nil
 	if thread.GroupID != nil {
 		if input.Recipients != nil {
 			deliveries = append([]string(nil), (*input.Recipients)...)
@@ -943,23 +987,16 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 					return nil, ErrRecipientNotMember
 				}
 			}
-			target = len(deliveries)
-			recipientLimit, err = evaluateConversationBudget(target, true, input.Limits)
+			recipientLimit, err = evaluateConversationBudget(len(deliveries), true, input.Limits)
 			if err != nil {
 				return nil, err
 			}
 		} else {
-			target, err = groupSnapshotCount(ctx, tx, group.ID, group.MembershipVersion, input.SenderAuthSub)
+			plan, err = prepareGroupFanout(ctx, tx, group, input.SenderAuthSub, input.SenderPrincipal, input.Limits)
 			if err != nil {
 				return nil, err
 			}
-			recipientLimit, err = evaluateConversationBudget(target, false, input.Limits)
-			if err != nil {
-				return nil, err
-			}
-			if err := checkFanoutAdmission(ctx, tx, input.SenderPrincipal, target, input.Limits); err != nil {
-				return nil, err
-			}
+			recipientLimit = plan.RecipientLimit
 		}
 	} else {
 		participantLimit := input.Limits.MaxGroupBatchRecipients
@@ -982,8 +1019,7 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 			if len(resulting) > participantLimit {
 				return nil, ErrThreadParticipantLimit
 			}
-			target = len(deliveries)
-			recipientLimit, err = evaluateConversationBudget(target, true, input.Limits)
+			recipientLimit, err = evaluateConversationBudget(len(deliveries), true, input.Limits)
 			if err != nil {
 				return nil, err
 			}
@@ -1002,8 +1038,7 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 					deliveries = append(deliveries, participant)
 				}
 			}
-			target = len(deliveries)
-			recipientLimit, err = evaluateConversationBudget(target, true, input.Limits)
+			recipientLimit, err = evaluateConversationBudget(len(deliveries), true, input.Limits)
 			if err != nil {
 				return nil, err
 			}
@@ -1022,16 +1057,17 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 		}
 		return nil, err
 	}
+	if asyncGroup {
+		if err := finalizeGroupFanout(ctx, tx, plan, messageID, now); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE threads SET updated_at = ? WHERE id = ?`, now, thread.ID,
 	); err != nil {
 		return nil, err
 	}
-	if thread.GroupID != nil && input.Recipients == nil {
-		if err := insertFanoutJobRow(ctx, tx, messageID, *thread.GroupID, group.MembershipVersion, target, now); err != nil {
-			return nil, err
-		}
-	} else {
+	if !asyncGroup {
 		if err := insertSyncDeliveries(ctx, tx, &message, deliveries, input.Limits, now); err != nil {
 			return nil, err
 		}
@@ -1041,7 +1077,7 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 		return nil, err
 	}
 	var job *FanoutJob
-	if thread.GroupID != nil && input.Recipients == nil {
+	if asyncGroup {
 		job, err = s.GetFanoutJob(ctx, messageID)
 		if err != nil {
 			return nil, err

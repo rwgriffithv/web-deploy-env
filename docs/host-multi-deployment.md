@@ -200,7 +200,7 @@ Expected:
 
 - Two Compose projects with distinct names.
 - Seven containers per deployment, each labelled with its own deployment name.
-- Four networks total (two per deployment: `_frontend`, `_backend`).
+- Six networks total (three per deployment: `_frontend`, `_backend`, `_egress`).
 - Distinct `DEPLOYMENT_NAME` values.
 
 Verify the registry prefix. Substitute your own prefix for `testreg`, or

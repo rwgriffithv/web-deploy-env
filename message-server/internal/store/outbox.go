@@ -29,7 +29,9 @@ type ThreadRef struct {
 // FanoutSummary is the operationally visible fan-out state of a message.
 type FanoutSummary struct {
 	State             string  `json:"state"`
-	MembershipVersion int     `json:"membershipVersion"`
+	AudienceKind      string  `json:"audienceKind"`
+	GroupID           *string `json:"groupId,omitempty"`
+	MembershipVersion *int    `json:"membershipVersion,omitempty"`
 	RecipientLimit    int     `json:"recipientLimit"`
 	TargetCount       int     `json:"targetCount"`
 	DeliveredCount    int     `json:"deliveredCount"`
@@ -59,11 +61,9 @@ type EmailJobSummary struct {
 }
 
 // OutboxCursorPosition is the decoded keyset position for one outbox page.
+// Both outbox delivery and joined email-job pages order by delivery seq.
 type OutboxCursorPosition struct {
-	Mode      string
-	AuthSub   string
-	CreatedAt int64
-	ID        string
+	Seq int64
 }
 
 // OutboxDetailQuery selects one message and page of deliveries/email jobs.
@@ -91,23 +91,11 @@ type OutboxDetail struct {
 	EmailJobsHasMore     bool
 }
 
-func validateOutboxCursor(cursor *OutboxCursorPosition, expectedMode string) (bool, error) {
+func validateOutboxCursor(cursor *OutboxCursorPosition) (bool, error) {
 	if cursor == nil {
 		return false, nil
 	}
-	if cursor.Mode != expectedMode {
-		return false, ErrInvalidCursor
-	}
-	switch expectedMode {
-	case "auth_sub":
-		if !visibleOpaque(cursor.AuthSub) {
-			return false, ErrInvalidCursor
-		}
-	case "created":
-		if cursor.CreatedAt <= 0 || cursor.ID == "" || len(cursor.ID) > 128 {
-			return false, ErrInvalidCursor
-		}
-	default:
+	if cursor.Seq <= 0 {
 		return false, ErrInvalidCursor
 	}
 	return true, nil
@@ -142,19 +130,24 @@ func (s *Store) GetOutboxDetail(ctx context.Context, senderPrincipal string, que
 		return nil, err
 	}
 	fanoutMode := job != nil
-	mode := "created"
 	if fanoutMode {
-		mode = "auth_sub"
-		detail.Fanout = &FanoutSummary{
-			State:             job.State,
-			MembershipVersion: job.MembershipVersion,
-			RecipientLimit:    message.RecipientLimit,
-			TargetCount:       job.TargetCount,
-			DeliveredCount:    job.DeliveredCount,
-			Attempts:          job.Attempts,
-			LastError:         job.LastError,
-			FailedAt:          job.FailedAt,
+		summary := &FanoutSummary{
+			State:          job.State,
+			AudienceKind:   job.AudienceKind,
+			RecipientLimit: message.RecipientLimit,
+			TargetCount:    job.TargetCount,
+			DeliveredCount: job.DeliveredCount,
+			Attempts:       job.Attempts,
+			LastError:      job.LastError,
+			FailedAt:       job.FailedAt,
 		}
+		if job.AudienceKind == AudienceKindGroup {
+			groupID := job.GroupID
+			version := job.MembershipVersion
+			summary.GroupID = &groupID
+			summary.MembershipVersion = &version
+		}
+		detail.Fanout = summary
 	}
 	if message.GroupID != nil {
 		var ref GroupRef
@@ -193,33 +186,22 @@ func (s *Store) GetOutboxDetail(ctx context.Context, senderPrincipal string, que
 		}
 	}
 
-	// Deliveries page.
-	hasCursor, err := validateOutboxCursor(query.DeliveriesCursor, mode)
+	// Deliveries page, ordered by the monotonic delivery seq.
+	hasCursor, err := validateOutboxCursor(query.DeliveriesCursor)
 	if err != nil {
 		return nil, err
 	}
 	deliveryClauses := []string{"message_id = ?"}
 	deliveryArgs := []any{message.ID}
-	if fanoutMode {
-		if hasCursor {
-			deliveryClauses = append(deliveryClauses, "recipient_auth_sub > ?")
-			deliveryArgs = append(deliveryArgs, query.DeliveriesCursor.AuthSub)
-		}
-	} else if hasCursor {
-		deliveryClauses = append(deliveryClauses,
-			"(created_at > ? OR (created_at = ? AND id > ?))")
-		deliveryArgs = append(deliveryArgs, query.DeliveriesCursor.CreatedAt,
-			query.DeliveriesCursor.CreatedAt, query.DeliveriesCursor.ID)
-	}
-	order := "created_at ASC, id ASC"
-	if fanoutMode {
-		order = "recipient_auth_sub ASC"
+	if hasCursor {
+		deliveryClauses = append(deliveryClauses, "seq > ?")
+		deliveryArgs = append(deliveryArgs, query.DeliveriesCursor.Seq)
 	}
 	deliveryArgs = append(deliveryArgs, query.DeliveriesLimit+1)
 	rows, err := tx.QueryContext(ctx,
 		`SELECT `+deliveryColumns+` FROM deliveries
 		 WHERE `+joinClauses(deliveryClauses)+`
-		 ORDER BY `+order+` LIMIT ?`,
+		 ORDER BY seq ASC LIMIT ?`,
 		deliveryArgs...,
 	)
 	if err != nil {
@@ -243,52 +225,34 @@ func (s *Store) GetOutboxDetail(ctx context.Context, senderPrincipal string, que
 		deliveries = deliveries[:query.DeliveriesLimit]
 		detail.DeliveriesHasMore = true
 		last := deliveries[len(deliveries)-1]
-		if fanoutMode {
-			detail.NextDeliveriesCursor = &OutboxCursorPosition{
-				Mode: "auth_sub", AuthSub: last.RecipientAuthSub,
-			}
-		} else {
-			detail.NextDeliveriesCursor = &OutboxCursorPosition{
-				Mode: "created", CreatedAt: last.CreatedAt, ID: last.ID,
-			}
-		}
+		detail.NextDeliveriesCursor = &OutboxCursorPosition{Seq: last.Seq}
 	}
 	detail.Deliveries = deliveries
 
-	// Email jobs page ordered by joined delivery position for fan-out, or the
-	// existing email_jobs (created_at,id) order otherwise.
-	hasJobsCursor, err := validateOutboxCursor(query.EmailJobsCursor, mode)
+	// Joined email jobs page ordered by their delivery seq.
+	hasJobsCursor, err := validateOutboxCursor(query.EmailJobsCursor)
 	if err != nil {
 		return nil, err
 	}
 	jobClauses := []string{"d.message_id = ?"}
 	jobArgs := []any{message.ID}
-	jobOrder := "ej.created_at ASC, ej.id ASC"
-	if fanoutMode {
-		jobOrder = "d.recipient_auth_sub ASC"
-		if hasJobsCursor {
-			jobClauses = append(jobClauses, "d.recipient_auth_sub > ?")
-			jobArgs = append(jobArgs, query.EmailJobsCursor.AuthSub)
-		}
-	} else if hasJobsCursor {
-		jobClauses = append(jobClauses,
-			"(ej.created_at > ? OR (ej.created_at = ? AND ej.id > ?))")
-		jobArgs = append(jobArgs, query.EmailJobsCursor.CreatedAt,
-			query.EmailJobsCursor.CreatedAt, query.EmailJobsCursor.ID)
+	if hasJobsCursor {
+		jobClauses = append(jobClauses, "d.seq > ?")
+		jobArgs = append(jobArgs, query.EmailJobsCursor.Seq)
 	}
 	jobArgs = append(jobArgs, query.EmailJobsLimit+1)
 	jobRows, err := tx.QueryContext(ctx,
-		`SELECT `+prefixedEmailJobColumns("ej")+`, d.recipient_auth_sub
+		`SELECT `+prefixedEmailJobColumns("ej")+`, d.seq
 		 FROM email_jobs ej JOIN deliveries d ON d.id = ej.delivery_id
 		 WHERE `+joinClauses(jobClauses)+`
-		 ORDER BY `+jobOrder+` LIMIT ?`,
+		 ORDER BY d.seq ASC, ej.id ASC LIMIT ?`,
 		jobArgs...,
 	)
 	if err != nil {
 		return nil, err
 	}
 	emailJobs := []EmailJob{}
-	jobRecipients := []string{}
+	jobSeqs := []int64{}
 	for jobRows.Next() {
 		joined, err := scanJoinedEmailJob(jobRows)
 		if err != nil {
@@ -296,7 +260,7 @@ func (s *Store) GetOutboxDetail(ctx context.Context, senderPrincipal string, que
 			return nil, err
 		}
 		emailJobs = append(emailJobs, *joined.job)
-		jobRecipients = append(jobRecipients, joined.recipientAuthSub)
+		jobSeqs = append(jobSeqs, joined.deliverySeq)
 	}
 	if err := jobRows.Err(); err != nil {
 		_ = jobRows.Close()
@@ -306,15 +270,8 @@ func (s *Store) GetOutboxDetail(ctx context.Context, senderPrincipal string, que
 	if len(emailJobs) > query.EmailJobsLimit {
 		emailJobs = emailJobs[:query.EmailJobsLimit]
 		detail.EmailJobsHasMore = true
-		last := emailJobs[len(emailJobs)-1]
-		if fanoutMode {
-			detail.NextEmailJobsCursor = &OutboxCursorPosition{
-				Mode: "auth_sub", AuthSub: jobRecipients[query.EmailJobsLimit-1],
-			}
-		} else {
-			detail.NextEmailJobsCursor = &OutboxCursorPosition{
-				Mode: "created", CreatedAt: last.CreatedAt, ID: last.ID,
-			}
+		detail.NextEmailJobsCursor = &OutboxCursorPosition{
+			Seq: jobSeqs[query.EmailJobsLimit-1],
 		}
 	}
 	detail.EmailJobs = emailJobs
@@ -390,8 +347,8 @@ func prefixedEmailJobColumns(alias string) string {
 }
 
 type joinedEmailJob struct {
-	job              *EmailJob
-	recipientAuthSub string
+	job         *EmailJob
+	deliverySeq int64
 }
 
 func scanJoinedEmailJob(row interface{ Scan(dest ...any) error }) (*joinedEmailJob, error) {
@@ -405,13 +362,13 @@ func scanJoinedEmailJob(row interface{ Scan(dest ...any) error }) (*joinedEmailJ
 		sentAt          sql.NullInt64
 		claimToken      sql.NullString
 		lastError       sql.NullString
-		recipient       string
+		deliverySeq     int64
 	)
 	if err := row.Scan(
 		&job.ID, &job.Purpose, &job.AuthSub, &deliveryID, &job.ToAddress,
 		&verificationURL, &job.State, &skipReason, &job.Attempts,
 		&nextAttemptAt, &leasedUntil, &sentAt, &claimToken, &lastError,
-		&job.CreatedAt, &job.UpdatedAt, &recipient,
+		&job.CreatedAt, &job.UpdatedAt, &deliverySeq,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -441,5 +398,5 @@ func scanJoinedEmailJob(row interface{ Scan(dest ...any) error }) (*joinedEmailJ
 		value := lastError.String
 		job.LastError = &value
 	}
-	return &joinedEmailJob{job: &job, recipientAuthSub: recipient}, nil
+	return &joinedEmailJob{job: &job, deliverySeq: deliverySeq}, nil
 }

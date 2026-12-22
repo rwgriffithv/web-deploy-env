@@ -1,12 +1,13 @@
 package httpapi
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"testing"
 
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
+
+	cursorcodec "github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 )
 
 func TestGroupRoutesScopesPaginationValidationAndCrossApp(t *testing.T) {
@@ -119,8 +120,10 @@ func TestGroupRoutesScopesPaginationValidationAndCrossApp(t *testing.T) {
 			"/message/api/v1/groups/"+groupID+"/members"+query, aliceMemberRead, nil)
 		wantError(t, response, payload, 400, code)
 	}
-	wrongRouteCursor := base64.RawURLEncoding.EncodeToString(
-		[]byte(`{"v":1,"route":"thread_participants","authSub":"alice"}`))
+	wrongRouteCursor, err := e.server.cursors.SealAuthSub(cursorcodec.RouteThreadParticipants, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
 	response, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/groups/"+groupID+"/members?cursor="+wrongRouteCursor, aliceMemberRead, nil)
 	wantError(t, response, payload, 400, "invalid_cursor")

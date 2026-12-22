@@ -192,6 +192,7 @@ func RequestHash(payload CanonicalSendPayload) (string, error) {
 // Recipients are sorted by the hasher; nil/empty optional strings are omitted.
 type ConversationHashPayload struct {
 	Op               string
+	AudienceID       string
 	GroupID          string
 	ThreadID         string
 	RootMessageID    string
@@ -219,12 +220,21 @@ func ConversationRequestHash(payload ConversationHashPayload) (string, error) {
 		"forwardToEmail": payload.ForwardToEmail,
 	}
 	switch payload.Op {
+	case "audience_message":
+		if payload.AudienceID == "" {
+			return "", errors.New("audience_message requires audienceId")
+		}
+		object["audienceId"] = payload.AudienceID
+		if payload.GroupID != "" || payload.ThreadID != "" || payload.RootMessageID != "" ||
+			payload.ReplyToMessageID != nil || payload.Label != nil || len(payload.Recipients) > 0 {
+			return "", errors.New("audience_message has invalid target fields")
+		}
 	case "group_message":
 		if payload.GroupID == "" {
 			return "", errors.New("group_message requires groupId")
 		}
 		object["groupId"] = payload.GroupID
-		if payload.ThreadID != "" || payload.RootMessageID != "" || payload.ReplyToMessageID != nil {
+		if payload.AudienceID != "" || payload.ThreadID != "" || payload.RootMessageID != "" || payload.ReplyToMessageID != nil {
 			return "", errors.New("group_message has invalid target fields")
 		}
 		if len(payload.Recipients) > 0 {
@@ -235,11 +245,11 @@ func ConversationRequestHash(payload ConversationHashPayload) (string, error) {
 			return "", errors.New("thread_create_root requires rootMessageId")
 		}
 		object["rootMessageId"] = payload.RootMessageID
-		if payload.GroupID != "" || payload.ThreadID != "" || payload.ReplyToMessageID != nil {
+		if payload.AudienceID != "" || payload.GroupID != "" || payload.ThreadID != "" || payload.ReplyToMessageID != nil {
 			return "", errors.New("thread_create_root has invalid target fields")
 		}
 	case "thread_create_standalone":
-		if payload.GroupID != "" || payload.ThreadID != "" || payload.RootMessageID != "" ||
+		if payload.AudienceID != "" || payload.GroupID != "" || payload.ThreadID != "" || payload.RootMessageID != "" ||
 			payload.ReplyToMessageID != nil {
 			return "", errors.New("thread_create_standalone has no target")
 		}
@@ -251,7 +261,7 @@ func ConversationRequestHash(payload ConversationHashPayload) (string, error) {
 			return "", errors.New("thread_reply requires threadId")
 		}
 		object["threadId"] = payload.ThreadID
-		if payload.GroupID != "" || payload.RootMessageID != "" || payload.Label != nil {
+		if payload.AudienceID != "" || payload.GroupID != "" || payload.RootMessageID != "" || payload.Label != nil {
 			return "", errors.New("thread_reply has invalid target fields")
 		}
 	default:

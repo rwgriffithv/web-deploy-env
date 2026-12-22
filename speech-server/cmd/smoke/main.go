@@ -188,7 +188,7 @@ func parseFlags(args []string, lookupEnv func(string) (string, bool)) (config, e
 	fs.StringVar(&cfg.authURL, "auth-url", cfg.authURL, "auth service base URL (empty when only explicit tokens are used)")
 	fs.StringVar(&cfg.speechURL, "speech-url", cfg.speechURL, "speech base URL or full /speech/recognition URL")
 	fs.StringVar(&cfg.host, "host", cfg.host, "optional Host header override for a Caddy route check")
-	fs.StringVar(&cfg.origin, "origin", cfg.origin, "optional Origin header (must equal SPEECH_PUBLIC_ORIGIN when set)")
+	fs.StringVar(&cfg.origin, "origin", cfg.origin, "optional Origin header (must equal PUBLIC_ORIGIN when set)")
 	fs.StringVar(&cfg.apiURL, "api-url", cfg.apiURL, "speech management API base URL for a temporary session-limit override")
 	fs.StringVar(&cfg.apiToken, "api-token", cfg.apiToken, "speech management API token")
 	fs.StringVar(&cfg.clientID, "client-id", cfg.clientID, "first-party auth client id used for login")

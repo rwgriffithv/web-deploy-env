@@ -52,6 +52,7 @@ type Message struct {
 
 // Delivery is the per-recipient inbox state.
 type Delivery struct {
+	Seq              int64  `json:"-"`
 	ID               string `json:"id"`
 	MessageID        string `json:"messageId"`
 	RecipientAuthSub string `json:"recipientAuthSub"`
@@ -97,10 +98,15 @@ type EmailAddress struct {
 	UpdatedAt             int64   `json:"updatedAt"`
 }
 
-// Cursor is the keyset position for list pagination.
+// Cursor is the keyset position for created-at list pagination.
 type Cursor struct {
 	CreatedAt int64
 	ID        string
+}
+
+// SeqCursor is the delivery sequence keyset position for inbox pagination.
+type SeqCursor struct {
+	Seq int64
 }
 
 // SendInput is one validated send request ready for the transactional store.
@@ -201,7 +207,7 @@ func scanMessage(row interface{ Scan(dest ...any) error }) (*Message, error) {
 	return &message, nil
 }
 
-const deliveryColumns = `id, message_id, recipient_auth_sub, state, read_at,
+const deliveryColumns = `seq, id, message_id, recipient_auth_sub, state, read_at,
 	archived_at, deleted_at, created_at, updated_at`
 
 func scanDelivery(row interface{ Scan(dest ...any) error }) (*Delivery, error) {
@@ -212,7 +218,7 @@ func scanDelivery(row interface{ Scan(dest ...any) error }) (*Delivery, error) {
 		deletedAt  sql.NullInt64
 	)
 	if err := row.Scan(
-		&delivery.ID, &delivery.MessageID, &delivery.RecipientAuthSub,
+		&delivery.Seq, &delivery.ID, &delivery.MessageID, &delivery.RecipientAuthSub,
 		&delivery.State, &readAt, &archivedAt, &deletedAt,
 		&delivery.CreatedAt, &delivery.UpdatedAt,
 	); err != nil {
@@ -285,16 +291,16 @@ func (s *Store) existingSendResult(ctx context.Context, q queryer, sourceApp, pr
 			return nil, ErrIdempotencyConflict
 		}
 		deliveries, err := queryDeliveries(ctx, q,
-			`SELECT `+deliveryColumns+` FROM deliveries WHERE message_id = ? ORDER BY created_at ASC, id ASC`,
+			`SELECT `+deliveryColumns+` FROM deliveries WHERE message_id = ? ORDER BY seq ASC`,
 			message.ID,
 		)
 		if err != nil {
 			return nil, err
 		}
 		jobs, err := queryEmailJobs(ctx, q,
-			`SELECT `+emailJobColumns+` FROM email_jobs
-			 WHERE delivery_id IN (SELECT id FROM deliveries WHERE message_id = ?)
-			 ORDER BY created_at ASC, id ASC`,
+			`SELECT `+prefixedEmailJobColumns("ej")+` FROM email_jobs ej
+			 JOIN deliveries d ON d.id = ej.delivery_id
+			 WHERE d.message_id = ? ORDER BY d.seq ASC, ej.id ASC`,
 			message.ID,
 		)
 		if err != nil {
@@ -525,22 +531,22 @@ func (s *Store) GetMessage(ctx context.Context, id string) (*Message, error) {
 
 func (s *Store) GetDeliveriesForMessage(ctx context.Context, messageID string) ([]Delivery, error) {
 	return queryDeliveries(ctx, s.db,
-		`SELECT `+deliveryColumns+` FROM deliveries WHERE message_id = ? ORDER BY created_at ASC, id ASC`,
+		`SELECT `+deliveryColumns+` FROM deliveries WHERE message_id = ? ORDER BY seq ASC`,
 		messageID,
 	)
 }
 
 func (s *Store) GetEmailJobsForMessage(ctx context.Context, messageID string) ([]EmailJob, error) {
 	return queryEmailJobs(ctx, s.db,
-		`SELECT `+emailJobColumns+` FROM email_jobs
-		 WHERE delivery_id IN (SELECT id FROM deliveries WHERE message_id = ?)
-		 ORDER BY created_at ASC, id ASC`,
+		`SELECT `+prefixedEmailJobColumns("ej")+` FROM email_jobs ej
+		 JOIN deliveries d ON d.id = ej.delivery_id
+		 WHERE d.message_id = ? ORDER BY d.seq ASC, ej.id ASC`,
 		messageID,
 	)
 }
 
 const inboxSelect = `SELECT
-	d.id, d.message_id, d.recipient_auth_sub, d.state, d.read_at, d.archived_at,
+	d.seq, d.id, d.message_id, d.recipient_auth_sub, d.state, d.read_at, d.archived_at,
 	d.deleted_at, d.created_at, d.updated_at,
 	m.id, m.source_app, m.sender_principal, m.sender_auth_sub, m.sender_kind,
 	m.kind, m.subject, m.body, m.data, m.action_url, m.source_ref, m.request_hash,
@@ -565,7 +571,7 @@ func scanInboxRow(row interface{ Scan(dest ...any) error }) (*InboxRow, error) {
 		forwardToMail int
 	)
 	if err := row.Scan(
-		&delivery.ID, &delivery.MessageID, &delivery.RecipientAuthSub, &delivery.State,
+		&delivery.Seq, &delivery.ID, &delivery.MessageID, &delivery.RecipientAuthSub, &delivery.State,
 		&readAt, &archivedAt, &deletedAt, &delivery.CreatedAt, &delivery.UpdatedAt,
 		&message.ID, &message.SourceApp, &message.SenderPrincipal, &senderSub,
 		&message.SenderKind, &message.Kind, &message.Subject, &message.Body,
@@ -618,8 +624,8 @@ func scanInboxRow(row interface{ Scan(dest ...any) error }) (*InboxRow, error) {
 }
 
 // ListInbox returns active, archived, or all non-deleted deliveries for a
-// subject using the keyset order (created_at DESC, id DESC).
-func (s *Store) ListInbox(ctx context.Context, recipientAuthSub, stateFilter string, limit int, cursor *Cursor) ([]InboxRow, *Cursor, error) {
+// subject using the monotonic delivery sequence order (seq DESC).
+func (s *Store) ListInbox(ctx context.Context, recipientAuthSub, stateFilter string, limit int, cursor *SeqCursor) ([]InboxRow, *SeqCursor, error) {
 	clauses := []string{"d.recipient_auth_sub = ?", "d.deleted_at IS NULL"}
 	args := []any{recipientAuthSub}
 	switch stateFilter {
@@ -632,12 +638,15 @@ func (s *Store) ListInbox(ctx context.Context, recipientAuthSub, stateFilter str
 		return nil, nil, ErrInvalidState
 	}
 	if cursor != nil {
-		clauses = append(clauses, "(d.created_at < ? OR (d.created_at = ? AND d.id < ?))")
-		args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.ID)
+		if cursor.Seq <= 0 {
+			return nil, nil, ErrInvalidCursor
+		}
+		clauses = append(clauses, "d.seq < ?")
+		args = append(args, cursor.Seq)
 	}
 	args = append(args, limit+1)
 	query := inboxSelect + " WHERE " + strings.Join(clauses, " AND ") +
-		" ORDER BY d.created_at DESC, d.id DESC LIMIT ?"
+		" ORDER BY d.seq DESC LIMIT ?"
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, nil, err
@@ -654,11 +663,11 @@ func (s *Store) ListInbox(ctx context.Context, recipientAuthSub, stateFilter str
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	var next *Cursor
+	var next *SeqCursor
 	if len(items) > limit {
 		items = items[:limit]
 		last := items[len(items)-1]
-		next = &Cursor{CreatedAt: last.Delivery.CreatedAt, ID: last.Delivery.ID}
+		next = &SeqCursor{Seq: last.Delivery.Seq}
 	}
 	return items, next, nil
 }

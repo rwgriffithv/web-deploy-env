@@ -1,10 +1,11 @@
 package httpapi
 
 import (
-	"encoding/base64"
 	"net/http"
 	"strings"
 	"testing"
+
+	cursorcodec "github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 )
 
 func TestGroupAndThreadMessagePagesStayByteBounded(t *testing.T) {
@@ -159,9 +160,12 @@ func TestGroupAndThreadMessagePagesStayByteBounded(t *testing.T) {
 	if threadPages == 0 || len(seenThread) != 18 {
 		t.Fatalf("thread paged messages = %d across %d continuation pages", len(seenThread), threadPages)
 	}
-	// Thread cursor route discriminator rejects a group cursor.
-	groupCursor := base64.RawURLEncoding.EncodeToString(
-		[]byte(`{"v":1,"route":"group_messages","createdAt":1,"id":"x"}`))
+	// Thread cursor route discriminator rejects a sealed group cursor.
+	groupCursor, err := e.server.cursors.SealCreated(cursorcodec.RouteGroupMessages,
+		cursorcodec.CreatedPosition{CreatedAt: 1, ID: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	response, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/threads/"+threadID+"/messages?cursor="+groupCursor, bobGroupRead, nil)
 	wantError(t, response, payload, 400, "invalid_cursor")

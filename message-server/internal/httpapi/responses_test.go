@@ -222,7 +222,7 @@ func TestMessageAdminResponseStructs(t *testing.T) {
 		object := marshalToRaw(t, gcResponse{Result: store.GcResult{DeliveriesPurged: 1, MessagesPurged: 2}})
 		wantRawKeys(t, "gcResponse", object, "result")
 		wantRawKeys(t, "gcResult", decodeRawObject(t, object["result"]),
-			"deliveriesPurged", "messagesPurged", "emailJobsPurged",
+			"deliveriesPurged", "messagesPurged", "emailJobsPurged", "audiencesPurged",
 			"tombstonesCreated", "tombstonesPurged", "verificationHashesCleared")
 	})
 }
@@ -407,7 +407,8 @@ func TestConversationGroupThreadFanoutResponseStructs(t *testing.T) {
 
 	t.Run("conversationResponse", func(t *testing.T) {
 		thread := &store.Thread{ID: threadID, GroupID: &groupID, Label: &label, RootMessageID: &rootID, CreatedAt: 1, UpdatedAt: 2}
-		fanout := &fanoutView{State: "pending", MembershipVersion: 2, RecipientLimit: 10,
+		fanout := &fanoutView{State: "pending", AudienceKind: "group", GroupID: &groupID,
+			MembershipVersion: intPtr(2), RecipientLimit: 10,
 			TargetCount: 3, DeliveredCount: 1, Attempts: 1}
 		async := marshalToRaw(t, conversationResponse{
 			Message: store.Message{ID: "m1", GroupID: &groupID, ThreadID: &threadID},
@@ -419,8 +420,15 @@ func TestConversationGroupThreadFanoutResponseStructs(t *testing.T) {
 			t.Fatal("conversationResponse exposes deliveries")
 		}
 		wantRawKeys(t, "fanoutView", decodeRawObject(t, async["fanout"]),
-			"state", "membershipVersion", "recipientLimit", "targetCount",
-			"deliveredCount", "attempts")
+			"state", "audienceKind", "groupId", "membershipVersion", "recipientLimit",
+			"targetCount", "deliveredCount", "attempts")
+		explicit := &fanoutView{State: "pending", AudienceKind: "explicit", RecipientLimit: 10,
+			TargetCount: 3, DeliveredCount: 1, Attempts: 1}
+		explicitObject := marshalToRaw(t, conversationResponse{
+			Message: store.Message{ID: "m3"}, Fanout: explicit,
+		})
+		wantRawKeys(t, "explicit fanoutView", decodeRawObject(t, explicitObject["fanout"]),
+			"state", "audienceKind", "recipientLimit", "targetCount", "deliveredCount", "attempts")
 		sync := marshalToRaw(t, conversationResponse{
 			Message: store.Message{ID: "m2"}, IdempotentReplay: true,
 		})
@@ -429,11 +437,19 @@ func TestConversationGroupThreadFanoutResponseStructs(t *testing.T) {
 
 	t.Run("adminFanoutResponses", func(t *testing.T) {
 		job := fanoutAdminJob{
-			MessageID: "m1", GroupID: "g1", State: "complete", MembershipVersion: 2,
-			TargetCount: 3, DeliveredCount: 3, Attempts: 1, CreatedAt: 1, UpdatedAt: 2,
+			MessageID: "m1", AudienceKind: "group", GroupID: &groupID, State: "complete",
+			MembershipVersion: intPtr(2),
+			TargetCount:       3, DeliveredCount: 3, Attempts: 1, CreatedAt: 1, UpdatedAt: 2,
 		}
 		wantRawKeys(t, "fanoutAdminJob", marshalToRaw(t, job),
-			"messageId", "groupId", "state", "membershipVersion", "targetCount",
+			"messageId", "audienceKind", "groupId", "state", "membershipVersion", "targetCount",
+			"deliveredCount", "attempts", "createdAt", "updatedAt")
+		explicitJob := fanoutAdminJob{
+			MessageID: "m2", AudienceKind: "explicit", State: "pending",
+			TargetCount: 3, DeliveredCount: 0, Attempts: 0, CreatedAt: 1, UpdatedAt: 2,
+		}
+		wantRawKeys(t, "explicit fanoutAdminJob", marshalToRaw(t, explicitJob),
+			"messageId", "audienceKind", "state", "targetCount",
 			"deliveredCount", "attempts", "createdAt", "updatedAt")
 		failed := job
 		failed.State = "failed"
@@ -441,7 +457,7 @@ func TestConversationGroupThreadFanoutResponseStructs(t *testing.T) {
 		failed.FailedAt = &failedAt
 		failedObject := marshalToRaw(t, failed)
 		wantRawKeys(t, "failed fanoutAdminJob", failedObject,
-			"messageId", "groupId", "state", "membershipVersion", "targetCount",
+			"messageId", "audienceKind", "groupId", "state", "membershipVersion", "targetCount",
 			"deliveredCount", "attempts", "lastError", "failedAt", "createdAt", "updatedAt")
 		wantRawKeys(t, "fanoutListResponse", marshalToRaw(t, fanoutListResponse{
 			Jobs: []fanoutAdminJob{job}, NextCursor: &cursor,
@@ -460,7 +476,8 @@ func TestConversationGroupThreadFanoutResponseStructs(t *testing.T) {
 		groupRef := &store.GroupRef{ID: groupID, Label: "room", Kind: "room",
 			PostPolicy: "members", MemberVisibility: "members"}
 		threadRef := &store.ThreadRef{ID: threadID, Label: &label, RootMessageID: &rootID}
-		fanout := &store.FanoutSummary{State: "failed", MembershipVersion: 2,
+		fanout := &store.FanoutSummary{State: "failed", AudienceKind: "group",
+			GroupID: &groupID, MembershipVersion: intPtr(2),
 			RecipientLimit: 10, TargetCount: 10001, DeliveredCount: 5, Attempts: 3,
 			LastError: &lastError, FailedAt: &failedAt}
 		deliverySummary := &store.DeliverySummary{Unread: 2, Read: 1, Archived: 1, Deleted: 1, Total: 5}
@@ -483,8 +500,8 @@ func TestConversationGroupThreadFanoutResponseStructs(t *testing.T) {
 		wantRawKeys(t, "threadRef", decodeRawObject(t, object["thread"]),
 			"id", "label", "rootMessageId")
 		wantRawKeys(t, "outbox fanout", decodeRawObject(t, object["fanout"]),
-			"state", "membershipVersion", "recipientLimit", "targetCount",
-			"deliveredCount", "attempts", "lastError", "failedAt")
+			"state", "audienceKind", "groupId", "membershipVersion", "recipientLimit",
+			"targetCount", "deliveredCount", "attempts", "lastError", "failedAt")
 		wantRawKeys(t, "deliverySummary", decodeRawObject(t, object["deliverySummary"]),
 			"unread", "read", "archived", "deleted", "total")
 		wantRawKeys(t, "emailJobSummary", decodeRawObject(t, object["emailJobSummary"]),
@@ -497,3 +514,5 @@ func TestConversationGroupThreadFanoutResponseStructs(t *testing.T) {
 		}
 	})
 }
+
+func intPtr(v int) *int { return &v }

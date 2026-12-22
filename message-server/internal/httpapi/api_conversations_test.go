@@ -1,13 +1,14 @@
 package httpapi
 
 import (
-	"encoding/base64"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
+
+	cursorcodec "github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 )
 
 func TestGroupMessageSendReplayBudgetPolicyAndValidation(t *testing.T) {
@@ -53,9 +54,10 @@ func TestGroupMessageSendReplayBudgetPolicyAndValidation(t *testing.T) {
 		t.Fatalf("group thread = %v", thread)
 	}
 	fanout := created["fanout"].(map[string]any)
-	wantKeys(t, "fanout", fanout, "state", "membershipVersion", "recipientLimit",
-		"targetCount", "deliveredCount", "attempts")
-	if fanout["state"] != "pending" || fanout["membershipVersion"] != float64(2) ||
+	wantKeys(t, "fanout", fanout, "state", "audienceKind", "groupId", "membershipVersion",
+		"recipientLimit", "targetCount", "deliveredCount", "attempts")
+	if fanout["state"] != "pending" || fanout["audienceKind"] != "group" ||
+		fanout["groupId"] != groupID || fanout["membershipVersion"] != float64(2) ||
 		fanout["recipientLimit"] != float64(2) || fanout["targetCount"] != float64(2) ||
 		fanout["deliveredCount"] != float64(0) || fanout["attempts"] != float64(0) {
 		t.Fatalf("fanout = %v", fanout)
@@ -227,8 +229,11 @@ func TestGroupThreadsStandaloneThreadsPrivacyAndParticipants(t *testing.T) {
 	if string(outsiderPayload) != `{"error":"not_found"}` {
 		t.Fatalf("outsider all-scope group messages = %s", outsiderPayload)
 	}
-	wrongCursor := base64.RawURLEncoding.EncodeToString(
-		[]byte(`{"v":1,"route":"thread_messages","createdAt":1,"id":"x"}`))
+	wrongCursor, err := e.server.cursors.SealCreated(cursorcodec.RouteThreadMessages,
+		cursorcodec.CreatedPosition{CreatedAt: 1, ID: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	response, payload := e.capability(t, http.MethodGet,
 		"/message/api/v1/groups/"+groupID+"/messages?cursor="+wrongCursor, bobGroupRead, nil)
 	wantError(t, response, payload, 400, "invalid_cursor")

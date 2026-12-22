@@ -20,6 +20,7 @@ import (
 )
 
 const testAPIToken = "test-message-api-token"
+const testCursorKey = "0123456789abcdef0123456789abcdef"
 
 type env struct {
 	server *Server
@@ -38,15 +39,16 @@ func newEnvWith(t *testing.T, overrides map[string]string) *env {
 	t.Helper()
 	dir := t.TempDir()
 	values := map[string]string{
-		"MESSAGE_DATA_DIR":              filepath.Join(dir, "message"),
-		"MESSAGE_DB_PATH":               filepath.Join(dir, "message", "db", "message.db"),
-		"MESSAGE_API_TOKEN":             testAPIToken,
-		"MESSAGE_SMTP_HOST":             "smtp.example.com",
-		"MESSAGE_SMTP_PORT":             "587",
-		"MESSAGE_SMTP_FROM":             "noreply@example.com",
-		"MESSAGE_SMTP_TLS":              "starttls",
-		"MESSAGE_EMAIL_ALLOWED_ORIGINS": "https://app.example",
-		"LOG_LEVEL":                     "silent",
+		"MESSAGE_DATA_DIR":   filepath.Join(dir, "message"),
+		"MESSAGE_DB_PATH":    filepath.Join(dir, "message", "db", "message.db"),
+		"MESSAGE_API_TOKEN":  testAPIToken,
+		"MESSAGE_CURSOR_KEY": testCursorKey,
+		"PUBLIC_ORIGIN":      "https://app.example",
+		"MESSAGE_SMTP_HOST":  "smtp.example.com",
+		"MESSAGE_SMTP_PORT":  "587",
+		"MESSAGE_SMTP_FROM":  "noreply@example.com",
+		"MESSAGE_SMTP_TLS":   "starttls",
+		"LOG_LEVEL":          "silent",
 	}
 	for key, value := range overrides {
 		if value == "<unset>" {

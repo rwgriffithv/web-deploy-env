@@ -47,9 +47,6 @@ func run() int {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel(cfg.LogLevel)}))
-	if cfg.APIToken == "" {
-		logger.Warn("MESSAGE_API_TOKEN is not set; service-token routes will return api_token_not_configured")
-	}
 
 	verifier, err := authcap.New(authcap.Options{
 		AuthServiceURL: cfg.AuthServiceURL,

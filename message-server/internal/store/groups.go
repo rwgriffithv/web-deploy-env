@@ -29,7 +29,7 @@ const (
 	GroupManageScopeAll   = "all"
 )
 
-// Group is the durable audience record plus the caller-specific response view.
+// Group is the durable roster record plus the caller-specific response view.
 type Group struct {
 	ID                string  `json:"id"`
 	SourceApp         string  `json:"-"`

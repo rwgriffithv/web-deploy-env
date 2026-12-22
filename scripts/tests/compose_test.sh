@@ -48,7 +48,9 @@ expected_services="$(printf '%s\n' app auth caddy media message seed speech tunn
     fail_test "unexpected Compose services: expected '${expected_services//$'\n'/ }', got '${actual_services//$'\n'/ }'"
 
 # Message service wiring in Compose: build, own volume, own env file, backend
-# network, auth dependency, healthcheck, and explicit token forwarding.
+# network plus message-only SMTP egress, auth dependency, healthcheck, and
+# explicit token forwarding; PUBLIC_ORIGIN is forwarded for verification-link
+# origin validation and is not used to derive SMTP sender identity.
 message_block="$(awk '/^  message:$/{flag=1} flag && /^  [a-zA-Z0-9_-]+:$/ && !/^  message:$/{exit} flag{print}' "$compose")"
 [[ -n "$message_block" ]] || fail_test "message service block not found"
 for pattern in \
@@ -58,13 +60,30 @@ for pattern in \
     'MESSAGE_PORT=\$\{MESSAGE_PORT:-8084\}' \
     'MESSAGE_API_TOKEN=\$\{MESSAGE_API_TOKEN:-\}' \
     'AUTH_SERVICE_URL=http://auth:\$\{AUTH_PORT:-8082\}' \
+    'PUBLIC_ORIGIN=https://\$\{DOMAIN\}' \
     'stop_grace_period: 60s' \
     'condition: service_healthy' \
     '/app/server.*healthcheck' \
-    '^      - backend$'; do
+    '^      - backend$' \
+    '^      - egress$'; do
     grep -Eq -- "$pattern" <<<"$message_block" ||
         fail_test "message service block missing '${pattern}'"
 done
+# The shared public origin is derived from DOMAIN and forwarded to app,
+# message, and speech; no service-prefixed origin variables remain.
+[[ "$(grep -Ec -- '^      - PUBLIC_ORIGIN=https://\$\{DOMAIN\}$' "$compose")" == "3" ]] ||
+    fail_test "app, message, and speech must each receive PUBLIC_ORIGIN=https://\${DOMAIN}"
+if grep -Eq '^[[:space:]]*- (APP|MESSAGE|SPEECH)_PUBLIC_ORIGIN=' "$compose"; then
+    fail_test "Compose must use the shared PUBLIC_ORIGIN variable name"
+fi
+
+# Egress is non-internal and private to message: only message attaches to it.
+assert_grep '^  egress:$' "$compose" "Compose egress network"
+egress_block="$(awk '/^  egress:$/{flag=1; next} flag && /^[^[:space:]]/{exit} flag{print}' "$compose")"
+grep -Eq '^    internal: false$' <<<"$egress_block" ||
+    fail_test "egress network must be non-internal"
+[[ "$(grep -Ec '^      - egress$' "$compose")" == "1" ]] ||
+    fail_test "only message may attach to the egress network"
 
 # App and seed receive the message URL/token; seed waits for message health.
 [[ "$(grep -Ec -- 'MESSAGE_SERVICE_URL=http://message:\$\{MESSAGE_PORT:-8084\}' "$compose")" -ge 2 ]] ||
@@ -83,13 +102,19 @@ message_route="$(awk '/handle \/message\/\*/{flag=1} flag{print} flag && /^\t}$/
 grep -Eq -- 'respond "not found" 404' <<<"$message_route" ||
     fail_test "Caddy must return 404 for /message/*"
 
-# Shared env template documents the message port, data dir, token, and env file.
+# Shared env template documents the message port, data dir, token, env file,
+# and the Compose-derived shared public origin.
 env_example="${ROOT}/templates/.env.example"
-for pattern in '# MESSAGE_PORT=8084' '# HOST_MESSAGE_DATA_DIR=\./data/message' '# MESSAGE_API_TOKEN=' '\.env\.message'; do
+for pattern in '# MESSAGE_PORT=8084' '# HOST_MESSAGE_DATA_DIR=\./data/message' '# MESSAGE_API_TOKEN=' '\.env\.message' 'PUBLIC_ORIGIN'; do
     assert_grep "$pattern" "$env_example" "templates/.env.example"
 done
+for example in .env.app.example .env.message.example .env.speech.example; do
+    if grep -Eq '^[[:space:]]*(#[[:space:]]*)?(export[[:space:]]+)?PUBLIC_ORIGIN=' "${ROOT}/templates/${example}"; then
+        fail_test "templates/${example} must not define PUBLIC_ORIGIN; Compose supplies it from DOMAIN"
+    fi
+done
 
-# Message env template carries all 34 first-boot settings seeds and no active
+# Message env template carries all 36 first-boot settings seeds and no active
 # MESSAGE_API_TOKEN assignment (the token is owned by .env).
 message_example="${ROOT}/templates/.env.message.example"
 for var in \
@@ -123,7 +148,9 @@ for var in \
     MESSAGE_FANOUT_FAILED_RETENTION_DAYS \
     MESSAGE_FANOUT_MAX_PENDING_DELIVERIES \
     MESSAGE_FANOUT_MAX_PENDING_JOBS_PER_PRINCIPAL \
+    MESSAGE_MAX_OPEN_AUDIENCES_PER_PRINCIPAL \
     MESSAGE_GROUP_MEMBERSHIP_RETENTION_DAYS \
+    MESSAGE_AUDIENCE_RETENTION_DAYS \
     MESSAGE_RATE_LIMIT_GROUP_MANAGE \
     MESSAGE_RATE_LIMIT_GROUP_SEND \
     MESSAGE_RATE_LIMIT_GROUP_SEND_GLOBAL; do
@@ -132,10 +159,27 @@ done
 if grep -Eq '^MESSAGE_API_TOKEN=' "$message_example"; then
     fail_test "templates/.env.message.example must not actively assign MESSAGE_API_TOKEN"
 fi
+# The message-only cursor key is documented as a generated value with the
+# standard marker and must not be forwarded to app/seed through Compose.
+assert_grep '^# MESSAGE_CURSOR_KEY=<openssl rand -hex 32>$' "$message_example" "templates/.env.message.example (MESSAGE_CURSOR_KEY)"
+assert_grep '# MESSAGE_API_TOKEN=<openssl rand -hex 32>' "$env_example" "templates/.env.example (MESSAGE_API_TOKEN)"
+for var in MESSAGE_SMTP_FROM MESSAGE_SMTP_USERNAME MESSAGE_SMTP_PASSWORD; do
+    assert_grep "^# ${var}=.*required to enable SMTP" "$message_example" "templates/.env.message.example (${var} required to enable SMTP)"
+done
+assert_grep 'shared canonical PUBLIC_ORIGIN' "$message_example" "templates/.env.message.example (PUBLIC_ORIGIN requirement)"
+if grep -Eq 'MESSAGE_EMAIL_ALLOWED_ORIGINS' "$message_example" "$compose"; then
+    fail_test "MESSAGE_EMAIL_ALLOWED_ORIGINS is removed; message-server validates against PUBLIC_ORIGIN"
+fi
+if grep -Eq '^# MESSAGE_SMTP_(FROM|USERNAME|PASSWORD)=.*default:|derives the default Gmail|noreply\.' "$message_example"; then
+    fail_test "templates/.env.message.example must not derive or hardcode Gmail sender defaults"
+fi
+if grep -Eq 'MESSAGE_CURSOR_KEY' "$compose"; then
+    fail_test "Compose must not forward MESSAGE_CURSOR_KEY; .env.message owns it"
+fi
 
 # Lifecycle scripts provision and preserve message data and secrets.
 bootstrap="${ROOT}/scripts/bootstrap.sh"
-for pattern in 'HOST_MESSAGE_DATA_DIR' '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN'; do
+for pattern in 'HOST_MESSAGE_DATA_DIR' '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN' 'ensure_env_secret.*MESSAGE_ENV_FILE.*MESSAGE_CURSOR_KEY'; do
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done
 deploy="${ROOT}/scripts/deploy.sh"

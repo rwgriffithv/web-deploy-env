@@ -82,7 +82,7 @@ func TestSchemaRejectsMissingOrAlteredRequiredShape(t *testing.T) {
 				`WHERE removed_version IS NOT NULL`)
 		}},
 		{"missing deliveries ordering index", func(s []string) []string {
-			return removeSchemaPrefix(s, `CREATE INDEX idx_deliveries_message_recipient`)
+			return removeSchemaPrefix(s, `CREATE INDEX idx_deliveries_message_seq`)
 		}},
 		{"altered fanout state enum", func(s []string) []string {
 			return replaceSchema(s, `state TEXT NOT NULL CHECK (state IN ('pending','sending','complete','failed'))`,

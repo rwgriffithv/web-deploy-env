@@ -11,7 +11,7 @@ import (
 type threadCreateRequest struct {
 	RootMessageID  *string         `json:"rootMessageId"`
 	Label          *string         `json:"label"`
-	Recipients     *[]string       `json:"recipients"`
+	Recipients     json.RawMessage `json:"recipients"`
 	Kind           *string         `json:"kind"`
 	Subject        *string         `json:"subject"`
 	Body           *string         `json:"body"`
@@ -25,7 +25,7 @@ type threadCreateRequest struct {
 
 type threadReplyRequest struct {
 	ReplyToMessageID *string         `json:"replyToMessageId"`
-	Recipients       *[]string       `json:"recipients"`
+	Recipients       json.RawMessage `json:"recipients"`
 	Kind             *string         `json:"kind"`
 	Subject          *string         `json:"subject"`
 	Body             *string         `json:"body"`
@@ -46,13 +46,29 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	var request threadCreateRequest
-	if err := decodeStrict(w, r, &request); err != nil {
+	fields, err := decodeStrictFields(w, r, &request)
+	if err != nil {
 		return err
 	}
-	if request.SourceApp != nil {
-		return apierr.New(400, "invalid_request")
+	if err := rejectPresentFields(fields, "sourceApp"); err != nil {
+		return err
 	}
-	if request.RootMessageID == nil && request.Recipients == nil {
+	if err := rejectNullFields(fields, "rootMessageId", "label"); err != nil {
+		return err
+	}
+	var recipients *[]string
+	if raw, present := fields["recipients"]; present {
+		parsed, ok := parseRawStringArray(raw)
+		if !ok {
+			return apierr.New(400, "invalid_request")
+		}
+		maxBatch := s.settings.Get("max_group_batch_recipients")
+		if err := validateConversationRecipients(parsed, grant.AuthSub, maxBatch); err != nil {
+			return err
+		}
+		recipients = &parsed
+	}
+	if request.RootMessageID == nil && recipients == nil {
 		return apierr.New(400, "invalid_request")
 	}
 	if request.RootMessageID != nil && !visibleString(*request.RootMessageID, 128) {
@@ -60,12 +76,6 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 	}
 	if request.Label != nil && !labelPattern.MatchString(*request.Label) {
 		return apierr.New(400, "invalid_request")
-	}
-	maxBatch := s.settings.Get("max_group_batch_recipients")
-	if request.Recipients != nil {
-		if err := validateConversationRecipients(*request.Recipients, grant.AuthSub, maxBatch); err != nil {
-			return err
-		}
 	}
 	content, key, err := parseConversationContent(request.Kind, request.Subject,
 		request.Body, request.IdempotencyKey, request.Data, request.ActionURL,
@@ -90,8 +100,8 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 	} else {
 		payload.Op = "thread_create_standalone"
 	}
-	if request.Recipients != nil {
-		payload.Recipients = append([]string(nil), (*request.Recipients)...)
+	if recipients != nil {
+		payload.Recipients = append([]string(nil), (*recipients)...)
 	}
 	hash, err := store.ConversationRequestHash(payload)
 	if err != nil {
@@ -108,7 +118,7 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 		RequestHash:     hash,
 		RootMessageID:   request.RootMessageID,
 		Label:           request.Label,
-		Recipients:      request.Recipients,
+		Recipients:      recipients,
 		Content:         content,
 		Limits:          s.conversationLimits(grant),
 	})
@@ -185,7 +195,7 @@ func (s *Server) listThreadMessages(w http.ResponseWriter, r *http.Request, id s
 	}
 	var cursor *store.Cursor
 	if raw := values.Get("cursor"); raw != "" {
-		cursor, err = decodeCreatedCursor("thread_messages", raw)
+		cursor, err = s.decodeCreatedCursor("thread_messages", raw)
 		if err != nil {
 			return err
 		}
@@ -204,20 +214,30 @@ func (s *Server) sendThreadMessage(w http.ResponseWriter, r *http.Request, id st
 		return err
 	}
 	var request threadReplyRequest
-	if err := decodeStrict(w, r, &request); err != nil {
+	fields, err := decodeStrictFields(w, r, &request)
+	if err != nil {
 		return err
 	}
-	if request.SourceApp != nil {
-		return apierr.New(400, "invalid_request")
+	if err := rejectPresentFields(fields, "sourceApp"); err != nil {
+		return err
+	}
+	if err := rejectNullFields(fields, "replyToMessageId"); err != nil {
+		return err
 	}
 	if request.ReplyToMessageID != nil && !visibleString(*request.ReplyToMessageID, 128) {
 		return apierr.New(400, "invalid_request")
 	}
-	maxBatch := s.settings.Get("max_group_batch_recipients")
-	if request.Recipients != nil {
-		if err := validateConversationRecipients(*request.Recipients, grant.AuthSub, maxBatch); err != nil {
+	var recipients *[]string
+	if raw, present := fields["recipients"]; present {
+		parsed, ok := parseRawStringArray(raw)
+		if !ok {
+			return apierr.New(400, "invalid_request")
+		}
+		maxBatch := s.settings.Get("max_group_batch_recipients")
+		if err := validateConversationRecipients(parsed, grant.AuthSub, maxBatch); err != nil {
 			return err
 		}
+		recipients = &parsed
 	}
 	content, key, err := parseConversationContent(request.Kind, request.Subject,
 		request.Body, request.IdempotencyKey, request.Data, request.ActionURL,
@@ -238,8 +258,8 @@ func (s *Server) sendThreadMessage(w http.ResponseWriter, r *http.Request, id st
 		SourceRef:        sourceRef,
 		ForwardToEmail:   content.ForwardToEmail,
 	}
-	if request.Recipients != nil {
-		payload.Recipients = append([]string(nil), (*request.Recipients)...)
+	if recipients != nil {
+		payload.Recipients = append([]string(nil), (*recipients)...)
 	}
 	hash, err := store.ConversationRequestHash(payload)
 	if err != nil {
@@ -256,7 +276,7 @@ func (s *Server) sendThreadMessage(w http.ResponseWriter, r *http.Request, id st
 		RequestHash:      hash,
 		ThreadID:         id,
 		ReplyToMessageID: request.ReplyToMessageID,
-		Recipients:       request.Recipients,
+		Recipients:       recipients,
 		Content:          content,
 		Limits:           s.conversationLimits(grant),
 	})
@@ -291,7 +311,7 @@ func (s *Server) threadParticipants(w http.ResponseWriter, r *http.Request) erro
 	}
 	var cursorAuthSub *string
 	if raw := values.Get("cursor"); raw != "" {
-		value, err := decodeAuthSubCursor("thread_participants", raw)
+		value, err := s.decodeAuthSubCursor("thread_participants", raw)
 		if err != nil {
 			return err
 		}
@@ -307,7 +327,10 @@ func (s *Server) threadParticipants(w http.ResponseWriter, r *http.Request) erro
 	}
 	response := threadParticipantsResponse{Participants: items}
 	if next != nil {
-		encoded := encodeAuthSubCursor("thread_participants", *next)
+		encoded, err := s.encodeAuthSubCursor("thread_participants", *next)
+		if err != nil {
+			return err
+		}
 		response.NextCursor = &encoded
 	}
 	s.writeJSON(w, http.StatusOK, response)

@@ -17,13 +17,12 @@ import (
 const JSONBodyLimit = 1024 * 1024
 
 type SMTPConfig struct {
-	Host           string
-	Port           int
-	Username       string
-	Password       string
-	From           string
-	TLSMode        string
-	AllowedOrigins []string
+	Host     string
+	Port     int
+	Username string
+	Password string
+	From     string
+	TLSMode  string
 }
 
 func (s SMTPConfig) Enabled() bool { return s.Host != "" }
@@ -31,9 +30,11 @@ func (s SMTPConfig) Enabled() bool { return s.Host != "" }
 type Config struct {
 	Host                 string
 	Port                 int
+	PublicOrigin         string
 	DataDir              string
 	DBPath               string
 	APIToken             string
+	CursorKey            string
 	AuthServiceURL       string
 	AuthJWKSURL          string
 	AuthClockSkewSeconds int
@@ -66,23 +67,38 @@ func trimmedEnv(getenv func(string) string, name string) string {
 	return strings.TrimSpace(getenv(name))
 }
 
+func canonicalOrigin(scheme, host string) string {
+	scheme = strings.ToLower(scheme)
+	host = strings.ToLower(host)
+	if (scheme == "http" && strings.HasSuffix(host, ":80")) ||
+		(scheme == "https" && strings.HasSuffix(host, ":443")) {
+		host = host[:strings.LastIndex(host, ":")]
+	}
+	return scheme + "://" + host
+}
+
 func originEnv(name, raw string) (string, error) {
 	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		return "", fmt.Errorf("%s is required", name)
+	}
 	parsed, err := url.Parse(raw)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
 		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
 		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
 		return "", fmt.Errorf("%s must be an absolute http(s) origin with no path, query, or fragment", name)
 	}
-	// Canonicalize like the app's APP_ORIGIN: lowercase scheme/host and omit an
+	// Canonicalize like the app's PUBLIC_ORIGIN: lowercase scheme/host and omit an
 	// explicit default port so equivalent operator spellings compare equal.
-	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.ToLower(parsed.Host)
-	if (scheme == "http" && strings.HasSuffix(host, ":80")) ||
-		(scheme == "https" && strings.HasSuffix(host, ":443")) {
-		host = host[:strings.LastIndex(host, ":")]
+	return canonicalOrigin(parsed.Scheme, parsed.Host), nil
+}
+
+// URLOrigin returns the canonical origin for an absolute HTTP(S) URL.
+func URLOrigin(parsed *url.URL) string {
+	if parsed == nil {
+		return ""
 	}
-	return scheme + "://" + host, nil
+	return canonicalOrigin(parsed.Scheme, parsed.Host)
 }
 
 func absoluteURLEnv(name, raw string) (string, error) {
@@ -96,34 +112,15 @@ func absoluteURLEnv(name, raw string) (string, error) {
 	return raw, nil
 }
 
-func parseOrigins(getenv func(string) string, name string) ([]string, error) {
-	raw := strings.TrimSpace(getenv(name))
-	if raw == "" {
-		return nil, nil
-	}
-	seen := map[string]bool{}
-	origins := []string{}
-	for _, entry := range strings.Split(raw, ",") {
-		if strings.TrimSpace(entry) == "" {
-			continue
-		}
-		origin, err := originEnv(name, entry)
-		if err != nil {
-			return nil, err
-		}
-		if seen[origin] {
-			continue
-		}
-		seen[origin] = true
-		origins = append(origins, origin)
-	}
-	return origins, nil
-}
+const (
+	defaultSMTPHost = "smtp.gmail.com"
+	defaultSMTPPort = 587
+)
 
 func validFrom(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", fmt.Errorf("MESSAGE_SMTP_FROM is required when MESSAGE_SMTP_HOST is set")
+		return "", fmt.Errorf("MESSAGE_SMTP_FROM is required when SMTP is configured")
 	}
 	if strings.ContainsAny(raw, "\r\n") {
 		return "", fmt.Errorf("MESSAGE_SMTP_FROM must not contain CR or LF")
@@ -148,8 +145,15 @@ func privateRelayHost(host string) bool {
 
 func loadSMTP(getenv func(string) string) (SMTPConfig, error) {
 	host := strings.TrimSpace(getenv("MESSAGE_SMTP_HOST"))
-	if host == "" {
+	from := strings.TrimSpace(getenv("MESSAGE_SMTP_FROM"))
+	username := strings.TrimSpace(getenv("MESSAGE_SMTP_USERNAME"))
+	password := getenv("MESSAGE_SMTP_PASSWORD")
+	if host == "" && from == "" && username == "" && password == "" {
 		return SMTPConfig{}, nil
+	}
+	gmailDefaults := host == ""
+	if gmailDefaults {
+		host = defaultSMTPHost
 	}
 	if strings.ContainsAny(host, "/ \t\r\n") {
 		return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_HOST must be a hostname or IP address")
@@ -157,11 +161,23 @@ func loadSMTP(getenv func(string) string) (SMTPConfig, error) {
 	if strings.Contains(host, ":") && net.ParseIP(host) == nil {
 		return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_HOST must not include a port")
 	}
-	port, err := intRangeEnv(getenv, "MESSAGE_SMTP_PORT", 587, 1, 65535)
+	port, err := intRangeEnv(getenv, "MESSAGE_SMTP_PORT", defaultSMTPPort, 1, 65535)
 	if err != nil {
 		return SMTPConfig{}, err
 	}
-	from, err := validFrom(getenv("MESSAGE_SMTP_FROM"))
+	gmail := gmailDefaults || strings.EqualFold(host, defaultSMTPHost)
+	if gmail {
+		if from == "" {
+			return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_FROM is required for Gmail SMTP")
+		}
+		if username == "" {
+			return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_USERNAME is required for Gmail SMTP")
+		}
+		if password == "" {
+			return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_PASSWORD is required for Gmail SMTP")
+		}
+	}
+	from, err = validFrom(from)
 	if err != nil {
 		return SMTPConfig{}, err
 	}
@@ -171,8 +187,6 @@ func loadSMTP(getenv func(string) string) (SMTPConfig, error) {
 	default:
 		return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_TLS must be starttls, implicit, or none")
 	}
-	username := strings.TrimSpace(getenv("MESSAGE_SMTP_USERNAME"))
-	password := getenv("MESSAGE_SMTP_PASSWORD")
 	if (username == "") != (password == "") {
 		return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_USERNAME and MESSAGE_SMTP_PASSWORD must be set together")
 	}
@@ -184,26 +198,22 @@ func loadSMTP(getenv func(string) string) (SMTPConfig, error) {
 			return SMTPConfig{}, fmt.Errorf("MESSAGE_SMTP_TLS=none is allowed only for a loopback or private relay")
 		}
 	}
-	origins, err := parseOrigins(getenv, "MESSAGE_EMAIL_ALLOWED_ORIGINS")
-	if err != nil {
-		return SMTPConfig{}, err
-	}
-	if len(origins) == 0 {
-		return SMTPConfig{}, fmt.Errorf("MESSAGE_EMAIL_ALLOWED_ORIGINS is required when MESSAGE_SMTP_HOST is set")
-	}
 	return SMTPConfig{
-		Host:           host,
-		Port:           port,
-		Username:       username,
-		Password:       password,
-		From:           from,
-		TLSMode:        tlsMode,
-		AllowedOrigins: origins,
+		Host:     host,
+		Port:     port,
+		Username: username,
+		Password: password,
+		From:     from,
+		TLSMode:  tlsMode,
 	}, nil
 }
 
 func Load(getenv func(string) string) (Config, error) {
 	port, err := intRangeEnv(getenv, "MESSAGE_PORT", 8084, 1, 65535)
+	if err != nil {
+		return Config{}, err
+	}
+	publicOrigin, err := originEnv("PUBLIC_ORIGIN", stringEnv(getenv, "PUBLIC_ORIGIN", ""))
 	if err != nil {
 		return Config{}, err
 	}
@@ -234,12 +244,25 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	apiToken := strings.TrimSpace(getenv("MESSAGE_API_TOKEN"))
+	if apiToken == "" {
+		return Config{}, fmt.Errorf("MESSAGE_API_TOKEN is required for service authentication")
+	}
+	cursorKey := strings.TrimSpace(getenv("MESSAGE_CURSOR_KEY"))
+	if cursorKey == "" {
+		return Config{}, fmt.Errorf("MESSAGE_CURSOR_KEY is required for cursor sealing")
+	}
+	if len(cursorKey) < 32 {
+		return Config{}, fmt.Errorf("MESSAGE_CURSOR_KEY must be at least 32 bytes")
+	}
 	return Config{
 		Host:                 stringEnv(getenv, "MESSAGE_HOST", "0.0.0.0"),
 		Port:                 port,
+		PublicOrigin:         publicOrigin,
 		DataDir:              dataDir,
 		DBPath:               dbPath,
-		APIToken:             strings.TrimSpace(getenv("MESSAGE_API_TOKEN")),
+		APIToken:             apiToken,
+		CursorKey:            cursorKey,
 		AuthServiceURL:       authServiceURL,
 		AuthJWKSURL:          authJWKSURL,
 		AuthClockSkewSeconds: clockSkew,
@@ -276,7 +299,9 @@ func Load(getenv func(string) string) (Config, error) {
 			"fanout_failed_retention_days":          trimmedEnv(getenv, "MESSAGE_FANOUT_FAILED_RETENTION_DAYS"),
 			"fanout_max_pending_deliveries":         trimmedEnv(getenv, "MESSAGE_FANOUT_MAX_PENDING_DELIVERIES"),
 			"fanout_max_pending_jobs_per_principal": trimmedEnv(getenv, "MESSAGE_FANOUT_MAX_PENDING_JOBS_PER_PRINCIPAL"),
+			"max_open_audiences_per_principal":      trimmedEnv(getenv, "MESSAGE_MAX_OPEN_AUDIENCES_PER_PRINCIPAL"),
 			"group_membership_retention_days":       trimmedEnv(getenv, "MESSAGE_GROUP_MEMBERSHIP_RETENTION_DAYS"),
+			"audience_retention_days":               trimmedEnv(getenv, "MESSAGE_AUDIENCE_RETENTION_DAYS"),
 			"rate_limit_group_manage":               trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_GROUP_MANAGE"),
 			"rate_limit_group_send":                 trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_GROUP_SEND"),
 			"rate_limit_group_send_global":          trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_GROUP_SEND_GLOBAL"),

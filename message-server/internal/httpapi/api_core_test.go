@@ -3,11 +3,16 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
+
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
+	cursorcodec "github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 )
 
 func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
@@ -70,24 +75,56 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 	response, payload = e.anonymous(t, http.MethodPut, "/message/api/v1/inbox/some-id", nil)
 	wantError(t, response, payload, 404, "not_found")
 
-	// Unset service token fails closed on service routes while capability routes work.
-	unset := newEnvWith(t, map[string]string{"MESSAGE_API_TOKEN": "<unset>"})
-	response, payload = unset.anonymous(t, http.MethodGet, "/message/api/v1/capability-contract", nil)
-	wantError(t, response, payload, 503, "api_token_not_configured")
-	response, payload = unset.do(t, http.MethodGet, "/message/api/v1/admin/stats",
-		map[string]string{"Authorization": "Bearer " + testAPIToken}, nil)
-	wantError(t, response, payload, 503, "api_token_not_configured")
-	response, payload = unset.anonymous(t, http.MethodPost, "/message/api/v1/service/messages", sendPayload(t,
-		[]string{"bob"}, "unset-token-send", func(p map[string]any) { p["sourceApp"] = "system" }))
-	wantError(t, response, payload, 503, "api_token_not_configured")
-	response, _ = unset.anonymous(t, http.MethodGet, "/healthz", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("health with unset token = %d", response.StatusCode)
+	// A server cannot start without its independent service and cursor
+	// secrets. Each failure names the missing variable.
+	if _, err := New(config.Config{APIToken: "   ", CursorKey: testCursorKey},
+		authcap.ServiceVerifier(e.auth.Verifier)); err == nil ||
+		!strings.Contains(err.Error(), "MESSAGE_API_TOKEN") {
+		t.Fatalf("server start without token = %v, want MESSAGE_API_TOKEN error", err)
 	}
-	response, payload = unset.capability(t, http.MethodPost, "/message/api/v1/messages",
-		unset.signSend("alice", 2), sendPayload(t, []string{"bob"}, "capability-without-service-token"))
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("capability send with unset service token = %d %s", response.StatusCode, payload)
+	if _, err := New(config.Config{APIToken: testAPIToken, CursorKey: "too-short"},
+		authcap.ServiceVerifier(e.auth.Verifier)); err == nil ||
+		!strings.Contains(err.Error(), "MESSAGE_CURSOR_KEY") {
+		t.Fatalf("server start with short cursor key = %v, want MESSAGE_CURSOR_KEY error", err)
+	}
+	if _, err := New(config.Config{APIToken: testAPIToken},
+		authcap.ServiceVerifier(e.auth.Verifier)); err == nil ||
+		!strings.Contains(err.Error(), "MESSAGE_CURSOR_KEY") {
+		t.Fatalf("server start without cursor key = %v, want MESSAGE_CURSOR_KEY error", err)
+	}
+}
+
+func TestCursorKeyAndAPITokenRotationAreIndependent(t *testing.T) {
+	base := newEnvWith(t, nil)
+	rotatedToken := newEnvWith(t, map[string]string{"MESSAGE_API_TOKEN": "rotated-service-token"})
+	rotatedCursor := newEnvWith(t, map[string]string{"MESSAGE_CURSOR_KEY": strings.Repeat("f", 32)})
+
+	sealed, err := base.server.cursors.SealInbox(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Changing only the service token leaves cursor encryption/decryption intact.
+	if seq, err := rotatedToken.server.cursors.OpenInbox(sealed); err != nil || seq != 7 {
+		t.Fatalf("cursor under rotated API token = %d, %v", seq, err)
+	}
+	// Changing only the cursor key invalidates old cursors.
+	if _, err := rotatedCursor.server.cursors.OpenInbox(sealed); !errors.Is(err, cursorcodec.ErrInvalid) {
+		t.Fatalf("cursor under rotated cursor key = %v, want ErrInvalid", err)
+	}
+	// The service token remains valid when only the cursor key changes.
+	response, payload := rotatedCursor.service(t, http.MethodGet,
+		"/message/api/v1/capability-contract", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("contract with rotated cursor key = %d %s", response.StatusCode, payload)
+	}
+	// The old service token fails against the server whose API token rotated.
+	response, payload = rotatedToken.do(t, http.MethodGet, "/message/api/v1/capability-contract",
+		map[string]string{"Authorization": "Bearer " + testAPIToken}, nil)
+	wantError(t, response, payload, 401, "unauthorized")
+	response, payload = rotatedToken.do(t, http.MethodGet, "/message/api/v1/capability-contract",
+		map[string]string{"Authorization": "Bearer rotated-service-token"}, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("contract with rotated service token = %d %s", response.StatusCode, payload)
 	}
 }
 

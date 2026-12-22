@@ -72,7 +72,7 @@ var purposes = []contract.Purpose{
 	},
 	{
 		Name:                 PurposeSend,
-		Description:          "Send one logical message to explicit recipients or a group/thread with a total delivery budget of max_recipients.",
+		Description:          "Prepare and send one logical message to immediate recipients, a group/thread snapshot, or a staged explicit audience, with a total delivery budget of max_recipients enforced at add, seal, and send.",
 		Audience:             Audience,
 		DefaultTTLSeconds:    900,
 		MaxTTLSeconds:        3600,

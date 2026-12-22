@@ -14,6 +14,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcontract"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
@@ -65,12 +66,11 @@ func (s *Server) addressGrant(r *http.Request) (*authcap.AddressGrant, error) {
 }
 
 type listQuery struct {
-	limit  int
-	state  string
-	cursor *store.Cursor
+	limit int
+	state string
 }
 
-func parseListQuery(r *http.Request, withState bool, cursorRoute string) (listQuery, error) {
+func parseListQuery(r *http.Request, withState bool) (listQuery, error) {
 	query := listQuery{limit: 50}
 	values := r.URL.Query()
 	if raw := values.Get("limit"); raw != "" {
@@ -92,22 +92,7 @@ func parseListQuery(r *http.Request, withState bool, cursorRoute string) (listQu
 			return query, apierr.New(400, "invalid_request")
 		}
 	}
-	if raw := values.Get("cursor"); raw != "" {
-		cursor, err := decodeCreatedCursor(cursorRoute, raw)
-		if err != nil {
-			return query, err
-		}
-		query.cursor = cursor
-	}
 	return query, nil
-}
-
-func cursorPointer(route string, cursor *store.Cursor) *string {
-	if cursor == nil {
-		return nil
-	}
-	encoded := encodeCreatedCursor(route, *cursor)
-	return &encoded
 }
 
 func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
@@ -124,11 +109,18 @@ func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
 	if err := s.acquire(w, "read", grant.Principal); err != nil {
 		return err
 	}
-	query, err := parseListQuery(r, true, "inbox")
+	query, err := parseListQuery(r, true)
 	if err != nil {
 		return err
 	}
-	rows, next, err := s.db.ListInbox(r.Context(), grant.AuthSub, query.state, query.limit, query.cursor)
+	var cursor *store.SeqCursor
+	if raw := r.URL.Query().Get("cursor"); raw != "" {
+		cursor, err = s.decodeInboxCursor(raw)
+		if err != nil {
+			return err
+		}
+	}
+	rows, next, err := s.db.ListInbox(r.Context(), grant.AuthSub, query.state, query.limit, cursor)
 	if err != nil {
 		return err
 	}
@@ -136,9 +128,17 @@ func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
 	for _, row := range rows {
 		items = append(items, inboxItemResponse{Delivery: row.Delivery, Message: row.Message})
 	}
+	var nextCursor *string
+	if next != nil {
+		encoded, err := s.encodeInboxCursor(next.Seq)
+		if err != nil {
+			return err
+		}
+		nextCursor = &encoded
+	}
 	s.writeJSON(w, http.StatusOK, inboxListResponse{
 		Items:      items,
-		NextCursor: cursorPointer("inbox", next),
+		NextCursor: nextCursor,
 	})
 	return nil
 }
@@ -219,20 +219,35 @@ func (s *Server) outboxList(w http.ResponseWriter, r *http.Request) error {
 	if err := s.acquire(w, "read", grant.Principal); err != nil {
 		return err
 	}
-	query, err := parseListQuery(r, false, "outbox")
+	query, err := parseListQuery(r, false)
 	if err != nil {
 		return err
 	}
-	messages, next, err := s.db.ListOutbox(r.Context(), grant.Principal, query.limit, query.cursor)
+	var cursor *store.Cursor
+	if raw := r.URL.Query().Get("cursor"); raw != "" {
+		cursor, err = s.decodeCreatedCursor("outbox", raw)
+		if err != nil {
+			return err
+		}
+	}
+	messages, next, err := s.db.ListOutbox(r.Context(), grant.Principal, query.limit, cursor)
 	if err != nil {
 		return err
 	}
 	if messages == nil {
 		messages = []store.Message{}
 	}
+	var nextCursor *string
+	if next != nil {
+		encoded, err := s.encodeCreatedCursor("outbox", *next)
+		if err != nil {
+			return err
+		}
+		nextCursor = &encoded
+	}
 	s.writeJSON(w, http.StatusOK, outboxListResponse{
 		Items:      messages,
-		NextCursor: cursorPointer("outbox", next),
+		NextCursor: nextCursor,
 	})
 	return nil
 }
@@ -276,11 +291,11 @@ func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	deliveriesCursor, err := decodeOutboxCursor("outbox_deliveries", id, values.Get("deliveriesCursor"))
+	deliveriesCursor, err := s.decodeOutboxCursor("outbox_deliveries", id, values.Get("deliveriesCursor"))
 	if err != nil {
 		return err
 	}
-	emailJobsCursor, err := decodeOutboxCursor("outbox_email_jobs", id, values.Get("emailJobsCursor"))
+	emailJobsCursor, err := s.decodeOutboxCursor("outbox_email_jobs", id, values.Get("emailJobsCursor"))
 	if err != nil {
 		return err
 	}
@@ -314,11 +329,17 @@ func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
 		response.EmailJobs = []store.EmailJob{}
 	}
 	if detail.NextDeliveriesCursor != nil {
-		encoded := encodeOutboxCursor("outbox_deliveries", id, *detail.NextDeliveriesCursor)
+		encoded, err := s.encodeOutboxCursor("outbox_deliveries", id, *detail.NextDeliveriesCursor)
+		if err != nil {
+			return err
+		}
 		response.NextDeliveriesCursor = &encoded
 	}
 	if detail.NextEmailJobsCursor != nil {
-		encoded := encodeOutboxCursor("outbox_email_jobs", id, *detail.NextEmailJobsCursor)
+		encoded, err := s.encodeOutboxCursor("outbox_email_jobs", id, *detail.NextEmailJobsCursor)
+		if err != nil {
+			return err
+		}
 		response.NextEmailJobsCursor = &encoded
 	}
 	s.writeJSON(w, http.StatusOK, response)
@@ -348,7 +369,7 @@ func (s *Server) adminFanoutList(w http.ResponseWriter, r *http.Request) error {
 	}
 	var cursor *store.FanoutJobCursor
 	if raw := values.Get("cursor"); raw != "" {
-		decoded, err := decodeFanoutCursor(raw)
+		decoded, err := s.decodeFanoutCursor(raw)
 		if err != nil {
 			return err
 		}
@@ -364,7 +385,10 @@ func (s *Server) adminFanoutList(w http.ResponseWriter, r *http.Request) error {
 	}
 	response := fanoutListResponse{Jobs: items}
 	if next != nil {
-		encoded := encodeFanoutCursor(*next)
+		encoded, err := s.encodeFanoutCursor(*next)
+		if err != nil {
+			return err
+		}
 		response.NextCursor = &encoded
 	}
 	s.writeJSON(w, http.StatusOK, response)
@@ -372,19 +396,25 @@ func (s *Server) adminFanoutList(w http.ResponseWriter, r *http.Request) error {
 }
 
 func fanoutAdminJobFromStore(job store.FanoutJob) fanoutAdminJob {
-	return fanoutAdminJob{
-		MessageID:         job.MessageID,
-		GroupID:           job.GroupID,
-		State:             job.State,
-		MembershipVersion: job.MembershipVersion,
-		TargetCount:       job.TargetCount,
-		DeliveredCount:    job.DeliveredCount,
-		Attempts:          job.Attempts,
-		LastError:         job.LastError,
-		FailedAt:          job.FailedAt,
-		CreatedAt:         job.CreatedAt,
-		UpdatedAt:         job.UpdatedAt,
+	item := fanoutAdminJob{
+		MessageID:      job.MessageID,
+		AudienceKind:   job.AudienceKind,
+		State:          job.State,
+		TargetCount:    job.TargetCount,
+		DeliveredCount: job.DeliveredCount,
+		Attempts:       job.Attempts,
+		LastError:      job.LastError,
+		FailedAt:       job.FailedAt,
+		CreatedAt:      job.CreatedAt,
+		UpdatedAt:      job.UpdatedAt,
 	}
+	if job.AudienceKind == store.AudienceKindGroup {
+		groupID := job.GroupID
+		version := job.MembershipVersion
+		item.GroupID = &groupID
+		item.MembershipVersion = &version
+	}
+	return item
 }
 
 func (s *Server) adminRetryFanout(w http.ResponseWriter, r *http.Request) error {
@@ -416,16 +446,6 @@ func validEmailAddress(raw string) bool {
 	}
 	parsed, err := mail.ParseAddress(raw)
 	return err == nil && parsed.Name == "" && parsed.Address == raw
-}
-
-func originAllowed(parsed *url.URL, allowed []string) bool {
-	origin := strings.ToLower(parsed.Scheme + "://" + parsed.Host)
-	for _, candidate := range allowed {
-		if strings.ToLower(strings.TrimRight(candidate, "/")) == origin {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
@@ -485,7 +505,7 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 	if !s.cfg.SMTP.Enabled() {
 		return apierr.New(409, "email_disabled")
 	}
-	if !originAllowed(parsedBase, s.cfg.SMTP.AllowedOrigins) {
+	if config.URLOrigin(parsedBase) != s.cfg.PublicOrigin {
 		return apierr.New(400, "invalid_request")
 	}
 

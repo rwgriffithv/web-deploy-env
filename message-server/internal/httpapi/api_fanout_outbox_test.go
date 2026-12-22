@@ -2,12 +2,12 @@ package httpapi
 
 import (
 	"context"
-	"encoding/base64"
 	"net/http"
 	"net/url"
 	"testing"
 	"time"
 
+	cursorcodec "github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
 
@@ -82,9 +82,10 @@ func TestOutboxDetailPaginationMetadataAndValidation(t *testing.T) {
 		t.Fatalf("group ref = %v", groupRef)
 	}
 	fanout := detail["fanout"].(map[string]any)
-	wantKeys(t, "outboxFanout", fanout, "state", "membershipVersion", "recipientLimit",
-		"targetCount", "deliveredCount", "attempts")
-	if fanout["state"] != "complete" || fanout["targetCount"] != float64(3) ||
+	wantKeys(t, "outboxFanout", fanout, "state", "audienceKind", "groupId",
+		"membershipVersion", "recipientLimit", "targetCount", "deliveredCount", "attempts")
+	if fanout["state"] != "complete" || fanout["audienceKind"] != "group" ||
+		fanout["groupId"] != groupID || fanout["targetCount"] != float64(3) ||
 		fanout["deliveredCount"] != float64(3) || fanout["recipientLimit"] != float64(10) {
 		t.Fatalf("outbox fanout = %v", fanout)
 	}
@@ -217,6 +218,15 @@ func TestOutboxDetailPaginationMetadataAndValidation(t *testing.T) {
 		"/message/api/v1/outbox/"+messageID+"?emailJobsCursor="+url.QueryEscape(cursor), aliceOutbox, nil)
 	wantError(t, response, payload, 400, "invalid_cursor")
 	// Cursor bound to another message id rejects too.
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages", e.signSend("alice", 2),
+		sendPayload(t, []string{"bob"}, "outbox-other-message-key"))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("second outbox message = %d %s", response.StatusCode, payload)
+	}
+	otherMessageID := decodeJSON(t, payload)["message"].(map[string]any)["id"].(string)
+	response, payload = e.capability(t, http.MethodGet,
+		"/message/api/v1/outbox/"+otherMessageID+"?deliveriesCursor="+url.QueryEscape(cursor), aliceOutbox, nil)
+	wantError(t, response, payload, 400, "invalid_cursor")
 	_, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/outbox/"+messageID+"?deliveriesLimit=1&deliveriesCursor="+url.QueryEscape(cursor),
 		aliceOutbox, nil)
@@ -308,9 +318,9 @@ func TestAdminFanoutListRetryBacklogAndErrors(t *testing.T) {
 		t.Fatalf("admin fanout jobs = %v", jobs)
 	}
 	job := jobs[0].(map[string]any)
-	wantKeys(t, "fanoutJob", job, "messageId", "groupId", "state", "membershipVersion",
-		"targetCount", "deliveredCount", "attempts", "createdAt", "updatedAt")
-	if job["messageId"] != firstID || job["groupId"] != groupID ||
+	wantKeys(t, "fanoutJob", job, "messageId", "audienceKind", "groupId", "state",
+		"membershipVersion", "targetCount", "deliveredCount", "attempts", "createdAt", "updatedAt")
+	if job["messageId"] != firstID || job["audienceKind"] != "group" || job["groupId"] != groupID ||
 		job["state"] != "complete" || job["deliveredCount"] != float64(2) ||
 		job["attempts"] != float64(1) {
 		t.Fatalf("fanout job = %v", job)
@@ -364,8 +374,12 @@ func TestAdminFanoutListRetryBacklogAndErrors(t *testing.T) {
 		response, payload = e.service(t, http.MethodGet, "/message/api/v1/admin/fanout"+query, nil)
 		wantError(t, response, payload, 400, code)
 	}
-	// A cursor from another route is rejected.
-	wrongRoute := base64URL(`{"v":1,"route":"outbox","createdAt":1,"id":"x"}`)
+	// A sealed cursor from another route is rejected.
+	wrongRoute, err := e.server.cursors.SealCreated(cursorcodec.RouteGroups,
+		cursorcodec.CreatedPosition{CreatedAt: 1, ID: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	response, payload = e.service(t, http.MethodGet,
 		"/message/api/v1/admin/fanout?cursor="+url.QueryEscape(wrongRoute), nil)
 	wantError(t, response, payload, 400, "invalid_cursor")
@@ -460,8 +474,4 @@ func TestAdminFanoutListRetryBacklogAndErrors(t *testing.T) {
 	response, payload = backlog.capability(t, http.MethodPost,
 		"/message/api/v1/groups/"+backlogID+"/messages", backlogSend, messagePayload("backlog-key-2"))
 	wantError(t, response, payload, 429, "fanout_backlog_full")
-}
-
-func base64URL(raw string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }

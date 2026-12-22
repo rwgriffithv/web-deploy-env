@@ -4,22 +4,23 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/email"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/ratelimit"
@@ -42,6 +43,7 @@ type Server struct {
 	mux       *http.ServeMux
 	started   time.Time
 	now       func() time.Time
+	cursors   *cursor.Codec
 	gcPoll    time.Duration
 	lifecycle sync.Mutex
 	gcCancel  context.CancelFunc
@@ -53,6 +55,17 @@ type Server struct {
 func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	if verifier == nil {
 		return nil, errors.New("capability verifier is required")
+	}
+	if strings.TrimSpace(cfg.APIToken) == "" {
+		return nil, errors.New("MESSAGE_API_TOKEN is required for service authentication")
+	}
+	key, err := cursor.DeriveKey(cfg.CursorKey)
+	if err != nil {
+		return nil, fmt.Errorf("MESSAGE_CURSOR_KEY is required for cursor sealing: %w", err)
+	}
+	codec, err := cursor.New(key)
+	if err != nil {
+		return nil, fmt.Errorf("cursor codec: %w", err)
 	}
 	db, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -74,6 +87,7 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 		mux:      http.NewServeMux(),
 		started:  time.Now(),
 		now:      time.Now,
+		cursors:  codec,
 		gcPoll:   time.Minute,
 	}
 	s.routes()
@@ -132,6 +146,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(api+"/threads/{id}", s.wrap(s.threadItem))
 	s.mux.HandleFunc(api+"/threads/{id}/messages", s.wrap(s.threadMessages))
 	s.mux.HandleFunc(api+"/threads/{id}/participants", s.wrap(s.threadParticipants))
+	s.mux.HandleFunc(api+"/audiences", s.wrap(s.audiences))
+	s.mux.HandleFunc(api+"/audiences/{id}", s.wrap(s.audienceItem))
+	s.mux.HandleFunc(api+"/audiences/{id}/entries", s.wrap(s.audienceEntries))
+	s.mux.HandleFunc(api+"/audiences/{id}/seal", s.wrap(s.audienceSeal))
+	s.mux.HandleFunc(api+"/audiences/{id}/messages", s.wrap(s.audienceMessages))
 	s.mux.HandleFunc("/", s.wrap(func(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "not_found")
 	}))
@@ -253,6 +272,9 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrFanoutBacklogFull):
 		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "fanout_backlog_full"})
 		return
+	case errors.Is(err, store.ErrAudienceLimit):
+		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "audience_limit"})
+		return
 	}
 	s.logger.Error("request failed", "err", err, "method", r.Method, "path", r.URL.Path)
 	s.writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
@@ -350,151 +372,80 @@ func (s *Server) requireService(r *http.Request) error {
 	return token.RequireAPIToken(r, s.cfg.APIToken)
 }
 
-const cursorVersion = 1
-
-// cursorPayload is the opaque base64url JSON cursor envelope. Every route
-// validates the version, discriminator, and expected key shape.
-type cursorPayload struct {
-	Version   int     `json:"v"`
-	Route     string  `json:"route"`
-	CreatedAt *int64  `json:"createdAt,omitempty"`
-	ID        *string `json:"id,omitempty"`
-	AuthSub   *string `json:"authSub,omitempty"`
-	Mode      *string `json:"mode,omitempty"`
-	MessageID *string `json:"messageId,omitempty"`
+func mapCursorDecodeError(err error) error {
+	if errors.Is(err, cursor.ErrInvalid) {
+		return apierr.New(400, "invalid_cursor")
+	}
+	return err
 }
 
-func encodeCursorPayload(payload cursorPayload) string {
-	payload.Version = cursorVersion
-	raw, _ := json.Marshal(payload)
-	return base64.RawURLEncoding.EncodeToString(raw)
-}
-
-func decodeCursorPayload(route, raw string) (cursorPayload, error) {
-	if raw == "" || len(raw) > 2048 {
-		return cursorPayload{}, apierr.New(400, "invalid_cursor")
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return cursorPayload{}, apierr.New(400, "invalid_cursor")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(decoded))
-	decoder.DisallowUnknownFields()
-	var payload cursorPayload
-	if err := decoder.Decode(&payload); err != nil {
-		return cursorPayload{}, apierr.New(400, "invalid_cursor")
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return cursorPayload{}, apierr.New(400, "invalid_cursor")
-	}
-	if payload.Version != cursorVersion || payload.Route != route {
-		return cursorPayload{}, apierr.New(400, "invalid_cursor")
-	}
-	return payload, nil
-}
-
-func encodeCreatedCursor(route string, cursor store.Cursor) string {
-	return encodeCursorPayload(cursorPayload{
-		Route: route, CreatedAt: &cursor.CreatedAt, ID: &cursor.ID,
+func (s *Server) encodeCreatedCursor(route string, position store.Cursor) (string, error) {
+	return s.cursors.SealCreated(route, cursor.CreatedPosition{
+		CreatedAt: position.CreatedAt,
+		ID:        position.ID,
 	})
 }
 
-func decodeCreatedCursor(route, raw string) (*store.Cursor, error) {
-	payload, err := decodeCursorPayload(route, raw)
+func (s *Server) decodeCreatedCursor(route, raw string) (*store.Cursor, error) {
+	position, err := s.cursors.OpenCreated(route, raw)
 	if err != nil {
-		return nil, err
+		return nil, mapCursorDecodeError(err)
 	}
-	if payload.CreatedAt == nil || payload.ID == nil || payload.AuthSub != nil ||
-		payload.Mode != nil || payload.MessageID != nil ||
-		*payload.CreatedAt <= 0 || !visibleString(*payload.ID, 128) {
-		return nil, apierr.New(400, "invalid_cursor")
-	}
-	return &store.Cursor{CreatedAt: *payload.CreatedAt, ID: *payload.ID}, nil
+	return &store.Cursor{CreatedAt: position.CreatedAt, ID: position.ID}, nil
 }
 
-func encodeAuthSubCursor(route, authSub string) string {
-	return encodeCursorPayload(cursorPayload{Route: route, AuthSub: &authSub})
+func (s *Server) encodeInboxCursor(seq int64) (string, error) {
+	return s.cursors.SealInbox(seq)
 }
 
-func decodeAuthSubCursor(route, raw string) (string, error) {
-	payload, err := decodeCursorPayload(route, raw)
+func (s *Server) decodeInboxCursor(raw string) (*store.SeqCursor, error) {
+	seq, err := s.cursors.OpenInbox(raw)
 	if err != nil {
-		return "", err
+		return nil, mapCursorDecodeError(err)
 	}
-	if payload.AuthSub == nil || payload.CreatedAt != nil || payload.ID != nil ||
-		payload.Mode != nil || payload.MessageID != nil ||
-		!visibleString(*payload.AuthSub, 128) {
-		return "", apierr.New(400, "invalid_cursor")
-	}
-	return *payload.AuthSub, nil
+	return &store.SeqCursor{Seq: seq}, nil
 }
 
-func encodeOutboxCursor(route, messageID string, pos store.OutboxCursorPosition) string {
-	payload := cursorPayload{
-		Route: route, MessageID: &messageID, Mode: &pos.Mode,
-	}
-	if pos.Mode == "auth_sub" {
-		payload.AuthSub = &pos.AuthSub
-	} else {
-		payload.CreatedAt = &pos.CreatedAt
-		payload.ID = &pos.ID
-	}
-	return encodeCursorPayload(payload)
+func (s *Server) encodeAuthSubCursor(route, authSub string) (string, error) {
+	return s.cursors.SealAuthSub(route, authSub)
 }
 
-func decodeOutboxCursor(route, messageID, raw string) (*store.OutboxCursorPosition, error) {
+func (s *Server) decodeAuthSubCursor(route, raw string) (string, error) {
+	authSub, err := s.cursors.OpenAuthSub(route, raw)
+	if err != nil {
+		return "", mapCursorDecodeError(err)
+	}
+	return authSub, nil
+}
+
+func (s *Server) encodeOutboxCursor(route, messageID string, pos store.OutboxCursorPosition) (string, error) {
+	return s.cursors.SealOutbox(route, messageID, pos.Seq)
+}
+
+func (s *Server) decodeOutboxCursor(route, messageID, raw string) (*store.OutboxCursorPosition, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	payload, err := decodeCursorPayload(route, raw)
+	seq, err := s.cursors.OpenOutbox(route, messageID, raw)
 	if err != nil {
-		return nil, err
+		return nil, mapCursorDecodeError(err)
 	}
-	if payload.MessageID == nil || *payload.MessageID != messageID ||
-		payload.Mode == nil {
-		return nil, apierr.New(400, "invalid_cursor")
-	}
-	switch *payload.Mode {
-	case "auth_sub":
-		if payload.AuthSub == nil || !visibleString(*payload.AuthSub, 128) ||
-			payload.CreatedAt != nil || payload.ID != nil {
-			return nil, apierr.New(400, "invalid_cursor")
-		}
-		return &store.OutboxCursorPosition{
-			Mode: "auth_sub", AuthSub: *payload.AuthSub,
-		}, nil
-	case "created":
-		if payload.CreatedAt == nil || payload.ID == nil ||
-			*payload.CreatedAt <= 0 || !visibleString(*payload.ID, 128) ||
-			payload.AuthSub != nil {
-			return nil, apierr.New(400, "invalid_cursor")
-		}
-		return &store.OutboxCursorPosition{
-			Mode: "created", CreatedAt: *payload.CreatedAt, ID: *payload.ID,
-		}, nil
-	default:
-		return nil, apierr.New(400, "invalid_cursor")
-	}
+	return &store.OutboxCursorPosition{Seq: seq}, nil
 }
 
-func encodeFanoutCursor(pos store.FanoutJobCursor) string {
-	return encodeCursorPayload(cursorPayload{
-		Route: "admin_fanout", CreatedAt: &pos.CreatedAt, MessageID: &pos.MessageID,
+func (s *Server) encodeFanoutCursor(pos store.FanoutJobCursor) (string, error) {
+	return s.cursors.SealCreated(cursor.RouteAdminFanout, cursor.CreatedPosition{
+		CreatedAt: pos.CreatedAt,
+		ID:        pos.MessageID,
 	})
 }
 
-func decodeFanoutCursor(raw string) (*store.FanoutJobCursor, error) {
-	payload, err := decodeCursorPayload("admin_fanout", raw)
+func (s *Server) decodeFanoutCursor(raw string) (*store.FanoutJobCursor, error) {
+	position, err := s.cursors.OpenCreated(cursor.RouteAdminFanout, raw)
 	if err != nil {
-		return nil, err
+		return nil, mapCursorDecodeError(err)
 	}
-	if payload.CreatedAt == nil || payload.MessageID == nil ||
-		*payload.CreatedAt <= 0 || !visibleString(*payload.MessageID, 128) ||
-		payload.ID != nil || payload.AuthSub != nil || payload.Mode != nil {
-		return nil, apierr.New(400, "invalid_cursor")
-	}
-	return &store.FanoutJobCursor{CreatedAt: *payload.CreatedAt, MessageID: *payload.MessageID}, nil
+	return &store.FanoutJobCursor{CreatedAt: position.CreatedAt, MessageID: position.ID}, nil
 }
 
 // RunGC executes one retention pass using the live settings. It is called by
@@ -506,6 +457,7 @@ func (s *Server) RunGC(ctx context.Context) (store.GcResult, error) {
 		TombstoneDays:                s.settings.Get("idempotency_tombstone_days"),
 		EmailJobRetentionDays:        s.settings.Get("email_job_retention_days"),
 		GroupMembershipRetentionDays: s.settings.Get("group_membership_retention_days"),
+		AudienceRetentionDays:        s.settings.Get("audience_retention_days"),
 		FanoutFailedRetentionDays:    s.settings.Get("fanout_failed_retention_days"),
 	}
 	return s.db.RunGC(ctx, policy, s.nowUnix())

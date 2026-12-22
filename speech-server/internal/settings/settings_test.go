@@ -15,7 +15,7 @@ import (
 
 func testConfig(t *testing.T, overrides map[string]string) config.Config {
 	t.Helper()
-	values := map[string]string{"SPEECH_PUBLIC_ORIGIN": "https://example.test"}
+	values := map[string]string{"PUBLIC_ORIGIN": "https://example.test"}
 	for key, value := range overrides {
 		values[key] = value
 	}

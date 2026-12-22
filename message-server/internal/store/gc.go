@@ -15,6 +15,7 @@ type GcPolicy struct {
 	TombstoneDays                int
 	EmailJobRetentionDays        int
 	GroupMembershipRetentionDays int
+	AudienceRetentionDays        int
 	FanoutFailedRetentionDays    int
 }
 
@@ -23,6 +24,7 @@ type GcResult struct {
 	DeliveriesPurged          int `json:"deliveriesPurged"`
 	MessagesPurged            int `json:"messagesPurged"`
 	EmailJobsPurged           int `json:"emailJobsPurged"`
+	AudiencesPurged           int `json:"audiencesPurged"`
 	TombstonesCreated         int `json:"tombstonesCreated"`
 	TombstonesPurged          int `json:"tombstonesPurged"`
 	VerificationHashesCleared int `json:"verificationHashesCleared"`
@@ -71,6 +73,29 @@ func (s *Store) RunGC(ctx context.Context, policy GcPolicy, now int64) (GcResult
 		result.TombstonesCreated += batch.tombstones
 	}
 
+	// Unreferenced audiences are purged in bounded batches before membership
+	// interval and group retention checks, so a stale audience never blocks
+	// later GC stages with an FK error.
+	if policy.AudienceRetentionDays > 0 {
+		audienceCutoff := now - int64(policy.AudienceRetentionDays)*86400
+		for {
+			purged, err := execCount(ctx, s.db,
+				`DELETE FROM audiences WHERE id IN (
+					SELECT a.id FROM audiences a
+					WHERE a.updated_at <= ?
+					  AND NOT EXISTS (SELECT 1 FROM fanout_jobs fj WHERE fj.audience_id = a.id)
+					ORDER BY a.updated_at LIMIT ?
+				)`, audienceCutoff, gcBatchSize)
+			if err != nil {
+				return result, err
+			}
+			result.AudiencesPurged += int(purged)
+			if purged == 0 {
+				break
+			}
+		}
+	}
+
 	if policy.GroupMembershipRetentionDays > 0 {
 		if err := s.gcMembershipIntervals(ctx, policy.GroupMembershipRetentionDays,
 			policy.FanoutFailedRetentionDays, now); err != nil {
@@ -94,7 +119,12 @@ func (s *Store) RunGC(ctx context.Context, policy GcPolicy, now int64) (GcResult
 			 WHERE deleted_at IS NOT NULL AND deleted_at <= ?
 			   AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.group_id = groups.id)
 			   AND NOT EXISTS (SELECT 1 FROM threads WHERE threads.group_id = groups.id)
-			   AND NOT EXISTS (SELECT 1 FROM fanout_jobs WHERE fanout_jobs.group_id = groups.id)`,
+			   AND NOT EXISTS (
+			     SELECT 1 FROM fanout_jobs fj
+			     JOIN audiences a ON a.id = fj.audience_id
+			     WHERE a.group_id = groups.id
+			   )
+			   AND NOT EXISTS (SELECT 1 FROM audiences WHERE audiences.group_id = groups.id)`,
 			groupCutoff,
 		); err != nil {
 			return result, err
@@ -386,22 +416,23 @@ func (s *Store) gcMembershipIntervals(ctx context.Context, retentionDays, failed
 				  AND gm.removed_at <= ?
 				  AND NOT EXISTS (
 					SELECT 1 FROM fanout_jobs fj
-					WHERE fj.group_id = gm.group_id
-					  AND (`
-		args = append(args, cutoff)
-		if failedRetentionDays > 0 {
-			query += `fj.state IN ('pending', 'sending') OR (
+					JOIN audiences a ON a.id = fj.audience_id
+					WHERE a.group_id = gm.group_id
+					  AND (
+						fj.state IN ('pending', 'sending') OR (
 							fj.state = 'failed' AND fj.failed_at IS NOT NULL AND
 							fj.failed_at >= ?)
-					  )`
-			args = append(args, now-int64(failedRetentionDays)*86400)
-		} else {
-			query += `fj.state IN ('pending', 'sending'))`
-		}
-		query += ` AND gm.added_version <= fj.membership_version
-					  AND fj.membership_version < gm.removed_version
+					  )
+					  AND gm.added_version <= a.membership_version
+					  AND a.membership_version < gm.removed_version
 				  )
 				ORDER BY gm.rowid LIMIT ?)`
+		args = append(args, cutoff)
+		if failedRetentionDays > 0 {
+			args = append(args, now-int64(failedRetentionDays)*86400)
+		} else {
+			args = append(args, now)
+		}
 		args = append(args, gcBatchSize*10)
 		res, err := s.db.ExecContext(ctx, query, args...)
 		if err != nil {

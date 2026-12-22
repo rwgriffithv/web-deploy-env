@@ -156,12 +156,16 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `batchGroupMembers` | `membershipBatchResponse` (`added`, `removed`, `unchanged`, `memberCount`, `membershipVersion`) |
 | `patchGroupMember` | `groupMemberResponse` (`member` of `store.GroupMember`) |
 | `listGroupMessages`, `listThreadMessages` | `groupMessagesResponse` / `threadMessagesResponse` (`messages` of `messageItemResponse` with `message` + optional `delivery`/`thread`, optional `nextCursor`) |
-| `sendGroupMessage`, `createThread`, `sendThreadMessage` | `conversationResponse` (`message`, optional `thread`, optional `fanout`, `idempotentReplay`; no `deliveries`) |
+| `sendGroupMessage`, `createThread`, `sendThreadMessage`, `sendAudienceMessage` | `conversationResponse` (`message`, optional `thread`, optional `fanout`, `idempotentReplay`; no `deliveries`); `fanout` is present iff the send is asynchronous (group snapshot or staged explicit audience) and carries `audienceKind` plus optional `groupId`/`membershipVersion` for group audiences |
+| `createAudience` | `createAudienceResponse` (`audience` of `audienceMetadataResponse`, `created`) |
+| `getAudience`, `sealAudience` | `audienceMetadataResponse` (explicit: `entryCount`, optional `targetCount`/`sealedAt`/`sentAt`/`messageId`; group: `groupId`/`membershipVersion`/`targetCount` and never `entryCount`; `messageId` joined while the job exists) |
+| `addAudienceEntries` | `store.AudienceEntriesResult` (`added`, `unchanged`, `entryCount`) |
+| `deleteAudience` | `successResponse` |
 | `getThread` | `threadResponse` (`thread` of `store.Thread`, optional `callerIsParticipant` for standalone threads) |
 | `listThreadParticipants` | `threadParticipantsResponse` (`participants` of `store.ThreadParticipant`, optional `nextCursor`) |
-| `listFanoutJobs` (service) | `fanoutListResponse` (`jobs` of `fanoutAdminJob`, optional `nextCursor`) |
+| `listFanoutJobs` (service) | `fanoutListResponse` (`jobs` of `fanoutAdminJob`, optional `nextCursor`); jobs always carry `audienceKind`, with optional `groupId`/`membershipVersion` for group audiences and joined `targetCount` |
 | `retryFanoutJob` (service) | `fanoutRetryResponse` (`success`, `job` of `fanoutAdminJob`) |
-| `getSettings` | `settingsListResponse` (`settings` map, `definitions` — 34 definitions) |
+| `getSettings` | `settingsListResponse` (`settings` map, `definitions` — 36 definitions) |
 | `patchSettings` | `settingsUpdateResponse` (`settings` map) |
 | `stats` | `statsResponse` (`uptimeSeconds`, `metrics.CounterSnapshot`, `messageStorageStats`, `store.EmailJobStats`) |
 | `retryEmail` | `retryEmailResponse` (`success`, `emailJob`) |
@@ -186,19 +190,32 @@ Outbox detail pagination/summaries:
 
 - `deliveriesLimit` and `emailJobsLimit` are 1–100 (default 100);
   `deliveriesHasMore`/`emailJobsHasMore` signal continuation and the matching
-  optional cursor is present only when true. Cursors are opaque base64url JSON
-  bound to the route, message id, and ordering mode (fan-out messages order
-  deliveries and joined email jobs by `recipient_auth_sub`, others by
-  `(created_at, id)`); malformed/wrong-message/wrong-mode returns
-  `400 invalid_cursor`.
+  optional cursor is present only when true. Ordering uses the internal
+  delivery `seq` everywhere (inbox newest-first `seq DESC`; outbox deliveries
+  and joined email jobs ascending `seq ASC`); there is no per-message ordering
+  mode. Cursors are sealed AES-256-GCM envelopes (HKDF-SHA256 key from
+  `MESSAGE_CURSOR_KEY`, 12-byte random nonce, AAD bound to route plus message
+  id for outbox routes, 2048-byte service bound; parent bound 1024 characters)
+  wrapping strict `{v:1, route, ...}` JSON (`outbox_deliveries` and
+  `outbox_email_jobs` are distinct routes, payload `{route, messageId, seq}`
+  with `seq > 0`). Malformed, legacy/unsealed, tampered, wrong-route,
+  wrong-message, or oversized cursors return `400 invalid_cursor`. The same
+  sealed envelope covers inbox (`{route:"inbox", seq}`), directory cursors
+  (`{route, authSub}`, encrypted so no readable `auth_sub` reaches a browser
+  link), and created-at list cursors (`{route, createdAt?, id?}`); there is no
+  envelope version/key id or old-cursor compatibility. Rotating
+  `MESSAGE_CURSOR_KEY` invalidates all outstanding cursors while leaving
+  service-token clients working; rotating `MESSAGE_API_TOKEN` rejects service
+  clients while existing cursors remain valid.
 - `deliverySummary` (`unread`, `read`, `archived`, `deleted`, `total`) and
   `emailJobSummary` (`pending`, `sending`, `sent`, `failed`, `skipped`,
   `total`) are computed over all rows only when the message has ≤10,000
-  delivery/target rows (`outboxSummaryMaxRows = 10000`); larger fan-out
-  messages omit both summaries and clients use the O(1) `fanout` counters
-  (`targetCount`, `deliveredCount`) plus pages. `fanout` also reports `state`,
-  `membershipVersion`, `recipientLimit`, `attempts`, optional `lastError` and
-  `failedAt`.
+  delivery/target rows (`outboxSummaryMaxRows = 10000`; target joined from
+  `audiences.target_count`); larger fan-out messages omit both summaries and
+  clients use the O(1) `fanout` counters (`targetCount`, `deliveredCount`) plus
+  pages. `fanout` also reports `state`, `audienceKind`, optional `groupId` and
+  `membershipVersion` (present only for group audiences), `recipientLimit`, and
+  `attempts`, optional `lastError` and `failedAt`.
 - `messageItemResponse` on group/thread message lists contains `message` plus
   optional non-deleted caller `delivery` projection (`id`, `state`, optional
   `readAt`/`archivedAt`, `createdAt`, `updatedAt`) and optional `thread`
@@ -206,10 +223,26 @@ Outbox detail pagination/summaries:
 - Group/thread message list responses are byte-bounded to ≤1 MiB JSON per
   page: rows are appended until the next would cross the cap (at least one
   row for a non-empty page), with `nextCursor` from the last included row.
-- `conversationResponse` omits `deliveries` and `emailJobs`; for async
-  snapshot sends it includes `fanout` (`state`, `membershipVersion`,
-  `recipientLimit`, `targetCount`, `deliveredCount`, `attempts`) and optional
-  `thread`. Synchronous sends omit `fanout`.
+- `conversationResponse` omits `deliveries` and `emailJobs`. Recipient paths
+  are vocabulary-distinct: immediate recipients (direct sends, standalone
+  thread create/reply with supplied or omitted recipients, group-thread
+  root-attach/reply with supplied recipients) are synchronous and omit
+  `fanout`; group snapshot sends (top-level group sends and group-thread
+  omitted-recipient sends/replies) and staged-audience sends are asynchronous
+  and include `fanout` (`state`, `audienceKind`, optional `groupId`/
+  `membershipVersion` for group audiences, `recipientLimit`, `targetCount`,
+  `deliveredCount`, `attempts`), plus optional `thread`. The response status is
+  `201` for a new send and `200` for replay.
+- Audience GET metadata is per-kind: explicit audiences expose `entryCount`,
+  state `collecting|sealed|sent`, optional `targetCount`, `sealedAt`, `sentAt`,
+  and joined `messageId`; group audiences expose `groupId`, `membershipVersion`,
+  `targetCount`, state `sent`, and never `entryCount`. Optional fields are
+  omitted when not applicable; `messageId` disappears after message GC cascades
+  the fan-out job (a `sent` audience without `messageId` is terminal history,
+  never resent). Every `/audiences` route is creator-only from the verified
+  grant; non-owner, other-source-app, and missing resources return the same
+  `404 not_found` without metadata. Preserve these omission and authorization
+  rules in transport structs and client guards.
 
 ### Allowed dynamic maps
 
@@ -239,22 +272,27 @@ guard; do not add a silent map literal.
 
 The web app models these envelopes in `src/lib/auth-client.ts`,
 `src/lib/media-client.ts`, `src/lib/media-manifest.ts`,
-`src/lib/message-client.ts`, and `src/lib/message-contract.ts`. Each client
-guards the whole envelope at the boundary, including fields the UI does not
-render yet, and unwraps to a leaf only where the public function intentionally
-returns one. The message contract guard requires the `message` audience, valid
-purpose shape, and unique purpose names; the deployment seed additionally
-requires the four purpose names (`message_read`, `message_send`,
-`message_address`, `message_group_manage`) and drift-checks each stored
-definition against the service's published contract. The client-safe manifest guards in `src/lib/media-manifest.ts`
+`src/lib/message-client.ts`, `src/lib/message-audiences.ts`, and
+`src/lib/message-contract.ts`. Each client guards the whole envelope at the
+boundary, including fields the UI does not render yet, and unwraps to a leaf
+only where the public function intentionally returns one. The message contract
+guard requires the `message` audience, valid purpose shape, and unique purpose
+names; the deployment seed additionally requires the four purpose names
+(`message_read`, `message_send`, `message_address`,
+`message_group_manage`) and drift-checks each stored definition against the
+service's published contract. The seed fixture mirrors the `message_send`
+description (audience preparation/send; version stays 1). The client-safe manifest guards in `src/lib/media-manifest.ts`
 (shared with status polling) validate `MediaManifest` single/batch responses
 (common fields, branch presence by kind, format/variant order, container MIME,
 nullable sizes and dimensions, enum statuses); the media client imports them
 and guards settings definitions/variants, stats derivative counters, and error
 codes. `message-client.ts` validates the message list/detail/send/address/
 groups/members/threads/participants/conversation/outbox-pagination/admin-fanout/
-settings/stats/GC envelopes and display-allowlists rows through view models;
-`message-contract.ts` validates the four-purpose version-2 capability contract. `getMediaStats()`
+settings/stats/GC/audience envelopes and display-allowlists rows through view
+models, with distinct immediate/group-snapshot/selected-subset/staged-audience
+operations and presence/absence checks for `fanout`; `message-audiences.ts`
+wraps staged-audience calls and terminal cleanup; `message-contract.ts`
+validates the four-purpose version-1 capability contract. `getMediaStats()`
 remains a reference implementation for a read-only consumer: it validates the
 stats envelope and applies a finite timeout. Add a field to the Go struct and
 this record first, then extend the corresponding client type and guard.

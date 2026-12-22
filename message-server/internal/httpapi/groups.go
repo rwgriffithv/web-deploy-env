@@ -90,7 +90,7 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) error {
 	}
 	var cursor *store.Cursor
 	if raw := values.Get("cursor"); raw != "" {
-		cursor, err = decodeCreatedCursor("groups", raw)
+		cursor, err = s.decodeCreatedCursor("groups", raw)
 		if err != nil {
 			return err
 		}
@@ -105,7 +105,10 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) error {
 	}
 	response := groupListResponse{Groups: groups}
 	if next != nil {
-		encoded := encodeCreatedCursor("groups", *next)
+		encoded, err := s.encodeCreatedCursor("groups", *next)
+		if err != nil {
+			return err
+		}
 		response.NextCursor = &encoded
 	}
 	s.writeJSON(w, http.StatusOK, response)
@@ -294,7 +297,7 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 		}
 		var cursorAuthSub *string
 		if raw := values.Get("cursor"); raw != "" {
-			value, err := decodeAuthSubCursor("group_members", raw)
+			value, err := s.decodeAuthSubCursor("group_members", raw)
 			if err != nil {
 				return err
 			}
@@ -310,7 +313,10 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 		}
 		response := groupMembersResponse{Members: members}
 		if next != nil {
-			encoded := encodeAuthSubCursor("group_members", *next)
+			encoded, err := s.encodeAuthSubCursor("group_members", *next)
+			if err != nil {
+				return err
+			}
 			response.NextCursor = &encoded
 		}
 		s.writeJSON(w, http.StatusOK, response)
@@ -458,7 +464,7 @@ func (s *Server) listGroupMessages(w http.ResponseWriter, r *http.Request, id st
 	}
 	var cursor *store.Cursor
 	if raw := values.Get("cursor"); raw != "" {
-		cursor, err = decodeCreatedCursor("group_messages", raw)
+		cursor, err = s.decodeCreatedCursor("group_messages", raw)
 		if err != nil {
 			return err
 		}

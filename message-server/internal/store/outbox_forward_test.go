@@ -93,7 +93,7 @@ func TestOutboxDetailCreatedPaginationAndSummaries(t *testing.T) {
 		t.Fatalf("direct summaries = %+v %+v", detail.DeliverySummary, detail.EmailJobSummary)
 	}
 
-	// Delivery pagination in (created_at,id) created mode.
+	// Delivery pagination in delivery seq order.
 	seenDeliveries := map[string]bool{}
 	cursor := (*OutboxCursorPosition)(nil)
 	for page := 0; page < 5; page++ {
@@ -113,8 +113,7 @@ func TestOutboxDetailCreatedPaginationAndSummaries(t *testing.T) {
 		}
 		seenDeliveries[id] = true
 		if got.DeliveriesHasMore {
-			if got.NextDeliveriesCursor == nil || got.NextDeliveriesCursor.Mode != "created" ||
-				got.NextDeliveriesCursor.ID != id || got.NextDeliveriesCursor.CreatedAt <= 0 {
+			if got.NextDeliveriesCursor == nil || got.NextDeliveriesCursor.Seq <= 0 {
 				t.Fatalf("delivery page cursor = %+v", got.NextDeliveriesCursor)
 			}
 			cursor = got.NextDeliveriesCursor
@@ -129,7 +128,7 @@ func TestOutboxDetailCreatedPaginationAndSummaries(t *testing.T) {
 		t.Fatalf("paged deliveries = %d", len(seenDeliveries))
 	}
 
-	// Email-job pagination in created mode.
+	// Email-job pagination in joined delivery seq order.
 	seenJobs := map[string]bool{}
 	jobCursor := (*OutboxCursorPosition)(nil)
 	for page := 0; page < 5; page++ {
@@ -148,8 +147,7 @@ func TestOutboxDetailCreatedPaginationAndSummaries(t *testing.T) {
 		}
 		seenJobs[got.EmailJobs[0].ID] = true
 		if got.EmailJobsHasMore {
-			if got.NextEmailJobsCursor == nil || got.NextEmailJobsCursor.Mode != "created" ||
-				got.NextEmailJobsCursor.ID != got.EmailJobs[0].ID {
+			if got.NextEmailJobsCursor == nil || got.NextEmailJobsCursor.Seq <= 0 {
 				t.Fatalf("job page cursor = %+v", got.NextEmailJobsCursor)
 			}
 			jobCursor = got.NextEmailJobsCursor
@@ -164,7 +162,7 @@ func TestOutboxDetailCreatedPaginationAndSummaries(t *testing.T) {
 		t.Fatalf("paged email jobs = %d", len(seenJobs))
 	}
 
-	// Wrong mode, malformed cursor, limits, ownership, and missing IDs.
+	// Invalid seq cursor, limits, ownership, and missing IDs.
 	for _, query := range []OutboxDetailQuery{
 		{MessageID: sent.Message.ID, DeliveriesLimit: 0, EmailJobsLimit: 1},
 		{MessageID: sent.Message.ID, DeliveriesLimit: 1, EmailJobsLimit: 101},
@@ -175,15 +173,15 @@ func TestOutboxDetailCreatedPaginationAndSummaries(t *testing.T) {
 	}
 	if _, err := s.GetOutboxDetail(ctx, "user:alice", OutboxDetailQuery{
 		MessageID: sent.Message.ID, DeliveriesLimit: 1, EmailJobsLimit: 1,
-		DeliveriesCursor: &OutboxCursorPosition{Mode: "auth_sub", AuthSub: "bob"},
+		DeliveriesCursor: &OutboxCursorPosition{Seq: 0},
 	}); !errors.Is(err, ErrInvalidCursor) {
-		t.Fatalf("wrong-mode delivery cursor = %v", err)
+		t.Fatalf("zero-seq delivery cursor = %v", err)
 	}
 	if _, err := s.GetOutboxDetail(ctx, "user:alice", OutboxDetailQuery{
 		MessageID: sent.Message.ID, DeliveriesLimit: 1, EmailJobsLimit: 1,
-		EmailJobsCursor: &OutboxCursorPosition{Mode: "created", CreatedAt: 0, ID: "x"},
+		EmailJobsCursor: &OutboxCursorPosition{Seq: -1},
 	}); !errors.Is(err, ErrInvalidCursor) {
-		t.Fatalf("malformed email jobs cursor = %v", err)
+		t.Fatalf("negative-seq email jobs cursor = %v", err)
 	}
 	if _, err := s.GetOutboxDetail(ctx, "user:bob", OutboxDetailQuery{
 		MessageID: sent.Message.ID, DeliveriesLimit: 1, EmailJobsLimit: 1,
@@ -250,7 +248,9 @@ func TestOutboxFanoutPagingSummariesAndCaps(t *testing.T) {
 		t.Fatalf("top-level group message thread ref = %+v", detail.Thread)
 	}
 	if detail.Fanout == nil || detail.Fanout.State != FanoutStateComplete ||
-		detail.Fanout.MembershipVersion != 2 || detail.Fanout.TargetCount != 3 ||
+		detail.Fanout.AudienceKind != AudienceKindGroup ||
+		detail.Fanout.MembershipVersion == nil || *detail.Fanout.MembershipVersion != 2 ||
+		detail.Fanout.TargetCount != 3 ||
 		detail.Fanout.DeliveredCount != 3 || detail.Fanout.RecipientLimit != 10 ||
 		detail.Fanout.Attempts != 1 {
 		t.Fatalf("fanout summary = %+v", detail.Fanout)
@@ -261,10 +261,12 @@ func TestOutboxFanoutPagingSummariesAndCaps(t *testing.T) {
 		detail.EmailJobSummary.Total != 2 {
 		t.Fatalf("fanout detail summaries = %+v jobs=%d", detail.DeliverySummary, len(detail.EmailJobs))
 	}
-	// Auth-sub ordering and append-safe cursor shape for fanout messages.
+	// Delivery sequence ordering and append-safe cursor shape for fanout messages.
 	if detail.Deliveries[0].RecipientAuthSub != "bob" ||
 		detail.Deliveries[1].RecipientAuthSub != "carol" ||
-		detail.Deliveries[2].RecipientAuthSub != "dave" {
+		detail.Deliveries[2].RecipientAuthSub != "dave" ||
+		!(detail.Deliveries[0].Seq < detail.Deliveries[1].Seq &&
+			detail.Deliveries[1].Seq < detail.Deliveries[2].Seq) {
 		t.Fatalf("fanout delivery order = %+v", detail.Deliveries)
 	}
 	seen := map[string]bool{}
@@ -283,8 +285,8 @@ func TestOutboxFanoutPagingSummariesAndCaps(t *testing.T) {
 		recipient := got.Deliveries[0].RecipientAuthSub
 		seen[recipient] = true
 		if got.DeliveriesHasMore {
-			if got.NextDeliveriesCursor == nil || got.NextDeliveriesCursor.Mode != "auth_sub" ||
-				got.NextDeliveriesCursor.AuthSub != recipient {
+			if got.NextDeliveriesCursor == nil ||
+				got.NextDeliveriesCursor.Seq != got.Deliveries[0].Seq {
 				t.Fatalf("fanout delivery cursor = %+v", got.NextDeliveriesCursor)
 			}
 			cursor = got.NextDeliveriesCursor
@@ -313,7 +315,7 @@ func TestOutboxFanoutPagingSummariesAndCaps(t *testing.T) {
 		}
 		seenJobs[got.EmailJobs[0].ID] = true
 		if got.EmailJobsHasMore {
-			if got.NextEmailJobsCursor == nil || got.NextEmailJobsCursor.Mode != "auth_sub" {
+			if got.NextEmailJobsCursor == nil || got.NextEmailJobsCursor.Seq <= 0 {
 				t.Fatalf("fanout job cursor = %+v", got.NextEmailJobsCursor)
 			}
 			jobCursor = got.NextEmailJobsCursor
@@ -326,9 +328,9 @@ func TestOutboxFanoutPagingSummariesAndCaps(t *testing.T) {
 	}
 	if _, err := s.GetOutboxDetail(ctx, "user:alice", OutboxDetailQuery{
 		MessageID: sent.Message.ID, DeliveriesLimit: 1, EmailJobsLimit: 1,
-		DeliveriesCursor: &OutboxCursorPosition{Mode: "created", CreatedAt: 1, ID: "x"},
+		DeliveriesCursor: &OutboxCursorPosition{Seq: 0},
 	}); !errors.Is(err, ErrInvalidCursor) {
-		t.Fatalf("fanout wrong-mode cursor = %v", err)
+		t.Fatalf("fanout zero-seq cursor = %v", err)
 	}
 
 	// Summary cap: 10,000 uses summaries; 10,001 omits all summary objects
@@ -337,7 +339,8 @@ func TestOutboxFanoutPagingSummariesAndCaps(t *testing.T) {
 		t.Fatalf("OutboxSummaryMaxRows = %d", OutboxSummaryMaxRows)
 	}
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE fanout_jobs SET target_count = 10001 WHERE message_id = ?`, sent.Message.ID); err != nil {
+		`UPDATE audiences SET target_count = 10001 WHERE id = (
+			SELECT audience_id FROM fanout_jobs WHERE message_id = ?)`, sent.Message.ID); err != nil {
 		t.Fatal(err)
 	}
 	large, err := s.GetOutboxDetail(ctx, "user:alice", OutboxDetailQuery{
@@ -351,7 +354,8 @@ func TestOutboxFanoutPagingSummariesAndCaps(t *testing.T) {
 		t.Fatalf("large fanout detail = %+v", large)
 	}
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE fanout_jobs SET target_count = 10000 WHERE message_id = ?`, sent.Message.ID); err != nil {
+		`UPDATE audiences SET target_count = 10000 WHERE id = (
+			SELECT audience_id FROM fanout_jobs WHERE message_id = ?)`, sent.Message.ID); err != nil {
 		t.Fatal(err)
 	}
 	atCap, err := s.GetOutboxDetail(ctx, "user:alice", OutboxDetailQuery{

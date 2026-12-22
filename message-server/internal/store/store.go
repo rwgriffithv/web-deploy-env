@@ -66,7 +66,8 @@ var schemaObjects = []string{
 	`CREATE INDEX idx_idempotency_tombstones_expires ON idempotency_tombstones(expires_at)`,
 
 	`CREATE TABLE deliveries (
-  id TEXT PRIMARY KEY,
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   recipient_auth_sub TEXT NOT NULL CHECK (length(recipient_auth_sub) BETWEEN 1 AND 128),
   state TEXT NOT NULL CHECK (state IN ('unread','read','archived')),
@@ -78,9 +79,9 @@ var schemaObjects = []string{
 ) STRICT`,
 	`CREATE UNIQUE INDEX uq_deliveries_message_recipient ON deliveries(message_id, recipient_auth_sub)`,
 	`CREATE INDEX idx_deliveries_recipient_state_created ON deliveries(recipient_auth_sub, state, created_at, id)`,
-	`CREATE INDEX idx_deliveries_message ON deliveries(message_id)`,
+	`CREATE INDEX idx_deliveries_recipient_seq ON deliveries(recipient_auth_sub, seq)`,
 	`CREATE INDEX idx_deliveries_recipient_message ON deliveries(recipient_auth_sub, message_id)`,
-	`CREATE INDEX idx_deliveries_message_recipient ON deliveries(message_id, recipient_auth_sub)`,
+	`CREATE INDEX idx_deliveries_message_seq ON deliveries(message_id, seq)`,
 	`CREATE INDEX idx_deliveries_message_state_deleted ON deliveries(message_id, state, deleted_at)`,
 
 	`CREATE TABLE email_jobs (
@@ -185,13 +186,75 @@ var schemaObjects = []string{
 ) STRICT`,
 	`CREATE INDEX idx_thread_members_auth_thread ON thread_members(auth_sub, thread_id)`,
 
+	`CREATE TABLE audiences (
+  id TEXT PRIMARY KEY,
+  source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
+  client_key TEXT CHECK (client_key IS NULL OR length(client_key) BETWEEN 1 AND 128),
+  kind TEXT NOT NULL CHECK (kind IN ('group','explicit')),
+  group_id TEXT REFERENCES groups(id) ON DELETE RESTRICT,
+  membership_version INTEGER CHECK (membership_version IS NULL OR membership_version >= 1),
+  state TEXT NOT NULL CHECK (state IN ('collecting','sealed','sent')),
+  target_count INTEGER CHECK (target_count IS NULL OR target_count BETWEEN 0 AND 1000000),
+  created_by_auth_sub TEXT NOT NULL CHECK (length(created_by_auth_sub) BETWEEN 1 AND 128),
+  created_at INTEGER NOT NULL,
+  sealed_at INTEGER,
+  sent_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  CHECK (updated_at >= created_at),
+  CHECK (
+    (kind = 'group'
+      AND client_key IS NULL
+      AND group_id IS NOT NULL
+      AND membership_version IS NOT NULL
+      AND state = 'sent'
+      AND target_count IS NOT NULL
+      AND target_count BETWEEN 1 AND 1000000
+      AND sealed_at IS NOT NULL
+      AND sent_at IS NOT NULL
+      AND sealed_at >= created_at
+      AND sent_at >= sealed_at)
+    OR
+    (kind = 'explicit'
+      AND group_id IS NULL
+      AND membership_version IS NULL
+      AND (
+        (state = 'collecting'
+          AND target_count IS NULL
+          AND sealed_at IS NULL
+          AND sent_at IS NULL)
+        OR (state = 'sealed'
+          AND target_count IS NOT NULL
+          AND target_count BETWEEN 0 AND 1000000
+          AND sealed_at IS NOT NULL
+          AND sealed_at >= created_at
+          AND sent_at IS NULL)
+        OR (state = 'sent'
+          AND target_count IS NOT NULL
+          AND target_count BETWEEN 1 AND 1000000
+          AND sealed_at IS NOT NULL
+          AND sealed_at >= created_at
+          AND sent_at IS NOT NULL
+          AND sent_at >= sealed_at)
+      ))
+  )
+) STRICT`,
+	`CREATE UNIQUE INDEX uq_audiences_source_creator_client ON audiences(source_app, created_by_auth_sub, client_key) WHERE client_key IS NOT NULL`,
+	`CREATE INDEX idx_audiences_group ON audiences(group_id) WHERE group_id IS NOT NULL`,
+	`CREATE INDEX idx_audiences_state_updated ON audiences(state, updated_at)`,
+	`CREATE INDEX idx_audiences_creator_state ON audiences(source_app, created_by_auth_sub, state)`,
+
+	`CREATE TABLE audience_entries (
+  audience_id TEXT NOT NULL REFERENCES audiences(id) ON DELETE CASCADE,
+  auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
+  added_at INTEGER NOT NULL,
+  PRIMARY KEY (audience_id, auth_sub)
+) STRICT`,
+
 	`CREATE TABLE fanout_jobs (
   message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-  group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE RESTRICT,
-  membership_version INTEGER NOT NULL CHECK (membership_version >= 1),
+  audience_id TEXT NOT NULL UNIQUE REFERENCES audiences(id) ON DELETE RESTRICT,
   cursor_auth_sub TEXT CHECK (cursor_auth_sub IS NULL OR length(cursor_auth_sub) BETWEEN 1 AND 128),
-  target_count INTEGER NOT NULL CHECK (target_count BETWEEN 1 AND 1000000),
-  delivered_count INTEGER NOT NULL DEFAULT 0 CHECK (delivered_count >= 0 AND delivered_count <= target_count),
+  delivered_count INTEGER NOT NULL DEFAULT 0 CHECK (delivered_count >= 0),
   state TEXT NOT NULL CHECK (state IN ('pending','sending','complete','failed')),
   attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   next_attempt_at INTEGER,
@@ -204,13 +267,14 @@ var schemaObjects = []string{
   completed_at INTEGER
 ) STRICT`,
 	`CREATE INDEX idx_fanout_jobs_state_next ON fanout_jobs(state, next_attempt_at)`,
-	`CREATE INDEX idx_fanout_jobs_group_state_version ON fanout_jobs(group_id, state, membership_version)`,
 	`CREATE INDEX idx_fanout_jobs_created ON fanout_jobs(created_at, message_id)`,
 }
 
 var schema = strings.Join(schemaObjects, ";\n") + ";\n"
 
 var expectedTables = []string{
+	"audience_entries",
+	"audiences",
 	"deliveries",
 	"email_addresses",
 	"email_jobs",
@@ -249,6 +313,7 @@ var (
 	ErrFanoutNotRetryable      = errors.New("fanout_not_retryable")
 	ErrFanoutBacklogFull       = errors.New("fanout_backlog_full")
 	ErrInvalidCursor           = errors.New("invalid_cursor")
+	ErrAudienceLimit           = errors.New("audience_limit")
 )
 
 type Store struct {

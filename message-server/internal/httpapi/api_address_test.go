@@ -270,7 +270,10 @@ func TestAddressWorkflowValidationCooldownConfirmAndPreferences(t *testing.T) {
 }
 
 func TestAddressEmailDisabledAndForwardStates(t *testing.T) {
-	disabled := newEnvWith(t, map[string]string{"MESSAGE_SMTP_HOST": "<unset>"})
+	disabled := newEnvWith(t, map[string]string{
+		"MESSAGE_SMTP_HOST": "<unset>",
+		"MESSAGE_SMTP_FROM": "<unset>",
+	})
 	alice := disabled.signAddress("alice")
 	response, payload := disabled.capability(t, http.MethodPut, "/message/api/v1/addresses", alice,
 		[]byte(`{"address":"alice@example.com","verificationUrl":"https://app.example/confirm"}`))

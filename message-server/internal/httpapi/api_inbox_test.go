@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -128,7 +129,13 @@ func TestInboxTransitionsOwnershipAndSoftDelete(t *testing.T) {
 		response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?"+query, aliceRead, nil)
 		wantError(t, response, payload, 400, "invalid_request")
 	}
-	validCursor := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x"}`))
+	validCursor, err := e.server.encodeInboxCursor(1)
+	if err != nil {
+		t.Fatalf("encode inbox cursor: %v", err)
+	}
+	if len(validCursor) > 1024 {
+		t.Fatalf("sealed inbox cursor length = %d, want <= 1024", len(validCursor))
+	}
 	badCursors := []string{
 		"not-base64!",
 		base64.RawURLEncoding.EncodeToString([]byte(`not-json`)),
@@ -136,17 +143,20 @@ func TestInboxTransitionsOwnershipAndSoftDelete(t *testing.T) {
 		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"outbox","createdAt":1,"id":"x"}`)),
 		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1}`)),
 		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":""}`)),
-		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":0,"id":"x"}`)),
 		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x","extra":true}`)),
 		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x"} {}`)),
+		// Legacy unsealed payloads are never decoded.
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x"}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","seq":1}`)),
+		validCursor[:len(validCursor)-1] + "A",
 	}
 	for _, cursor := range badCursors {
 		response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?cursor="+cursor, aliceRead, nil)
 		wantError(t, response, payload, 400, "invalid_cursor")
 	}
-	// A syntactically valid but far-future cursor simply yields no rows.
+	// A valid sealed cursor beyond the newest delivery simply yields no rows.
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?cursor="+validCursor, aliceRead, nil)
-	if response.StatusCode != http.StatusOK {
+	if response.StatusCode != http.StatusOK || len(decodeJSON(t, payload)["items"].([]any)) != 0 {
 		t.Fatalf("stale cursor = %d %s", response.StatusCode, payload)
 	}
 
@@ -336,6 +346,15 @@ func TestInboxAndOutboxKeysetPaginationOverHTTP(t *testing.T) {
 	page1 := decodeJSON(t, payload)
 	if len(page1["items"].([]any)) != 2 || page1["nextCursor"] == nil {
 		t.Fatalf("outbox page 1 = %s", payload)
+	}
+	sealedCursor := page1["nextCursor"].(string)
+	if len(sealedCursor) > 1024 {
+		t.Fatalf("outbox cursor length = %d, want <= 1024", len(sealedCursor))
+	}
+	if sealedBytes, err := base64.RawURLEncoding.DecodeString(sealedCursor); err != nil ||
+		strings.Contains(string(sealedBytes), `"route"`) ||
+		strings.Contains(string(sealedBytes), `"seq"`) {
+		t.Fatalf("outbox cursor leaked readable payload: %q, %v", sealedBytes, err)
 	}
 	_, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/outbox?limit=2&cursor="+page1["nextCursor"].(string), aliceOutbox, nil)

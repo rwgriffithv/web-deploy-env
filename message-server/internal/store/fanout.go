@@ -17,9 +17,13 @@ const (
 	FanoutLeaseSeconds = 120
 )
 
-// FanoutJob is one durable group-audience delivery job.
+// FanoutJob is one durable audience delivery job. Audience metadata (kind,
+// group, membership version, target count) is joined from audiences; GroupID
+// is empty and MembershipVersion is 0 for explicit audiences.
 type FanoutJob struct {
 	MessageID         string  `json:"messageId"`
+	AudienceID        string  `json:"-"`
+	AudienceKind      string  `json:"audienceKind"`
 	GroupID           string  `json:"groupId"`
 	MembershipVersion int     `json:"membershipVersion"`
 	CursorAuthSub     *string `json:"-"`
@@ -43,10 +47,12 @@ type FanoutJobCursor struct {
 	MessageID string
 }
 
-const fanoutJobColumns = `message_id, group_id, membership_version, cursor_auth_sub,
-	target_count, delivered_count, state, attempts, next_attempt_at,
-	leased_until, claim_token, last_error, created_at, updated_at,
-	failed_at, completed_at`
+const fanoutJobColumns = `fj.message_id, fj.cursor_auth_sub, fj.delivered_count,
+	fj.state, fj.attempts, fj.next_attempt_at, fj.leased_until, fj.claim_token,
+	fj.last_error, fj.created_at, fj.updated_at, fj.failed_at, fj.completed_at,
+	a.id, a.kind, COALESCE(a.group_id, ''), COALESCE(a.membership_version, 0), a.target_count`
+
+const fanoutJobFrom = `fanout_jobs fj JOIN audiences a ON a.id = fj.audience_id`
 
 func scanFanoutJob(row interface{ Scan(dest ...any) error }) (*FanoutJob, error) {
 	var (
@@ -60,10 +66,10 @@ func scanFanoutJob(row interface{ Scan(dest ...any) error }) (*FanoutJob, error)
 		completedAt   sql.NullInt64
 	)
 	if err := row.Scan(
-		&job.MessageID, &job.GroupID, &job.MembershipVersion, &cursorAuthSub,
-		&job.TargetCount, &job.DeliveredCount, &job.State, &job.Attempts,
-		&nextAttemptAt, &leasedUntil, &claimToken, &lastError,
+		&job.MessageID, &cursorAuthSub, &job.DeliveredCount, &job.State,
+		&job.Attempts, &nextAttemptAt, &leasedUntil, &claimToken, &lastError,
 		&job.CreatedAt, &job.UpdatedAt, &failedAt, &completedAt,
+		&job.AudienceID, &job.AudienceKind, &job.GroupID, &job.MembershipVersion, &job.TargetCount,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -91,7 +97,7 @@ func scanFanoutJob(row interface{ Scan(dest ...any) error }) (*FanoutJob, error)
 
 func getFanoutJobQ(ctx context.Context, q queryer, messageID string) (*FanoutJob, error) {
 	return scanFanoutJob(q.QueryRowContext(ctx,
-		`SELECT `+fanoutJobColumns+` FROM fanout_jobs WHERE message_id = ?`,
+		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+` WHERE fj.message_id = ?`,
 		messageID,
 	))
 }
@@ -110,8 +116,8 @@ func (s *Store) ReclaimExpiredFanoutJobs(ctx context.Context, now int64, maxAtte
 	}
 	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(ctx,
-		`SELECT `+fanoutJobColumns+` FROM fanout_jobs
-		 WHERE state = 'sending' AND (leased_until IS NULL OR leased_until <= ?)`,
+		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+`
+		 WHERE fj.state = 'sending' AND (fj.leased_until IS NULL OR fj.leased_until <= ?)`,
 		now,
 	)
 	if err != nil {
@@ -169,10 +175,10 @@ func (s *Store) ClaimNextFanoutJob(ctx context.Context, now int64, maxAttempts i
 	}
 	defer func() { _ = tx.Rollback() }()
 	job, err := scanFanoutJob(tx.QueryRowContext(ctx,
-		`SELECT `+fanoutJobColumns+` FROM fanout_jobs
-		 WHERE state = 'pending' AND next_attempt_at IS NOT NULL
-		   AND next_attempt_at <= ? AND attempts < ?
-		 ORDER BY next_attempt_at ASC, created_at ASC, message_id ASC LIMIT 1`,
+		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+`
+		 WHERE fj.state = 'pending' AND fj.next_attempt_at IS NOT NULL
+		   AND fj.next_attempt_at <= ? AND fj.attempts < ?
+		 ORDER BY fj.next_attempt_at ASC, fj.created_at ASC, fj.message_id ASC LIMIT 1`,
 		now, maxAttempts,
 	))
 	if err != nil {
@@ -201,7 +207,7 @@ func (s *Store) ClaimNextFanoutJob(ctx context.Context, now int64, maxAttempts i
 		return nil, nil
 	}
 	claimed, err := scanFanoutJob(tx.QueryRowContext(ctx,
-		`SELECT `+fanoutJobColumns+` FROM fanout_jobs WHERE message_id = ?`,
+		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+` WHERE fj.message_id = ?`,
 		job.MessageID,
 	))
 	if err != nil {
@@ -287,20 +293,34 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 		return result, err
 	}
 
-	rows, err := tx.QueryContext(ctx,
-		`SELECT gm.auth_sub
-		 FROM group_memberships gm
-		 WHERE gm.group_id = ?
-		   AND gm.added_version <= ?
-		   AND (gm.removed_version IS NULL OR gm.removed_version > ?)
-		   AND (? IS NULL OR gm.auth_sub > ?)
-		   AND (? IS NULL OR gm.auth_sub <> ?)
-		 ORDER BY gm.auth_sub ASC LIMIT ?`,
-		job.GroupID, job.MembershipVersion, job.MembershipVersion,
-		nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
-		nullString(ptrFromNullString(senderAuthSub)), nullString(ptrFromNullString(senderAuthSub)),
-		limit,
-	)
+	var rows *sql.Rows
+	if job.AudienceKind == AudienceKindGroup {
+		rows, err = tx.QueryContext(ctx,
+			`SELECT gm.auth_sub
+			 FROM group_memberships gm
+			 WHERE gm.group_id = ?
+			   AND gm.added_version <= ?
+			   AND (gm.removed_version IS NULL OR gm.removed_version > ?)
+			   AND (? IS NULL OR gm.auth_sub > ?)
+			   AND (? IS NULL OR gm.auth_sub <> ?)
+			 ORDER BY gm.auth_sub ASC LIMIT ?`,
+			job.GroupID, job.MembershipVersion, job.MembershipVersion,
+			nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
+			nullString(ptrFromNullString(senderAuthSub)), nullString(ptrFromNullString(senderAuthSub)),
+			limit,
+		)
+	} else {
+		rows, err = tx.QueryContext(ctx,
+			`SELECT ae.auth_sub
+			 FROM audience_entries ae
+			 WHERE ae.audience_id = ?
+			   AND (? IS NULL OR ae.auth_sub > ?)
+			 ORDER BY ae.auth_sub ASC LIMIT ?`,
+			job.AudienceID,
+			nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
+			limit,
+		)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -396,7 +416,8 @@ func ptrFromNullString(value sql.NullString) *string {
 	return &out
 }
 
-// RemainingFanoutSnapshot counts snapshot rows after the stored cursor.
+// RemainingFanoutSnapshot counts snapshot rows after the stored cursor for the
+// job's audience kind.
 func RemainingFanoutSnapshot(ctx context.Context, q queryer, job *FanoutJob) (int, error) {
 	var senderAuthSub sql.NullString
 	var forwardToEmail int
@@ -410,17 +431,28 @@ func RemainingFanoutSnapshot(ctx context.Context, q queryer, job *FanoutJob) (in
 		return 0, err
 	}
 	var count int
-	err := q.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM group_memberships gm
-		 WHERE gm.group_id = ?
-		   AND gm.added_version <= ?
-		   AND (gm.removed_version IS NULL OR gm.removed_version > ?)
-		   AND (? IS NULL OR gm.auth_sub > ?)
-		   AND (? IS NULL OR gm.auth_sub <> ?)`,
-		job.GroupID, job.MembershipVersion, job.MembershipVersion,
-		nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
-		nullString(ptrFromNullString(senderAuthSub)), nullString(ptrFromNullString(senderAuthSub)),
-	).Scan(&count)
+	var err error
+	if job.AudienceKind == AudienceKindGroup {
+		err = q.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM group_memberships gm
+			 WHERE gm.group_id = ?
+			   AND gm.added_version <= ?
+			   AND (gm.removed_version IS NULL OR gm.removed_version > ?)
+			   AND (? IS NULL OR gm.auth_sub > ?)
+			   AND (? IS NULL OR gm.auth_sub <> ?)`,
+			job.GroupID, job.MembershipVersion, job.MembershipVersion,
+			nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
+			nullString(ptrFromNullString(senderAuthSub)), nullString(ptrFromNullString(senderAuthSub)),
+		).Scan(&count)
+	} else {
+		err = q.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM audience_entries ae
+			 WHERE ae.audience_id = ?
+			   AND (? IS NULL OR ae.auth_sub > ?)`,
+			job.AudienceID,
+			nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
+		).Scan(&count)
+	}
 	return count, err
 }
 
@@ -460,6 +492,22 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 		return false, err
 	}
 	if remaining > 0 {
+		if job.DeliveredCount >= job.TargetCount {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE fanout_jobs
+				 SET state = 'failed', failed_at = ?, completed_at = NULL,
+				     leased_until = NULL, claim_token = NULL,
+				     last_error = 'target_mismatch', updated_at = ?
+				 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
+				now, now, messageID, claimToken,
+			); err != nil {
+				return false, err
+			}
+			if err := tx.Commit(); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
 		if err := tx.Commit(); err != nil {
 			return false, err
 		}
@@ -608,18 +656,18 @@ func (s *Store) ListFanoutJobs(ctx context.Context, state string, limit int, cur
 			state != FanoutStateComplete && state != FanoutStateFailed {
 			return nil, nil, ErrInvalidRequest
 		}
-		clauses = append(clauses, "state = ?")
+		clauses = append(clauses, "fj.state = ?")
 		args = append(args, state)
 	}
 	if cursor != nil {
-		clauses = append(clauses, "(created_at < ? OR (created_at = ? AND message_id < ?))")
+		clauses = append(clauses, "(fj.created_at < ? OR (fj.created_at = ? AND fj.message_id < ?))")
 		args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.MessageID)
 	}
 	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+fanoutJobColumns+` FROM fanout_jobs
+		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+`
 		 WHERE `+joinClauses(clauses)+`
-		 ORDER BY created_at DESC, message_id DESC LIMIT ?`,
+		 ORDER BY fj.created_at DESC, fj.message_id DESC LIMIT ?`,
 		args...,
 	)
 	if err != nil {

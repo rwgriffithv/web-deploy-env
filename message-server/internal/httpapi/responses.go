@@ -177,12 +177,14 @@ type threadParticipantsResponse struct {
 }
 
 type fanoutView struct {
-	State             string `json:"state"`
-	MembershipVersion int    `json:"membershipVersion"`
-	RecipientLimit    int    `json:"recipientLimit"`
-	TargetCount       int    `json:"targetCount"`
-	DeliveredCount    int    `json:"deliveredCount"`
-	Attempts          int    `json:"attempts"`
+	State             string  `json:"state"`
+	AudienceKind      string  `json:"audienceKind"`
+	GroupID           *string `json:"groupId,omitempty"`
+	MembershipVersion *int    `json:"membershipVersion,omitempty"`
+	RecipientLimit    int     `json:"recipientLimit"`
+	TargetCount       int     `json:"targetCount"`
+	DeliveredCount    int     `json:"deliveredCount"`
+	Attempts          int     `json:"attempts"`
 }
 
 type conversationResponse struct {
@@ -194,9 +196,10 @@ type conversationResponse struct {
 
 type fanoutAdminJob struct {
 	MessageID         string  `json:"messageId"`
-	GroupID           string  `json:"groupId"`
+	AudienceKind      string  `json:"audienceKind"`
+	GroupID           *string `json:"groupId,omitempty"`
 	State             string  `json:"state"`
-	MembershipVersion int     `json:"membershipVersion"`
+	MembershipVersion *int    `json:"membershipVersion,omitempty"`
 	TargetCount       int     `json:"targetCount"`
 	DeliveredCount    int     `json:"deliveredCount"`
 	Attempts          int     `json:"attempts"`

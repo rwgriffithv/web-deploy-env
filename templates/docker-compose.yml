@@ -24,6 +24,10 @@ networks:
     internal: false
   backend:
     internal: true
+  # Non-internal, single-service network for outbound SMTP from message only.
+  # No ports are published and no other service joins it.
+  egress:
+    internal: false
 
 services:
   # The Web Application
@@ -61,8 +65,8 @@ services:
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
       - SPEECH_SERVICE_URL=http://speech:${SPEECH_PORT:-8083}
       - MESSAGE_SERVICE_URL=http://message:${MESSAGE_PORT:-8084}
-      # Canonical public app origin used to build verification links.
-      - APP_ORIGIN=https://${DOMAIN}
+      # Shared canonical public origin used to build verification links.
+      - PUBLIC_ORIGIN=https://${DOMAIN}
       # Shared service tokens: forwarded explicitly instead of loading .env
       # into every container. The app calls all four backend services, so it
       # needs all four tokens.
@@ -229,8 +233,13 @@ services:
       # Backend-only auth base URL used for issuer discovery and JWKS.
       # Compose owns this value.
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
+      # Shared canonical public origin used to validate verification-link
+      # origins. Compose owns this value.
+      - PUBLIC_ORIGIN=https://${DOMAIN}
     networks:
       - backend
+      # Outbound SMTP only; egress has no published ports or other services.
+      - egress
     depends_on:
       auth:
         condition: service_healthy
@@ -271,7 +280,8 @@ services:
       - .env.speech
     environment:
       - SPEECH_PORT=${SPEECH_PORT:-8083}
-      - SPEECH_PUBLIC_ORIGIN=https://${DOMAIN}
+      # Shared canonical public origin for browser Origin checks.
+      - PUBLIC_ORIGIN=https://${DOMAIN}
       - SPEECH_AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
       - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
       - SPEECH_DATA_DIR=/app/data/speech

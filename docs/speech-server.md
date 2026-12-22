@@ -90,7 +90,7 @@ share one subject, client, and auth session); unreachable auth is
 `503 auth_unavailable`; a mismatched origin is `403 forbidden_origin`; and a
 server without its recognition dependencies is `503 recognition_unavailable`.
 Unsupported methods return `405 method_not_allowed`. `Origin`, when present,
-must exactly equal `SPEECH_PUBLIC_ORIGIN`; an absent header is accepted for
+must exactly equal `PUBLIC_ORIGIN`; an absent header is accepted for
 non-browser scripted clients (browsers always send one).
 
 The session cap is
@@ -474,8 +474,8 @@ Runtime configuration is environment-only and split by ownership:
 - `.env.speech` is loaded only by the speech container and supplies model
   paths, auth/JWKS, first-boot settings seeds, and the optional phrase-profile
   seed.
-- Compose supplies the public origin, backend auth URL, data paths, and the
-  database path.
+- Compose supplies the shared `PUBLIC_ORIGIN`, backend auth URL, data paths,
+  and the database path.
 
 The database at `SPEECH_DB_PATH` stores settings and phrase profiles only. It
 contains no audio, transcripts, TTS input text, sessions, or users. Speech
@@ -714,7 +714,7 @@ has only one active mode/ASR stream at a time.
   anonymous. Caddy is the only ingress and hides management and health paths.
   See the [Service Exposure Model](service-exposure.md).
 - `Origin`, when present on the recognition handshake, must exactly equal
-  `SPEECH_PUBLIC_ORIGIN`; an absent origin is accepted for non-browser scripted
+  `PUBLIC_ORIGIN`; an absent origin is accepted for non-browser scripted
   clients (browsers always send one). On synthesis, a present `Origin` must
   match; a missing origin is accepted for direct backend callers.
 - Capabilities are bearer tokens for a trusted same-origin browser. Apps mint

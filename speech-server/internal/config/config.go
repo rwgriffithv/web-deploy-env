@@ -168,7 +168,7 @@ func Load(env Env) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	publicOrigin, err := originEnv("SPEECH_PUBLIC_ORIGIN", stringEnv(env, "SPEECH_PUBLIC_ORIGIN", ""))
+	publicOrigin, err := originEnv("PUBLIC_ORIGIN", stringEnv(env, "PUBLIC_ORIGIN", ""))
 	if err != nil {
 		return Config{}, err
 	}

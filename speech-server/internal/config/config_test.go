@@ -14,7 +14,7 @@ func env(values map[string]string) Env {
 }
 
 func TestDefaults(t *testing.T) {
-	cfg, err := Load(env(map[string]string{"SPEECH_PUBLIC_ORIGIN": "https://example.test"}))
+	cfg, err := Load(env(map[string]string{"PUBLIC_ORIGIN": "https://example.test"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestDefaults(t *testing.T) {
 func TestPublicOriginRequired(t *testing.T) {
 	for name, values := range map[string]map[string]string{
 		"missing": {},
-		"empty":   {"SPEECH_PUBLIC_ORIGIN": "   "},
+		"empty":   {"PUBLIC_ORIGIN": "   "},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Load(env(values)); err == nil {
@@ -84,12 +84,12 @@ func TestOriginValidation(t *testing.T) {
 		"credentials": "https://user:pass@example.test",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Load(env(map[string]string{"SPEECH_PUBLIC_ORIGIN": value})); err == nil {
+			if _, err := Load(env(map[string]string{"PUBLIC_ORIGIN": value})); err == nil {
 				t.Fatal("expected an error")
 			}
 		})
 	}
-	cfg, err := Load(env(map[string]string{"SPEECH_PUBLIC_ORIGIN": " https://example.test/ "}))
+	cfg, err := Load(env(map[string]string{"PUBLIC_ORIGIN": " https://example.test/ "}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestOriginValidation(t *testing.T) {
 
 func TestJWKSDerivationAndOverride(t *testing.T) {
 	cfg, err := Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":    "https://example.test",
+		"PUBLIC_ORIGIN":           "https://example.test",
 		"SPEECH_AUTH_SERVICE_URL": "http://auth.internal:9000",
 	}))
 	if err != nil {
@@ -111,7 +111,7 @@ func TestJWKSDerivationAndOverride(t *testing.T) {
 	}
 
 	cfg, err = Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":    "https://example.test",
+		"PUBLIC_ORIGIN":           "https://example.test",
 		"SPEECH_AUTH_SERVICE_URL": "http://auth.internal:9000",
 		"SPEECH_AUTH_JWKS_URL":    "https://keys.example.test/jwks.json",
 	}))
@@ -128,9 +128,9 @@ func TestDBPathContainment(t *testing.T) {
 	dataDir := filepath.Join(base, "speech")
 
 	cfg, err := Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN": "https://example.test",
-		"SPEECH_DATA_DIR":      dataDir,
-		"SPEECH_DB_PATH":       filepath.Join(dataDir, "db", "speech.db"),
+		"PUBLIC_ORIGIN":   "https://example.test",
+		"SPEECH_DATA_DIR": dataDir,
+		"SPEECH_DB_PATH":  filepath.Join(dataDir, "db", "speech.db"),
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -147,9 +147,9 @@ func TestDBPathContainment(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Load(env(map[string]string{
-				"SPEECH_PUBLIC_ORIGIN": "https://example.test",
-				"SPEECH_DATA_DIR":      dataDir,
-				"SPEECH_DB_PATH":       dbPath,
+				"PUBLIC_ORIGIN":   "https://example.test",
+				"SPEECH_DATA_DIR": dataDir,
+				"SPEECH_DB_PATH":  dbPath,
 			})); err == nil {
 				t.Fatal("expected an error")
 			}
@@ -158,7 +158,7 @@ func TestDBPathContainment(t *testing.T) {
 }
 
 func TestInvalidValues(t *testing.T) {
-	base := map[string]string{"SPEECH_PUBLIC_ORIGIN": "https://example.test"}
+	base := map[string]string{"PUBLIC_ORIGIN": "https://example.test"}
 	for name, values := range map[string]map[string]string{
 		"port-zero":             {"SPEECH_PORT": "0"},
 		"port-too-large":        {"SPEECH_PORT": "70000"},
@@ -200,7 +200,7 @@ func TestInvalidValues(t *testing.T) {
 
 func TestSettingsSeeds(t *testing.T) {
 	cfg, err := Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":                    "https://example.test",
+		"PUBLIC_ORIGIN":                           "https://example.test",
 		"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS":      " 900 ",
 		"SPEECH_INTERRUPT_CONFIRM_SILENCE_MS":     "250",
 		"SPEECH_INTERRUPT_CONFIRM_BUDGET_PER_10S": "5",
@@ -229,7 +229,7 @@ func TestSettingsSeeds(t *testing.T) {
 }
 
 func TestProfilePhrasesUnsetVersusEmpty(t *testing.T) {
-	cfg, err := Load(env(map[string]string{"SPEECH_PUBLIC_ORIGIN": "https://example.test"}))
+	cfg, err := Load(env(map[string]string{"PUBLIC_ORIGIN": "https://example.test"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestProfilePhrasesUnsetVersusEmpty(t *testing.T) {
 	}
 
 	cfg, err = Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":          "https://example.test",
+		"PUBLIC_ORIGIN":                 "https://example.test",
 		"SPEECH_INTERRUPT_SEED_PHRASES": "",
 	}))
 	if err != nil {
@@ -249,7 +249,7 @@ func TestProfilePhrasesUnsetVersusEmpty(t *testing.T) {
 	}
 
 	cfg, err = Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":          "https://example.test",
+		"PUBLIC_ORIGIN":                 "https://example.test",
 		"SPEECH_INTERRUPT_SEED_PHRASES": "hey assistant",
 	}))
 	if err != nil {
@@ -263,7 +263,7 @@ func TestProfilePhrasesUnsetVersusEmpty(t *testing.T) {
 func TestExplicitValues(t *testing.T) {
 	base := t.TempDir()
 	cfg, err := Load(env(map[string]string{
-		"SPEECH_PUBLIC_ORIGIN":       "https://example.test",
+		"PUBLIC_ORIGIN":              "https://example.test",
 		"SPEECH_HOST":                "127.0.0.1",
 		"SPEECH_PORT":                " 9091 ",
 		"SPEECH_DATA_DIR":            filepath.Join(base, "data"),

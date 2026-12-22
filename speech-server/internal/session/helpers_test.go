@@ -24,7 +24,7 @@ func testSettings(t *testing.T, overrides map[string]string) *settings.Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	values := map[string]string{"SPEECH_PUBLIC_ORIGIN": "https://example.test"}
+	values := map[string]string{"PUBLIC_ORIGIN": "https://example.test"}
 	for key, value := range overrides {
 		values[key] = value
 	}

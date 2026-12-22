@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -459,10 +460,11 @@ func TestListInboxOutboxPaginationSameSecond(t *testing.T) {
 		}
 	}
 	seen := map[string]bool{}
-	var cursor *Cursor
+	var inboxCursor *SeqCursor
 	pages := 0
+	var lastSeq int64
 	for {
-		rows, next, err := s.ListInbox(ctx, "alice", "active", 50, cursor)
+		rows, next, err := s.ListInbox(ctx, "alice", "active", 50, inboxCursor)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -471,12 +473,22 @@ func TestListInboxOutboxPaginationSameSecond(t *testing.T) {
 			if seen[row.Delivery.ID] {
 				t.Fatalf("duplicate delivery %s", row.Delivery.ID)
 			}
+			if row.Delivery.Seq <= 0 {
+				t.Fatalf("delivery %s seq = %d", row.Delivery.ID, row.Delivery.Seq)
+			}
+			if lastSeq != 0 && row.Delivery.Seq >= lastSeq {
+				t.Fatalf("inbox seq order = %d then %d, want descending", lastSeq, row.Delivery.Seq)
+			}
+			lastSeq = row.Delivery.Seq
 			seen[row.Delivery.ID] = true
 		}
 		if next == nil {
 			break
 		}
-		cursor = next
+		if next.Seq <= 0 || next.Seq != lastSeq {
+			t.Fatalf("next inbox cursor = %+v, last seq = %d", next, lastSeq)
+		}
+		inboxCursor = next
 		if pages > 10 {
 			t.Fatal("pagination did not terminate")
 		}
@@ -487,9 +499,9 @@ func TestListInboxOutboxPaginationSameSecond(t *testing.T) {
 
 	// Outbox pagination for the sender (each message is unique via idempotency key).
 	seenMessages := map[string]bool{}
-	cursor = nil
+	var outboxCursor *Cursor
 	for {
-		messages, next, err := s.ListOutbox(ctx, "user:alice", 50, cursor)
+		messages, next, err := s.ListOutbox(ctx, "user:alice", 50, outboxCursor)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -502,10 +514,52 @@ func TestListInboxOutboxPaginationSameSecond(t *testing.T) {
 		if next == nil {
 			break
 		}
-		cursor = next
+		outboxCursor = next
 	}
 	if len(seenMessages) != 120 {
 		t.Fatalf("outbox seen = %d, want 120", len(seenMessages))
+	}
+}
+
+func TestInboxIndexServesSeqPagination(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	for _, query := range []string{
+		`EXPLAIN QUERY PLAN
+		 SELECT d.seq, d.id FROM deliveries d
+		 WHERE d.recipient_auth_sub = 'alice' AND d.deleted_at IS NULL
+		   AND d.state IN ('unread', 'read') AND d.seq < 100
+		 ORDER BY d.seq DESC LIMIT 51`,
+		`EXPLAIN QUERY PLAN
+		 SELECT d.seq, d.id FROM deliveries d
+		 WHERE d.recipient_auth_sub = 'alice' AND d.deleted_at IS NULL
+		 ORDER BY d.seq DESC LIMIT 51`,
+	} {
+		rows, err := s.db.QueryContext(ctx, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := ""
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan += detail + "\n"
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		_ = rows.Close()
+		if !strings.Contains(plan, "idx_deliveries_recipient_seq") {
+			t.Fatalf("inbox plan did not use seq index: %s", plan)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("inbox plan used a temporary sort: %s", plan)
+		}
 	}
 }
 

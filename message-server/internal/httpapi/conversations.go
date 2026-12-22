@@ -29,6 +29,7 @@ func (s *Server) conversationLimits(grant *authcap.SendGrant) store.Conversation
 		MaxGroupBatchRecipients:          s.settings.Get("max_group_batch_recipients"),
 		FanoutMaxPendingDeliveries:       s.settings.Get("fanout_max_pending_deliveries"),
 		FanoutMaxPendingJobsPerPrincipal: s.settings.Get("fanout_max_pending_jobs_per_principal"),
+		MaxOpenAudiencesPerPrincipal:     s.settings.Get("max_open_audiences_per_principal"),
 		EmailEnabled:                     s.cfg.SMTP.Enabled(),
 		Now:                              s.nowUnix(),
 	}
@@ -135,14 +136,21 @@ func conversationResponseFor(result *store.ConversationResult) conversationRespo
 		IdempotentReplay: result.Replay,
 	}
 	if result.Fanout != nil {
-		response.Fanout = &fanoutView{
-			State:             result.Fanout.State,
-			MembershipVersion: result.Fanout.MembershipVersion,
-			RecipientLimit:    result.Message.RecipientLimit,
-			TargetCount:       result.Fanout.TargetCount,
-			DeliveredCount:    result.Fanout.DeliveredCount,
-			Attempts:          result.Fanout.Attempts,
+		view := &fanoutView{
+			State:          result.Fanout.State,
+			AudienceKind:   result.Fanout.AudienceKind,
+			RecipientLimit: result.Message.RecipientLimit,
+			TargetCount:    result.Fanout.TargetCount,
+			DeliveredCount: result.Fanout.DeliveredCount,
+			Attempts:       result.Fanout.Attempts,
 		}
+		if result.Fanout.AudienceKind == store.AudienceKindGroup {
+			groupID := result.Fanout.GroupID
+			version := result.Fanout.MembershipVersion
+			view.GroupID = &groupID
+			view.MembershipVersion = &version
+		}
+		response.Fanout = view
 	}
 	return response
 }
@@ -162,14 +170,15 @@ func (s *Server) sendGroupMessage(w http.ResponseWriter, r *http.Request, id str
 		return err
 	}
 	var request groupMessageRequest
-	if err := decodeStrict(w, r, &request); err != nil {
+	fields, err := decodeStrictFields(w, r, &request)
+	if err != nil {
 		return err
 	}
-	if request.SourceApp != nil {
-		return apierr.New(400, "invalid_request")
+	if err := rejectPresentFields(fields, "sourceApp", "recipients"); err != nil {
+		return err
 	}
-	if len(request.Recipients) > 0 {
-		return apierr.New(400, "invalid_request")
+	if err := rejectNullFields(fields, "threadLabel"); err != nil {
+		return err
 	}
 	content, key, err := parseConversationContent(request.Kind, request.Subject,
 		request.Body, request.IdempotencyKey, request.Data, request.ActionURL,
@@ -230,7 +239,7 @@ type messagePageEnvelope struct {
 	NextCursor *string               `json:"nextCursor,omitempty"`
 }
 
-func boundedMessagePage(rows []store.MessageListRow, hasMore bool, route string) ([]messageItemResponse, *string) {
+func (s *Server) boundedMessagePage(rows []store.MessageListRow, hasMore bool, route string) ([]messageItemResponse, *string, error) {
 	items := []messageItemResponse{}
 	var next *string
 	for i, row := range rows {
@@ -238,27 +247,36 @@ func boundedMessagePage(rows []store.MessageListRow, hasMore bool, route string)
 		more := hasMore || i < len(rows)-1
 		var candidateNext *string
 		if more {
-			encoded := encodeCreatedCursor(route, store.Cursor{
+			encoded, err := s.encodeCreatedCursor(route, store.Cursor{
 				CreatedAt: row.Message.CreatedAt,
 				ID:        row.Message.ID,
 			})
+			if err != nil {
+				return nil, nil, err
+			}
 			candidateNext = &encoded
 		}
-		encoded, _ := json.Marshal(messagePageEnvelope{
+		encoded, err := json.Marshal(messagePageEnvelope{
 			Messages:   candidate,
 			NextCursor: candidateNext,
 		})
+		if err != nil {
+			return nil, nil, err
+		}
 		if len(encoded) > maxMessagePageBytes && len(items) > 0 {
 			break
 		}
 		items = candidate
 		next = candidateNext
 	}
-	return items, next
+	return items, next, nil
 }
 
 func (s *Server) writeGroupMessagePage(w http.ResponseWriter, rows []store.MessageListRow, hasMore bool) error {
-	items, next := boundedMessagePage(rows, hasMore, "group_messages")
+	items, next, err := s.boundedMessagePage(rows, hasMore, "group_messages")
+	if err != nil {
+		return err
+	}
 	s.writeJSON(w, http.StatusOK, groupMessagesResponse{
 		Messages:   items,
 		NextCursor: next,
@@ -267,7 +285,10 @@ func (s *Server) writeGroupMessagePage(w http.ResponseWriter, rows []store.Messa
 }
 
 func (s *Server) writeThreadMessagePage(w http.ResponseWriter, rows []store.MessageListRow, hasMore bool) error {
-	items, next := boundedMessagePage(rows, hasMore, "thread_messages")
+	items, next, err := s.boundedMessagePage(rows, hasMore, "thread_messages")
+	if err != nil {
+		return err
+	}
 	s.writeJSON(w, http.StatusOK, threadMessagesResponse{
 		Messages:   items,
 		NextCursor: next,
