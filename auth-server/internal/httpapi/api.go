@@ -99,27 +99,60 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) error {
 	query := r.URL.Query()
-	q := strings.TrimSpace(query.Get("q"))
-	if len(q) > 128 {
-		q = q[:128]
+	if hasDuplicateUserListParams(query) {
+		return apierr.New(400, "invalid_request")
 	}
-	username := strings.TrimSpace(query.Get("username"))
+	deleted := query.Get("deleted") == "true"
+	var cursor *store.UserCursor
+	if queryHas(query, "cursor") {
+		if queryHas(query, "offset") || queryHas(query, "q") || queryHas(query, "username") {
+			return apierr.New(400, "invalid_request")
+		}
+		parsed, err := decodeUserCursor(query.Get("cursor"), deleted)
+		if err != nil {
+			return apierr.New(400, "invalid_cursor")
+		}
+		cursor = &store.UserCursor{At: parsed.At, Sub: parsed.Sub}
+	}
+	limit := intQuery(query.Get("limit"), 50, 1, 200)
+	offset := 0
+	q := ""
+	username := ""
+	if cursor == nil {
+		q = strings.TrimSpace(query.Get("q"))
+		if len(q) > 128 {
+			q = q[:128]
+		}
+		username = strings.TrimSpace(query.Get("username"))
+		offset = intQuery(query.Get("offset"), 0, 0, maxPaginateOffset)
+	}
 	options := store.ListUsersOptions{
-		Q: q, Username: username,
-		Deleted: query.Get("deleted") == "true",
-		Limit:   intQuery(query.Get("limit"), 50, 1, 200),
-		Offset:  intQuery(query.Get("offset"), 0, 0, maxPaginateOffset),
+		Q: q, Username: username, Deleted: deleted,
+		Limit: limit + 1, Offset: offset, Cursor: cursor,
 	}
 	items, err := s.db.ListUsers(r.Context(), options)
 	if err != nil {
 		return err
+	}
+	nextCursor := ""
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[limit-1]
+		cursorValue, err := userCursorFromIdentity(last, deleted)
+		if err != nil {
+			return err
+		}
+		nextCursor, err = encodeUserCursor(cursorValue)
+		if err != nil {
+			return err
+		}
 	}
 	total, err := s.db.CountMatchingUsers(r.Context(), options)
 	if err != nil {
 		return err
 	}
 	s.writeJSON(w, 200, identityListResponse{
-		Items: items, Total: total, Limit: options.Limit, Offset: options.Offset,
+		Items: items, Total: total, Limit: limit, Offset: offset, NextCursor: nextCursor,
 	})
 	return nil
 }

@@ -449,7 +449,7 @@ bounded by TTL or the verifier's explicit cache policy.
 
 ```
 POST   /admin/users                         create
-GET    /admin/users                         list (?limit=&offset=&q=&username=&deleted=true)
+GET    /admin/users                         list (?limit=&offset=&cursor=&q=&username=&deleted=true)
 GET    /admin/users/{sub}                   read
 PATCH  /admin/users/{sub}                   {username?, name?, isActive?}
 DELETE /admin/users/{sub}                   soft-delete (?purge=true hard-deletes)
@@ -458,6 +458,46 @@ POST   /admin/users/{sub}/ban               {durationSeconds, reason?}
 POST   /admin/users/{sub}/unban             lift a ban
 POST   /admin/users/{sub}/password          admin reset; revokes sessions only when changed
 ```
+
+#### Admin users keyset pagination
+
+`GET /admin/users` keeps the existing offset parameters (`limit`, `offset`,
+`q`, `username`, `deleted`) and adds an optional opaque `cursor` for stable
+keyset scans. The cursor is unsigned base64url JSON (no new secret) and never
+changes authorization; the route still requires the management token.
+
+- **Raw presence is checked before defaults.** Any duplicate `cursor`, `offset`,
+  `q`, `username`, `deleted`, or `limit` query parameter returns
+  `400 {"error":"invalid_request"}`. `cursor` is mutually exclusive with
+  `offset`, `q`, and `username`, including `offset=0` and empty values such as
+  `offset=`, `q=`, or `username=` (`400 invalid_request`).
+- **Cursor shape.** Strict unpadded base64url JSON
+  `{"v":1,"deleted":bool,"at":positiveUnixSeconds,"sub":"..."}`, maximum
+  **1,024 characters**. It must have exactly those four fields and no extras or
+  duplicate JSON keys; `sub` must be 1–128 visible characters (valid UTF-8,
+  printable non-space), and `deleted` must match the effective
+  `deleted=true` mode. Empty, malformed, non-canonical, oversized, wrong-mode,
+  or invalid-field cursors return `400 {"error":"invalid_cursor"}`. Generated
+  `nextCursor` values are checked against the same bound.
+- **Ordering and keyset.** Active listings order by `(created_at DESC, sub
+  DESC)`; deleted listings order by `(deleted_at DESC, sub DESC)`. Cursor
+  predicates compare the full `(timestamp, sub)` pair, so ties are never
+  skipped or duplicated. The service fetches `limit + 1` rows and derives
+  `nextCursor` from the last returned row only. The response keeps
+  `{items,total,limit,offset}` and adds `nextCursor` only when more rows exist.
+  Cursor pages return `offset` 0; `total` is the filter-only count (stable
+  across cursor pages while the filter/data set is unchanged).
+- **Snapshot caveats.** Active scans treat `created_at/sub` as immutable
+  ordering keys: accounts created after a scan starts sort before the cursor
+  and are not visited, deleted accounts disappear, and a restored older account
+  may sort past the cursor and appear on a later page. In deleted mode
+  `deleted_at` is mutable: a row re-deleted or otherwise moved to a newer
+  timestamp sorts before the cursor and can be missed, while a key moved past
+  the cursor can reappear. `total` can drift with such churn.
+- **Compatibility.** Existing offset callers and UI keep working unchanged
+  (including defaulted `limit`/`offset` behavior and empty offset-query
+  values); offset pages return the same page shape plus optional `nextCursor`
+  when more rows remain. This feature adds no auth schema version or secret.
 
 Creation rules: `username` is 3–254 chars (`[A-Za-z0-9._@+-]`, unique
 case-insensitively; email-shaped values are allowed), `name` is 1–128 chars,
@@ -570,20 +610,48 @@ outstanding JWTs; existing sessions can mint new tokens once a key exists.
 There is no in-app migration, no compatibility read, and no dual schema. This
 is an initialization guard per the toolkit's migration policy.
 
-Reset runbook (destructive: auth identities and app roles keyed by `sub` are
-lost):
+Reset runbook (destructive: auth identities, sessions, capability contracts, and
+app rows keyed by the old `sub` values are lost):
 
 1. Back up the deployment (`./backup.sh`), including `data/auth/db` and
-   `data/auth/keys`.
+   `data/auth/keys`, if anything must be preserved outside this app. No
+   in-place migration or compatibility path exists.
 2. Stop the deployment (`./down.sh`).
-3. Move or remove `HOST_AUTH_DATA_DIR`.
-4. Run `./deploy.sh` (or start auth, media, speech, and message and run the seed job) so
-   auth initializes a fresh database and key set and the seed registers the
-   first-party client, capability contracts, and configured admin.
-5. Reconcile app-owned data keyed by `auth_sub` (for example `user_roles`) for
-   the recreated accounts.
+3. Move or remove `HOST_AUTH_DATA_DIR` (this wipes the auth contract/purpose
+   registry, users, sessions, and signing keys). Destroyed keys cannot validate
+   old tokens, and no old purpose definitions (`message_read`,
+   `message_address`, or a `message_group_manage` schema containing `all`)
+   survive the reset.
+4. Delete every auth-subject-keyed app row (for example `user_roles`,
+   `verified_identities`, message identity/backup/wrap/prepared-send rows) or
+   reset the app database; new accounts receive new `sub` values, so old
+   identities and E2EE material cannot be retained. Preserve only
+   non-auth-keyed settings such as `site_config` if desired. Also reset
+   message data when its schema changed (see `message-server.md`).
+5. Redeploy the updated seed, auth, message, and app together (`./deploy.sh`,
+   or start auth, media, speech, and message and run the seed job). Auth
+   initializes a fresh database and key set; the seed registers the first-party
+   client, the updated admin, and the bumped message capability contract with
+   purposes `message_box`, `message_send`, `message_notifications`, and
+   `message_group_manage` (`owned` only). The auth service stores purpose
+   definitions and claim schemas generically; the message service owns the
+   contract version bump and the seed validates and copies it. There is no
+   alias for `message_read` or `message_address`, no aliasing/transition path,
+   and old names/cross-user `all` claims are rejected after reset;
+   `message_box` `group_scope="all"` remains valid for admin read-only
+   visibility.
+6. Reconcile or recreate app-owned data keyed by the new `auth_sub` values
+   (roles, initial users, and test accounts) and verify the purpose registry
+   contains no old purpose names or group-manage `all` enum.
+7. Verify the reset is complete before traffic: `GET /auth/api/v1/admin/stats`
+   and `/admin/capability-purposes` show fresh counts/definitions, and existing
+   sessions/tokens fail closed. Rolling back requires matching fresh auth data;
+   restoring an old auth database alongside bumped contracts is unsupported.
 
 An identity-preserving migration is future operator tooling, not startup logic.
+The auth database schema itself remains `PRAGMA user_version = 1`; this reset is
+required for the contract/data cutover, not by an auth schema change, and adds
+no new auth secret.
 
 ## Recommended app integration
 
@@ -620,10 +688,15 @@ An identity-preserving migration is future operator tooling, not startup logic.
     purpose definitions and exposes them on a management endpoint. The seed
     copies absent purposes through auth's management API, fails on drift, and
     unions in each app's minter. Media's contract is the worked example.
-    Message publishes four purposes (`message_read`, `message_send`,
-    `message_address`, `message_group_manage`); the seed registers absent
-    purposes and fails closed on message-owned drift. Exact schemas live in
-    [Message Server](message-server.md#purpose-registration).
+    Message publishes the bumped contract with four purposes: `message_box`
+    (renamed from `message_read`; `group_scope="all"` remains live for admin
+    read-only visibility), `message_send`, `message_notifications` (renamed
+    from `message_address`), and `message_group_manage` (`owned` only; the
+    `all` scope is removed). The seed registers absent purposes and fails
+    closed on message-owned drift. Old purpose names are not accepted or
+    aliased after the destructive auth contract/data reset described below;
+    the auth service never stores the message contract version itself. Exact
+    schemas live in [Message Server](message-server.md#purpose-registration).
 11. **Session UI:** list/revoke by public session id; show client, created,
     last seen, idle/absolute expiry, and the current marker. Admin routes can
     list/revoke another user's sessions.

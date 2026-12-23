@@ -37,10 +37,11 @@ type bannedLoginResponse struct {
 }
 
 type identityListResponse struct {
-	Items  []store.IdentityUser `json:"items"`
-	Total  int                  `json:"total"`
-	Limit  int                  `json:"limit"`
-	Offset int                  `json:"offset"`
+	Items      []store.IdentityUser `json:"items"`
+	Total      int                  `json:"total"`
+	Limit      int                  `json:"limit"`
+	Offset     int                  `json:"offset"`
+	NextCursor string               `json:"nextCursor,omitempty"`
 }
 
 type accountTokenListResponse struct {

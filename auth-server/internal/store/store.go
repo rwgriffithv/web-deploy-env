@@ -212,12 +212,21 @@ type NewUser struct {
 	PasswordHash string
 }
 
+// UserCursor is the keyset position of the last user returned by an admin
+// listing. At is created_at for active listings and deleted_at for deleted
+// listings.
+type UserCursor struct {
+	At  int64
+	Sub string
+}
+
 type ListUsersOptions struct {
 	Limit    int
 	Offset   int
 	Q        string
 	Username string
 	Deleted  bool
+	Cursor   *UserCursor
 }
 
 type Store struct {
@@ -408,15 +417,23 @@ func escapeLike(value string) string {
 func (s *Store) ListUsers(ctx context.Context, options ListUsersOptions) ([]IdentityUser, error) {
 	where, args := userFilter(options)
 	order := "created_at DESC"
+	cursorColumn := "created_at"
 	if options.Deleted {
 		order = "deleted_at DESC"
+		cursorColumn = "deleted_at"
 	}
-	args = append(args, options.Limit, options.Offset)
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+userColumns+` FROM users WHERE `+where+`
-		 ORDER BY `+order+`, sub DESC LIMIT ? OFFSET ?`,
-		args...,
-	)
+	query := `SELECT ` + userColumns + ` FROM users WHERE ` + where
+	if options.Cursor != nil {
+		query += ` AND (` + cursorColumn + ` < ? OR (` + cursorColumn + ` = ? AND sub < ?))`
+		args = append(args, options.Cursor.At, options.Cursor.At, options.Cursor.Sub)
+	}
+	query += ` ORDER BY ` + order + `, sub DESC LIMIT ?`
+	args = append(args, options.Limit)
+	if options.Cursor == nil {
+		query += ` OFFSET ?`
+		args = append(args, options.Offset)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
