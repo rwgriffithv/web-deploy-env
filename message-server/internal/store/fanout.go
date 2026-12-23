@@ -282,15 +282,19 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 	}
 
 	var senderAuthSub sql.NullString
-	var forwardToEmail int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT sender_auth_sub, forward_to_email FROM messages WHERE id = ?`,
+		`SELECT sender_auth_sub FROM messages WHERE id = ?`,
 		messageID,
-	).Scan(&senderAuthSub, &forwardToEmail); err != nil {
+	).Scan(&senderAuthSub); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return result, ErrNotFound
 		}
 		return result, err
+	}
+	messageForNotify := &Message{ID: messageID}
+	if senderAuthSub.Valid {
+		value := senderAuthSub.String
+		messageForNotify.SenderAuthSub = &value
 	}
 
 	var rows *sql.Rows
@@ -368,17 +372,7 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 			continue
 		}
 		inserted++
-		if forwardToEmail != 1 {
-			continue
-		}
-		job, err := prepareForwardJobForDelivery(ctx, tx, recipient, deliveryID, now, emailEnabled)
-		if err != nil {
-			return result, err
-		}
-		if job == nil {
-			continue
-		}
-		if err := insertEmailJobIgnoreConflict(ctx, tx, *job); err != nil {
+		if err := prepareNotificationJob(ctx, tx, messageForNotify, deliveryID, recipient, now, emailEnabled); err != nil {
 			return result, err
 		}
 	}
@@ -420,11 +414,10 @@ func ptrFromNullString(value sql.NullString) *string {
 // job's audience kind.
 func RemainingFanoutSnapshot(ctx context.Context, q queryer, job *FanoutJob) (int, error) {
 	var senderAuthSub sql.NullString
-	var forwardToEmail int
 	if err := q.QueryRowContext(ctx,
-		`SELECT sender_auth_sub, forward_to_email FROM messages WHERE id = ?`,
+		`SELECT sender_auth_sub FROM messages WHERE id = ?`,
 		job.MessageID,
-	).Scan(&senderAuthSub, &forwardToEmail); err != nil {
+	).Scan(&senderAuthSub); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, ErrNotFound
 		}
@@ -580,48 +573,6 @@ func (s *Store) RetryOrFailFanoutJob(ctx context.Context, messageID, claimToken,
 	return state, nil
 }
 
-// RetryFailedFanoutJob is the admin-only failed -> pending transition bounded
-// by the failed retention window.
-func (s *Store) RetryFailedFanoutJob(ctx context.Context, messageID string, retentionDays int, now int64) (*FanoutJob, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	job, err := getFanoutJobQ(ctx, tx, messageID)
-	if err != nil {
-		return nil, err
-	}
-	if job == nil {
-		return nil, ErrNotFound
-	}
-	if job.State != FanoutStateFailed || job.FailedAt == nil {
-		return nil, ErrFanoutNotRetryable
-	}
-	retention := int64(retentionDays) * 86400
-	if now > *job.FailedAt+retention {
-		return nil, ErrFanoutNotRetryable
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE fanout_jobs
-		 SET state = 'pending', attempts = 0, next_attempt_at = ?,
-		     leased_until = NULL, claim_token = NULL, last_error = NULL,
-		     failed_at = NULL, updated_at = ?
-		 WHERE message_id = ? AND state = 'failed'`,
-		now, now, messageID,
-	); err != nil {
-		return nil, err
-	}
-	updated, err := getFanoutJobQ(ctx, tx, messageID)
-	if err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return updated, nil
-}
-
 // ReleaseFanoutJob returns an unfinished claimed job to pending for normal
 // bounded continuation without consuming a retry attempt.
 func (s *Store) ReleaseFanoutJob(ctx context.Context, messageID, claimToken string, nextAttemptAt, now int64) error {
@@ -705,8 +656,8 @@ func joinClauses(clauses []string) string {
 	return out
 }
 
-// insertEmailJobIgnoreConflict inserts a forward job without failing when a
-// job already exists for the delivery (fan-out retries).
+// insertEmailJobIgnoreConflict inserts a notification job without failing when
+// a job already exists for the delivery (fan-out retries).
 func insertEmailJobIgnoreConflict(ctx context.Context, tx *sql.Tx, job EmailJob) error {
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO email_jobs

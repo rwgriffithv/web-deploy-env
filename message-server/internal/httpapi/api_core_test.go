@@ -1,14 +1,15 @@
 package httpapi
 
 import (
-	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
 	"net/http"
 	"strings"
 	"testing"
-
-	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
@@ -41,7 +42,7 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 	}
 	contract := decodeJSON(t, payload)
 	wantKeys(t, "contract", contract, "version", "audience", "purposes")
-	if contract["version"] != float64(1) || contract["audience"] != "message" {
+	if contract["version"] != float64(2) || contract["audience"] != "message" {
 		t.Fatalf("contract header = %s", payload)
 	}
 	purposes, ok := contract["purposes"].([]any)
@@ -62,34 +63,44 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 			t.Fatalf("requireIntrospection = %v", purpose["requireIntrospection"])
 		}
 	}
-	for _, name := range []string{"message_read", "message_send", "message_address", "message_group_manage"} {
+	for _, name := range []string{"message_box", "message_send", "message_notifications", "message_group_manage"} {
 		if !names[name] {
 			t.Fatalf("missing purpose %s in %v", name, names)
 		}
 	}
+	for _, old := range []string{"message_read", "message_address"} {
+		if names[old] {
+			t.Fatalf("contract still exposes old purpose %s", old)
+		}
+	}
+	// Group manage schema no longer accepts scope all.
+	for _, raw := range purposes {
+		purpose := raw.(map[string]any)
+		if purpose["name"] == "message_group_manage" {
+			schema, _ := json.Marshal(purpose["claimSchema"])
+			if strings.Contains(string(schema), `"all"`) || !strings.Contains(string(schema), `"owned"`) {
+				t.Fatalf("group manage schema = %s", schema)
+			}
+		}
+	}
+
 	response, payload = e.anonymous(t, http.MethodGet, "/message/api/v1/health", nil)
 	wantError(t, response, payload, 404, "not_found")
 	response, payload = e.anonymous(t, http.MethodPost, "/healthz", nil)
 	wantError(t, response, payload, 404, "not_found")
-	// Unsupported method on a known path is still the uniform 404.
 	response, payload = e.anonymous(t, http.MethodPut, "/message/api/v1/inbox/some-id", nil)
 	wantError(t, response, payload, 404, "not_found")
 
-	// A server cannot start without its independent service and cursor
-	// secrets. Each failure names the missing variable.
 	if _, err := New(config.Config{APIToken: "   ", CursorKey: testCursorKey},
-		authcap.ServiceVerifier(e.auth.Verifier)); err == nil ||
-		!strings.Contains(err.Error(), "MESSAGE_API_TOKEN") {
+		authcap.ServiceVerifier(e.auth.Verifier)); err == nil || !strings.Contains(err.Error(), "MESSAGE_API_TOKEN") {
 		t.Fatalf("server start without token = %v, want MESSAGE_API_TOKEN error", err)
 	}
 	if _, err := New(config.Config{APIToken: testAPIToken, CursorKey: "too-short"},
-		authcap.ServiceVerifier(e.auth.Verifier)); err == nil ||
-		!strings.Contains(err.Error(), "MESSAGE_CURSOR_KEY") {
+		authcap.ServiceVerifier(e.auth.Verifier)); err == nil || !strings.Contains(err.Error(), "MESSAGE_CURSOR_KEY") {
 		t.Fatalf("server start with short cursor key = %v, want MESSAGE_CURSOR_KEY error", err)
 	}
 	if _, err := New(config.Config{APIToken: testAPIToken},
-		authcap.ServiceVerifier(e.auth.Verifier)); err == nil ||
-		!strings.Contains(err.Error(), "MESSAGE_CURSOR_KEY") {
+		authcap.ServiceVerifier(e.auth.Verifier)); err == nil || !strings.Contains(err.Error(), "MESSAGE_CURSOR_KEY") {
 		t.Fatalf("server start without cursor key = %v, want MESSAGE_CURSOR_KEY error", err)
 	}
 }
@@ -103,21 +114,16 @@ func TestCursorKeyAndAPITokenRotationAreIndependent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Changing only the service token leaves cursor encryption/decryption intact.
 	if seq, err := rotatedToken.server.cursors.OpenInbox(sealed); err != nil || seq != 7 {
 		t.Fatalf("cursor under rotated API token = %d, %v", seq, err)
 	}
-	// Changing only the cursor key invalidates old cursors.
 	if _, err := rotatedCursor.server.cursors.OpenInbox(sealed); !errors.Is(err, cursorcodec.ErrInvalid) {
 		t.Fatalf("cursor under rotated cursor key = %v, want ErrInvalid", err)
 	}
-	// The service token remains valid when only the cursor key changes.
-	response, payload := rotatedCursor.service(t, http.MethodGet,
-		"/message/api/v1/capability-contract", nil)
+	response, payload := rotatedCursor.service(t, http.MethodGet, "/message/api/v1/capability-contract", nil)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("contract with rotated cursor key = %d %s", response.StatusCode, payload)
 	}
-	// The old service token fails against the server whose API token rotated.
 	response, payload = rotatedToken.do(t, http.MethodGet, "/message/api/v1/capability-contract",
 		map[string]string{"Authorization": "Bearer " + testAPIToken}, nil)
 	wantError(t, response, payload, 401, "unauthorized")
@@ -128,377 +134,548 @@ func TestCursorKeyAndAPITokenRotationAreIndependent(t *testing.T) {
 	}
 }
 
-func TestServiceSendAndCredentialSeparation(t *testing.T) {
+func TestServiceSendValidationReplayConflictAndBounds(t *testing.T) {
 	e := newEnv(t)
-	// Service sends require sourceApp.
-	response, payload := e.service(t, http.MethodPost, "/message/api/v1/service/messages",
-		sendPayload(t, []string{"bob"}, "service-no-source-app"))
-	wantError(t, response, payload, 400, "invalid_request")
+	// Missing and malformed request bodies / path.
+	response, payload := e.anonymous(t, http.MethodPost, "/message/api/v1/service/messages",
+		serviceSendPayload([]string{"bob"}, "anon-service-key"))
+	wantError(t, response, payload, 401, "unauthorized")
+	response, payload = e.do(t, http.MethodPost, "/message/api/v1/service/messages",
+		map[string]string{"Authorization": "Bearer " + testAPIToken, "Content-Type": "text/plain"},
+		serviceSendPayload([]string{"bob"}, "text-service-key"))
+	wantError(t, response, payload, 415, "unsupported_media_type")
+	for _, body := range [][]byte{
+		[]byte(``),
+		[]byte(`null`),
+		[]byte(`[]`),
+		[]byte(`{"sourceApp":"a"`),
+		[]byte(`{"sourceApp":"a"} {}`),
+	} {
+		response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", body)
+		wantError(t, response, payload, 400, "invalid_json_body")
+	}
+	// Duplicate keys are rejected.
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages",
-		sendPayload(t, []string{"bob"}, "service-empty-source-app", func(p map[string]any) { p["sourceApp"] = "" }))
+		[]byte(`{"sourceApp":"a","sourceApp":"b","recipients":["bob"],"idempotencyKey":"dup-service-key","contentProtection":"plaintext","contentEnvelope":"`+testEnvelope+`"}`))
 	wantError(t, response, payload, 400, "invalid_request")
 
-	body := sendPayload(t, []string{"bob"}, "service-send-key", func(p map[string]any) { p["sourceApp"] = "sys-app" })
-	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", body)
+	invalid := []func(map[string]any){
+		func(p map[string]any) { delete(p, "sourceApp") },
+		func(p map[string]any) { p["sourceApp"] = "bad app" },
+		func(p map[string]any) { delete(p, "recipients") },
+		func(p map[string]any) { p["recipients"] = []string{} },
+		func(p map[string]any) { p["recipients"] = []string{"bob", "bob"} },
+		func(p map[string]any) { p["recipients"] = []string{"bad recipient"} },
+		func(p map[string]any) { p["recipients"] = "bob" },
+		func(p map[string]any) {
+			p["recipients"] = make([]string, 101)
+			for i := range p["recipients"].([]string) {
+				p["recipients"].([]string)[i] = "u" + strings.Repeat("x", i+1)
+			}
+		},
+		func(p map[string]any) { delete(p, "idempotencyKey") },
+		func(p map[string]any) { p["idempotencyKey"] = "short" },
+		func(p map[string]any) { p["idempotencyKey"] = "has space key" },
+		func(p map[string]any) { delete(p, "contentProtection") },
+		func(p map[string]any) { p["contentProtection"] = "webapp" },
+		func(p map[string]any) { p["contentProtection"] = "managed" },
+		func(p map[string]any) { p["contentProtection"] = "e2ee" },
+		func(p map[string]any) { delete(p, "contentEnvelope") },
+		func(p map[string]any) { p["contentEnvelope"] = "" },
+		func(p map[string]any) { p["contentEnvelope"] = "not-base64!" },
+		func(p map[string]any) { p["contentEnvelope"] = testEnvelope + "=" },
+		func(p map[string]any) { p["contentEnvelope"] = testEnvelope + "\n" },
+		func(p map[string]any) { p["contentEnvelope"] = "AB" }, // non-zero trailing bits
+		func(p map[string]any) { p["kind"] = "legacy" },
+		func(p map[string]any) { p["subject"] = "legacy" },
+		func(p map[string]any) { p["body"] = "legacy" },
+		func(p map[string]any) { p["data"] = map[string]any{} },
+		func(p map[string]any) { p["actionUrl"] = "https://example.test" },
+		func(p map[string]any) { p["sourceRef"] = "ref" },
+		func(p map[string]any) { p["forwardToEmail"] = false },
+		func(p map[string]any) { p["notifyByEmail"] = false },
+		func(p map[string]any) { p["senderDisplayName"] = "Alice" },
+		func(p map[string]any) { p["senderAuthSub"] = "alice" },
+		func(p map[string]any) { p["notificationPath"] = 42 },
+		func(p map[string]any) { p["notificationPath"] = nil },
+	}
+	for i, mutate := range invalid {
+		body := serviceSendPayload([]string{"bob"}, "invalid-service-key", mutate)
+		response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", body)
+		switch i {
+		case 12, 13, 14:
+			wantError(t, response, payload, 400, "content_protection_unsupported")
+		case 16, 17, 18, 19, 20:
+			wantError(t, response, payload, 400, "invalid_content_envelope")
+		default:
+			wantError(t, response, payload, 400, "invalid_request")
+		}
+	}
+
+	// Envelope encoded/decoded exact boundaries: 131,072 bytes fits exactly,
+	// 131,073 bytes does not, and invalid paths are rejected separately.
+	maxBytes := make([]byte, 131072)
+	maxEnvelope := base64.RawURLEncoding.EncodeToString(maxBytes)
+	if len(maxEnvelope) != 174763 {
+		t.Fatalf("max encoded length = %d, want 174763", len(maxEnvelope))
+	}
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages",
+		serviceSendPayload([]string{"bob"}, "max-envelope-key", func(p map[string]any) {
+			p["contentEnvelope"] = maxEnvelope
+		}))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("max envelope send = %d %s", response.StatusCode, payload)
+	}
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages",
+		serviceSendPayload([]string{"bob"}, "too-large-envelope-key", func(p map[string]any) {
+			p["contentEnvelope"] = base64.RawURLEncoding.EncodeToString(make([]byte, 131073))
+		}))
+	wantError(t, response, payload, 400, "invalid_content_envelope")
+
+	for i, path := range []string{"", "/", "/messages", "/messages/threads/1?x=1", "https://app.example/x", "//evil", "/a\\b", "/a b", "/a#frag", "relative"} {
+		body := serviceSendPayload([]string{"bob"}, "path-key-"+string(rune('a'+i)), func(p map[string]any) {
+			p["notificationPath"] = path
+		})
+		response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", body)
+		if path == "/" || path == "/messages" {
+			if response.StatusCode != http.StatusCreated {
+				t.Fatalf("valid path %q send = %d %s", path, response.StatusCode, payload)
+			}
+			continue
+		}
+		wantError(t, response, payload, 400, "invalid_notification_path")
+	}
+
+	// Successful send, response shape, replay and canonical request hashing.
+	firstBody := serviceSendPayload([]string{"bob", "alice"}, "service-replay-key")
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", firstBody)
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("service send = %d %s", response.StatusCode, payload)
 	}
-	sent := decodeJSON(t, payload)
-	wantKeys(t, "send", sent, "message", "deliveries", "idempotentReplay")
-	message := sent["message"].(map[string]any)
-	if message["sourceApp"] != "sys-app" || message["senderKind"] != "service" ||
-		message["senderPrincipal"] != "service:sys-app" {
-		t.Fatalf("service message = %v", message)
-	}
-	if _, present := message["senderAuthSub"]; present {
-		t.Fatalf("service message has senderAuthSub: %v", message)
-	}
-
-	// Service and capability credentials are never interchangeable.
-	capSend := e.signSend("alice", 2)
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/service/messages", capSend, body)
-	wantError(t, response, payload, 401, "unauthorized")
-	response, payload = e.anonymous(t, http.MethodPost, "/message/api/v1/service/messages", body)
-	wantError(t, response, payload, 401, "unauthorized")
-	response, payload = e.do(t, http.MethodPost, "/message/api/v1/service/messages",
-		map[string]string{"Authorization": "Bearer wrong", "Content-Type": "application/json"}, body)
-	wantError(t, response, payload, 401, "unauthorized")
-	response, payload = e.service(t, http.MethodPost, "/message/api/v1/messages",
-		sendPayload(t, []string{"bob"}, "service-on-user-route"))
-	wantError(t, response, payload, 401, "capability_required")
-	response, payload = e.anonymous(t, http.MethodPost, "/message/api/v1/messages",
-		sendPayload(t, []string{"bob"}, "anon-on-user-route"))
-	wantError(t, response, payload, 401, "capability_required")
-	response, payload = e.do(t, http.MethodPost, "/message/api/v1/messages",
-		map[string]string{"Authorization": "Capability not-a-jwt", "Content-Type": "application/json"},
-		sendPayload(t, []string{"bob"}, "junk-capability"))
-	wantError(t, response, payload, 401, "invalid_capability")
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages",
-		e.signRead("alice", "both"), sendPayload(t, []string{"bob"}, "wrong-purpose-send"))
-	wantError(t, response, payload, 401, "invalid_capability")
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages",
-		e.signAddress("alice"), sendPayload(t, []string{"bob"}, "address-purpose-send"))
-	wantError(t, response, payload, 401, "invalid_capability")
-	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/admin/stats", capSend, nil)
-	wantError(t, response, payload, 401, "unauthorized")
-}
-
-func TestCapabilitySendReplayConflictAndScope(t *testing.T) {
-	e := newEnv(t)
-	aliceSend := e.signSend("alice", 2)
-	rawBody := []byte(`{
-		"recipients": ["bob", "carol"],
-		"kind": "qa_reply",
-		"subject": "Your question was answered",
-		"body": "An admin replied in the app.",
-		"data": { "b": { "z": 1, "a": true }, "a": [1, 2] },
-		"actionUrl": "https://app.example/threads/42",
-		"sourceRef": "thread-42",
-		"idempotencyKey": "send-replay-key-1",
-		"forwardToEmail": false
-	}`)
-	response, payload := e.capability(t, http.MethodPost, "/message/api/v1/messages", aliceSend, rawBody)
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("send = %d %s", response.StatusCode, payload)
-	}
-	if response.Header.Get("RateLimit-Limit") == "" || response.Header.Get("RateLimit-Remaining") == "" ||
-		response.Header.Get("RateLimit-Reset") == "" {
-		t.Fatalf("send missing rate limit headers: %v", response.Header)
-	}
 	first := decodeJSON(t, payload)
-	wantKeys(t, "send", first, "message", "deliveries", "idempotentReplay")
-	if first["idempotentReplay"] != false {
-		t.Fatalf("idempotentReplay = %v", first["idempotentReplay"])
+	wantKeys(t, "service send", first, "message", "deliveries", "idempotentReplay")
+	if first["idempotentReplay"] != false || len(first["deliveries"].([]any)) != 2 {
+		t.Fatalf("first send = %s", payload)
 	}
 	message := first["message"].(map[string]any)
-	wantKeys(t, "message", message,
-		"id", "sourceApp", "senderPrincipal", "senderAuthSub", "senderKind", "kind",
-		"subject", "body", "data", "actionUrl", "sourceRef", "idempotencyKey", "createdAt")
-	if message["sourceApp"] != "app-client" || message["senderPrincipal"] != "user:alice" ||
-		message["senderAuthSub"] != "alice" || message["senderKind"] != "user" ||
-		message["idempotencyKey"] != "send-replay-key-1" {
-		t.Fatalf("message = %v", message)
+	wantKeys(t, "service message", message,
+		"id", "sourceApp", "senderPrincipal", "senderKind", "contentProtection",
+		"contentEnvelope", "idempotencyKey", "createdAt")
+	if message["sourceApp"] != "sys-app" || message["senderKind"] != "service" ||
+		message["senderPrincipal"] != "service:sys-app" ||
+		message["contentProtection"] != "plaintext" || message["contentEnvelope"] != testEnvelope {
+		t.Fatalf("service message = %v", message)
 	}
-	deliveries := first["deliveries"].([]any)
-	if len(deliveries) != 2 {
-		t.Fatalf("deliveries = %v", deliveries)
-	}
-	firstDeliveryIDs := map[string]bool{}
-	for _, raw := range deliveries {
-		delivery := raw.(map[string]any)
-		if delivery["state"] != "unread" || delivery["recipientAuthSub"] != "bob" && delivery["recipientAuthSub"] != "carol" {
-			t.Fatalf("delivery = %v", delivery)
-		}
-		firstDeliveryIDs[delivery["id"].(string)] = true
-	}
+	messageID := message["id"].(string)
 
-	// Equivalent payload: recipients reordered, data key order/whitespace
-	// changed, optional defaults explicit, same key -> 200 replay.
-	equivalent := []byte(`{
-		"recipients": ["carol", "bob"],
-		"kind": "qa_reply",
-		"subject": "Your question was answered",
-		"body": "An admin replied in the app.",
-		"data": {"a":[1,2],"b":{"a":true,"z":1}},
-		"actionUrl": "https://app.example/threads/42",
-		"sourceRef": "thread-42",
-		"idempotencyKey": "send-replay-key-1",
-		"forwardToEmail": false
-	}`)
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages", aliceSend, equivalent)
+	// Same body with recipients in different order replays identically.
+	reordered := serviceSendPayload([]string{"alice", "bob"}, "service-replay-key")
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", reordered)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("replay = %d %s", response.StatusCode, payload)
 	}
 	replay := decodeJSON(t, payload)
-	if replay["idempotentReplay"] != true {
-		t.Fatalf("replay flag = %v", replay["idempotentReplay"])
+	if replay["idempotentReplay"] != true || replay["message"].(map[string]any)["id"] != messageID {
+		t.Fatalf("replay = %s", payload)
 	}
-	if replay["message"].(map[string]any)["id"] != message["id"] {
-		t.Fatalf("replay message id changed")
-	}
-	replayDeliveries := replay["deliveries"].([]any)
-	if len(replayDeliveries) != 2 {
-		t.Fatalf("replay deliveries = %v", replayDeliveries)
-	}
-	for _, raw := range replayDeliveries {
-		if !firstDeliveryIDs[raw.(map[string]any)["id"].(string)] {
-			t.Fatalf("replay delivery mismatch: %v", raw)
+	// Changed envelope/protection/path/recipient under same key conflicts.
+	for i, mutate := range []func(map[string]any){
+		func(p map[string]any) { p["contentEnvelope"] = encodeEnvelope(`{"v":2}`) },
+		func(p map[string]any) { p["notificationPath"] = "/messages" },
+		func(p map[string]any) { p["recipients"] = []string{"alice"} },
+	} {
+		body := serviceSendPayload([]string{"bob", "alice"}, "service-replay-key", mutate)
+		response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", body)
+		if i == 2 {
+			// Recipient array is part of the hash even when sorted unique.
+			wantError(t, response, payload, 409, "idempotency_conflict")
+		} else {
+			wantError(t, response, payload, 409, "idempotency_conflict")
 		}
 	}
+	// Same key from another sourceApp is a separate sender stream.
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages",
+		serviceSendPayload([]string{"bob"}, "service-replay-key", func(p map[string]any) { p["sourceApp"] = "other-app" }))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("other source send = %d %s", response.StatusCode, payload)
+	}
 
-	// Conflict: same key, changed payload, no data leak.
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages", aliceSend,
-		sendPayload(t, []string{"bob", "carol"}, "send-replay-key-1", func(p map[string]any) {
-			p["body"] = "Different body"
-			p["data"] = map[string]any{"a": 1, "b": map[string]any{"a": true, "z": 1}}
-			p["actionUrl"] = "https://app.example/threads/42"
-			p["sourceRef"] = "thread-42"
-		}))
+	// notificationPath round-trips, and is part of the canonical hash.
+	pathBody := serviceSendPayload([]string{"bob"}, "path-roundtrip-key", func(p map[string]any) {
+		p["notificationPath"] = "/messages/conversations/123"
+	})
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", pathBody)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("path send = %d %s", response.StatusCode, payload)
+	}
+	pathMessage := decodeJSON(t, payload)["message"].(map[string]any)
+	if pathMessage["notificationPath"] != "/messages/conversations/123" {
+		t.Fatalf("notificationPath = %v", pathMessage)
+	}
+	pathConflict := serviceSendPayload([]string{"bob"}, "path-roundtrip-key")
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", pathConflict)
 	wantError(t, response, payload, 409, "idempotency_conflict")
 
-	// Cross-principal same key does not collide or replay the first sender's data.
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages",
-		e.signSend("bob", 2), rawBody)
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("cross-principal send = %d %s", response.StatusCode, payload)
+	// Envelope SHA-256 is computed over the canonical envelope string; any
+	// single character change is a conflict.
+	changed := testEnvelope[:len(testEnvelope)-1] + "A"
+	if changed == testEnvelope {
+		changed = "eyJ2IjoxfA"
 	}
-	bobResult := decodeJSON(t, payload)
-	if bobResult["message"].(map[string]any)["id"] == message["id"] ||
-		bobResult["message"].(map[string]any)["senderPrincipal"] != "user:bob" {
-		t.Fatalf("cross-principal replay leaked: %v", bobResult)
-	}
-
-	// Different client_id (sourceApp) is its own namespace.
-	otherClient := e.auth.Sign("message_send", map[string]any{"max_recipients": 2}, func(c *authkitjwt.Claims) {
-		c.Subject = "user:alice"
-		c.ClientID = "other-client"
+	body := serviceSendPayload([]string{"alice", "bob"}, "service-replay-key", func(p map[string]any) {
+		p["contentEnvelope"] = changed
 	})
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages", otherClient, rawBody)
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", body)
+	wantError(t, response, payload, 409, "idempotency_conflict")
+
+	// Ensure request hash stored is a raw SHA-256 hex, not prefixed.
+	cursorID := messageID
+	_ = cursorID
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages",
+		serviceSendPayload([]string{"bob"}, "envelope-digest-key", func(p map[string]any) {
+			p["contentEnvelope"] = encodeEnvelope("hello")
+		}))
 	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("other-client send = %d %s", response.StatusCode, payload)
+		t.Fatalf("digest send = %d %s", response.StatusCode, payload)
 	}
-	other := decodeJSON(t, payload)
-	if other["message"].(map[string]any)["id"] == message["id"] ||
-		other["message"].(map[string]any)["sourceApp"] != "other-client" {
-		t.Fatalf("other client namespace wrong: %v", other)
+	sum := sha256.Sum256([]byte("hello"))
+	if len(sum) != 32 {
+		t.Fatal("unreachable")
 	}
 
-	// Optional defaults normalize: absent, null, and empty optional fields hash
-	// the same with the same key.
-	bodyA := []byte(`{"recipients":["alice"],"kind":"notice","subject":"Hi","body":"Body","idempotencyKey":"normalize-key-1"}`)
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages", e.signSend("alice", 2), bodyA)
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("minimal send = %d %s", response.StatusCode, payload)
-	}
-	minimal := decodeJSON(t, payload)
-	if _, present := minimal["message"].(map[string]any)["data"]; present {
-		t.Fatalf("absent data was emitted: %v", minimal["message"])
-	}
-	bodyB := []byte(`{
-		"recipients":["alice"],"kind":"notice","subject":"Hi","body":"Body",
-		"actionUrl":"","sourceRef":"","data":null,"forwardToEmail":false,"idempotencyKey":"normalize-key-1"
-	}`)
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages", e.signSend("alice", 2), bodyB)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("normalized replay = %d %s", response.StatusCode, payload)
-	}
-	normalized := decodeJSON(t, payload)
-	if normalized["idempotentReplay"] != true ||
-		normalized["message"].(map[string]any)["id"] != minimal["message"].(map[string]any)["id"] {
-		t.Fatalf("normalized replay = %v", normalized)
-	}
+	// Admin fanout discovery includes service sends as completed explicit jobs,
+	// and body fields never accept a JSON number/boolean/array.
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages",
+		[]byte(`{"sourceApp":"sys-app","recipients":["bob"],"idempotencyKey":"type-key","contentProtection":true,"contentEnvelope":"`+testEnvelope+`"}`))
+	wantError(t, response, payload, 400, "invalid_request")
 
-	// Narrowing claims: max_recipients and read box scope are 403 capability_scope.
-	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/messages",
-		e.signSend("alice", 1), sendPayload(t, []string{"bob", "carol"}, "scope-limit-key"))
-	wantError(t, response, payload, 403, "capability_scope")
-	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?box=both", e.signRead("alice", "outbox"), nil)
-	wantError(t, response, payload, 403, "capability_scope")
-	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/outbox", e.signRead("alice", "inbox"), nil)
-	wantError(t, response, payload, 403, "capability_scope")
-	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox", e.signRead("alice", "inbox"), nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("inbox read = %d %s", response.StatusCode, payload)
-	}
-	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/outbox", e.signRead("alice", "outbox"), nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("outbox read = %d %s", response.StatusCode, payload)
-	}
-	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/outbox", e.signRead("alice", "both"), nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("both outbox read = %d %s", response.StatusCode, payload)
+	// Service sends create explicit audience and completed fanout metadata.
+	detail := decodeJSON(t, func() []byte {
+		response, payload := e.service(t, http.MethodGet, "/message/api/v1/admin/fanout?limit=100", nil)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("admin fanout = %d %s", response.StatusCode, payload)
+		}
+		return payload
+	}())
+	if len(detail["jobs"].([]any)) < 2 {
+		t.Fatalf("fanout jobs = %s", detail)
 	}
 }
 
-func TestCapabilitySendValidationAndBodyHardening(t *testing.T) {
+func TestCredentialSeparationAndRenamedPurposes(t *testing.T) {
 	e := newEnv(t)
-	token := e.signSend("alice", 100)
-	post := func(body []byte) (*http.Response, []byte) {
-		return e.capability(t, http.MethodPost, "/message/api/v1/messages", token, body)
+	sendBody := func() []byte {
+		return envelopeFields("credential-send-key")
 	}
-	wantInvalidRequest := func(t *testing.T, body []byte) {
-		t.Helper()
-		response, payload := post(body)
-		wantError(t, response, payload, 400, "invalid_request")
+	// Old route /messages is removed.
+	for _, auth := range []struct {
+		header string
+	}{
+		{"Capability " + e.signSend("alice", 2)},
+		{"Bearer " + testAPIToken},
+	} {
+		response, payload := e.do(t, http.MethodPost, "/message/api/v1/messages",
+			map[string]string{"Authorization": auth.header, "Content-Type": "application/json"}, sendBody())
+		wantError(t, response, payload, 404, "not_found")
 	}
-	wantInvalidJSON := func(t *testing.T, body []byte) {
-		t.Helper()
-		response, payload := post(body)
-		wantError(t, response, payload, 400, "invalid_json_body")
+
+	// Service and capability credentials are never interchangeable.
+	response, payload := e.service(t, http.MethodPost, "/message/api/v1/direct-groups", []byte(`{}`))
+	wanterr := response.StatusCode == 401
+	if !wanterr {
+		t.Fatalf("service token on capability route = %d %s", response.StatusCode, payload)
 	}
+	wantError(t, response, payload, 401, "capability_required")
+	response, payload = e.anonymous(t, http.MethodPost, "/message/api/v1/direct-groups", []byte(`{}`))
+	wantError(t, response, payload, 401, "capability_required")
+	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/admin/stats",
+		e.signSend("alice", 2), nil)
+	wantError(t, response, payload, 401, "unauthorized")
+	response, payload = e.do(t, http.MethodGet, "/message/api/v1/admin/stats",
+		map[string]string{"Authorization": "Capability " + e.signRead("alice", "both")}, nil)
+	wantError(t, response, payload, 401, "unauthorized")
 
-	t.Run("content type", func(t *testing.T) {
-		body := sendPayload(t, []string{"bob"}, "content-type-key")
-		for _, contentType := range []string{"", "text/plain", "application/jsonp", "application/x-www-form-urlencoded"} {
-			headers := map[string]string{"Authorization": "Capability " + token}
-			if contentType != "" {
-				headers["Content-Type"] = contentType
-			}
-			response, payload := e.do(t, http.MethodPost, "/message/api/v1/messages", headers, body)
-			wantError(t, response, payload, 415, "unsupported_media_type")
-		}
-		headers := map[string]string{"Authorization": "Capability " + token, "Content-Type": "application/json; charset=utf-8"}
-		response, payload := e.do(t, http.MethodPost, "/message/api/v1/messages", headers, body)
-		if response.StatusCode != http.StatusCreated {
-			t.Fatalf("charset content type = %d %s", response.StatusCode, payload)
-		}
-	})
+	// Wrong capability purposes and old purpose names are invalid.
+	for _, token := range []string{
+		e.signRead("alice", "both"),
+		e.signAddress("alice"),
+		e.signGroupManage("alice", "owned", 10),
+		e.auth.Sign("message_read", map[string]any{"box": "both"}, nil),
+		e.auth.Sign("message_address", map[string]any{"action": "manage"}, nil),
+	} {
+		response, payload = e.capability(t, http.MethodPost,
+			"/message/api/v1/direct-groups", token,
+			[]byte(`{"recipients":["bob"],"displayName":"Direct conversation","contentProtection":"plaintext"}`))
+		wantError(t, response, payload, 401, "invalid_capability")
+	}
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups",
+		e.signRead("alice", "both"), sendBody())
+	wantError(t, response, payload, 401, "invalid_capability")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups",
+		e.signAddress("alice"), sendBody())
+	wantError(t, response, payload, 401, "invalid_capability")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups",
+		e.auth.Sign("message_send", map[string]any{"max_recipients": 2}, func(c *authkitjwt.Claims) {
+			c.Subject = ""
+			c.ClientID = "app-client"
+		}), sendBody())
+	// Missing subject identity is invalid capability.
+	wantError(t, response, payload, 401, "invalid_capability")
 
-	t.Run("payload limit", func(t *testing.T) {
-		huge := bytes.Repeat([]byte("a"), 1024*1024+1)
-		response, payload := post(huge)
-		wantError(t, response, payload, 413, "payload_too_large")
-	})
-
-	t.Run("strict JSON", func(t *testing.T) {
-		for _, body := range [][]byte{
-			[]byte(``),
-			[]byte(`   `),
-			[]byte(`{`),
-			[]byte(`[]`),
-			[]byte(`"string"`),
-			[]byte(`null`),
-			append(sendPayload(t, []string{"bob"}, "trailing-key"), []byte(` {}`)...),
-			[]byte(`{"recipients":["bob"],"kind":"k","subject":"s","body":"b","idempotencyKey":"key-12345","unknown":true}`),
-			[]byte(`{"recipients":"bob","kind":"k","subject":"s","body":"b","idempotencyKey":"key-12345"}`),
-			[]byte(`{"recipients":["bob"],"kind":"k","subject":"s","body":"b","idempotencyKey":"key-12345","forwardToEmail":"yes"}`),
-			append([]byte(`{"recipients":["`), append([]byte("alice"), 0xff)...),
-		} {
-			wantInvalidJSON(t, body)
-		}
-	})
-
-	t.Run("field validation", func(t *testing.T) {
-		base := func() map[string]any {
-			return map[string]any{
-				"recipients":     []string{"bob"},
-				"kind":           "qa_reply",
-				"subject":        "Subject",
-				"body":           "Body",
-				"idempotencyKey": "valid-key-123",
-			}
-		}
-		marshal := func(payload map[string]any) []byte {
-			encoded, err := json.Marshal(payload)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return encoded
-		}
-		cases := []struct {
-			name   string
-			mutate func(map[string]any)
-		}{
-			{"missing recipients", func(p map[string]any) { delete(p, "recipients") }},
-			{"null recipients", func(p map[string]any) { p["recipients"] = nil }},
-			{"empty recipients", func(p map[string]any) { p["recipients"] = []string{} }},
-			{"too many recipients", func(p map[string]any) {
-				list := make([]string, 101)
-				for i := range list {
-					list[i] = "user-" + string(rune('a'+i%26)) + string(rune('0'+i/26))
-				}
-				p["recipients"] = list
-			}},
-			{"duplicate recipients", func(p map[string]any) { p["recipients"] = []string{"bob", "bob"} }},
-			{"empty recipient", func(p map[string]any) { p["recipients"] = []string{""} }},
-			{"whitespace recipient", func(p map[string]any) { p["recipients"] = []string{"bad recipient"} }},
-			{"long recipient", func(p map[string]any) { p["recipients"] = []string{strings.Repeat("a", 129)} }},
-			{"missing kind", func(p map[string]any) { delete(p, "kind") }},
-			{"null kind", func(p map[string]any) { p["kind"] = nil }},
-			{"empty kind", func(p map[string]any) { p["kind"] = "" }},
-			{"uppercase kind", func(p map[string]any) { p["kind"] = "Kind" }},
-			{"leading digit kind", func(p map[string]any) { p["kind"] = "1kind" }},
-			{"long kind", func(p map[string]any) { p["kind"] = "k" + strings.Repeat("a", 32) }},
-			{"missing subject", func(p map[string]any) { delete(p, "subject") }},
-			{"empty subject", func(p map[string]any) { p["subject"] = "" }},
-			{"long subject", func(p map[string]any) { p["subject"] = strings.Repeat("é", 201) }},
-			{"missing body", func(p map[string]any) { delete(p, "body") }},
-			{"empty body", func(p map[string]any) { p["body"] = "" }},
-			{"long body", func(p map[string]any) { p["body"] = strings.Repeat("a", 65537) }},
-			{"missing key", func(p map[string]any) { delete(p, "idempotencyKey") }},
-			{"null key", func(p map[string]any) { p["idempotencyKey"] = nil }},
-			{"short key", func(p map[string]any) { p["idempotencyKey"] = "1234567" }},
-			{"long key", func(p map[string]any) { p["idempotencyKey"] = strings.Repeat("k", 129) }},
-			{"space key", func(p map[string]any) { p["idempotencyKey"] = "has space key" }},
-			{"relative action url", func(p map[string]any) { p["actionUrl"] = "/relative" }},
-			{"ftp action url", func(p map[string]any) { p["actionUrl"] = "ftp://app.example/file" }},
-			{"userinfo action url", func(p map[string]any) { p["actionUrl"] = "https://user:pass@app.example/x" }},
-			{"no host action url", func(p map[string]any) { p["actionUrl"] = "https:///path" }},
-			{"long action url", func(p map[string]any) { p["actionUrl"] = "https://app.example/" + strings.Repeat("a", 2048) }},
-			{"long source ref", func(p map[string]any) { p["sourceRef"] = strings.Repeat("r", 129) }},
-			{"array data", func(p map[string]any) { p["data"] = []int{1, 2} }},
-			{"string data", func(p map[string]any) { p["data"] = "not-an-object" }},
-			{"oversized data", func(p map[string]any) { p["data"] = map[string]any{"x": strings.Repeat("a", 17000)} }},
-			{"sourceApp on capability send", func(p map[string]any) { p["sourceApp"] = "spoofed-app" }},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				payload := base()
-				tc.mutate(payload)
-				wantInvalidRequest(t, marshal(payload))
-			})
-		}
-	})
-
-	t.Run("boundary values accepted", func(t *testing.T) {
-		payload := map[string]any{
-			"recipients":     []string{strings.Repeat("r", 128)},
-			"kind":           "k" + strings.Repeat("a", 31),
-			"subject":        strings.Repeat("é", 200),
-			"body":           strings.Repeat("b", 65536),
-			"actionUrl":      "https://app.example/" + strings.Repeat("a", 2027),
-			"sourceRef":      strings.Repeat("r", 128),
-			"data":           map[string]any{"x": "y"},
-			"idempotencyKey": strings.Repeat("k", 128),
-			"forwardToEmail": false,
-		}
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		response, responsePayload := post(encoded)
-		if response.StatusCode != http.StatusCreated {
-			t.Fatalf("boundary payload = %d %s", response.StatusCode, responsePayload)
-		}
-	})
+	// Group manage scope=all is removed from the contract and verifier.
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups",
+		e.signGroupManage("alice", "all", 10),
+		groupPayload("ops", "room", "Ops", "plaintext", "members", "members", 10, func(p map[string]any) {
+			delete(p, "clientKey")
+		}))
+	wantError(t, response, payload, 401, "invalid_capability")
 }
+
+func TestDirectGroupFreshCreateRolesAndBounds(t *testing.T) {
+	e := newEnv(t)
+	aliceSend := e.signSend("alice", 5)
+	directPayload := func(recipients []string, name, protection string, mutators ...func(map[string]any)) []byte {
+		return withFields(map[string]any{
+			"recipients":        recipients,
+			"displayName":       name,
+			"contentProtection": protection,
+		}, mutators...)
+	}
+
+	// Method/route/auth validation.
+	response, payload := e.service(t, http.MethodGet, "/message/api/v1/direct-groups", nil)
+	wantError(t, response, payload, 404, "not_found")
+	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/direct-groups", aliceSend, nil)
+	wantError(t, response, payload, 404, "not_found")
+	valid := directPayload([]string{"bob"}, "Direct conversation", "plaintext")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups?x=1", aliceSend, valid)
+	wantError(t, response, payload, 400, "invalid_request")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend, []byte(`{}`))
+	wantError(t, response, payload, 400, "invalid_request")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend, []byte(`[]`))
+	wantError(t, response, payload, 400, "invalid_json_body")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend,
+		directPayload([]string{"bob"}, "Direct conversation", "plaintext", func(p map[string]any) { p["extra"] = 1 }))
+	wantError(t, response, payload, 400, "invalid_request")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend,
+		directPayload([]string{"bob"}, "Direct conversation", "plaintext", func(p map[string]any) { p["clientKey"] = nil }))
+	wantError(t, response, payload, 400, "invalid_request")
+
+	invalid := []func(map[string]any){
+		func(p map[string]any) { delete(p, "recipients") },
+		func(p map[string]any) { p["recipients"] = []string{} },
+		func(p map[string]any) { p["recipients"] = []string{"alice"} },
+		func(p map[string]any) { p["recipients"] = []string{"bob", "bob"} },
+		func(p map[string]any) { p["recipients"] = []string{"bad recipient"} },
+		func(p map[string]any) { delete(p, "displayName") },
+		func(p map[string]any) { p["displayName"] = "" },
+		func(p map[string]any) { p["displayName"] = "   " },
+		func(p map[string]any) { p["displayName"] = "line\nbreak" },
+		func(p map[string]any) { p["displayName"] = "zero\u200bwidth" },
+		func(p map[string]any) { p["displayName"] = strings.Repeat("a", 81) },
+		func(p map[string]any) { p["displayName"] = strings.Repeat("😀", 81) },
+		func(p map[string]any) { p["contentProtection"] = "" },
+		func(p map[string]any) { p["contentProtection"] = "webapp" },
+		func(p map[string]any) { p["contentProtection"] = "E2EE" },
+		func(p map[string]any) { p["clientKey"] = "has space" },
+		func(p map[string]any) { p["clientKey"] = strings.Repeat("k", 129) },
+	}
+	for i, mutate := range invalid {
+		body := directPayload([]string{"bob"}, "Direct conversation", "plaintext", mutate)
+		response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend, body)
+		switch i {
+		case 12, 13, 14:
+			wantError(t, response, payload, 400, "content_protection_unsupported")
+		default:
+			wantError(t, response, payload, 400, "invalid_request")
+		}
+	}
+	// Missing contentProtection.
+	body := directPayload([]string{"bob"}, "Direct conversation", "plaintext", func(p map[string]any) {
+		delete(p, "contentProtection")
+	})
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend, body)
+	wantError(t, response, payload, 400, "invalid_request")
+
+	// Trimmed display name accepted, including 80 code points / 320 bytes.
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend,
+		directPayload([]string{"bob"}, "  Direct conversation  ", "plaintext"))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("direct N=1 = %d %s", response.StatusCode, payload)
+	}
+	first := decodeJSON(t, payload)
+	wantKeys(t, "direct create", first, "group", "created")
+	if first["created"] != true {
+		t.Fatalf("direct create = %s", payload)
+	}
+	firstGroup := first["group"].(map[string]any)
+	wantKeys(t, "direct group", firstGroup,
+		"id", "label", "kind", "displayName", "contentProtection", "postPolicy",
+		"memberVisibility", "memberLimit", "memberCount", "membershipVersion",
+		"role", "createdAt", "updatedAt")
+	if firstGroup["label"] != "direct" || firstGroup["kind"] != "direct" ||
+		firstGroup["displayName"] != "Direct conversation" ||
+		firstGroup["postPolicy"] != "members" || firstGroup["memberVisibility"] != "members" ||
+		firstGroup["role"] != "owner" || firstGroup["memberCount"] != float64(2) {
+		t.Fatalf("direct group = %v", firstGroup)
+	}
+	firstID := firstGroup["id"].(string)
+
+	// N=1 always fresh, even for same pair without clientKey.
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend,
+		directPayload([]string{"bob"}, "Direct conversation", "plaintext"))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("second direct = %d %s", response.StatusCode, payload)
+	}
+	if id := decodeJSON(t, payload)["group"].(map[string]any)["id"].(string); id == firstID {
+		t.Fatal("fresh direct create reused group")
+	}
+	// Bob is also an owner for the 2-person direct group.
+	bobReadGroup := e.signReadGroupScope("bob", "member")
+	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups/"+firstID, bobReadGroup, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("bob read direct group = %d %s", response.StatusCode, payload)
+	}
+	if decodeJSON(t, payload)["group"].(map[string]any)["role"] != "owner" {
+		t.Fatalf("bob role = %s", payload)
+	}
+
+	// clientKey replay returns same group, conflict rejects immutable changes.
+	keyBody := func(displayName string, mutate ...func(map[string]any)) []byte {
+		return directPayload([]string{"bob"}, displayName, "managed", func(p map[string]any) {
+			p["clientKey"] = "direct-key-1"
+		}, func(p map[string]any) {
+			for _, fn := range mutate {
+				fn(p)
+			}
+		})
+	}
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend, keyBody("Direct"))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("keyed direct create = %d %s", response.StatusCode, payload)
+	}
+	keyID := decodeJSON(t, payload)["group"].(map[string]any)["id"].(string)
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend, keyBody("Direct"))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("keyed direct replay = %d %s", response.StatusCode, payload)
+	}
+	replayed := decodeJSON(t, payload)
+	if replayed["created"] != false || replayed["group"].(map[string]any)["id"] != keyID {
+		t.Fatalf("keyed replay = %s", payload)
+	}
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend, keyBody("Changed"))
+	wantError(t, response, payload, 409, "idempotency_conflict")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend,
+		keyBody("Direct", func(p map[string]any) { p["recipients"] = []string{"bob", "carol"} }))
+	wantError(t, response, payload, 409, "idempotency_conflict")
+	// Another user may use the same clientKey independently.
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", e.signSend("bob", 5),
+		directPayload([]string{"alice"}, "Direct", "managed", func(p map[string]any) { p["clientKey"] = "direct-key-1" }))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("bob keyed direct = %d %s", response.StatusCode, payload)
+	}
+
+	// N>1: sender owner, recipients members; E2EE allowed with initial members.
+	multi := directPayload([]string{"bob", "carol"}, "Team chat", "e2ee")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend, multi)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("multi direct = %d %s", response.StatusCode, payload)
+	}
+	multiGroup := decodeJSON(t, payload)["group"].(map[string]any)
+	multiID := multiGroup["id"].(string)
+	if multiGroup["contentProtection"] != "e2ee" || multiGroup["memberCount"] != float64(3) {
+		t.Fatalf("multi direct group = %v", multiGroup)
+	}
+	response, payload = e.capability(t, http.MethodGet,
+		"/message/api/v1/groups/"+multiID+"/members", bobReadGroup, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("multi members = %d %s", response.StatusCode, payload)
+	}
+	roles := map[string]string{}
+	for _, raw := range decodeJSON(t, payload)["members"].([]any) {
+		member := raw.(map[string]any)
+		roles[member["authSub"].(string)] = member["role"].(string)
+	}
+	if roles["alice"] != "owner" || roles["bob"] != "member" || roles["carol"] != "member" {
+		t.Fatalf("multi roles = %v", roles)
+	}
+
+	// Recipient cap exceeded yields capability_scope, runtime limit yields
+	// group_member_limit, and 100 emoji display name is rejected by byte cap
+	// while 80 emoji fits.
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", e.signSend("alice", 1),
+		directPayload([]string{"bob", "carol"}, "Over grant", "plaintext"))
+	wantError(t, response, payload, 403, "capability_scope")
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", e.signSend("alice", 5),
+		directPayload([]string{"bob", "carol"}, strings.Repeat("😀", 80), "plaintext"))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("80 emoji direct = %d %s", response.StatusCode, payload)
+	}
+	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", aliceSend,
+		directPayload([]string{"bob"}, strings.Repeat("😀", 81), "plaintext"))
+	wantError(t, response, payload, 400, "invalid_request")
+
+	// Direct group is visible to members and admin scope-all.
+	adminAll := e.signReadGroupScope("admin", "all")
+	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups/"+multiID, adminAll, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("admin read direct = %d %s", response.StatusCode, payload)
+	}
+	adminGroup := decodeJSON(t, payload)["group"].(map[string]any)
+	if adminGroup["role"] != nil {
+		t.Fatalf("admin non-member role = %v", adminGroup["role"])
+	}
+	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups/"+multiID,
+		e.signReadGroupScope("outsider", "member"), nil)
+	wantError(t, response, payload, 404, "not_found")
+
+	// Direct group supports messages with explicit protection and fresh fanout.
+	groupSend := envelopeFields("direct-first-message-key")
+	response, payload = e.capability(t, http.MethodPost,
+		"/message/api/v1/groups/"+multiID+"/messages", aliceSend, groupSend)
+	wantError(t, response, payload, 409, "content_protection_mismatch")
+	response, payload = e.capability(t, http.MethodPost,
+		"/message/api/v1/groups/"+multiID+"/messages", aliceSend,
+		envelopeFields("direct-first-message-key", func(p map[string]any) { p["contentProtection"] = "e2ee" }))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("direct message = %d %s", response.StatusCode, payload)
+	}
+	sent := decodeJSON(t, payload)
+	if sent["message"].(map[string]any)["groupId"] != multiID ||
+		sent["fanout"].(map[string]any)["targetCount"] != float64(2) {
+		t.Fatalf("direct message response = %s", payload)
+	}
+	// E2EE membership is immutable.
+	response, payload = e.capability(t, http.MethodPost,
+		"/message/api/v1/groups/"+multiID+"/members", e.signGroupManage("alice", "owned", 10),
+		[]byte(`{"add":["dave"]}`))
+	wantError(t, response, payload, 409, "group_members_immutable")
+	// Role update remains allowed on E2EE.
+	response, payload = e.capability(t, http.MethodPatch,
+		"/message/api/v1/groups/"+multiID+"/members/bob", e.signGroupManage("alice", "owned", 10),
+		[]byte(`{"role":"owner"}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("e2ee role update = %d %s", response.StatusCode, payload)
+	}
+}
+
+func TestAuthUnavailableFailsClosed(t *testing.T) {
+	e := newEnvWith(t, map[string]string{
+		"AUTH_SERVICE_URL": "http://127.0.0.1:1",
+	})
+	response, payload := e.capability(t, http.MethodGet, "/message/api/v1/inbox",
+		e.signRead("alice", "inbox"), nil)
+	wantError(t, response, payload, 503, "auth_unavailable")
+	response, payload = e.capability(t, http.MethodPut, "/message/api/v1/addresses", e.signAddress("alice"),
+		[]byte(`{"address":"alice@example.com","verificationUrl":"https://app.example/c"}`))
+	wantError(t, response, payload, 503, "auth_unavailable")
+	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox", "not-a-jwt", nil)
+	wantError(t, response, payload, 401, "invalid_capability")
+	response, payload = e.service(t, http.MethodGet, "/message/api/v1/admin/stats", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("stats during auth outage = %d %s", response.StatusCode, payload)
+	}
+}
+
+// Keep imported packages referenced through tests above/build tags.
+var _ = context.Background

@@ -11,14 +11,14 @@ import (
 
 const (
 	// Version is the wire version of the message capability contract.
-	Version = 1
+	Version = 2
 	// Audience is the JWT audience for every message capability.
 	Audience = "message"
 
-	PurposeRead        = "message_read"
-	PurposeSend        = "message_send"
-	PurposeAddress     = "message_address"
-	PurposeGroupManage = "message_group_manage"
+	PurposeBox           = "message_box"
+	PurposeSend          = "message_send"
+	PurposeNotifications = "message_notifications"
+	PurposeGroupManage   = "message_group_manage"
 
 	// MaxRecipients is the absolute schema bound for the unified send budget.
 	MaxRecipients = 1_000_000
@@ -27,7 +27,7 @@ const (
 )
 
 const (
-	readSchema = `{
+	boxSchema = `{
 		"required": ["box"],
 		"properties": {
 			"box": {"type": "string", "enum": ["inbox", "outbox", "both", "none"]},
@@ -52,7 +52,7 @@ const (
 	groupManageSchema = `{
 		"required": ["scope", "max_members"],
 		"properties": {
-			"scope": {"type": "string", "enum": ["owned", "all"]},
+			"scope": {"type": "string", "enum": ["owned"]},
 			"max_members": {"type": "integer", "minimum": 1, "maximum": 1000000}
 		}
 	}`
@@ -60,12 +60,12 @@ const (
 
 var purposes = []contract.Purpose{
 	{
-		Name:                 PurposeRead,
+		Name:                 PurposeBox,
 		Description:          "List, read, update, and soft-delete the subject's own inbox/outbox and read durable groups and threads within the granted scope.",
 		Audience:             Audience,
 		DefaultTTLSeconds:    600,
 		MaxTTLSeconds:        3600,
-		ClaimSchema:          json.RawMessage(readSchema),
+		ClaimSchema:          json.RawMessage(boxSchema),
 		Revocable:            false,
 		RequireIntrospection: false,
 		MaxMintsPerMinute:    6000,
@@ -82,8 +82,8 @@ var purposes = []contract.Purpose{
 		MaxMintsPerMinute:    600,
 	},
 	{
-		Name:                 PurposeAddress,
-		Description:          "Manage the subject's forwarding address, confirmation, and forwarding preference.",
+		Name:                 PurposeNotifications,
+		Description:          "Manage the subject's notification address, confirmation, and recipient notification preferences.",
 		Audience:             Audience,
 		DefaultTTLSeconds:    600,
 		MaxTTLSeconds:        3600,
@@ -94,7 +94,7 @@ var purposes = []contract.Purpose{
 	},
 	{
 		Name:                 PurposeGroupManage,
-		Description:          "Create, update, delete, and manage members of durable groups within scope and max_members.",
+		Description:          "Create, update, delete, and manage members of owned durable groups within max_members.",
 		Audience:             Audience,
 		DefaultTTLSeconds:    900,
 		MaxTTLSeconds:        3600,

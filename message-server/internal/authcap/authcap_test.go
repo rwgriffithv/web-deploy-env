@@ -32,7 +32,7 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 	ctx := context.Background()
 
 	for _, box := range []string{"inbox", "outbox", "both", "none"} {
-		token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": box}, func(c *authkitjwt.Claims) {
+		token := harness.Sign(authcontract.PurposeBox, map[string]any{"box": box}, func(c *authkitjwt.Claims) {
 			c.Subject = "user:alice"
 			c.ClientID = "app-client"
 			c.SessionID = ""
@@ -43,7 +43,7 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 		}
 		if grant.AuthSub != "alice" || grant.Principal != "user:alice" ||
 			grant.SourceApp != "app-client" || grant.Box != box ||
-			grant.Purpose != authcontract.PurposeRead || grant.JTI == "" ||
+			grant.Purpose != authcontract.PurposeBox || grant.JTI == "" ||
 			grant.IssuedAt == 0 || grant.ExpiresAt <= grant.IssuedAt {
 			t.Fatalf("read grant = %+v", grant)
 		}
@@ -70,7 +70,7 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 	}
 
 	for _, scope := range []string{"member", "all"} {
-		token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "none", "group_scope": scope}, func(c *authkitjwt.Claims) {
+		token := harness.Sign(authcontract.PurposeBox, map[string]any{"box": "none", "group_scope": scope}, func(c *authkitjwt.Claims) {
 			c.Subject = "user:alice"
 			c.ClientID = "app-client"
 		})
@@ -83,7 +83,7 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 		}
 	}
 
-	addressToken := harness.Sign(authcontract.PurposeAddress, map[string]any{"action": "manage"}, func(c *authkitjwt.Claims) {
+	addressToken := harness.Sign(authcontract.PurposeNotifications, map[string]any{"action": "manage"}, func(c *authkitjwt.Claims) {
 		c.Subject = "user:alice"
 		c.ClientID = "app-client"
 	})
@@ -141,7 +141,7 @@ func TestCapabilityHeader(t *testing.T) {
 func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 	harness := authcaptest.New(t)
 	ctx := context.Background()
-	readToken := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "inbox"}, nil)
+	readToken := harness.Sign(authcontract.PurposeBox, map[string]any{"box": "inbox"}, nil)
 	sendToken := harness.Sign(authcontract.PurposeSend, map[string]any{"max_recipients": 1}, nil)
 
 	if _, err := harness.Verifier.VerifySend(ctx, readToken); err == nil {
@@ -166,15 +166,15 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 		claims  map[string]any
 		verify  func(context.Context, string) error
 	}{
-		{"read missing box", authcontract.PurposeRead, map[string]any{}, func(ctx context.Context, token string) error {
+		{"read missing box", authcontract.PurposeBox, map[string]any{}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyRead(ctx, token)
 			return err
 		}},
-		{"read bad box", authcontract.PurposeRead, map[string]any{"box": "spam"}, func(ctx context.Context, token string) error {
+		{"read bad box", authcontract.PurposeBox, map[string]any{"box": "spam"}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyRead(ctx, token)
 			return err
 		}},
-		{"read extra claim", authcontract.PurposeRead, map[string]any{"box": "inbox", "admin": true}, func(ctx context.Context, token string) error {
+		{"read extra claim", authcontract.PurposeBox, map[string]any{"box": "inbox", "admin": true}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyRead(ctx, token)
 			return err
 		}},
@@ -194,15 +194,15 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 			_, err := harness.Verifier.VerifySend(ctx, token)
 			return err
 		}},
-		{"address missing action", authcontract.PurposeAddress, map[string]any{}, func(ctx context.Context, token string) error {
+		{"address missing action", authcontract.PurposeNotifications, map[string]any{}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyAddress(ctx, token)
 			return err
 		}},
-		{"address wrong action", authcontract.PurposeAddress, map[string]any{"action": "read"}, func(ctx context.Context, token string) error {
+		{"address wrong action", authcontract.PurposeNotifications, map[string]any{"action": "read"}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyAddress(ctx, token)
 			return err
 		}},
-		{"read bad group scope", authcontract.PurposeRead, map[string]any{"box": "none", "group_scope": "global"}, func(ctx context.Context, token string) error {
+		{"read bad group scope", authcontract.PurposeBox, map[string]any{"box": "none", "group_scope": "global"}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyRead(ctx, token)
 			return err
 		}},
@@ -210,23 +210,23 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
 			return err
 		}},
-		{"group bad scope", authcontract.PurposeGroupManage, map[string]any{"scope": "member", "max_members": float64(10)}, func(ctx context.Context, token string) error {
+		{"group bad scope", authcontract.PurposeGroupManage, map[string]any{"scope": "all", "max_members": float64(10)}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
 			return err
 		}},
-		{"group zero members", authcontract.PurposeGroupManage, map[string]any{"scope": "all", "max_members": float64(0)}, func(ctx context.Context, token string) error {
+		{"group zero members", authcontract.PurposeGroupManage, map[string]any{"scope": "owned", "max_members": float64(0)}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
 			return err
 		}},
-		{"group too many members", authcontract.PurposeGroupManage, map[string]any{"scope": "all", "max_members": float64(1000001)}, func(ctx context.Context, token string) error {
+		{"group too many members", authcontract.PurposeGroupManage, map[string]any{"scope": "owned", "max_members": float64(1000001)}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
 			return err
 		}},
-		{"group fractional members", authcontract.PurposeGroupManage, map[string]any{"scope": "all", "max_members": 1.5}, func(ctx context.Context, token string) error {
+		{"group fractional members", authcontract.PurposeGroupManage, map[string]any{"scope": "owned", "max_members": 1.5}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyGroupManage(ctx, token)
 			return err
 		}},
-		{"client subject", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(ctx context.Context, token string) error {
+		{"client subject", authcontract.PurposeBox, map[string]any{"box": "inbox"}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyRead(ctx, token)
 			return err
 		}},
@@ -256,7 +256,7 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 	}
 	for _, tc := range identities {
 		t.Run(tc.name, func(t *testing.T) {
-			token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "inbox"}, tc.configure)
+			token := harness.Sign(authcontract.PurposeBox, map[string]any{"box": "inbox"}, tc.configure)
 			_, err := harness.Verifier.VerifyRead(ctx, token)
 			wantAPIError(t, err, 401, "invalid_capability")
 		})
@@ -269,16 +269,16 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 		claims    map[string]any
 		configure func(*authkitjwt.Claims)
 	}{
-		{"wrong audience", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.Audience = "media" }},
-		{"wrong token use", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.TokenUse = "session" }},
-		{"wrong issuer", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.Issuer = "http://evil.example" }},
-		{"expired", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
+		{"wrong audience", authcontract.PurposeBox, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.Audience = "media" }},
+		{"wrong token use", authcontract.PurposeBox, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.TokenUse = "session" }},
+		{"wrong issuer", authcontract.PurposeBox, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) { c.Issuer = "http://evil.example" }},
+		{"expired", authcontract.PurposeBox, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
 			now := time.Now().Unix()
 			c.IssuedAt = now - 7200
 			c.NotBefore = now - 7200
 			c.ExpiresAt = now - 120
 		}},
-		{"not yet valid", authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
+		{"not yet valid", authcontract.PurposeBox, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
 			now := time.Now().Unix()
 			c.IssuedAt = now + 3600
 			c.NotBefore = now + 3600
@@ -294,7 +294,7 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 	}
 
 	// Clock-skew leeway still accepts a just-expired token.
-	skewed := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
+	skewed := harness.Sign(authcontract.PurposeBox, map[string]any{"box": "inbox"}, func(c *authkitjwt.Claims) {
 		now := time.Now().Unix()
 		c.IssuedAt = now - 120
 		c.NotBefore = now - 120
@@ -306,7 +306,7 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 
 	// Non-capability JOSE type is rejected.
 	jwtTyped := harness.SignWithHeader(authkitjwt.Header{Typ: "JWT"}, authkitjwt.Claims{
-		Subject: "user:alice", Audience: authcontract.Audience, ClientID: "app", Purpose: authcontract.PurposeRead,
+		Subject: "user:alice", Audience: authcontract.Audience, ClientID: "app", Purpose: authcontract.PurposeBox,
 		TokenUse: "capability", Claims: map[string]any{"box": "inbox"},
 	})
 	_, err := harness.Verifier.VerifyRead(ctx, jwtTyped)
@@ -314,8 +314,8 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 
 	// Untrusted key, unknown kid, and junk strings are invalid.
 	for name, token := range map[string]string{
-		"untrusted key": harness.SignWithKey(authcontract.PurposeRead, map[string]any{"box": "inbox"}),
-		"unknown kid":   harness.SignUnknownKID(authcontract.PurposeRead, map[string]any{"box": "inbox"}),
+		"untrusted key": harness.SignWithKey(authcontract.PurposeBox, map[string]any{"box": "inbox"}),
+		"unknown kid":   harness.SignUnknownKID(authcontract.PurposeBox, map[string]any{"box": "inbox"}),
 		"junk":          "not-a-jwt",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -327,7 +327,7 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 
 func TestVerifyAuthUnavailableFailsClosed(t *testing.T) {
 	harness := authcaptest.New(t)
-	token := harness.Sign(authcontract.PurposeRead, map[string]any{"box": "inbox"}, nil)
+	token := harness.Sign(authcontract.PurposeBox, map[string]any{"box": "inbox"}, nil)
 	verifier, err := authcap.New(authcap.Options{
 		AuthServiceURL: "http://127.0.0.1:1",
 		JWKSURL:        "http://127.0.0.1:1/auth/api/v1/jwks.json",

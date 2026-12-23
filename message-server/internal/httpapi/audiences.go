@@ -1,17 +1,12 @@
 package httpapi
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
 
-// audienceMetadataResponse is the per-kind GET metadata envelope. Explicit
-// audiences expose entryCount and an optional targetCount while collecting;
-// group audiences expose groupId/membershipVersion and never entryCount.
 type audienceMetadataResponse struct {
 	ID                string  `json:"id"`
 	Kind              string  `json:"kind"`
@@ -47,10 +42,6 @@ func audienceMetadataFromStore(audience *store.Audience) audienceMetadataRespons
 	return response
 }
 
-type createAudienceRequest struct {
-	ClientKey json.RawMessage `json:"clientKey"`
-}
-
 type createAudienceResponse struct {
 	Audience audienceMetadataResponse `json:"audience"`
 	Created  bool                     `json:"created"`
@@ -60,22 +51,26 @@ func (s *Server) audiences(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodPost {
 		return apierr.New(404, "not_found")
 	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
 		return err
 	}
-	var request createAudienceRequest
-	fields, err := decodeStrictFields(w, r, &request)
+	fields, err := readFields(w, r)
 	if err != nil {
 		return err
 	}
-	var clientKey *string
-	if raw, present := fields["clientKey"]; present {
-		value, ok := parseRawString(raw)
-		if !ok || !visibleString(value, 128) {
-			return apierr.New(400, "invalid_request")
-		}
-		clientKey = &value
+	if err := rejectUnknownFields(fields, "clientKey"); err != nil {
+		return err
+	}
+	clientKey, err := optionalStringField(fields, "clientKey")
+	if err != nil {
+		return err
+	}
+	if clientKey != nil && !visibleString(*clientKey, 128) {
+		return apierr.New(400, "invalid_request")
 	}
 	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
 		return err
@@ -103,8 +98,11 @@ func (s *Server) audiences(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) audienceItem(w http.ResponseWriter, r *http.Request) error {
 	id := r.PathValue("id")
-	if id == "" {
+	if id == "" || !visibleString(id, 128) {
 		return apierr.New(404, "not_found")
+	}
+	if _, err := queryValues(r); err != nil {
+		return err
 	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
@@ -135,43 +133,46 @@ func (s *Server) audienceItem(w http.ResponseWriter, r *http.Request) error {
 	}
 }
 
-type audienceEntriesRequest struct {
-	Add json.RawMessage `json:"add"`
-}
-
 func (s *Server) audienceEntries(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodPost {
 		return apierr.New(404, "not_found")
 	}
 	id := r.PathValue("id")
-	if id == "" {
+	if id == "" || !visibleString(id, 128) {
 		return apierr.New(404, "not_found")
+	}
+	if _, err := queryValues(r); err != nil {
+		return err
 	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
 		return err
 	}
-	var request audienceEntriesRequest
-	fields, err := decodeStrictFields(w, r, &request)
+	fields, err := readFields(w, r)
 	if err != nil {
+		return err
+	}
+	if err := rejectUnknownFields(fields, "add"); err != nil {
 		return err
 	}
 	raw, present := fields["add"]
 	if !present {
 		return apierr.New(400, "invalid_request")
 	}
-	entries, ok := parseRawStringArray(raw)
-	if !ok {
-		return apierr.New(400, "invalid_request")
+	entries, err := stringArrayField(raw)
+	if err != nil {
+		return err
 	}
 	maxBatch := s.settings.Get("max_group_batch_recipients")
 	if len(entries) < 1 || len(entries) > maxBatch {
 		return apierr.New(400, "invalid_request")
 	}
+	seen := map[string]bool{}
 	for _, entry := range entries {
-		if !visibleString(entry, 128) {
+		if !visibleString(entry, 128) || seen[entry] {
 			return apierr.New(400, "invalid_request")
 		}
+		seen[entry] = true
 	}
 	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
 		return err
@@ -196,16 +197,18 @@ func (s *Server) audienceSeal(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "not_found")
 	}
 	id := r.PathValue("id")
-	if id == "" {
+	if id == "" || !visibleString(id, 128) {
 		return apierr.New(404, "not_found")
+	}
+	if _, err := queryValues(r); err != nil {
+		return err
 	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
 		return err
 	}
-	if r.Body != nil && r.ContentLength != 0 {
-		var empty struct{}
-		fields, err := decodeStrictFields(w, r, &empty)
+	if r.ContentLength != 0 {
+		fields, err := readFields(w, r)
 		if err != nil {
 			return err
 		}
@@ -230,79 +233,45 @@ func (s *Server) audienceSeal(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-type audienceMessageRequest struct {
-	Kind           *string         `json:"kind"`
-	Subject        *string         `json:"subject"`
-	Body           *string         `json:"body"`
-	Data           json.RawMessage `json:"data"`
-	ActionURL      *string         `json:"actionUrl"`
-	SourceRef      *string         `json:"sourceRef"`
-	IdempotencyKey *string         `json:"idempotencyKey"`
-	ForwardToEmail *bool           `json:"forwardToEmail"`
-}
-
-var audienceContentFields = map[string]bool{
-	"kind":           true,
-	"subject":        true,
-	"body":           true,
-	"data":           true,
-	"actionUrl":      true,
-	"sourceRef":      true,
-	"idempotencyKey": true,
-	"forwardToEmail": true,
-}
-
 func (s *Server) audienceMessages(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodPost {
 		return apierr.New(404, "not_found")
 	}
 	id := r.PathValue("id")
-	if id == "" {
+	if id == "" || !visibleString(id, 128) {
 		return apierr.New(404, "not_found")
+	}
+	if _, err := queryValues(r); err != nil {
+		return err
 	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
 		return err
 	}
-	fields, err := readJSONObject(w, r)
+	fields, err := readFields(w, r)
 	if err != nil {
 		return err
 	}
-	for key := range fields {
-		if !audienceContentFields[key] {
-			return apierr.New(400, "invalid_request")
-		}
+	if err := rejectUnknownFields(fields, "idempotencyKey", "contentProtection",
+		"contentEnvelope", "notificationPath", "senderDisplayName"); err != nil {
+		return err
 	}
-	var request audienceMessageRequest
-	encoded, err := json.Marshal(fields)
-	if err != nil {
-		return apierr.New(400, "invalid_json_body")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(encoded))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		return apierr.New(400, "invalid_json_body")
-	}
-	content, key, err := parseConversationContent(request.Kind, request.Subject,
-		request.Body, request.IdempotencyKey, request.Data, request.ActionURL,
-		request.SourceRef, request.ForwardToEmail)
+	content, key, err := parseEnvelopeContent(fields, true)
 	if err != nil {
 		return err
 	}
-	action, sourceRef := hashActionValues(content)
-	hash, err := store.ConversationRequestHash(store.ConversationHashPayload{
-		Op:             "audience_message",
-		AudienceID:     id,
-		Kind:           content.Kind,
-		Subject:        content.Subject,
-		Body:           content.Body,
-		Data:           content.Data,
-		ActionURL:      action,
-		SourceRef:      sourceRef,
-		ForwardToEmail: content.ForwardToEmail,
+	if content.ContentProtection != store.ContentProtectionPlaintext {
+		return store.ErrContentProtectionUnsupported
+	}
+	hash, err := computeMessageHash(store.MessageSendHashPayload{
+		SourceApp:         grant.SourceApp,
+		AudienceID:        id,
+		ContentProtection: content.ContentProtection,
+		ContentEnvelope:   content.ContentEnvelope,
+		NotificationPath:  content.NotificationPath,
 	})
 	if err != nil {
-		return apierr.New(400, "invalid_request")
+		return err
 	}
 	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
 		return err

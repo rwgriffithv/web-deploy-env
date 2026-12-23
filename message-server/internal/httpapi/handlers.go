@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -15,6 +17,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
@@ -65,34 +68,25 @@ func (s *Server) addressGrant(r *http.Request) (*authcap.AddressGrant, error) {
 	return grant, nil
 }
 
-type listQuery struct {
-	limit int
-	state string
-}
-
-func parseListQuery(r *http.Request, withState bool) (listQuery, error) {
-	query := listQuery{limit: 50}
-	values := r.URL.Query()
-	if raw := values.Get("limit"); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 1 || parsed > 50 {
-			return query, apierr.New(400, "invalid_request")
-		}
-		query.limit = parsed
+func parseInboxQuery(values url.Values) (state string, limit int, includeContent bool, err error) {
+	state = values.Get("state")
+	if state == "" {
+		state = "active"
 	}
-	if withState {
-		state := values.Get("state")
-		if state == "" {
-			state = "active"
-		}
-		switch state {
-		case "active", "archived", "all":
-			query.state = state
-		default:
-			return query, apierr.New(400, "invalid_request")
-		}
+	switch state {
+	case "active", "archived", "all":
+	default:
+		return "", 0, false, apierr.New(400, "invalid_request")
 	}
-	return query, nil
+	limit, err = parsePositiveLimit(values.Get("limit"), 50, 50)
+	if err != nil {
+		return "", 0, false, err
+	}
+	includeContent, err = parseIncludeContent(values)
+	if err != nil {
+		return "", 0, false, err
+	}
+	return state, limit, includeContent, nil
 }
 
 func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
@@ -106,26 +100,33 @@ func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
 	if !grant.AllowsInbox() {
 		return authcap.ErrScope
 	}
-	if err := s.acquire(w, "read", grant.Principal); err != nil {
-		return err
-	}
-	query, err := parseListQuery(r, true)
+	values, err := queryValues(r, "state", "limit", "cursor", "includeContent")
 	if err != nil {
 		return err
 	}
-	var cursor *store.SeqCursor
-	if raw := r.URL.Query().Get("cursor"); raw != "" {
-		cursor, err = s.decodeInboxCursor(raw)
+	state, limit, includeContent, err := parseInboxQuery(values)
+	if err != nil {
+		return err
+	}
+	var seqCursor *store.SeqCursor
+	if raw := values.Get("cursor"); raw != "" {
+		seqCursor, err = s.decodeInboxCursor(raw)
 		if err != nil {
 			return err
 		}
 	}
-	rows, next, err := s.db.ListInbox(r.Context(), grant.AuthSub, query.state, query.limit, cursor)
+	if err := s.acquire(w, "read", grant.Principal); err != nil {
+		return err
+	}
+	rows, next, err := s.db.ListInbox(r.Context(), grant.AuthSub, state, limit, seqCursor)
 	if err != nil {
 		return err
 	}
 	items := make([]inboxItemResponse, 0, len(rows))
 	for _, row := range rows {
+		if !includeContent {
+			row.Message.ContentEnvelope = ""
+		}
 		items = append(items, inboxItemResponse{Delivery: row.Delivery, Message: row.Message})
 	}
 	var nextCursor *string
@@ -154,15 +155,18 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 	if !grant.AllowsInbox() {
 		return authcap.ErrScope
 	}
-	if err := s.acquire(w, "read", grant.Principal); err != nil {
-		return err
-	}
 	id := r.PathValue("id")
-	if id == "" {
+	if id == "" || !visibleString(id, 128) {
 		return apierr.New(404, "not_found")
 	}
 	switch r.Method {
 	case http.MethodGet:
+		if _, err := queryValues(r); err != nil {
+			return err
+		}
+		if err := s.acquire(w, "read", grant.Principal); err != nil {
+			return err
+		}
 		row, err := s.db.GetInboxDelivery(r.Context(), grant.AuthSub, id)
 		if err != nil {
 			return err
@@ -176,19 +180,26 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 		})
 		return nil
 	case http.MethodPatch:
-		var request struct {
-			State *string `json:"state"`
-		}
-		if err := decodeStrict(w, r, &request); err != nil {
+		if _, err := queryValues(r); err != nil {
 			return err
 		}
-		if request.State == nil {
-			return apierr.New(400, "invalid_request")
+		fields, err := readFields(w, r)
+		if err != nil {
+			return err
 		}
-		target := *request.State
+		if err := rejectUnknownFields(fields, "state"); err != nil {
+			return err
+		}
+		target, err := requiredStringField(fields, "state")
+		if err != nil {
+			return err
+		}
 		if target != store.DeliveryStateRead && target != store.DeliveryStateUnread &&
 			target != store.DeliveryStateArchived {
 			return apierr.New(400, "invalid_request")
+		}
+		if err := s.acquire(w, "read", grant.Principal); err != nil {
+			return err
 		}
 		delivery, err := s.db.UpdateInboxState(r.Context(), grant.AuthSub, id, target, s.nowUnix())
 		if err != nil {
@@ -197,6 +208,12 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 		s.writeJSON(w, http.StatusOK, deliveryResponse{Delivery: *delivery})
 		return nil
 	default:
+		if _, err := queryValues(r); err != nil {
+			return err
+		}
+		if err := s.acquire(w, "read", grant.Principal); err != nil {
+			return err
+		}
 		if err := s.db.SoftDeleteDelivery(r.Context(), grant.AuthSub, id, s.nowUnix()); err != nil {
 			return err
 		}
@@ -216,52 +233,52 @@ func (s *Server) outboxList(w http.ResponseWriter, r *http.Request) error {
 	if !grant.AllowsOutbox() {
 		return authcap.ErrScope
 	}
-	if err := s.acquire(w, "read", grant.Principal); err != nil {
-		return err
-	}
-	query, err := parseListQuery(r, false)
+	values, err := queryValues(r, "limit", "cursor", "includeContent")
 	if err != nil {
 		return err
 	}
-	var cursor *store.Cursor
-	if raw := r.URL.Query().Get("cursor"); raw != "" {
-		cursor, err = s.decodeCreatedCursor("outbox", raw)
+	limit, err := parsePositiveLimit(values.Get("limit"), 50, 50)
+	if err != nil {
+		return err
+	}
+	includeContent, err := parseIncludeContent(values)
+	if err != nil {
+		return err
+	}
+	var createdCursor *store.Cursor
+	if raw := values.Get("cursor"); raw != "" {
+		createdCursor, err = s.decodeCreatedCursor(cursor.RouteOutbox, raw)
 		if err != nil {
 			return err
 		}
 	}
-	messages, next, err := s.db.ListOutbox(r.Context(), grant.Principal, query.limit, cursor)
+	if err := s.acquire(w, "read", grant.Principal); err != nil {
+		return err
+	}
+	messages, next, err := s.db.ListOutbox(r.Context(), grant.SourceApp, grant.Principal, limit, createdCursor)
 	if err != nil {
 		return err
 	}
-	if messages == nil {
-		messages = []store.Message{}
+	items := make([]store.Message, 0, len(messages))
+	for _, message := range messages {
+		if !includeContent {
+			message.ContentEnvelope = ""
+		}
+		items = append(items, message)
 	}
 	var nextCursor *string
 	if next != nil {
-		encoded, err := s.encodeCreatedCursor("outbox", *next)
+		encoded, err := s.encodeCreatedCursor(cursor.RouteOutbox, *next)
 		if err != nil {
 			return err
 		}
 		nextCursor = &encoded
 	}
 	s.writeJSON(w, http.StatusOK, outboxListResponse{
-		Items:      messages,
+		Items:      items,
 		NextCursor: nextCursor,
 	})
 	return nil
-}
-
-func parseOutboxLimit(values url.Values, name string) (int, error) {
-	raw := values.Get(name)
-	if raw == "" {
-		return 100, nil
-	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil || parsed < 1 || parsed > 100 {
-		return 0, apierr.New(400, "invalid_request")
-	}
-	return parsed, nil
 }
 
 func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
@@ -275,36 +292,32 @@ func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
 	if !grant.AllowsOutbox() {
 		return authcap.ErrScope
 	}
+	id := r.PathValue("id")
+	if id == "" || !visibleString(id, 128) {
+		return apierr.New(404, "not_found")
+	}
+	values, err := queryValues(r, "deliveriesLimit", "deliveriesCursor")
+	if err != nil {
+		return err
+	}
+	deliveriesLimit, err := parsePositiveLimit(values.Get("deliveriesLimit"), 100, 100)
+	if err != nil {
+		return err
+	}
+	var deliveriesCursor *store.OutboxCursorPosition
+	if raw := values.Get("deliveriesCursor"); raw != "" {
+		deliveriesCursor, err = s.decodeOutboxCursor(cursor.RouteOutboxDeliveries, id, raw)
+		if err != nil {
+			return err
+		}
+	}
 	if err := s.acquire(w, "read", grant.Principal); err != nil {
 		return err
 	}
-	id := r.PathValue("id")
-	if id == "" {
-		return apierr.New(404, "not_found")
-	}
-	values := r.URL.Query()
-	deliveriesLimit, err := parseOutboxLimit(values, "deliveriesLimit")
-	if err != nil {
-		return err
-	}
-	emailJobsLimit, err := parseOutboxLimit(values, "emailJobsLimit")
-	if err != nil {
-		return err
-	}
-	deliveriesCursor, err := s.decodeOutboxCursor("outbox_deliveries", id, values.Get("deliveriesCursor"))
-	if err != nil {
-		return err
-	}
-	emailJobsCursor, err := s.decodeOutboxCursor("outbox_email_jobs", id, values.Get("emailJobsCursor"))
-	if err != nil {
-		return err
-	}
-	detail, err := s.db.GetOutboxDetail(r.Context(), grant.Principal, store.OutboxDetailQuery{
+	detail, err := s.db.GetOutboxDetail(r.Context(), grant.SourceApp, grant.Principal, store.OutboxDetailQuery{
 		MessageID:        id,
 		DeliveriesLimit:  deliveriesLimit,
 		DeliveriesCursor: deliveriesCursor,
-		EmailJobsLimit:   emailJobsLimit,
-		EmailJobsCursor:  emailJobsCursor,
 	})
 	if err != nil {
 		return err
@@ -312,37 +325,84 @@ func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
 	response := outboxDetailResponse{
 		Message:           *detail.Message,
 		Deliveries:        detail.Deliveries,
-		EmailJobs:         detail.EmailJobs,
 		Group:             detail.Group,
 		Thread:            detail.Thread,
-		Fanout:            detail.Fanout,
 		RecipientLimit:    detail.Message.RecipientLimit,
 		DeliverySummary:   detail.DeliverySummary,
-		EmailJobSummary:   detail.EmailJobSummary,
 		DeliveriesHasMore: detail.DeliveriesHasMore,
-		EmailJobsHasMore:  detail.EmailJobsHasMore,
 	}
 	if detail.Deliveries == nil {
 		response.Deliveries = []store.Delivery{}
 	}
-	if detail.EmailJobs == nil {
-		response.EmailJobs = []store.EmailJob{}
+	if detail.Fanout != nil {
+		view := outboxFanoutResponse{
+			State:             detail.Fanout.State,
+			AudienceKind:      detail.Fanout.AudienceKind,
+			GroupID:           detail.Fanout.GroupID,
+			MembershipVersion: detail.Fanout.MembershipVersion,
+			RecipientLimit:    detail.Fanout.RecipientLimit,
+			TargetCount:       detail.Fanout.TargetCount,
+			DeliveredCount:    detail.Fanout.DeliveredCount,
+			Attempts:          detail.Fanout.Attempts,
+			LastError:         detail.Fanout.LastError,
+			FailedAt:          detail.Fanout.FailedAt,
+		}
+		response.Fanout = &view
 	}
 	if detail.NextDeliveriesCursor != nil {
-		encoded, err := s.encodeOutboxCursor("outbox_deliveries", id, *detail.NextDeliveriesCursor)
+		encoded, err := s.encodeOutboxCursor(cursor.RouteOutboxDeliveries, id, *detail.NextDeliveriesCursor)
 		if err != nil {
 			return err
 		}
 		response.NextDeliveriesCursor = &encoded
 	}
-	if detail.NextEmailJobsCursor != nil {
-		encoded, err := s.encodeOutboxCursor("outbox_email_jobs", id, *detail.NextEmailJobsCursor)
-		if err != nil {
-			return err
-		}
-		response.NextEmailJobsCursor = &encoded
-	}
 	s.writeJSON(w, http.StatusOK, response)
+	return nil
+}
+
+// senderRetryFanout is the sender-only failed fanout retry. Service-token
+// requests return 404 rather than exposing an admin mutation route.
+func (s *Server) senderRetryFanout(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodPost {
+		return apierr.New(404, "not_found")
+	}
+	authorization := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authorization) >= 6 && strings.EqualFold(authorization[:6], "bearer") &&
+		(len(authorization) == 6 || authorization[6] == ' ') {
+		return apierr.New(404, "not_found")
+	}
+	grant, err := s.readGrant(r)
+	if err != nil {
+		return err
+	}
+	if !grant.AllowsOutbox() {
+		return authcap.ErrScope
+	}
+	id := r.PathValue("id")
+	if id == "" || !visibleString(id, 128) {
+		return apierr.New(404, "not_found")
+	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
+	if r.ContentLength != 0 {
+		body, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
+		if readErr != nil || len(body) != 0 {
+			return apierr.New(400, "invalid_request")
+		}
+	}
+	if err := s.acquireSend(w, grant.Principal); err != nil {
+		return err
+	}
+	job, err := s.db.RetrySenderFailedFanout(r.Context(), grant.SourceApp, grant.Principal,
+		grant.AuthSub, id, s.settings.Get("fanout_failed_retention_days"), s.nowUnix())
+	if err != nil {
+		return err
+	}
+	s.writeJSON(w, http.StatusOK, fanoutRetryResponse{
+		Success: true,
+		Job:     fanoutAdminJobFromStore(*job),
+	})
 	return nil
 }
 
@@ -353,29 +413,28 @@ func (s *Server) adminFanoutList(w http.ResponseWriter, r *http.Request) error {
 	if err := s.requireService(r); err != nil {
 		return err
 	}
-	values := r.URL.Query()
-	limit := 50
-	if raw := values.Get("limit"); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 1 || parsed > 100 {
-			return apierr.New(400, "invalid_request")
-		}
-		limit = parsed
+	values, err := queryValues(r, "limit", "state", "cursor")
+	if err != nil {
+		return err
+	}
+	limit, err := parsePositiveLimit(values.Get("limit"), 50, 100)
+	if err != nil {
+		return err
 	}
 	state := values.Get("state")
 	if state != "" && state != store.FanoutStatePending && state != store.FanoutStateSending &&
 		state != store.FanoutStateComplete && state != store.FanoutStateFailed {
 		return apierr.New(400, "invalid_request")
 	}
-	var cursor *store.FanoutJobCursor
+	var cursorPosition *store.FanoutJobCursor
 	if raw := values.Get("cursor"); raw != "" {
 		decoded, err := s.decodeFanoutCursor(raw)
 		if err != nil {
 			return err
 		}
-		cursor = decoded
+		cursorPosition = decoded
 	}
-	jobs, next, err := s.db.ListFanoutJobs(r.Context(), state, limit, cursor)
+	jobs, next, err := s.db.ListFanoutJobs(r.Context(), state, limit, cursorPosition)
 	if err != nil {
 		return err
 	}
@@ -417,29 +476,6 @@ func fanoutAdminJobFromStore(job store.FanoutJob) fanoutAdminJob {
 	return item
 }
 
-func (s *Server) adminRetryFanout(w http.ResponseWriter, r *http.Request) error {
-	if r.Method != http.MethodPost {
-		return apierr.New(404, "not_found")
-	}
-	if err := s.requireService(r); err != nil {
-		return err
-	}
-	id := r.PathValue("message_id")
-	if id == "" {
-		return apierr.New(404, "not_found")
-	}
-	job, err := s.db.RetryFailedFanoutJob(r.Context(), id,
-		s.settings.Get("fanout_failed_retention_days"), s.nowUnix())
-	if err != nil {
-		return err
-	}
-	s.writeJSON(w, http.StatusOK, fanoutRetryResponse{
-		Success: true,
-		Job:     fanoutAdminJobFromStore(*job),
-	})
-	return nil
-}
-
 func validEmailAddress(raw string) bool {
 	if len(raw) < 3 || len(raw) > 254 || strings.ContainsAny(raw, "\r\n") {
 		return false
@@ -456,16 +492,18 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
 	if r.Method == http.MethodGet {
+		if err := s.acquire(w, "read", grant.Principal); err != nil {
+			return err
+		}
 		address, err := s.db.GetAddress(r.Context(), grant.AuthSub)
 		if err != nil {
 			return err
 		}
-		forward, err := s.db.GetPreference(r.Context(), grant.AuthSub)
-		if err != nil {
-			return err
-		}
-		response := addressResponse{ForwardToEmail: forward}
+		response := addressResponse{}
 		if address != nil {
 			value := address.Address
 			response.Address = &value
@@ -478,6 +516,12 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if r.Method == http.MethodDelete {
+		if r.ContentLength != 0 {
+			body, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
+			if readErr != nil || len(body) != 0 {
+				return apierr.New(400, "invalid_request")
+			}
+		}
 		if _, err := s.db.RemoveAddress(r.Context(), grant.AuthSub); err != nil {
 			return err
 		}
@@ -485,23 +529,25 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 
-	var request struct {
-		Address         *string `json:"address"`
-		VerificationURL *string `json:"verificationUrl"`
-	}
-	if err := decodeStrict(w, r, &request); err != nil {
+	fields, err := readFields(w, r)
+	if err != nil {
 		return err
 	}
-	if request.Address == nil || request.VerificationURL == nil {
+	if err := rejectUnknownFields(fields, "address", "verificationUrl"); err != nil {
+		return err
+	}
+	address, err := requiredStringField(fields, "address")
+	if err != nil {
+		return err
+	}
+	verificationURL, err := requiredStringField(fields, "verificationUrl")
+	if err != nil {
+		return err
+	}
+	if !validEmailAddress(address) || !validHTTPURL(verificationURL, 2048) {
 		return apierr.New(400, "invalid_request")
 	}
-	if !validEmailAddress(*request.Address) {
-		return apierr.New(400, "invalid_request")
-	}
-	if !validHTTPURL(*request.VerificationURL, 2048) {
-		return apierr.New(400, "invalid_request")
-	}
-	parsedBase, _ := url.Parse(*request.VerificationURL)
+	parsedBase, _ := url.Parse(verificationURL)
 	if !s.cfg.SMTP.Enabled() {
 		return apierr.New(409, "email_disabled")
 	}
@@ -519,14 +565,14 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 	query := parsedBase.Query()
 	query.Set("token", tokenValue)
 	parsedBase.RawQuery = query.Encode()
-	verificationURL := parsedBase.String()
+	verification := parsedBase.String()
 
 	now := s.nowUnix()
 	if _, _, err := s.db.UpsertAddressAndEnqueueVerification(r.Context(), store.AddressUpsertInput{
 		AuthSub:          grant.AuthSub,
-		Address:          *request.Address,
+		Address:          address,
 		VerificationHash: tokenHash,
-		VerificationURL:  verificationURL,
+		VerificationURL:  verification,
 		Now:              now,
 		ExpiresAt:        now + 3600,
 		CooldownSeconds:  s.settings.Get("verification_resend_cooldown_seconds"),
@@ -545,19 +591,24 @@ func (s *Server) confirmAddress(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
+	fields, err := readFields(w, r)
+	if err != nil {
+		return err
+	}
+	if err := rejectUnknownFields(fields, "token"); err != nil {
+		return err
+	}
+	tokenValue, err := requiredStringField(fields, "token")
+	if err != nil || tokenValue == "" || len(tokenValue) > 1024 {
+		return apierr.New(400, "invalid_request")
+	}
 	if err := s.acquire(w, "address", grant.Principal); err != nil {
 		return err
 	}
-	var request struct {
-		Token *string `json:"token"`
-	}
-	if err := decodeStrict(w, r, &request); err != nil {
-		return err
-	}
-	if request.Token == nil || *request.Token == "" || len(*request.Token) > 1024 {
-		return apierr.New(400, "invalid_request")
-	}
-	sum := sha256.Sum256([]byte(*request.Token))
+	sum := sha256.Sum256([]byte(tokenValue))
 	if ok, err := s.db.ConfirmAddress(r.Context(), grant.AuthSub, hex.EncodeToString(sum[:]), s.nowUnix()); err != nil {
 		return err
 	} else if !ok {
@@ -567,33 +618,87 @@ func (s *Server) confirmAddress(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func parsePreferenceMuteArray(fields map[string]json.RawMessage, key string) ([]string, error) {
+	raw, present := fields[key]
+	if !present {
+		return nil, apierr.New(400, "invalid_request")
+	}
+	values, err := stringArrayField(raw)
+	if err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
 func (s *Server) preferences(w http.ResponseWriter, r *http.Request) error {
-	if r.Method != http.MethodPatch {
+	if r.Method != http.MethodGet && r.Method != http.MethodPut {
 		return apierr.New(404, "not_found")
 	}
 	grant, err := s.addressGrant(r)
 	if err != nil {
 		return err
 	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
+	if r.Method == http.MethodGet {
+		if err := s.acquire(w, "read", grant.Principal); err != nil {
+			return err
+		}
+		prefs, err := s.db.GetNotificationPreferences(r.Context(), grant.AuthSub)
+		if err != nil {
+			return err
+		}
+		s.writeJSON(w, http.StatusOK, preferencesResponse{Success: true, Preferences: prefs})
+		return nil
+	}
+	fields, err := readFields(w, r)
+	if err != nil {
+		return err
+	}
+	if err := rejectUnknownFields(fields, "direct", "group", "thread",
+		"mutedDirect", "mutedGroup", "mutedThread"); err != nil {
+		return err
+	}
+	direct, err := requiredBoolField(fields, "direct")
+	if err != nil {
+		return err
+	}
+	group, err := requiredBoolField(fields, "group")
+	if err != nil {
+		return err
+	}
+	thread, err := requiredBoolField(fields, "thread")
+	if err != nil {
+		return err
+	}
+	mutedDirect, err := parsePreferenceMuteArray(fields, "mutedDirect")
+	if err != nil {
+		return err
+	}
+	mutedGroup, err := parsePreferenceMuteArray(fields, "mutedGroup")
+	if err != nil {
+		return err
+	}
+	mutedThread, err := parsePreferenceMuteArray(fields, "mutedThread")
+	if err != nil {
+		return err
+	}
 	if err := s.acquire(w, "address", grant.Principal); err != nil {
 		return err
 	}
-	var request struct {
-		ForwardToEmail *bool `json:"forwardToEmail"`
-	}
-	if err := decodeStrict(w, r, &request); err != nil {
+	stored, err := s.db.PutNotificationPreferences(r.Context(), grant.AuthSub, store.NotificationPreferences{
+		Direct:      direct,
+		Group:       group,
+		Thread:      thread,
+		MutedDirect: mutedDirect,
+		MutedGroup:  mutedGroup,
+		MutedThread: mutedThread,
+	}, s.nowUnix())
+	if err != nil {
 		return err
 	}
-	if request.ForwardToEmail == nil {
-		return apierr.New(400, "invalid_request")
-	}
-	if err := s.db.SetPreference(r.Context(), grant.AuthSub, *request.ForwardToEmail, s.nowUnix()); err != nil {
-		return err
-	}
-	s.writeJSON(w, http.StatusOK, preferencesResponse{
-		Success:        true,
-		ForwardToEmail: *request.ForwardToEmail,
-	})
+	s.writeJSON(w, http.StatusOK, preferencesResponse{Success: true, Preferences: stored})
 	return nil
 }
 
@@ -602,6 +707,9 @@ func (s *Server) adminStats(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "not_found")
 	}
 	if err := s.requireService(r); err != nil {
+		return err
+	}
+	if _, err := queryValues(r); err != nil {
 		return err
 	}
 	snapshot, err := s.db.Stats(r.Context())
@@ -639,11 +747,17 @@ func (s *Server) adminSettings(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if r.Method == http.MethodGet {
+		if _, err := queryValues(r); err != nil {
+			return err
+		}
 		s.writeJSON(w, http.StatusOK, settingsListResponse{
 			Settings:    s.settings.All(),
 			Definitions: s.settings.Definitions(),
 		})
 		return nil
+	}
+	if _, err := queryValues(r); err != nil {
+		return err
 	}
 	if err := s.acquire(w, "settings_write", servicePrincipal); err != nil {
 		return err
@@ -667,6 +781,9 @@ func (s *Server) adminRetryEmail(w http.ResponseWriter, r *http.Request) error {
 	if err := s.requireService(r); err != nil {
 		return err
 	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
 	id := r.PathValue("job_id")
 	if id == "" {
 		return apierr.New(404, "not_found")
@@ -686,6 +803,9 @@ func (s *Server) adminGC(w http.ResponseWriter, r *http.Request) error {
 	if err := s.requireService(r); err != nil {
 		return err
 	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
 	if err := s.acquire(w, "gc", servicePrincipal); err != nil {
 		return err
 	}
@@ -696,3 +816,5 @@ func (s *Server) adminGC(w http.ResponseWriter, r *http.Request) error {
 	s.writeJSON(w, http.StatusOK, gcResponse{Result: result})
 	return nil
 }
+
+var _ = strconv.Itoa

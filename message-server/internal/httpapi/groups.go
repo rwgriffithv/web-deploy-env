@@ -3,15 +3,12 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
-	"regexp"
-	"strconv"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
-
-var labelPattern = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,63}$`)
 
 func (s *Server) groupManageGrant(r *http.Request) (*authcap.GroupManageGrant, error) {
 	tokenValue, err := authcap.CapabilityFromHeader(r.Header.Get("Authorization"))
@@ -29,32 +26,18 @@ func requireGroupScope(grant *authcap.ReadGrant) error {
 }
 
 func parseGroupLimit(raw string, fallback, max int) (int, error) {
-	if raw == "" {
-		return fallback, nil
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value < 1 || value > max {
-		return 0, apierr.New(400, "invalid_request")
-	}
-	return value, nil
+	return parsePositiveLimit(raw, fallback, max)
 }
 
 func parseIncludeDeleted(raw string) (bool, error) {
-	if raw == "" || raw == "false" {
+	switch raw {
+	case "", "false":
 		return false, nil
-	}
-	if raw == "true" {
+	case "true":
 		return true, nil
+	default:
+		return false, apierr.New(400, "invalid_request")
 	}
-	return false, apierr.New(400, "invalid_request")
-}
-
-type createGroupRequest struct {
-	Label            *string `json:"label"`
-	Kind             *string `json:"kind"`
-	PostPolicy       *string `json:"postPolicy"`
-	MemberVisibility *string `json:"memberVisibility"`
-	MemberLimit      *int    `json:"memberLimit"`
 }
 
 func (s *Server) groups(w http.ResponseWriter, r *http.Request) error {
@@ -76,10 +59,13 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) error {
 	if err := requireGroupScope(grant); err != nil {
 		return err
 	}
+	values, err := queryValues(r, "limit", "cursor", "includeDeleted", "includeContent")
+	if err != nil {
+		return err
+	}
 	if err := s.acquire(w, "read", grant.Principal); err != nil {
 		return err
 	}
-	values := r.URL.Query()
 	limit, err := parseGroupLimit(values.Get("limit"), 50, 50)
 	if err != nil {
 		return err
@@ -88,15 +74,18 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var cursor *store.Cursor
+	if _, err := parseIncludeContent(values); err != nil {
+		return err
+	}
+	var createdCursor *store.Cursor
 	if raw := values.Get("cursor"); raw != "" {
-		cursor, err = s.decodeCreatedCursor("groups", raw)
+		createdCursor, err = s.decodeCreatedCursor(cursor.RouteGroups, raw)
 		if err != nil {
 			return err
 		}
 	}
 	groups, next, err := s.db.ListGroups(r.Context(), grant.SourceApp, grant.AuthSub,
-		grant.GroupScope, includeDeleted, limit, cursor)
+		grant.GroupScope, includeDeleted, limit, createdCursor)
 	if err != nil {
 		return err
 	}
@@ -105,7 +94,7 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) error {
 	}
 	response := groupListResponse{Groups: groups}
 	if next != nil {
-		encoded, err := s.encodeCreatedCursor("groups", *next)
+		encoded, err := s.encodeCreatedCursor(cursor.RouteGroups, *next)
 		if err != nil {
 			return err
 		}
@@ -120,49 +109,76 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var request createGroupRequest
-	if err := decodeStrict(w, r, &request); err != nil {
+	if _, err := queryValues(r); err != nil {
 		return err
 	}
-	if request.Label == nil || request.Kind == nil || request.PostPolicy == nil ||
-		request.MemberVisibility == nil || request.MemberLimit == nil {
-		return apierr.New(400, "invalid_request")
+	fields, err := readFields(w, r)
+	if err != nil {
+		return err
 	}
-	label := *request.Label
-	if !labelPattern.MatchString(label) {
-		return apierr.New(400, "invalid_request")
+	if err := rejectUnknownFields(fields, "label", "kind", "displayName",
+		"contentProtection", "postPolicy", "memberVisibility", "memberLimit",
+		"initialMembers", "clientKey"); err != nil {
+		return err
 	}
-	kind := *request.Kind
-	if kind != store.GroupKindList && kind != store.GroupKindRoom {
-		return apierr.New(400, "invalid_request")
+	label, err := requiredStringField(fields, "label")
+	if err != nil {
+		return err
 	}
-	postPolicy := *request.PostPolicy
-	if postPolicy != store.GroupPostPolicyMembers && postPolicy != store.GroupPostPolicyOwners {
-		return apierr.New(400, "invalid_request")
+	kind, err := requiredStringField(fields, "kind")
+	if err != nil {
+		return err
 	}
-	memberVisibility := *request.MemberVisibility
-	if memberVisibility != store.GroupVisibilityMembers &&
-		memberVisibility != store.GroupVisibilityOwners {
-		return apierr.New(400, "invalid_request")
+	displayName, err := requiredStringField(fields, "displayName")
+	if err != nil {
+		return err
 	}
-	memberLimit := *request.MemberLimit
-	if memberLimit < 1 || memberLimit > 1000000 {
-		return apierr.New(400, "invalid_request")
+	protection, err := requiredStringField(fields, "contentProtection")
+	if err != nil {
+		return err
+	}
+	postPolicy, err := requiredStringField(fields, "postPolicy")
+	if err != nil {
+		return err
+	}
+	memberVisibility, err := requiredStringField(fields, "memberVisibility")
+	if err != nil {
+		return err
+	}
+	memberLimit, err := requiredIntField(fields, "memberLimit")
+	if err != nil {
+		return err
+	}
+	initialMembers := []string{}
+	if raw, present := fields["initialMembers"]; present {
+		initialMembers, err = stringArrayField(raw)
+		if err != nil {
+			return err
+		}
+	}
+	clientKey, err := optionalStringField(fields, "clientKey")
+	if err != nil {
+		return err
 	}
 	if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
 		return err
 	}
-	result, err := s.db.CreateOrGetGroup(r.Context(), store.CreateGroupInput{
+	result, err := s.db.CreateGroup(r.Context(), store.CreateGroupInput{
 		SourceApp:           grant.SourceApp,
 		ActorAuthSub:        grant.AuthSub,
 		Label:               label,
 		Kind:                kind,
+		DisplayName:         displayName,
+		ContentProtection:   protection,
 		PostPolicy:          postPolicy,
 		MemberVisibility:    memberVisibility,
 		MemberLimit:         memberLimit,
+		InitialMembers:      initialMembers,
+		ClientKey:           clientKey,
 		Scope:               grant.Scope,
 		GrantMaxMembers:     grant.MaxMembers,
 		RuntimeMaxGroupSize: s.settings.Get("max_group_members"),
+		MaxBatchEntries:     s.settings.Get("max_group_batch_recipients"),
 		Now:                 s.nowUnix(),
 	})
 	if err != nil {
@@ -176,9 +192,70 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-type patchGroupRequest struct {
-	PostPolicy  *string `json:"postPolicy"`
-	MemberLimit *int    `json:"memberLimit"`
+func (s *Server) createDirectGroup(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodPost {
+		return apierr.New(404, "not_found")
+	}
+	grant, err := s.sendGrant(r)
+	if err != nil {
+		return err
+	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
+	fields, err := readFields(w, r)
+	if err != nil {
+		return err
+	}
+	if err := rejectUnknownFields(fields, "recipients", "displayName",
+		"contentProtection", "clientKey"); err != nil {
+		return err
+	}
+	rawRecipients, present := fields["recipients"]
+	if !present {
+		return apierr.New(400, "invalid_request")
+	}
+	recipients, err := stringArrayField(rawRecipients)
+	if err != nil {
+		return err
+	}
+	displayName, err := requiredStringField(fields, "displayName")
+	if err != nil {
+		return err
+	}
+	protection, err := requiredStringField(fields, "contentProtection")
+	if err != nil {
+		return err
+	}
+	clientKey, err := optionalStringField(fields, "clientKey")
+	if err != nil {
+		return err
+	}
+	if err := s.acquireSend(w, grant.Principal); err != nil {
+		return err
+	}
+	result, err := s.db.CreateDirectGroup(r.Context(), store.DirectGroupInput{
+		SourceApp:           grant.SourceApp,
+		ActorAuthSub:        grant.AuthSub,
+		Recipients:          recipients,
+		DisplayName:         displayName,
+		ContentProtection:   protection,
+		ClientKey:           clientKey,
+		Scope:               store.GroupManageScopeOwned,
+		GrantMaxRecipients:  grant.MaxRecipients,
+		RuntimeMaxGroupSize: s.settings.Get("max_group_members"),
+		MaxBatchEntries:     s.settings.Get("max_group_batch_recipients"),
+		Now:                 s.nowUnix(),
+	})
+	if err != nil {
+		return err
+	}
+	status := http.StatusOK
+	if result.Created {
+		status = http.StatusCreated
+	}
+	s.writeJSON(w, status, createGroupResponse{Group: result.Group, Created: result.Created})
+	return nil
 }
 
 func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
@@ -195,6 +272,9 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 		if err := requireGroupScope(grant); err != nil {
 			return err
 		}
+		if _, err := queryValues(r); err != nil {
+			return err
+		}
 		if err := s.acquire(w, "read", grant.Principal); err != nil {
 			return err
 		}
@@ -209,20 +289,34 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		var request patchGroupRequest
-		if err := decodeStrict(w, r, &request); err != nil {
+		if _, err := queryValues(r); err != nil {
 			return err
 		}
-		if request.PostPolicy == nil && request.MemberLimit == nil {
+		fields, err := readFields(w, r)
+		if err != nil {
+			return err
+		}
+		if err := rejectUnknownFields(fields, "displayName", "postPolicy", "memberLimit"); err != nil {
+			return err
+		}
+		if len(fields) == 0 {
 			return apierr.New(400, "invalid_request")
 		}
-		if request.PostPolicy != nil &&
-			*request.PostPolicy != store.GroupPostPolicyMembers &&
-			*request.PostPolicy != store.GroupPostPolicyOwners {
-			return apierr.New(400, "invalid_request")
+		displayName, err := optionalStringField(fields, "displayName")
+		if err != nil {
+			return err
 		}
-		if request.MemberLimit != nil && (*request.MemberLimit < 1 || *request.MemberLimit > 1000000) {
-			return apierr.New(400, "invalid_request")
+		postPolicy, err := optionalStringField(fields, "postPolicy")
+		if err != nil {
+			return err
+		}
+		var memberLimit *int
+		if _, present := fields["memberLimit"]; present {
+			value, err := requiredIntField(fields, "memberLimit")
+			if err != nil {
+				return err
+			}
+			memberLimit = &value
 		}
 		if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
 			return err
@@ -232,8 +326,9 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 			GroupID:             id,
 			ActorAuthSub:        grant.AuthSub,
 			Scope:               grant.Scope,
-			PostPolicy:          request.PostPolicy,
-			MemberLimit:         request.MemberLimit,
+			DisplayName:         displayName,
+			PostPolicy:          postPolicy,
+			MemberLimit:         memberLimit,
 			GrantMaxMembers:     grant.MaxMembers,
 			RuntimeMaxGroupSize: s.settings.Get("max_group_members"),
 			Now:                 s.nowUnix(),
@@ -246,6 +341,9 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 	case http.MethodDelete:
 		grant, err := s.groupManageGrant(r)
 		if err != nil {
+			return err
+		}
+		if _, err := queryValues(r); err != nil {
 			return err
 		}
 		if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
@@ -268,11 +366,6 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 	}
 }
 
-type membershipBatchRequest struct {
-	Add    *[]string `json:"add"`
-	Remove *[]string `json:"remove"`
-}
-
 func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 	id := r.PathValue("id")
 	if id == "" {
@@ -287,17 +380,20 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 		if err := requireGroupScope(grant); err != nil {
 			return err
 		}
+		values, err := queryValues(r, "limit", "cursor")
+		if err != nil {
+			return err
+		}
 		if err := s.acquire(w, "read", grant.Principal); err != nil {
 			return err
 		}
-		values := r.URL.Query()
 		limit, err := parseGroupLimit(values.Get("limit"), 50, 200)
 		if err != nil {
 			return err
 		}
 		var cursorAuthSub *string
 		if raw := values.Get("cursor"); raw != "" {
-			value, err := s.decodeAuthSubCursor("group_members", raw)
+			value, err := s.decodeAuthSubCursor(cursor.RouteGroupMembers, raw)
 			if err != nil {
 				return err
 			}
@@ -313,7 +409,7 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 		}
 		response := groupMembersResponse{Members: members}
 		if next != nil {
-			encoded, err := s.encodeAuthSubCursor("group_members", *next)
+			encoded, err := s.encodeAuthSubCursor(cursor.RouteGroupMembers, *next)
 			if err != nil {
 				return err
 			}
@@ -326,17 +422,26 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		var request membershipBatchRequest
-		if err := decodeStrict(w, r, &request); err != nil {
+		fields, err := readFields(w, r)
+		if err != nil {
+			return err
+		}
+		if err := rejectUnknownFields(fields, "add", "remove"); err != nil {
 			return err
 		}
 		add := []string{}
-		if request.Add != nil {
-			add = *request.Add
-		}
 		remove := []string{}
-		if request.Remove != nil {
-			remove = *request.Remove
+		if raw, present := fields["add"]; present {
+			add, err = stringArrayField(raw)
+			if err != nil {
+				return err
+			}
+		}
+		if raw, present := fields["remove"]; present {
+			remove, err = stringArrayField(raw)
+			if err != nil {
+				return err
+			}
 		}
 		maxEntries := s.settings.Get("max_group_batch_recipients")
 		if len(add)+len(remove) == 0 || len(add)+len(remove) > maxEntries {
@@ -382,10 +487,6 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 	}
 }
 
-type memberRoleRequest struct {
-	Role *string `json:"role"`
-}
-
 func (s *Server) groupMemberItem(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodPatch {
 		return apierr.New(404, "not_found")
@@ -395,19 +496,25 @@ func (s *Server) groupMemberItem(w http.ResponseWriter, r *http.Request) error {
 	if id == "" || target == "" {
 		return apierr.New(404, "not_found")
 	}
+	if !visibleString(target, 128) {
+		return apierr.New(400, "invalid_request")
+	}
 	grant, err := s.groupManageGrant(r)
 	if err != nil {
 		return err
 	}
-	var request memberRoleRequest
-	if err := decodeStrict(w, r, &request); err != nil {
+	fields, err := readFields(w, r)
+	if err != nil {
 		return err
 	}
-	if request.Role == nil ||
-		(*request.Role != store.GroupRoleOwner && *request.Role != store.GroupRoleMember) {
-		return apierr.New(400, "invalid_request")
+	if err := rejectUnknownFields(fields, "role"); err != nil {
+		return err
 	}
-	if !visibleString(target, 128) {
+	role, err := requiredStringField(fields, "role")
+	if err != nil {
+		return err
+	}
+	if role != store.GroupRoleOwner && role != store.GroupRoleMember {
 		return apierr.New(400, "invalid_request")
 	}
 	if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
@@ -419,7 +526,7 @@ func (s *Server) groupMemberItem(w http.ResponseWriter, r *http.Request) error {
 		ActorAuthSub:  grant.AuthSub,
 		Scope:         grant.Scope,
 		TargetAuthSub: target,
-		Role:          *request.Role,
+		Role:          role,
 		Now:           s.nowUnix(),
 	})
 	if err != nil {
@@ -429,8 +536,6 @@ func (s *Server) groupMemberItem(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// groupMessages handles GET /groups/{id}/messages and
-// POST /groups/{id}/messages (top-level send or thread start).
 func (s *Server) groupMessages(w http.ResponseWriter, r *http.Request) error {
 	id := r.PathValue("id")
 	if id == "" {
@@ -454,42 +559,35 @@ func (s *Server) listGroupMessages(w http.ResponseWriter, r *http.Request, id st
 	if err := requireGroupScope(grant); err != nil {
 		return err
 	}
+	values, err := queryValues(r, "limit", "cursor", "includeContent")
+	if err != nil {
+		return err
+	}
 	if err := s.acquire(w, "read", grant.Principal); err != nil {
 		return err
 	}
-	values := r.URL.Query()
 	limit, err := parseGroupLimit(values.Get("limit"), 20, 50)
 	if err != nil {
 		return err
 	}
-	var cursor *store.Cursor
+	includeContent, err := parseIncludeContent(values)
+	if err != nil {
+		return err
+	}
+	var seqCursor *store.SeqCursor
 	if raw := values.Get("cursor"); raw != "" {
-		cursor, err = s.decodeCreatedCursor("group_messages", raw)
+		seqCursor, err = s.decodeSeqCursor(cursor.RouteGroupMessages, raw)
 		if err != nil {
 			return err
 		}
 	}
-	rows, hasMore, err := s.db.ListGroupMessages(r.Context(), grant.SourceApp, id,
-		grant.AuthSub, limit, cursor)
+	rows, next, err := s.db.ListGroupMessages(r.Context(), grant.SourceApp, id,
+		grant.AuthSub, grant.GroupScope, includeContent, limit, seqCursor)
 	if err != nil {
 		return err
 	}
-	return s.writeGroupMessagePage(w, rows, hasMore)
+	return s.writeGroupMessagePage(w, rows, next)
 }
 
-// groupMessageRequest intentionally declares recipients so a supplied list
-// can be rejected as invalid_request (top-level group messages take no
-// explicit recipient list).
-type groupMessageRequest struct {
-	ThreadLabel    *string         `json:"threadLabel"`
-	Recipients     json.RawMessage `json:"recipients"`
-	Kind           *string         `json:"kind"`
-	Subject        *string         `json:"subject"`
-	Body           *string         `json:"body"`
-	Data           json.RawMessage `json:"data"`
-	ActionURL      *string         `json:"actionUrl"`
-	SourceRef      *string         `json:"sourceRef"`
-	IdempotencyKey *string         `json:"idempotencyKey"`
-	ForwardToEmail *bool           `json:"forwardToEmail"`
-	SourceApp      *string         `json:"sourceApp"`
-}
+// Keep json imported for request helper compatibility in older build tags.
+var _ = json.RawMessage{}

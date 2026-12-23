@@ -1,11 +1,9 @@
 package httpapi
 
 import (
-	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"regexp"
 	"unicode"
 	"unicode/utf8"
 
@@ -13,8 +11,6 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
-
-var kindPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
 // visibleString reports whether value is 1..max visible code points: valid
 // UTF-8 with no whitespace or control/format characters.
@@ -59,214 +55,72 @@ func validHTTPURL(raw string, maxRunes int) bool {
 	return parsed.Scheme == "http" || parsed.Scheme == "https"
 }
 
-type sendRequest struct {
-	Recipients     *[]string       `json:"recipients"`
-	Kind           *string         `json:"kind"`
-	Subject        *string         `json:"subject"`
-	Body           *string         `json:"body"`
-	Data           json.RawMessage `json:"data"`
-	ActionURL      *string         `json:"actionUrl"`
-	SourceRef      *string         `json:"sourceRef"`
-	IdempotencyKey *string         `json:"idempotencyKey"`
-	ForwardToEmail *bool           `json:"forwardToEmail"`
-	SourceApp      *string         `json:"sourceApp"`
-}
-
-type parsedSend struct {
-	recipients     []string
-	kind           string
-	subject        string
-	body           string
-	data           []byte
-	actionURL      *string
-	sourceRef      *string
-	idempotencyKey string
-	forward        bool
-	sourceApp      string
-	payload        store.CanonicalSendPayload
-	requestHash    string
-}
-
-func parseSendRequest(w http.ResponseWriter, r *http.Request, service bool) (*parsedSend, error) {
-	var request sendRequest
-	if err := decodeStrict(w, r, &request); err != nil {
-		return nil, err
+// parseEnvelopeContent validates the opaque outer envelope and routing
+// metadata. It never parses decoded envelope bytes.
+func parseEnvelopeContent(fields map[string]json.RawMessage,
+	allowSenderDisplayName bool,
+) (store.ConversationContent, string, error) {
+	key, err := requiredStringField(fields, "idempotencyKey")
+	if err != nil {
+		return store.ConversationContent{}, "", err
 	}
-	if request.Recipients == nil || request.Kind == nil || request.Subject == nil ||
-		request.Body == nil || request.IdempotencyKey == nil {
-		return nil, apierr.New(400, "invalid_request")
-	}
-	recipients := *request.Recipients
-	if len(recipients) < 1 || len(recipients) > 100 {
-		return nil, apierr.New(400, "invalid_request")
-	}
-	seen := make(map[string]struct{}, len(recipients))
-	for _, recipient := range recipients {
-		if !visibleString(recipient, 128) {
-			return nil, apierr.New(400, "invalid_request")
-		}
-		if _, exists := seen[recipient]; exists {
-			return nil, apierr.New(400, "invalid_request")
-		}
-		seen[recipient] = struct{}{}
-	}
-	kind := *request.Kind
-	if !kindPattern.MatchString(kind) {
-		return nil, apierr.New(400, "invalid_request")
-	}
-	subject := *request.Subject
-	if !runeLenBetween(subject, 1, 200) {
-		return nil, apierr.New(400, "invalid_request")
-	}
-	body := *request.Body
-	if !runeLenBetween(body, 1, 65536) {
-		return nil, apierr.New(400, "invalid_request")
-	}
-	key := *request.IdempotencyKey
 	if !visibleString(key, 128) || utf8.RuneCountInString(key) < 8 {
-		return nil, apierr.New(400, "invalid_request")
+		return store.ConversationContent{}, "", apierr.New(400, "invalid_request")
 	}
-
-	var data []byte
-	trimmedData := bytes.TrimSpace(request.Data)
-	if len(trimmedData) > 0 && string(trimmedData) != "null" {
-		if len(trimmedData) > 16384 {
-			return nil, apierr.New(400, "invalid_request")
-		}
-		canonical, err := store.CanonicalizeDataJSON(trimmedData)
-		if err != nil || len(canonical) > 16384 {
-			return nil, apierr.New(400, "invalid_request")
-		}
-		data = canonical
-	}
-
-	var actionURL *string
-	if request.ActionURL != nil && *request.ActionURL != "" {
-		value := *request.ActionURL
-		if !validHTTPURL(value, 2048) {
-			return nil, apierr.New(400, "invalid_request")
-		}
-		actionURL = &value
-	}
-	var sourceRef *string
-	if request.SourceRef != nil && *request.SourceRef != "" {
-		value := *request.SourceRef
-		if !runeLenBetween(value, 1, 128) {
-			return nil, apierr.New(400, "invalid_request")
-		}
-		sourceRef = &value
-	}
-	forward := false
-	if request.ForwardToEmail != nil {
-		forward = *request.ForwardToEmail
-	}
-
-	var sourceApp string
-	if service {
-		if request.SourceApp == nil || !visibleString(*request.SourceApp, 128) {
-			return nil, apierr.New(400, "invalid_request")
-		}
-		sourceApp = *request.SourceApp
-	} else if request.SourceApp != nil {
-		// User routes derive source_app from the verified capability client_id
-		// and never trust or accept a request field.
-		return nil, apierr.New(400, "invalid_request")
-	}
-
-	actionValue := ""
-	if actionURL != nil {
-		actionValue = *actionURL
-	}
-	sourceRefValue := ""
-	if sourceRef != nil {
-		sourceRefValue = *sourceRef
-	}
-	payload := store.CanonicalSendPayload{
-		Recipients:     append([]string(nil), recipients...),
-		Kind:           kind,
-		Subject:        subject,
-		Body:           body,
-		Data:           data,
-		ActionURL:      actionValue,
-		SourceRef:      sourceRefValue,
-		ForwardToEmail: forward,
-	}
-	hash, err := store.RequestHash(payload)
+	protection, err := requiredStringField(fields, "contentProtection")
 	if err != nil {
-		return nil, apierr.New(400, "invalid_request")
+		return store.ConversationContent{}, "", err
 	}
-	return &parsedSend{
-		recipients:     recipients,
-		kind:           kind,
-		subject:        subject,
-		body:           body,
-		data:           data,
-		actionURL:      actionURL,
-		sourceRef:      sourceRef,
-		idempotencyKey: key,
-		forward:        forward,
-		sourceApp:      sourceApp,
-		payload:        payload,
-		requestHash:    hash,
-	}, nil
+	if protection != store.ContentProtectionE2EE &&
+		protection != store.ContentProtectionManaged &&
+		protection != store.ContentProtectionPlaintext {
+		return store.ConversationContent{}, "", store.ErrContentProtectionUnsupported
+	}
+	envelope, err := requiredStringField(fields, "contentEnvelope")
+	if err != nil {
+		return store.ConversationContent{}, "", err
+	}
+	if err := store.ValidateContentEnvelope(envelope); err != nil {
+		return store.ConversationContent{}, "", err
+	}
+	notificationPath, err := optionalStringField(fields, "notificationPath")
+	if err != nil {
+		return store.ConversationContent{}, "", err
+	}
+	if notificationPath != nil {
+		if err := store.ValidateNotificationPath(*notificationPath); err != nil {
+			return store.ConversationContent{}, "", err
+		}
+	}
+	var senderDisplayName *string
+	if allowSenderDisplayName {
+		raw, err := optionalStringField(fields, "senderDisplayName")
+		if err != nil {
+			return store.ConversationContent{}, "", err
+		}
+		if raw != nil {
+			clean, err := store.ValidateSenderDisplayName(*raw)
+			if err != nil {
+				return store.ConversationContent{}, "", err
+			}
+			senderDisplayName = &clean
+		}
+	}
+	content := store.ConversationContent{
+		ContentProtection: protection,
+		ContentEnvelope:   envelope,
+		NotificationPath:  notificationPath,
+		SenderDisplayName: senderDisplayName,
+	}
+	return content, key, nil
 }
 
-func (p *parsedSend) input(sourceApp, principal, senderKind string, senderAuthSub *string, emailEnabled bool, now int64) store.SendInput {
-	var authSubCopy *string
-	if senderAuthSub != nil {
-		value := *senderAuthSub
-		authSubCopy = &value
-	}
-	return store.SendInput{
-		SourceApp:       sourceApp,
-		SenderPrincipal: principal,
-		SenderKind:      senderKind,
-		SenderAuthSub:   authSubCopy,
-		Kind:            p.kind,
-		Subject:         p.subject,
-		Body:            p.body,
-		Data:            p.data,
-		ActionURL:       p.actionURL,
-		SourceRef:       p.sourceRef,
-		RequestHash:     p.requestHash,
-		IdempotencyKey:  p.idempotencyKey,
-		Recipients:      p.recipients,
-		ForwardToEmail:  p.forward,
-		EmailEnabled:    emailEnabled,
-		Now:             now,
-	}
-}
-
-func (s *Server) sendCapabilityMessage(w http.ResponseWriter, r *http.Request) error {
-	if r.Method != http.MethodPost {
-		return apierr.New(404, "not_found")
-	}
-	tokenValue, err := authcap.CapabilityFromHeader(r.Header.Get("Authorization"))
+func computeMessageHash(payload store.MessageSendHashPayload) (string, error) {
+	hash, err := store.MessageSendRequestHash(payload)
 	if err != nil {
-		return err
+		return "", apierr.New(400, "invalid_request")
 	}
-	grant, err := s.verifier.VerifySend(r.Context(), tokenValue)
-	if err != nil {
-		return err
-	}
-	parsed, err := parseSendRequest(w, r, false)
-	if err != nil {
-		return err
-	}
-	if len(parsed.recipients) > grant.MaxRecipients {
-		return authcap.ErrScope
-	}
-	if err := s.acquireSend(w, grant.Principal); err != nil {
-		return err
-	}
-	result, err := s.db.SendMessage(r.Context(), parsed.input(
-		grant.SourceApp, grant.Principal, store.SenderKindUser, &grant.AuthSub,
-		s.cfg.SMTP.Enabled(), s.nowUnix(),
-	))
-	if err != nil {
-		return err
-	}
-	return s.writeSendResult(w, result)
+	return hash, nil
 }
 
 func (s *Server) sendServiceMessage(w http.ResponseWriter, r *http.Request) error {
@@ -276,32 +130,80 @@ func (s *Server) sendServiceMessage(w http.ResponseWriter, r *http.Request) erro
 	if err := s.requireService(r); err != nil {
 		return err
 	}
-	parsed, err := parseSendRequest(w, r, true)
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
+	fields, err := readFields(w, r)
 	if err != nil {
 		return err
 	}
-	principal := "service:" + parsed.sourceApp
+	if err := rejectUnknownFields(fields, "sourceApp", "recipients", "idempotencyKey",
+		"contentProtection", "contentEnvelope", "notificationPath"); err != nil {
+		return err
+	}
+	sourceApp, err := requiredStringField(fields, "sourceApp")
+	if err != nil || !visibleString(sourceApp, 128) {
+		return apierr.New(400, "invalid_request")
+	}
+	rawRecipients, present := fields["recipients"]
+	if !present {
+		return apierr.New(400, "invalid_request")
+	}
+	recipients, err := stringArrayField(rawRecipients)
+	if err != nil || len(recipients) < 1 || len(recipients) > 100 {
+		return apierr.New(400, "invalid_request")
+	}
+	seen := map[string]bool{}
+	for _, recipient := range recipients {
+		if !visibleString(recipient, 128) || seen[recipient] {
+			return apierr.New(400, "invalid_request")
+		}
+		seen[recipient] = true
+	}
+	content, key, err := parseEnvelopeContent(fields, false)
+	if err != nil {
+		return err
+	}
+	if content.ContentProtection != store.ContentProtectionPlaintext {
+		return store.ErrContentProtectionUnsupported
+	}
+	hash, err := computeMessageHash(store.MessageSendHashPayload{
+		SourceApp:         sourceApp,
+		Recipients:        recipients,
+		ContentProtection: content.ContentProtection,
+		ContentEnvelope:   content.ContentEnvelope,
+		NotificationPath:  content.NotificationPath,
+	})
+	if err != nil {
+		return err
+	}
+	principal := "service:" + sourceApp
 	if err := s.acquireSend(w, principal); err != nil {
 		return err
 	}
-	result, err := s.db.SendMessage(r.Context(), parsed.input(
-		parsed.sourceApp, principal, store.SenderKindService, nil,
-		s.cfg.SMTP.Enabled(), s.nowUnix(),
-	))
+	result, err := s.db.SendMessage(r.Context(), store.SendInput{
+		SourceApp:         sourceApp,
+		SenderPrincipal:   principal,
+		SenderKind:        store.SenderKindService,
+		ContentProtection: content.ContentProtection,
+		ContentEnvelope:   content.ContentEnvelope,
+		NotificationPath:  content.NotificationPath,
+		RequestHash:       hash,
+		IdempotencyKey:    key,
+		Recipients:        recipients,
+		EmailEnabled:      s.cfg.SMTP.Enabled(),
+		Now:               s.nowUnix(),
+	})
 	if err != nil {
 		return err
-	}
-	return s.writeSendResult(w, result)
-}
-
-func (s *Server) writeSendResult(w http.ResponseWriter, result *store.SendResult) error {
-	deliveries := result.Deliveries
-	if deliveries == nil {
-		deliveries = []store.Delivery{}
 	}
 	status := http.StatusCreated
 	if result.Replay {
 		status = http.StatusOK
+	}
+	deliveries := result.Deliveries
+	if deliveries == nil {
+		deliveries = []store.Delivery{}
 	}
 	s.writeJSON(w, status, sendResponse{
 		Message:          *result.Message,
@@ -309,4 +211,12 @@ func (s *Server) writeSendResult(w http.ResponseWriter, result *store.SendResult
 		IdempotentReplay: result.Replay,
 	})
 	return nil
+}
+
+func (s *Server) sendGrant(r *http.Request) (*authcap.SendGrant, error) {
+	tokenValue, err := authcap.CapabilityFromHeader(r.Header.Get("Authorization"))
+	if err != nil {
+		return nil, err
+	}
+	return s.verifier.VerifySend(r.Context(), tokenValue)
 }

@@ -20,8 +20,8 @@ import (
 )
 
 // Email is one text/plain message. MessageID is the stable Message-ID token
-// (the logical message id for threaded forwards, otherwise the per-job id);
-// InReplyTo/References carry optional bounded threading tokens.
+// (the logical message id or the per-job id); InReplyTo/References carry
+// optional bounded message-id tokens.
 type Email struct {
 	To         string
 	Subject    string

@@ -84,7 +84,7 @@ func TestRoundTripsAndRandomNonces(t *testing.T) {
 		t.Fatalf("wrong key open inbox = %v, want ErrInvalid", err)
 	}
 
-	for _, route := range []string{RouteOutbox, RouteGroups, RouteGroupMessages, RouteThreadMessages, RouteAdminFanout} {
+	for _, route := range []string{RouteOutbox, RouteGroups, RouteAdminFanout} {
 		sealed, err := c.SealCreated(route, CreatedPosition{CreatedAt: 1800000000, ID: "id-123"})
 		if err != nil {
 			t.Fatalf("seal created %s: %v", route, err)
@@ -95,6 +95,24 @@ func TestRoundTripsAndRandomNonces(t *testing.T) {
 		}
 		if _, err := c.OpenCreated(RouteGroups, sealed); route != RouteGroups && !errors.Is(err, ErrInvalid) {
 			t.Fatalf("created route confusion %s -> groups = %v, want ErrInvalid", route, err)
+		}
+	}
+	for _, route := range []string{RouteGroupMessages, RouteThreadMessages} {
+		sealed, err := c.SealSeq(route, 42)
+		if err != nil {
+			t.Fatalf("seal seq %s: %v", route, err)
+		}
+		got, err := c.OpenSeq(route, sealed)
+		if err != nil || got != 42 {
+			t.Fatalf("open seq %s = %d, %v", route, got, err)
+		}
+		if _, err := c.OpenSeq(RouteGroupMessages, sealed); route != RouteGroupMessages && !errors.Is(err, ErrInvalid) {
+			t.Fatalf("seq route confusion %s -> group_messages = %v, want ErrInvalid", route, err)
+		}
+	}
+	for _, route := range []string{RouteInbox, RouteOutboxDeliveries, RouteGroups, RouteThreadParticipants} {
+		if _, err := c.SealSeq(route, 1); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("seal seq wrong route %s = %v", route, err)
 		}
 	}
 
@@ -119,21 +137,14 @@ func TestRoundTripsAndRandomNonces(t *testing.T) {
 	if seq, err := c.OpenOutbox(RouteOutboxDeliveries, "msg-1", deliveries); err != nil || seq != 9 {
 		t.Fatalf("open deliveries cursor = %d, %v", seq, err)
 	}
-	if _, err := c.OpenOutbox(RouteOutboxEmailJobs, "msg-1", deliveries); !errors.Is(err, ErrInvalid) {
+	if _, err := c.OpenOutbox(RouteOutbox, "msg-1", deliveries); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("outbox route confusion = %v, want ErrInvalid", err)
 	}
 	if _, err := c.OpenOutbox(RouteOutboxDeliveries, "msg-2", deliveries); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("outbox message binding = %v, want ErrInvalid", err)
 	}
-	jobs, err := c.SealOutbox(RouteOutboxEmailJobs, "msg-1", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if seq, err := c.OpenOutbox(RouteOutboxEmailJobs, "msg-1", jobs); err != nil || seq != 10 {
-		t.Fatalf("open jobs cursor = %d, %v", seq, err)
-	}
-	if _, err := c.OpenOutbox(RouteOutboxDeliveries, "msg-1", jobs); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("outbox swap confusion = %v, want ErrInvalid", err)
+	if _, err := c.SealOutbox(RouteGroups, "msg-1", 1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("seal outbox non-outbox route = %v", err)
 	}
 }
 
@@ -247,14 +258,14 @@ func TestMaximumShapeSealedCursorsFitParentBound(t *testing.T) {
 		"outbox_deliveries": func() (string, error) {
 			return c.SealOutbox(RouteOutboxDeliveries, longID, 1<<62-1)
 		},
-		"outbox_email_jobs": func() (string, error) {
-			return c.SealOutbox(RouteOutboxEmailJobs, longID, 1<<62-1)
-		},
 		"groups": func() (string, error) {
 			return c.SealCreated(RouteGroups, CreatedPosition{CreatedAt: 1<<62 - 1, ID: longID})
 		},
 		"group_members": func() (string, error) {
 			return c.SealAuthSub(RouteGroupMembers, strings.Repeat("é", 128))
+		},
+		"group_messages": func() (string, error) {
+			return c.SealSeq(RouteGroupMessages, 1<<62-1)
 		},
 	}
 	for name, seal := range cases {

@@ -11,61 +11,26 @@ import (
 	"sort"
 )
 
-// CanonicalSendPayload is the normalized fixed field set hashed for
-// idempotency. Absent optional values are empty/nil; recipients are sorted by
-// the hasher. The idempotency key, source_app, and sender_principal are
-// deliberately excluded.
-type CanonicalSendPayload struct {
-	Recipients     []string
-	Kind           string
-	Subject        string
-	Body           string
-	Data           json.RawMessage
-	ActionURL      string
-	SourceRef      string
-	ForwardToEmail bool
-}
+// canonicalBuffer is a small bytes.Buffer alias so protocol helpers avoid a
+// second bytes import.
+type canonicalBuffer = bytes.Buffer
 
-// CanonicalizeDataJSON validates that raw is a JSON object (unless absent or
-// null) and returns its canonical encoding with sorted keys and no extra
-// whitespace. Numbers keep their exact JSON token; strings keep exact code
-// points.
-func CanonicalizeDataJSON(raw []byte) ([]byte, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return nil, nil
-	}
-	if trimmed[0] != '{' {
-		return nil, errors.New("data must be a JSON object")
-	}
-	value, err := decodeCanonicalInput(trimmed)
-	if err != nil {
-		return nil, err
-	}
-	if _, ok := value.(map[string]any); !ok {
-		return nil, errors.New("data must be a JSON object")
-	}
-	var out bytes.Buffer
-	if err := writeCanonicalJSON(&out, value); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
-}
-
-func decodeCanonicalInput(raw []byte) (any, error) {
+func newStrictJSONDecoder(raw []byte) *json.Decoder {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return nil, err
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, errors.New("trailing JSON data")
-	}
-	return value, nil
+	decoder.DisallowUnknownFields()
+	return decoder
 }
 
+func ensureJSONEOF(d *json.Decoder) error {
+	var extra any
+	if err := d.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("trailing JSON")
+	}
+	return nil
+}
+
+// writeCanonicalJSON deterministically encodes JSON values with sorted object
+// keys, no extra whitespace, and no HTML escaping.
 func writeCanonicalJSON(out *bytes.Buffer, value any) error {
 	switch typed := value.(type) {
 	case nil:
@@ -86,6 +51,10 @@ func writeCanonicalJSON(out *bytes.Buffer, value any) error {
 			return err
 		}
 		out.Write(encoded)
+	case int:
+		out.WriteString(fmt.Sprintf("%d", typed))
+	case int64:
+		out.WriteString(fmt.Sprintf("%d", typed))
 	case []any:
 		out.WriteByte('[')
 		for i, item := range typed {
@@ -95,6 +64,15 @@ func writeCanonicalJSON(out *bytes.Buffer, value any) error {
 			if err := writeCanonicalJSON(out, item); err != nil {
 				return err
 			}
+		}
+		out.WriteByte(']')
+	case []string:
+		out.WriteByte('[')
+		for i, item := range typed {
+			if i > 0 {
+				out.WriteByte(',')
+			}
+			writeJSONString(out, item)
 		}
 		out.WriteByte(']')
 	case map[string]any:
@@ -131,181 +109,137 @@ func writeJSONString(out *bytes.Buffer, value string) {
 	out.Write(bytes.TrimSuffix(scratch.Bytes(), []byte("\n")))
 }
 
-// RequestHash returns sha256("v1:" + canonicalJSON) over the fixed send field
-// list. Recipients are sorted; empty optional values are omitted; data is
-// canonical object JSON.
-func RequestHash(payload CanonicalSendPayload) (string, error) {
-	recipients := append([]string(nil), payload.Recipients...)
-	sort.Strings(recipients)
-
-	var data []byte
-	if len(payload.Data) > 0 {
-		trimmed := bytes.TrimSpace(payload.Data)
-		if len(trimmed) > 0 && string(trimmed) != "null" {
-			canonical, err := CanonicalizeDataJSON(trimmed)
-			if err != nil {
-				return "", err
-			}
-			data = canonical
-		}
-	}
-
-	var canonical bytes.Buffer
-	canonical.WriteString(`{"recipients":[`)
-	for i, recipient := range recipients {
-		if i > 0 {
-			canonical.WriteByte(',')
-		}
-		writeJSONString(&canonical, recipient)
-	}
-	canonical.WriteString(`],"kind":`)
-	writeJSONString(&canonical, payload.Kind)
-	canonical.WriteString(`,"subject":`)
-	writeJSONString(&canonical, payload.Subject)
-	canonical.WriteString(`,"body":`)
-	writeJSONString(&canonical, payload.Body)
-	if len(data) > 0 {
-		canonical.WriteString(`,"data":`)
-		canonical.Write(data)
-	}
-	if payload.ActionURL != "" {
-		canonical.WriteString(`,"actionUrl":`)
-		writeJSONString(&canonical, payload.ActionURL)
-	}
-	if payload.SourceRef != "" {
-		canonical.WriteString(`,"sourceRef":`)
-		writeJSONString(&canonical, payload.SourceRef)
-	}
-	canonical.WriteString(`,"forwardToEmail":`)
-	if payload.ForwardToEmail {
-		canonical.WriteString("true")
-	} else {
-		canonical.WriteString("false")
-	}
-	canonical.WriteByte('}')
-
-	sum := sha256.Sum256([]byte("v1:" + canonical.String()))
-	return hex.EncodeToString(sum[:]), nil
-}
-
-// ConversationHashPayload is the normalized v2 conversation operation object.
-// Recipients are sorted by the hasher; nil/empty optional strings are omitted.
-type ConversationHashPayload struct {
-	Op               string
-	AudienceID       string
-	GroupID          string
-	ThreadID         string
-	RootMessageID    string
-	ReplyToMessageID *string
-	Label            *string
-	Recipients       []string
-	Kind             string
-	Subject          string
-	Body             string
-	Data             []byte
-	ActionURL        string
-	SourceRef        string
-	ForwardToEmail   bool
-}
-
-// ConversationRequestHash returns sha256("v2:" + canonicalJSON) over the
-// route-discriminated conversation operation. The idempotency key, source app,
-// and sender identity are excluded.
-func ConversationRequestHash(payload ConversationHashPayload) (string, error) {
-	object := map[string]any{
-		"op":             payload.Op,
-		"kind":           payload.Kind,
-		"subject":        payload.Subject,
-		"body":           payload.Body,
-		"forwardToEmail": payload.ForwardToEmail,
-	}
-	switch payload.Op {
-	case "audience_message":
-		if payload.AudienceID == "" {
-			return "", errors.New("audience_message requires audienceId")
-		}
-		object["audienceId"] = payload.AudienceID
-		if payload.GroupID != "" || payload.ThreadID != "" || payload.RootMessageID != "" ||
-			payload.ReplyToMessageID != nil || payload.Label != nil || len(payload.Recipients) > 0 {
-			return "", errors.New("audience_message has invalid target fields")
-		}
-	case "group_message":
-		if payload.GroupID == "" {
-			return "", errors.New("group_message requires groupId")
-		}
-		object["groupId"] = payload.GroupID
-		if payload.AudienceID != "" || payload.ThreadID != "" || payload.RootMessageID != "" || payload.ReplyToMessageID != nil {
-			return "", errors.New("group_message has invalid target fields")
-		}
-		if len(payload.Recipients) > 0 {
-			return "", errors.New("group_message does not accept recipients")
-		}
-	case "thread_create_root":
-		if payload.RootMessageID == "" {
-			return "", errors.New("thread_create_root requires rootMessageId")
-		}
-		object["rootMessageId"] = payload.RootMessageID
-		if payload.AudienceID != "" || payload.GroupID != "" || payload.ThreadID != "" || payload.ReplyToMessageID != nil {
-			return "", errors.New("thread_create_root has invalid target fields")
-		}
-	case "thread_create_standalone":
-		if payload.AudienceID != "" || payload.GroupID != "" || payload.ThreadID != "" || payload.RootMessageID != "" ||
-			payload.ReplyToMessageID != nil {
-			return "", errors.New("thread_create_standalone has no target")
-		}
-		if len(payload.Recipients) == 0 {
-			return "", errors.New("thread_create_standalone requires recipients")
-		}
-	case "thread_reply":
-		if payload.ThreadID == "" {
-			return "", errors.New("thread_reply requires threadId")
-		}
-		object["threadId"] = payload.ThreadID
-		if payload.AudienceID != "" || payload.GroupID != "" || payload.RootMessageID != "" || payload.Label != nil {
-			return "", errors.New("thread_reply has invalid target fields")
-		}
-	default:
-		return "", fmt.Errorf("unknown conversation op %q", payload.Op)
-	}
-	if payload.Label != nil {
-		object["label"] = *payload.Label
-	}
-	if len(payload.Recipients) > 0 {
-		recipients := append([]string(nil), payload.Recipients...)
-		sort.Strings(recipients)
-		values := make([]any, len(recipients))
-		for i, recipient := range recipients {
-			values[i] = recipient
-		}
-		object["recipients"] = values
-	}
-	if payload.ReplyToMessageID != nil {
-		object["replyToMessageId"] = *payload.ReplyToMessageID
-	}
-	if len(payload.Data) > 0 {
-		trimmed := bytes.TrimSpace(payload.Data)
-		if len(trimmed) > 0 && string(trimmed) != "null" {
-			canonical, err := CanonicalizeDataJSON(trimmed)
-			if err != nil {
-				return "", err
-			}
-			value, err := decodeCanonicalInput(canonical)
-			if err != nil {
-				return "", err
-			}
-			object["data"] = value
-		}
-	}
-	if payload.ActionURL != "" {
-		object["actionUrl"] = payload.ActionURL
-	}
-	if payload.SourceRef != "" {
-		object["sourceRef"] = payload.SourceRef
-	}
-	var canonical bytes.Buffer
-	if err := writeCanonicalJSON(&canonical, object); err != nil {
+func canonicalJSON(value any) (string, error) {
+	var out bytes.Buffer
+	if err := writeCanonicalJSON(&out, value); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte("v2:" + canonical.String()))
-	return hex.EncodeToString(sum[:]), nil
+	return out.String(), nil
+}
+
+func sha256HexRaw(input string) string {
+	sum := sha256.Sum256([]byte(input))
+	return hex.EncodeToString(sum[:])
+}
+
+// EnvelopeSHA256 computes SHA-256 over the exact canonical envelope string
+// (transiently, never stored).
+func EnvelopeSHA256(envelope string) string {
+	sum := sha256.Sum256([]byte(envelope))
+	return hex.EncodeToString(sum[:])
+}
+
+func sortedStringsCopy(values []string) []string {
+	out := append([]string(nil), values...)
+	sort.Strings(out)
+	return out
+}
+
+// MessageSendHashPayload enumerates the canonical send-route metadata hashed
+// for idempotency. Sender display snapshot is intentionally excluded.
+type MessageSendHashPayload struct {
+	SourceApp         string
+	GroupID           string
+	RootMessageID     string
+	ThreadID          string
+	ReplyToMessageID  string
+	AudienceID        string
+	Recipients        []string
+	ContentProtection string
+	ContentEnvelope   string
+	NotificationPath  *string
+}
+
+func optionalHashString(value string) string {
+	if value == "" {
+		return "null"
+	}
+	var out bytes.Buffer
+	writeJSONString(&out, value)
+	return out.String()
+}
+
+func hashString(value string) string {
+	var out bytes.Buffer
+	writeJSONString(&out, value)
+	return out.String()
+}
+
+// MessageSendRequestHash returns the canonical SHA-256 request hash used to
+// detect same-key/idempotency conflicts across send routes.
+func MessageSendRequestHash(payload MessageSendHashPayload) (string, error) {
+	var recipients string
+	if payload.Recipients == nil {
+		recipients = "null"
+	} else {
+		sorted := sortedUnique(payload.Recipients)
+		var out bytes.Buffer
+		if err := writeCanonicalJSON(&out, sorted); err != nil {
+			return "", err
+		}
+		recipients = out.String()
+	}
+	notification := "null"
+	if payload.NotificationPath != nil {
+		notification = hashString(*payload.NotificationPath)
+	}
+	encoded := `{"sourceApp":` + hashString(payload.SourceApp) +
+		`,"groupId":` + optionalHashString(payload.GroupID) +
+		`,"rootMessageId":` + optionalHashString(payload.RootMessageID) +
+		`,"threadId":` + optionalHashString(payload.ThreadID) +
+		`,"replyToMessageId":` + optionalHashString(payload.ReplyToMessageID) +
+		`,"recipients":` + recipients +
+		`,"audienceId":` + optionalHashString(payload.AudienceID) +
+		`,"contentProtection":` + hashString(payload.ContentProtection) +
+		`,"envelopeSha256":` + hashString(EnvelopeSHA256(payload.ContentEnvelope)) +
+		`,"notificationPath":` + notification + `}`
+	return sha256HexRaw(encoded), nil
+}
+
+func sortedUnique(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// GroupCreateHashPayload enumerates create-time metadata for creator-scoped
+// clientKey replay/conflict detection.
+type GroupCreateHashPayload struct {
+	SourceApp         string
+	Label             string
+	Kind              string
+	DisplayName       string
+	ContentProtection string
+	PostPolicy        string
+	MemberVisibility  string
+	MemberLimit       int
+	InitialMembers    []string
+}
+
+func GroupCreateRequestHash(payload GroupCreateHashPayload) (string, error) {
+	members := sortedUnique(payload.InitialMembers)
+	var out bytes.Buffer
+	if err := writeCanonicalJSON(&out, members); err != nil {
+		return "", err
+	}
+	encoded := `{"sourceApp":` + hashString(payload.SourceApp) +
+		`,"label":` + hashString(payload.Label) +
+		`,"kind":` + hashString(payload.Kind) +
+		`,"displayName":` + hashString(payload.DisplayName) +
+		`,"contentProtection":` + hashString(payload.ContentProtection) +
+		`,"postPolicy":` + hashString(payload.PostPolicy) +
+		`,"memberVisibility":` + hashString(payload.MemberVisibility) +
+		`,"memberLimit":` + fmt.Sprintf("%d", payload.MemberLimit) +
+		`,"initialMembers":` + out.String() + `}`
+	return sha256HexRaw(encoded), nil
 }

@@ -25,32 +25,31 @@ const SchemaVersion = 1
 
 var schemaObjects = []string{
 	`CREATE TABLE messages (
-  id TEXT PRIMARY KEY,
-  source_app TEXT NOT NULL,
-  sender_principal TEXT NOT NULL,
-  sender_auth_sub TEXT,
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
+  sender_principal TEXT NOT NULL CHECK (length(sender_principal) BETWEEN 1 AND 128),
+  sender_auth_sub TEXT CHECK (sender_auth_sub IS NULL OR (length(CAST(sender_auth_sub AS BLOB)) BETWEEN 1 AND 128 AND sender_auth_sub NOT GLOB ('*[' || char(1) || '-' || char(32) || char(127) || ']*'))),
   sender_kind TEXT NOT NULL CHECK (sender_kind IN ('user','service')),
-  kind TEXT NOT NULL CHECK (length(kind) BETWEEN 1 AND 32 AND kind GLOB '[a-z]*' AND kind NOT GLOB '*[^a-z0-9_-]*'),
-  subject TEXT NOT NULL CHECK (length(subject) BETWEEN 1 AND 200),
-  body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 65536),
-  data TEXT CHECK (data IS NULL OR (json_valid(data) AND length(data) <= 16384)),
-  action_url TEXT CHECK (action_url IS NULL OR length(action_url) <= 2048),
-  source_ref TEXT CHECK (source_ref IS NULL OR length(source_ref) <= 128),
-  request_hash TEXT NOT NULL,
+  sender_display_name TEXT CHECK (sender_display_name IS NULL OR (length(sender_display_name) BETWEEN 1 AND 128 AND length(CAST(sender_display_name AS BLOB)) <= 512 AND substr(sender_display_name, 1, 1) <> ' ' AND substr(sender_display_name, -1) <> ' ' AND instr(sender_display_name, char(8232)) = 0 AND instr(sender_display_name, char(8233)) = 0 AND sender_display_name NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*'))),
+  content_protection TEXT NOT NULL CHECK (content_protection IN ('e2ee','managed','plaintext')),
+  content_envelope TEXT NOT NULL CHECK (length(content_envelope) BETWEEN 1 AND 174763 AND content_envelope NOT GLOB '*[^A-Za-z0-9_-]*'),
+  notification_path TEXT CHECK (notification_path IS NULL OR (length(CAST(notification_path AS BLOB)) BETWEEN 1 AND 2048 AND substr(notification_path, 1, 1) = '/' AND (length(notification_path) = 1 OR substr(notification_path, 1, 2) <> '//') AND instr(notification_path, char(92)) = 0 AND instr(notification_path, '?') = 0 AND instr(notification_path, '#') = 0 AND notification_path NOT GLOB ('*[' || char(1) || '-' || char(32) || char(127) || ']*'))),
+  request_hash TEXT NOT NULL CHECK (length(request_hash) = 64 AND request_hash NOT GLOB '*[^0-9a-f]*'),
   idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 8 AND 128),
-  created_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
   group_id TEXT REFERENCES groups(id) ON DELETE RESTRICT,
   thread_id TEXT REFERENCES threads(id) ON DELETE RESTRICT,
   reply_to_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
-  forward_to_email INTEGER NOT NULL DEFAULT 0 CHECK (forward_to_email IN (0, 1)),
-  recipient_limit INTEGER NOT NULL DEFAULT 1 CHECK (recipient_limit BETWEEN 1 AND 1000000),
+  recipient_limit INTEGER NOT NULL CHECK (recipient_limit BETWEEN 1 AND 1000000),
   CHECK (sender_kind <> 'user' OR sender_auth_sub IS NOT NULL),
-  CHECK (sender_kind <> 'service' OR sender_auth_sub IS NULL)
+  CHECK (sender_kind <> 'service' OR sender_auth_sub IS NULL),
+  CHECK (sender_kind <> 'service' OR sender_display_name IS NULL)
 ) STRICT`,
 	`CREATE UNIQUE INDEX uq_messages_idempotency ON messages(source_app, sender_principal, idempotency_key)`,
 	`CREATE INDEX idx_messages_sender_created ON messages(sender_principal, created_at, id)`,
-	`CREATE INDEX idx_messages_group_created ON messages(group_id, created_at, id)`,
-	`CREATE INDEX idx_messages_thread_created ON messages(thread_id, created_at, id)`,
+	`CREATE INDEX idx_messages_group_seq ON messages(group_id, seq)`,
+	`CREATE INDEX idx_messages_thread_seq ON messages(thread_id, seq)`,
 	`CREATE INDEX idx_messages_source_created ON messages(source_app, created_at, id)`,
 
 	`CREATE TABLE idempotency_tombstones (
@@ -74,8 +73,8 @@ var schemaObjects = []string{
   read_at INTEGER,
   archived_at INTEGER,
   deleted_at INTEGER,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT`,
 	`CREATE UNIQUE INDEX uq_deliveries_message_recipient ON deliveries(message_id, recipient_auth_sub)`,
 	`CREATE INDEX idx_deliveries_recipient_state_created ON deliveries(recipient_auth_sub, state, created_at, id)`,
@@ -86,27 +85,27 @@ var schemaObjects = []string{
 
 	`CREATE TABLE email_jobs (
   id TEXT PRIMARY KEY,
-  purpose TEXT NOT NULL CHECK (purpose IN ('verification','forward')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('verification','notification')),
   auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
   delivery_id TEXT REFERENCES deliveries(id) ON DELETE CASCADE,
   to_address TEXT NOT NULL,
   verification_url TEXT,
   state TEXT NOT NULL CHECK (state IN ('pending','sending','sent','failed','skipped')),
-  skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('no_verified_address','forwarding_disabled','email_disabled','address_changed')),
+  skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('no_verified_address','notifications_disabled','sender_muted','email_disabled','address_changed','source_unavailable')),
   attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   next_attempt_at INTEGER,
   leased_until INTEGER,
   sent_at INTEGER,
   claim_token TEXT,
   last_error TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  CHECK (purpose <> 'forward' OR delivery_id IS NOT NULL),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+  CHECK (purpose <> 'notification' OR delivery_id IS NOT NULL),
   CHECK (purpose <> 'verification' OR delivery_id IS NULL)
 ) STRICT`,
 	`CREATE INDEX idx_email_jobs_state_next ON email_jobs(state, next_attempt_at)`,
 	`CREATE INDEX idx_email_jobs_auth_sub ON email_jobs(auth_sub)`,
-	`CREATE UNIQUE INDEX uq_email_jobs_forward_delivery ON email_jobs(delivery_id) WHERE delivery_id IS NOT NULL`,
+	`CREATE UNIQUE INDEX uq_email_jobs_notification_delivery ON email_jobs(delivery_id) WHERE delivery_id IS NOT NULL`,
 
 	`CREATE TABLE email_addresses (
   auth_sub TEXT PRIMARY KEY,
@@ -115,14 +114,19 @@ var schemaObjects = []string{
   verification_hash TEXT,
   verification_expires_at INTEGER,
   last_verification_at INTEGER,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT`,
 
 	`CREATE TABLE email_preferences (
-  auth_sub TEXT PRIMARY KEY,
-  forward_to_email INTEGER NOT NULL DEFAULT 0 CHECK (forward_to_email IN (0, 1)),
-  updated_at INTEGER NOT NULL
+  auth_sub TEXT PRIMARY KEY CHECK (length(auth_sub) BETWEEN 1 AND 128),
+  notify_direct INTEGER NOT NULL DEFAULT 1 CHECK (notify_direct IN (0, 1)),
+  notify_group INTEGER NOT NULL DEFAULT 1 CHECK (notify_group IN (0, 1)),
+  notify_thread INTEGER NOT NULL DEFAULT 1 CHECK (notify_thread IN (0, 1)),
+  muted_direct TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(muted_direct) AND json_type(muted_direct) = 'array' AND length(muted_direct) <= 65536 AND muted_direct NOT GLOB ('*[' || char(1) || '-' || char(32) || char(127) || ']*')),
+  muted_group TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(muted_group) AND json_type(muted_group) = 'array' AND length(muted_group) <= 65536 AND muted_group NOT GLOB ('*[' || char(1) || '-' || char(32) || char(127) || ']*')),
+  muted_thread TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(muted_thread) AND json_type(muted_thread) = 'array' AND length(muted_thread) <= 65536 AND muted_thread NOT GLOB ('*[' || char(1) || '-' || char(32) || char(127) || ']*')),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT`,
 
 	`CREATE TABLE settings (
@@ -135,17 +139,23 @@ var schemaObjects = []string{
   id TEXT PRIMARY KEY,
   source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
   label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 64 AND substr(label, 1, 1) GLOB '[a-z]' AND label NOT GLOB '*[^a-z0-9._-]*'),
-  kind TEXT NOT NULL CHECK (kind IN ('list','room')),
+  kind TEXT NOT NULL CHECK (kind IN ('list','room','direct')),
+  display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 80 AND length(CAST(display_name AS BLOB)) BETWEEN 1 AND 320 AND substr(display_name, 1, 1) <> ' ' AND substr(display_name, -1) <> ' ' AND instr(display_name, char(8232)) = 0 AND instr(display_name, char(8233)) = 0 AND display_name NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*')),
+  content_protection TEXT NOT NULL CHECK (content_protection IN ('e2ee','managed','plaintext')),
   post_policy TEXT NOT NULL CHECK (post_policy IN ('members','owners')),
   member_visibility TEXT NOT NULL CHECK (member_visibility IN ('members','owners')),
   member_limit INTEGER NOT NULL CHECK (member_limit BETWEEN 1 AND 1000000),
   membership_version INTEGER NOT NULL CHECK (membership_version >= 1),
   created_by_auth_sub TEXT NOT NULL CHECK (length(created_by_auth_sub) BETWEEN 1 AND 128),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  deleted_at INTEGER
+  client_key TEXT CHECK (client_key IS NULL OR length(client_key) BETWEEN 1 AND 128),
+  client_request_hash TEXT CHECK (client_request_hash IS NULL OR (length(client_request_hash) = 64 AND client_request_hash NOT GLOB '*[^0-9a-f]*')),
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
+  deleted_at INTEGER,
+  CHECK ((kind = 'direct' AND label = 'direct') OR (kind IN ('list','room') AND label <> 'direct')),
+  CHECK ((client_key IS NULL AND client_request_hash IS NULL) OR (client_key IS NOT NULL AND client_request_hash IS NOT NULL))
 ) STRICT`,
-	`CREATE UNIQUE INDEX uq_groups_source_label ON groups(source_app, label)`,
+	`CREATE UNIQUE INDEX uq_groups_source_creator_client ON groups(source_app, created_by_auth_sub, client_key) WHERE client_key IS NOT NULL`,
 	`CREATE INDEX idx_groups_source_created ON groups(source_app, created_at, id)`,
 
 	`CREATE TABLE group_memberships (
@@ -168,12 +178,11 @@ var schemaObjects = []string{
   source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
   group_id TEXT REFERENCES groups(id) ON DELETE RESTRICT,
   label TEXT CHECK (label IS NULL OR (length(label) BETWEEN 1 AND 64 AND substr(label, 1, 1) GLOB '[a-z]' AND label NOT GLOB '*[^a-z0-9._-]*')),
-  root_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+  root_message_id TEXT NOT NULL UNIQUE,
   created_by_auth_sub TEXT NOT NULL CHECK (length(created_by_auth_sub) BETWEEN 1 AND 128),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL CHECK (created_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT`,
-	`CREATE UNIQUE INDEX uq_threads_root_message ON threads(root_message_id) WHERE root_message_id IS NOT NULL`,
 	`CREATE INDEX idx_threads_group_created ON threads(group_id, created_at, id)`,
 	`CREATE INDEX idx_threads_source_created ON threads(source_app, created_at, id)`,
 
@@ -300,7 +309,6 @@ var (
 	ErrClaimLost               = errors.New("claim lost")
 	ErrInvalidRequest          = errors.New("invalid_request")
 	ErrCapabilityScope         = errors.New("capability_scope")
-	ErrGroupLabelTaken         = errors.New("group_label_taken")
 	ErrGroupDirectoryForbidden = errors.New("group_directory_forbidden")
 	ErrGroupOwnerRequired      = errors.New("group_owner_required")
 	ErrGroupMemberLimit        = errors.New("group_member_limit")
@@ -377,7 +385,7 @@ func validateTableSet(found map[string]bool) error {
 	sort.Strings(got)
 	if strings.Join(want, ",") != strings.Join(got, ",") {
 		return fmt.Errorf(
-			"message database tables [%s] do not match this release [%s]; back up and recreate the message data directory (see docs/message-server.md)",
+			"message database tables [%s] do not match this release [%s]; delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
 			strings.Join(got, ", "), strings.Join(want, ", "),
 		)
 	}
@@ -449,13 +457,13 @@ func validateSchemaShape(db *sql.DB) error {
 		want, ok := expected[key]
 		if !ok {
 			return fmt.Errorf(
-				"message database contains unexpected %s %q; back up and recreate the message data directory (see docs/message-server.md)",
+				"message database contains unexpected %s %q; delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
 				objectType, name,
 			)
 		}
 		if normalizeSQL(ddl) != want {
 			return fmt.Errorf(
-				"message database %s %q does not match this release; back up and recreate the message data directory (see docs/message-server.md)",
+				"message database %s %q does not match this release; delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
 				objectType, name,
 			)
 		}
@@ -467,7 +475,7 @@ func validateSchemaShape(db *sql.DB) error {
 		if !seen[key] {
 			parts := strings.SplitN(key, ":", 2)
 			return fmt.Errorf(
-				"message database is missing %s %q; back up and recreate the message data directory (see docs/message-server.md)",
+				"message database is missing %s %q; delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
 				parts[0], parts[1],
 			)
 		}
@@ -502,7 +510,7 @@ func initSchema(db *sql.DB) error {
 	}
 	if version != SchemaVersion {
 		return fmt.Errorf(
-			"message database schema version %d is incompatible with this release (%d); back up and recreate the message data directory (see docs/message-server.md)",
+			"message database schema version %d is incompatible with this release (%d); delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
 			version, SchemaVersion,
 		)
 	}

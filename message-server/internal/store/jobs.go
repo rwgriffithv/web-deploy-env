@@ -7,7 +7,7 @@ import (
 )
 
 // EmailLeaseSeconds is how long a claimed email job stays owned before a
-// restart or tick may reclaim it. It is longer than the SMTP send deadline.
+// restart or tick may reclaim it.
 const EmailLeaseSeconds = 120
 
 const emailJobColumns = `id, purpose, auth_sub, delivery_id, to_address,
@@ -109,8 +109,7 @@ func (s *Store) GetEmailJob(ctx context.Context, id string) (*EmailJob, error) {
 		`SELECT `+emailJobColumns+` FROM email_jobs WHERE id = ?`, id))
 }
 
-// ReclaimExpiredEmailJobs returns expired sending leases to pending and clears
-// their claim tokens. It runs at startup and on each worker tick.
+// ReclaimExpiredEmailJobs returns expired sending leases to pending.
 func (s *Store) ReclaimExpiredEmailJobs(ctx context.Context, now int64) (int64, error) {
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_jobs
@@ -136,52 +135,90 @@ func skipEmailJobTx(ctx context.Context, tx *sql.Tx, id, reason string, now int6
 	return err
 }
 
-// skipReasonForPending checks the current address and preference state for a
-// pending job in the same transaction as the claim. It returns an empty string
-// when the job may still be sent.
+// skipReasonForPending checks current eligibility before claim/send. It returns
+// an empty string when the job may still be sent. All suppression reasons are
+// internal and never exposed to senders.
 func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailEnabled bool, now int64) (string, error) {
 	if !emailEnabled {
 		return "email_disabled", nil
 	}
-	if job.Purpose == EmailPurposeForward {
+	if job.Purpose == EmailPurposeNotification {
+		if job.DeliveryID == nil {
+			return "source_unavailable", nil
+		}
 		var (
-			address    string
-			verifiedAt sql.NullInt64
+			messageID      string
+			deliveryDelete sql.NullInt64
+			groupDelete    sql.NullInt64
+			senderAuthSub  sql.NullString
+			threadID       sql.NullString
+			groupID        sql.NullString
+			groupKind      sql.NullString
 		)
 		err := tx.QueryRowContext(ctx,
-			`SELECT address, verified_at FROM email_addresses WHERE auth_sub = ?`,
-			job.AuthSub,
-		).Scan(&address, &verifiedAt)
+			`SELECT m.id, d.deleted_at, g.deleted_at, m.sender_auth_sub,
+			        m.thread_id, m.group_id, g.kind
+			 FROM email_jobs ej
+			 JOIN deliveries d ON d.id = ej.delivery_id
+			 JOIN messages m ON m.id = d.message_id
+			 LEFT JOIN groups g ON g.id = m.group_id
+			 WHERE ej.id = ?`, job.ID,
+		).Scan(&messageID, &deliveryDelete, &groupDelete, &senderAuthSub,
+			&threadID, &groupID, &groupKind)
 		if errors.Is(err, sql.ErrNoRows) {
-			return "address_changed", nil
+			return "source_unavailable", nil
 		}
 		if err != nil {
 			return "", err
 		}
-		if address != job.ToAddress {
-			return "address_changed", nil
+		if deliveryDelete.Valid || (groupID.Valid && !groupKind.Valid) || groupDelete.Valid {
+			return "source_unavailable", nil
+		}
+		var (
+			address    string
+			verifiedAt sql.NullInt64
+		)
+		err = tx.QueryRowContext(ctx,
+			`SELECT address, verified_at FROM email_addresses WHERE auth_sub = ?`,
+			job.AuthSub,
+		).Scan(&address, &verifiedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "no_verified_address", nil
+		}
+		if err != nil {
+			return "", err
 		}
 		if !verifiedAt.Valid {
 			return "no_verified_address", nil
 		}
-		var forward int
-		err = tx.QueryRowContext(ctx,
-			`SELECT forward_to_email FROM email_preferences WHERE auth_sub = ?`,
-			job.AuthSub,
-		).Scan(&forward)
-		if errors.Is(err, sql.ErrNoRows) {
-			forward = 0
-		} else if err != nil {
+		if address != job.ToAddress {
+			return "address_changed", nil
+		}
+		category := NotificationCategoryGroup
+		if threadID.Valid && threadID.String != "" {
+			category = NotificationCategoryThread
+		} else if !groupID.Valid || (groupKind.Valid && groupKind.String == GroupKindDirect) {
+			category = NotificationCategoryDirect
+		}
+		prefs, err := getPreferencesQ(ctx, tx, job.AuthSub)
+		if err != nil {
 			return "", err
 		}
-		if forward != 1 {
-			return "forwarding_disabled", nil
+		var senderPtr *string
+		if senderAuthSub.Valid {
+			value := senderAuthSub.String
+			senderPtr = &value
+		}
+		if !preferenceToggleAllows(prefs, category) {
+			return "notifications_disabled", nil
+		}
+		if senderPtr != nil && preferenceMutesSender(prefs, category, *senderPtr) {
+			return "sender_muted", nil
 		}
 		return "", nil
 	}
 	// Verification jobs are bound to the current address, an unverified row,
-	// and an unexpired stored hash. A replacement, confirmation, or expired
-	// token skips them before sending an unusable link.
+	// and an unexpired stored hash.
 	var (
 		address    string
 		verifiedAt sql.NullInt64
@@ -206,8 +243,35 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 	return "", nil
 }
 
-// EmailLimits carries the settings-backed worker caps. Limits <= 0 disable the
-// respective cap.
+func preferenceToggleAllows(prefs NotificationPreferences, category string) bool {
+	switch category {
+	case NotificationCategoryThread:
+		return prefs.Thread
+	case NotificationCategoryDirect:
+		return prefs.Direct
+	default:
+		return prefs.Group
+	}
+}
+
+func preferenceMutesSender(prefs NotificationPreferences, category, sender string) bool {
+	var muted []string
+	switch category {
+	case NotificationCategoryThread:
+		muted = prefs.MutedThread
+	case NotificationCategoryDirect:
+		muted = prefs.MutedDirect
+	default:
+		muted = prefs.MutedGroup
+	}
+	for _, value := range muted {
+		if value == sender {
+			return true
+		}
+	}
+	return false
+}
+
 type EmailLimits struct {
 	GlobalPerMinute     int
 	PerRecipientPerHour int
@@ -215,9 +279,6 @@ type EmailLimits struct {
 }
 
 // ClaimNextEmailJob claims one due pending job in a short write transaction.
-// Invalid pending jobs (address replaced/removed, forwarding disabled, email
-// disabled) are marked skipped as they are encountered. Job-level rate limits
-// are checked before claiming; when throttled it returns (nil, nil).
 func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLimits, emailEnabled bool) (*EmailJob, error) {
 	lease := limits.LeaseSeconds
 	if lease <= 0 {
@@ -228,8 +289,6 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	// Walk due rows; skip stale ones without claiming. Bound work per call.
 	const maxInspect = 100
 	for inspected := 0; inspected < maxInspect; inspected++ {
 		job, err := scanEmailJob(tx.QueryRowContext(ctx,
@@ -266,8 +325,6 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 				return nil, err
 			}
 			if sent >= limits.GlobalPerMinute {
-				// Leave it pending; commit any skips performed above and
-				// release the write transaction promptly.
 				if err := tx.Commit(); err != nil {
 					return nil, err
 				}
@@ -292,8 +349,6 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 		}
 		token := NewID()
 		leasedUntil := now + int64(lease)
-		// The claim CAS is on state=pending so concurrent claim attempts
-		// cannot both win.
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE email_jobs
 			 SET state = 'sending', attempts = attempts + 1, claim_token = ?,
@@ -319,8 +374,6 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 	return nil, nil
 }
 
-// CompleteEmailJobSent records a successful send only when the caller still
-// owns the claim token. A false result means the claim was lost or reclaimed.
 func (s *Store) CompleteEmailJobSent(ctx context.Context, id, claimToken string, now int64) (bool, error) {
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_jobs
@@ -339,9 +392,6 @@ func (s *Store) CompleteEmailJobSent(ctx context.Context, id, claimToken string,
 	return changed == 1, nil
 }
 
-// RetryOrFailEmailJob records a transient or permanent failure with the claim
-// token CAS. When attempts reaches maxAttempts the job becomes failed;
-// otherwise it returns to pending at nextAttemptAt.
 func (s *Store) RetryOrFailEmailJob(ctx context.Context, id, claimToken, errorCode string, attempts, maxAttempts int, nextAttemptAt, now int64) (string, error) {
 	state := EmailStatePending
 	var next any = nextAttemptAt
@@ -369,8 +419,7 @@ func (s *Store) RetryOrFailEmailJob(ctx context.Context, id, claimToken, errorCo
 	return state, nil
 }
 
-// RetryFailedEmailJob is the admin-only failed -> pending transition. It resets
-// attempts, backoff, and error state.
+// RetryFailedEmailJob is the service-token operational retry for failed jobs.
 func (s *Store) RetryFailedEmailJob(ctx context.Context, id string, now int64) (*EmailJob, error) {
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_jobs
@@ -400,14 +449,11 @@ func (s *Store) RetryFailedEmailJob(ctx context.Context, id string, now int64) (
 	return s.GetEmailJob(ctx, id)
 }
 
-// ListEmailJobs returns jobs for tests and administration helpers, ordered by
-// creation time.
 func (s *Store) ListEmailJobs(ctx context.Context) ([]EmailJob, error) {
 	return queryEmailJobs(ctx, s.db,
 		`SELECT `+emailJobColumns+` FROM email_jobs ORDER BY created_at ASC, id ASC`)
 }
 
-// LastEmailError returns a sanitized error code for tests/diagnostics.
 func (s *Store) LastEmailError(ctx context.Context, id string) (string, error) {
 	var value sql.NullString
 	err := s.db.QueryRowContext(ctx,

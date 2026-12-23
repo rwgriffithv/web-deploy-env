@@ -4,14 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"regexp"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
 
 const (
-	GroupKindList = "list"
-	GroupKindRoom = "room"
+	GroupKindList   = "list"
+	GroupKindRoom   = "room"
+	GroupKindDirect = "direct"
 
 	GroupPostPolicyMembers = "members"
 	GroupPostPolicyOwners  = "owners"
@@ -26,8 +26,9 @@ const (
 	GroupScopeAll    = "all"
 
 	GroupManageScopeOwned = "owned"
-	GroupManageScopeAll   = "all"
 )
+
+var labelPattern = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,63}$`)
 
 // Group is the durable roster record plus the caller-specific response view.
 type Group struct {
@@ -35,6 +36,8 @@ type Group struct {
 	SourceApp         string  `json:"-"`
 	Label             string  `json:"label"`
 	Kind              string  `json:"kind"`
+	DisplayName       string  `json:"displayName"`
+	ContentProtection string  `json:"contentProtection"`
 	PostPolicy        string  `json:"postPolicy"`
 	MemberVisibility  string  `json:"memberVisibility"`
 	MemberLimit       int     `json:"memberLimit"`
@@ -42,6 +45,8 @@ type Group struct {
 	MembershipVersion int     `json:"membershipVersion"`
 	Role              *string `json:"role"`
 	CreatedByAuthSub  string  `json:"-"`
+	ClientKey         *string `json:"-"`
+	ClientRequestHash *string `json:"-"`
 	CreatedAt         int64   `json:"createdAt"`
 	UpdatedAt         int64   `json:"updatedAt"`
 	DeletedAt         *int64  `json:"deletedAt,omitempty"`
@@ -54,33 +59,36 @@ type GroupMember struct {
 	AddedAt int64  `json:"addedAt"`
 }
 
-// CreateGroupInput is a validated create-or-get request.
 type CreateGroupInput struct {
 	SourceApp           string
 	ActorAuthSub        string
 	Label               string
 	Kind                string
+	DisplayName         string
+	ContentProtection   string
 	PostPolicy          string
 	MemberVisibility    string
 	MemberLimit         int
+	InitialMembers      []string
+	ClientKey           *string
 	Scope               string
 	GrantMaxMembers     int
 	RuntimeMaxGroupSize int
+	MaxBatchEntries     int
 	Now                 int64
 }
 
-// CreateGroupResult is the create-or-get transport result.
 type CreateGroupResult struct {
 	Group   Group
 	Created bool
 }
 
-// PatchGroupInput is a validated mutable-policy update.
 type PatchGroupInput struct {
 	SourceApp           string
 	GroupID             string
 	ActorAuthSub        string
 	Scope               string
+	DisplayName         *string
 	PostPolicy          *string
 	MemberLimit         *int
 	GrantMaxMembers     int
@@ -88,7 +96,6 @@ type PatchGroupInput struct {
 	Now                 int64
 }
 
-// DeleteGroupInput is a soft-delete request.
 type DeleteGroupInput struct {
 	SourceApp    string
 	GroupID      string
@@ -97,7 +104,6 @@ type DeleteGroupInput struct {
 	Now          int64
 }
 
-// MembershipBatchInput is a validated atomic membership batch.
 type MembershipBatchInput struct {
 	SourceApp           string
 	GroupID             string
@@ -111,7 +117,6 @@ type MembershipBatchInput struct {
 	Now                 int64
 }
 
-// MembershipBatchResult is the batch result envelope.
 type MembershipBatchResult struct {
 	Added             int `json:"added"`
 	Removed           int `json:"removed"`
@@ -120,7 +125,6 @@ type MembershipBatchResult struct {
 	MembershipVersion int `json:"membershipVersion"`
 }
 
-// UpdateMemberRoleInput changes one active member's role.
 type UpdateMemberRoleInput struct {
 	SourceApp     string
 	GroupID       string
@@ -131,24 +135,37 @@ type UpdateMemberRoleInput struct {
 	Now           int64
 }
 
-const groupColumns = `id, source_app, label, kind, post_policy, member_visibility,
-	member_limit, membership_version, created_by_auth_sub, created_at, updated_at, deleted_at`
+const groupColumns = `id, source_app, label, kind, display_name,
+	content_protection, post_policy, member_visibility, member_limit,
+	membership_version, created_by_auth_sub, client_key, client_request_hash,
+	created_at, updated_at, deleted_at`
 
 func scanGroup(row interface{ Scan(dest ...any) error }) (*Group, error) {
 	var (
-		group     Group
-		deletedAt sql.NullInt64
+		group             Group
+		clientKey         sql.NullString
+		clientRequestHash sql.NullString
+		deletedAt         sql.NullInt64
 	)
 	if err := row.Scan(
-		&group.ID, &group.SourceApp, &group.Label, &group.Kind,
-		&group.PostPolicy, &group.MemberVisibility, &group.MemberLimit,
-		&group.MembershipVersion, &group.CreatedByAuthSub,
-		&group.CreatedAt, &group.UpdatedAt, &deletedAt,
+		&group.ID, &group.SourceApp, &group.Label, &group.Kind, &group.DisplayName,
+		&group.ContentProtection, &group.PostPolicy, &group.MemberVisibility,
+		&group.MemberLimit, &group.MembershipVersion, &group.CreatedByAuthSub,
+		&clientKey, &clientRequestHash, &group.CreatedAt, &group.UpdatedAt,
+		&deletedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
+	}
+	if clientKey.Valid {
+		value := clientKey.String
+		group.ClientKey = &value
+	}
+	if clientRequestHash.Valid {
+		value := clientRequestHash.String
+		group.ClientRequestHash = &value
 	}
 	if deletedAt.Valid {
 		group.DeletedAt = ptrInt(deletedAt.Int64)
@@ -156,9 +173,15 @@ func scanGroup(row interface{ Scan(dest ...any) error }) (*Group, error) {
 	return &group, nil
 }
 
-func activeRole(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, groupID, authSub string) (*string, error) {
+func prefixedGroupColumns(alias string) string {
+	columns := strings.Split(groupColumns, ",")
+	for i, column := range columns {
+		columns[i] = alias + "." + strings.TrimSpace(column)
+	}
+	return strings.Join(columns, ", ")
+}
+
+func activeRole(ctx context.Context, q queryer, groupID, authSub string) (*string, error) {
 	var role string
 	err := q.QueryRowContext(ctx,
 		`SELECT role FROM group_memberships
@@ -174,9 +197,7 @@ func activeRole(ctx context.Context, q interface {
 	return &role, nil
 }
 
-func countActiveMembers(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, groupID string) (int, error) {
+func countActiveMembers(ctx context.Context, q queryer, groupID string) (int, error) {
 	var count int
 	err := q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM group_memberships
@@ -185,9 +206,7 @@ func countActiveMembers(ctx context.Context, q interface {
 	return count, err
 }
 
-func groupViewForActor(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, group Group, actor, scope string) (Group, error) {
+func groupViewForActor(ctx context.Context, q queryer, group Group, actor, scope string) (Group, error) {
 	role, err := activeRole(ctx, q, group.ID, actor)
 	if err != nil {
 		return Group{}, err
@@ -207,14 +226,9 @@ func groupViewForActor(ctx context.Context, q interface {
 	return group, nil
 }
 
-func requireGroupManage(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, groupID, actor, scope string) error {
-	if scope == GroupManageScopeAll {
-		return nil
-	}
+func requireGroupOwner(ctx context.Context, q queryer, groupID, actor, scope string) error {
 	if scope != GroupManageScopeOwned {
-		return ErrNotFound
+		return ErrCapabilityScope
 	}
 	role, err := activeRole(ctx, q, groupID, actor)
 	if err != nil {
@@ -226,9 +240,7 @@ func requireGroupManage(ctx context.Context, q interface {
 	return nil
 }
 
-func loadGroupByID(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, sourceApp, groupID string) (*Group, error) {
+func loadGroupByID(ctx context.Context, q queryer, sourceApp, groupID string) (*Group, error) {
 	group, err := scanGroup(q.QueryRowContext(ctx,
 		`SELECT `+groupColumns+` FROM groups WHERE id = ? AND source_app = ?`,
 		groupID, sourceApp,
@@ -242,89 +254,200 @@ func loadGroupByID(ctx context.Context, q interface {
 	return group, nil
 }
 
-// CreateOrGetGroup implements create-or-get by (source_app, label).
-func (s *Store) CreateOrGetGroup(ctx context.Context, input CreateGroupInput) (*CreateGroupResult, error) {
+func validateGroupFields(label, kind, displayName, protection, postPolicy, visibility string) (string, string, error) {
+	if !labelPattern.MatchString(label) || label == "direct" {
+		return "", "", ErrInvalidRequest
+	}
+	if kind != GroupKindList && kind != GroupKindRoom {
+		return "", "", ErrInvalidRequest
+	}
+	cleanName, err := ValidateGroupDisplayName(displayName)
+	if err != nil {
+		return "", "", ErrInvalidRequest
+	}
+	if protection != ContentProtectionE2EE && protection != ContentProtectionManaged &&
+		protection != ContentProtectionPlaintext {
+		return "", "", ErrContentProtectionUnsupported
+	}
+	if postPolicy != GroupPostPolicyMembers && postPolicy != GroupPostPolicyOwners {
+		return "", "", ErrInvalidRequest
+	}
+	if visibility != GroupVisibilityMembers && visibility != GroupVisibilityOwners {
+		return "", "", ErrInvalidRequest
+	}
+	return cleanName, protection, nil
+}
+
+func validateInitialMembers(members []string, actor string, maxBatch int) error {
+	if maxBatch <= 0 {
+		maxBatch = 1000
+	}
+	if len(members) > maxBatch {
+		return ErrInvalidRequest
+	}
+	seen := map[string]bool{}
+	for _, member := range members {
+		if !visibleOpaque(member) || member == actor || seen[member] {
+			return ErrInvalidRequest
+		}
+		seen[member] = true
+	}
+	return nil
+}
+
+func validateGroupBudget(total, memberLimit, grantMax, runtimeMax int) error {
+	if memberLimit > grantMax {
+		return ErrCapabilityScope
+	}
+	if memberLimit > runtimeMax {
+		return ErrGroupMemberLimit
+	}
+	if total > memberLimit {
+		return ErrGroupMemberLimit
+	}
+	return nil
+}
+
+// CreateGroup always creates a fresh generic group unless the creator-scoped
+// clientKey replays an active same-hash create. Labels/display names are not
+// unique.
+func (s *Store) CreateGroup(ctx context.Context, input CreateGroupInput) (*CreateGroupResult, error) {
 	if input.Now == 0 {
 		input.Now = nowUnix()
 	}
+	if input.Scope != GroupManageScopeOwned {
+		return nil, ErrCapabilityScope
+	}
+	cleanName, _, err := validateGroupFields(input.Label, input.Kind, input.DisplayName,
+		input.ContentProtection, input.PostPolicy, input.MemberVisibility)
+	if err != nil {
+		return nil, err
+	}
+	input.DisplayName = cleanName
+	if input.MemberLimit < 1 || input.MemberLimit > 1000000 {
+		return nil, ErrInvalidRequest
+	}
+	if input.ClientKey != nil && !visibleOpaque(*input.ClientKey) {
+		return nil, ErrInvalidRequest
+	}
+	if err := validateInitialMembers(input.InitialMembers, input.ActorAuthSub, input.MaxBatchEntries); err != nil {
+		return nil, err
+	}
+	if input.ContentProtection == ContentProtectionE2EE && len(input.InitialMembers) == 0 {
+		return nil, ErrInvalidRequest
+	}
+	if err := validateGroupBudget(1+len(input.InitialMembers), input.MemberLimit,
+		input.GrantMaxMembers, input.RuntimeMaxGroupSize); err != nil {
+		return nil, err
+	}
+	hash, err := GroupCreateRequestHash(GroupCreateHashPayload{
+		SourceApp:         input.SourceApp,
+		Label:             input.Label,
+		Kind:              input.Kind,
+		DisplayName:       input.DisplayName,
+		ContentProtection: input.ContentProtection,
+		PostPolicy:        input.PostPolicy,
+		MemberVisibility:  input.MemberVisibility,
+		MemberLimit:       input.MemberLimit,
+		InitialMembers:    append([]string(nil), input.InitialMembers...),
+	})
+	if err != nil {
+		return nil, ErrInvalidRequest
+	}
+	return s.createGroupRecord(ctx, input, input.InitialMembers, hash, false)
+}
+
+func (s *Store) createGroupRecord(ctx context.Context, input CreateGroupInput,
+	initialMembers []string, hash string, direct bool) (*CreateGroupResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	existing, err := scanGroup(tx.QueryRowContext(ctx,
-		`SELECT `+groupColumns+` FROM groups WHERE source_app = ? AND label = ?`,
-		input.SourceApp, input.Label,
-	))
-	if err != nil {
-		return nil, err
-	}
-	if existing != nil {
-		if existing.DeletedAt != nil || existing.Kind != input.Kind {
-			return nil, ErrGroupLabelTaken
+	now := input.Now
+	if input.ClientKey != nil {
+		existing, err := scanGroup(tx.QueryRowContext(ctx,
+			`SELECT `+groupColumns+` FROM groups
+			 WHERE source_app = ? AND created_by_auth_sub = ? AND client_key = ?`,
+			input.SourceApp, input.ActorAuthSub, *input.ClientKey,
+		))
+		if err != nil {
+			return nil, err
 		}
-		if input.Scope != GroupManageScopeAll && input.Scope != GroupManageScopeOwned {
-			return nil, ErrGroupLabelTaken
-		}
-		if input.Scope == GroupManageScopeOwned {
+		if existing != nil {
+			if existing.DeletedAt != nil {
+				return nil, ErrInvalidState
+			}
 			role, err := activeRole(ctx, tx, existing.ID, input.ActorAuthSub)
 			if err != nil {
 				return nil, err
 			}
-			if role == nil || *role != GroupRoleOwner {
-				return nil, ErrGroupLabelTaken
+			if role == nil {
+				return nil, ErrInvalidState
 			}
+			if existing.ClientRequestHash == nil || *existing.ClientRequestHash != hash {
+				return nil, ErrIdempotencyConflict
+			}
+			view, err := groupViewForActor(ctx, tx, *existing, input.ActorAuthSub, GroupScopeMember)
+			if err != nil {
+				return nil, err
+			}
+			if err := tx.Commit(); err != nil {
+				return nil, err
+			}
+			return &CreateGroupResult{Group: view, Created: false}, nil
 		}
-		view, err := groupViewForActor(ctx, tx, *existing, input.ActorAuthSub, input.Scope)
-		if err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return &CreateGroupResult{Group: view, Created: false}, nil
 	}
-
-	if input.MemberLimit > input.GrantMaxMembers {
-		return nil, ErrCapabilityScope
-	}
-	if input.MemberLimit > input.RuntimeMaxGroupSize {
-		return nil, ErrGroupMemberLimit
-	}
-
 	groupID := NewID()
-	if _, err := tx.ExecContext(ctx,
+	var clientRequestHash *string
+	if input.ClientKey != nil {
+		clientRequestHash = &hash
+	}
+	_, err = tx.ExecContext(ctx,
 		`INSERT INTO groups
-		 (id, source_app, label, kind, post_policy, member_visibility,
-		  member_limit, membership_version, created_by_auth_sub,
-		  created_at, updated_at, deleted_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL)`,
-		groupID, input.SourceApp, input.Label, input.Kind, input.PostPolicy,
-		input.MemberVisibility, input.MemberLimit, input.ActorAuthSub,
-		input.Now, input.Now,
-	); err != nil {
-		if IsUniqueViolation(err) {
+		 (id, source_app, label, kind, display_name, content_protection,
+		  post_policy, member_visibility, member_limit, membership_version,
+		  created_by_auth_sub, client_key, client_request_hash, created_at,
+		  updated_at, deleted_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL)`,
+		groupID, input.SourceApp, input.Label, input.Kind, input.DisplayName,
+		input.ContentProtection, input.PostPolicy, input.MemberVisibility,
+		input.MemberLimit, input.ActorAuthSub, nullString(input.ClientKey),
+		nullString(clientRequestHash), now, now,
+	)
+	if err != nil {
+		if input.ClientKey != nil && IsUniqueViolation(err) {
 			_ = tx.Rollback()
-			return s.CreateOrGetGroup(ctx, input)
+			return s.createGroupRecord(ctx, input, initialMembers, hash, direct)
 		}
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO group_memberships
-		 (group_id, auth_sub, role, added_version, removed_version,
-		  added_by_auth_sub, added_at, removed_at)
-		 VALUES (?, ?, 'owner', 1, NULL, ?, ?, NULL)`,
-		groupID, input.ActorAuthSub, input.ActorAuthSub, input.Now,
-	); err != nil {
-		return nil, err
+	roles := map[string]string{input.ActorAuthSub: GroupRoleOwner}
+	for _, member := range initialMembers {
+		if direct && len(initialMembers) == 1 {
+			roles[member] = GroupRoleOwner
+		} else {
+			roles[member] = GroupRoleMember
+		}
 	}
-	group, err := scanGroup(tx.QueryRowContext(ctx,
-		`SELECT `+groupColumns+` FROM groups WHERE id = ?`, groupID))
+	members := []string{input.ActorAuthSub}
+	members = append(members, initialMembers...)
+	for _, member := range members {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO group_memberships
+			 (group_id, auth_sub, role, added_version, removed_version,
+			  added_by_auth_sub, added_at, removed_at)
+			 VALUES (?, ?, ?, 1, NULL, ?, ?, NULL)`,
+			groupID, member, roles[member], input.ActorAuthSub, now,
+		); err != nil {
+			return nil, err
+		}
+	}
+	group, err := loadGroupByID(ctx, tx, input.SourceApp, groupID)
 	if err != nil {
 		return nil, err
 	}
-	view, err := groupViewForActor(ctx, tx, *group, input.ActorAuthSub, input.Scope)
+	view, err := groupViewForActor(ctx, tx, *group, input.ActorAuthSub, GroupScopeMember)
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +510,7 @@ func (s *Store) ListGroups(ctx context.Context, sourceApp, actor, scope string, 
 	}
 	raw := []Group{}
 	for rows.Next() {
-		group, err := scanPrefixedGroup(rows)
+		group, err := scanGroup(rows)
 		if err != nil {
 			_ = rows.Close()
 			return nil, nil, err
@@ -399,7 +522,6 @@ func (s *Store) ListGroups(ctx context.Context, sourceApp, actor, scope string, 
 		return nil, nil, err
 	}
 	_ = rows.Close()
-
 	var next *Cursor
 	if len(raw) > limit {
 		raw = raw[:limit]
@@ -417,37 +539,7 @@ func (s *Store) ListGroups(ctx context.Context, sourceApp, actor, scope string, 
 	return items, next, nil
 }
 
-func prefixedGroupColumns(alias string) string {
-	columns := strings.Split(groupColumns, ",")
-	for i, column := range columns {
-		columns[i] = alias + "." + strings.TrimSpace(column)
-	}
-	return strings.Join(columns, ", ")
-}
-
-func scanPrefixedGroup(row interface{ Scan(dest ...any) error }) (*Group, error) {
-	var (
-		group     Group
-		deletedAt sql.NullInt64
-	)
-	if err := row.Scan(
-		&group.ID, &group.SourceApp, &group.Label, &group.Kind,
-		&group.PostPolicy, &group.MemberVisibility, &group.MemberLimit,
-		&group.MembershipVersion, &group.CreatedByAuthSub,
-		&group.CreatedAt, &group.UpdatedAt, &deletedAt,
-	); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if deletedAt.Valid {
-		group.DeletedAt = ptrInt(deletedAt.Int64)
-	}
-	return &group, nil
-}
-
-// PatchGroup updates mutable policy/limit on an active group.
+// PatchGroup updates mutable policy/limit/display name on an active group.
 func (s *Store) PatchGroup(ctx context.Context, input PatchGroupInput) (*Group, error) {
 	if input.Now == 0 {
 		input.Now = nowUnix()
@@ -464,15 +556,29 @@ func (s *Store) PatchGroup(ctx context.Context, input PatchGroupInput) (*Group, 
 	if group.DeletedAt != nil {
 		return nil, ErrNotFound
 	}
-	if err := requireGroupManage(ctx, tx, group.ID, input.ActorAuthSub, input.Scope); err != nil {
+	if err := requireGroupOwner(ctx, tx, group.ID, input.ActorAuthSub, input.Scope); err != nil {
 		return nil, err
+	}
+	displayName := group.DisplayName
+	if input.DisplayName != nil {
+		clean, err := ValidateGroupDisplayName(*input.DisplayName)
+		if err != nil {
+			return nil, ErrInvalidRequest
+		}
+		displayName = clean
 	}
 	postPolicy := group.PostPolicy
 	if input.PostPolicy != nil {
+		if *input.PostPolicy != GroupPostPolicyMembers && *input.PostPolicy != GroupPostPolicyOwners {
+			return nil, ErrInvalidRequest
+		}
 		postPolicy = *input.PostPolicy
 	}
 	memberLimit := group.MemberLimit
 	if input.MemberLimit != nil {
+		if *input.MemberLimit < 1 || *input.MemberLimit > 1000000 {
+			return nil, ErrInvalidRequest
+		}
 		if *input.MemberLimit > input.GrantMaxMembers {
 			return nil, ErrCapabilityScope
 		}
@@ -486,9 +592,10 @@ func (s *Store) PatchGroup(ctx context.Context, input PatchGroupInput) (*Group, 
 		memberLimit = *input.MemberLimit
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE groups SET post_policy = ?, member_limit = ?, updated_at = ?
+		`UPDATE groups
+		 SET display_name = ?, post_policy = ?, member_limit = ?, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
-		postPolicy, memberLimit, input.Now, group.ID,
+		displayName, postPolicy, memberLimit, input.Now, group.ID,
 	); err != nil {
 		return nil, err
 	}
@@ -496,7 +603,7 @@ func (s *Store) PatchGroup(ctx context.Context, input PatchGroupInput) (*Group, 
 	if err != nil {
 		return nil, err
 	}
-	view, err := groupViewForActor(ctx, tx, *updated, input.ActorAuthSub, input.Scope)
+	view, err := groupViewForActor(ctx, tx, *updated, input.ActorAuthSub, GroupScopeMember)
 	if err != nil {
 		return nil, err
 	}
@@ -506,7 +613,7 @@ func (s *Store) PatchGroup(ctx context.Context, input PatchGroupInput) (*Group, 
 	return &view, nil
 }
 
-// DeleteGroup soft-deletes a group; repeating the soft delete is idempotent.
+// DeleteGroup soft-deletes a group idempotently.
 func (s *Store) DeleteGroup(ctx context.Context, input DeleteGroupInput) (*Group, error) {
 	if input.Now == 0 {
 		input.Now = nowUnix()
@@ -520,7 +627,7 @@ func (s *Store) DeleteGroup(ctx context.Context, input DeleteGroupInput) (*Group
 	if err != nil {
 		return nil, err
 	}
-	if err := requireGroupManage(ctx, tx, group.ID, input.ActorAuthSub, input.Scope); err != nil {
+	if err := requireGroupOwner(ctx, tx, group.ID, input.ActorAuthSub, input.Scope); err != nil {
 		return nil, err
 	}
 	if group.DeletedAt == nil {
@@ -535,7 +642,7 @@ func (s *Store) DeleteGroup(ctx context.Context, input DeleteGroupInput) (*Group
 	if err != nil {
 		return nil, err
 	}
-	view, err := groupViewForActor(ctx, tx, *updated, input.ActorAuthSub, input.Scope)
+	view, err := groupViewForActor(ctx, tx, *updated, input.ActorAuthSub, GroupScopeMember)
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +652,8 @@ func (s *Store) DeleteGroup(ctx context.Context, input DeleteGroupInput) (*Group
 	return &view, nil
 }
 
-// BatchMembers applies an idempotent atomic membership batch.
+// BatchMembers applies an idempotent atomic membership batch. E2EE groups are
+// immutable.
 func (s *Store) BatchMembers(ctx context.Context, input MembershipBatchInput) (*MembershipBatchResult, error) {
 	if input.Now == 0 {
 		input.Now = nowUnix()
@@ -578,8 +686,11 @@ func (s *Store) BatchMembers(ctx context.Context, input MembershipBatchInput) (*
 	if group.DeletedAt != nil {
 		return nil, ErrNotFound
 	}
-	if err := requireGroupManage(ctx, tx, group.ID, input.ActorAuthSub, input.Scope); err != nil {
+	if err := requireGroupOwner(ctx, tx, group.ID, input.ActorAuthSub, input.Scope); err != nil {
 		return nil, err
+	}
+	if group.ContentProtection == ContentProtectionE2EE {
+		return nil, ErrGroupMembersImmutable
 	}
 	active := map[string]string{}
 	rows, err := tx.QueryContext(ctx,
@@ -601,7 +712,6 @@ func (s *Store) BatchMembers(ctx context.Context, input MembershipBatchInput) (*
 		return nil, err
 	}
 	_ = rows.Close()
-
 	resulting := make(map[string]string, len(active)+len(input.Add))
 	for authSub, role := range active {
 		resulting[authSub] = role
@@ -625,7 +735,6 @@ func (s *Store) BatchMembers(ctx context.Context, input MembershipBatchInput) (*
 		delete(resulting, authSub)
 		removed = append(removed, authSub)
 	}
-
 	ownerCount := 0
 	for _, role := range resulting {
 		if role == GroupRoleOwner {
@@ -646,11 +755,8 @@ func (s *Store) BatchMembers(ctx context.Context, input MembershipBatchInput) (*
 			return nil, err
 		}
 		return &MembershipBatchResult{
-			Added:             0,
-			Removed:           0,
-			Unchanged:         unchanged,
-			MemberCount:       len(resulting),
-			MembershipVersion: group.MembershipVersion,
+			Added: 0, Removed: 0, Unchanged: unchanged,
+			MemberCount: len(resulting), MembershipVersion: group.MembershipVersion,
 		}, nil
 	}
 	newVersion := group.MembershipVersion + 1
@@ -686,15 +792,13 @@ func (s *Store) BatchMembers(ctx context.Context, input MembershipBatchInput) (*
 		return nil, err
 	}
 	return &MembershipBatchResult{
-		Added:             len(added),
-		Removed:           len(removed),
-		Unchanged:         unchanged,
-		MemberCount:       len(resulting),
-		MembershipVersion: newVersion,
+		Added: len(added), Removed: len(removed), Unchanged: unchanged,
+		MemberCount: len(resulting), MembershipVersion: newVersion,
 	}, nil
 }
 
-// UpdateMemberRole promotes or demotes one active member.
+// UpdateMemberRole promotes or demotes one active member (allowed on E2EE
+// groups as ordinary metadata with the last-owner guard).
 func (s *Store) UpdateMemberRole(ctx context.Context, input UpdateMemberRoleInput) (*GroupMember, error) {
 	if input.Now == 0 {
 		input.Now = nowUnix()
@@ -714,7 +818,7 @@ func (s *Store) UpdateMemberRole(ctx context.Context, input UpdateMemberRoleInpu
 	if group.DeletedAt != nil {
 		return nil, ErrNotFound
 	}
-	if err := requireGroupManage(ctx, tx, group.ID, input.ActorAuthSub, input.Scope); err != nil {
+	if err := requireGroupOwner(ctx, tx, group.ID, input.ActorAuthSub, input.Scope); err != nil {
 		return nil, err
 	}
 	var currentRole string
@@ -817,16 +921,4 @@ func (s *Store) ListGroupMembers(ctx context.Context, sourceApp, groupID, actor,
 		next = &value
 	}
 	return items, next, nil
-}
-
-func visibleOpaque(value string) bool {
-	if value == "" || !utf8.ValidString(value) || utf8.RuneCountInString(value) > 128 {
-		return false
-	}
-	for _, r := range value {
-		if unicode.IsSpace(r) || !unicode.IsPrint(r) {
-			return false
-		}
-	}
-	return true
 }

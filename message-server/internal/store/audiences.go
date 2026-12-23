@@ -457,6 +457,12 @@ func (s *Store) DeleteAudience(ctx context.Context, sourceApp, createdByAuthSub,
 // write transaction, then binds the sealed audience to one message and job.
 func (s *Store) SendAudienceMessage(ctx context.Context, input AudienceMessageInput) (*ConversationResult, error) {
 	input.Limits = normalizeConversationLimits(input.Limits)
+	if input.Content.ContentProtection != ContentProtectionPlaintext {
+		return nil, ErrContentProtectionUnsupported
+	}
+	if err := normalizeMessageContent(&input.Content, SenderKindUser); err != nil {
+		return nil, err
+	}
 	now := input.Limits.nowOr()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -1,6 +1,6 @@
 // Package authcap verifies message capabilities with go-authkit. It adapts
 // issuer discovery and the shared JWKS cache to the service's four narrow
-// purposes: message_read, message_send, message_address, and
+// purposes: message_box, message_send, message_notifications, and
 // message_group_manage. It never signs tokens and never reads auth data.
 package authcap
 
@@ -44,7 +44,7 @@ var (
 	ErrScope = apierr.New(403, "capability_scope")
 )
 
-// ReadVerifier verifies message_read capabilities.
+// ReadVerifier verifies message_box capabilities.
 type ReadVerifier interface {
 	VerifyRead(ctx context.Context, token string) (*ReadGrant, error)
 }
@@ -54,7 +54,7 @@ type SendVerifier interface {
 	VerifySend(ctx context.Context, token string) (*SendGrant, error)
 }
 
-// AddressVerifier verifies message_address capabilities.
+// AddressVerifier verifies message_notifications capabilities.
 type AddressVerifier interface {
 	VerifyAddress(ctx context.Context, token string) (*AddressGrant, error)
 }
@@ -72,7 +72,7 @@ type ServiceVerifier interface {
 	GroupManageVerifier
 }
 
-// ReadGrant is a verified message_read capability.
+// ReadGrant is a verified message_box capability.
 type ReadGrant struct {
 	Purpose    string
 	AuthSub    string
@@ -109,7 +109,7 @@ type SendGrant struct {
 	ExpiresAt     int64
 }
 
-// AddressGrant is a verified message_address capability.
+// AddressGrant is a verified message_notifications capability.
 type AddressGrant struct {
 	Purpose   string
 	AuthSub   string
@@ -177,11 +177,19 @@ func New(options Options) (*Verifier, error) {
 		httpClient = &http.Client{Timeout: 5 * time.Second}
 	}
 	messageContract := authcontract.Contract()
-	if err := messageContract.Validate(); err != nil {
-		return nil, err
+	if messageContract.Version != authcontract.Version ||
+		messageContract.Audience != authcontract.Audience ||
+		len(messageContract.Purposes) != 4 {
+		return nil, errors.New("invalid message capability contract")
 	}
 	schemas := make(map[string]*authkitcap.Schema, len(messageContract.Purposes))
 	for _, purpose := range messageContract.Purposes {
+		if purpose.Audience != messageContract.Audience ||
+			purpose.DefaultTTLSeconds < 1 ||
+			purpose.MaxTTLSeconds < purpose.DefaultTTLSeconds ||
+			purpose.MaxMintsPerMinute < 1 {
+			return nil, errors.New("invalid message capability purpose")
+		}
 		schema, err := authkitcap.ParseSchema(string(purpose.ClaimSchema))
 		if err != nil {
 			return nil, err
@@ -198,10 +206,10 @@ func New(options Options) (*Verifier, error) {
 	}, nil
 }
 
-// VerifyRead verifies a message_read capability.
+// VerifyRead verifies a message_box capability.
 func (v *Verifier) VerifyRead(ctx context.Context, token string) (*ReadGrant, error) {
 	purpose, err := peekPurpose(token)
-	if err != nil || purpose != authcontract.PurposeRead {
+	if err != nil || purpose != authcontract.PurposeBox {
 		return nil, ErrInvalid
 	}
 	claims, err := v.verify(ctx, purpose, token)
@@ -275,10 +283,10 @@ func (v *Verifier) VerifySend(ctx context.Context, token string) (*SendGrant, er
 	}, nil
 }
 
-// VerifyAddress verifies a message_address capability.
+// VerifyAddress verifies a message_notifications capability.
 func (v *Verifier) VerifyAddress(ctx context.Context, token string) (*AddressGrant, error) {
 	purpose, err := peekPurpose(token)
-	if err != nil || purpose != authcontract.PurposeAddress {
+	if err != nil || purpose != authcontract.PurposeNotifications {
 		return nil, ErrInvalid
 	}
 	claims, err := v.verify(ctx, purpose, token)
@@ -323,7 +331,7 @@ func (v *Verifier) VerifyGroupManage(ctx context.Context, token string) (*GroupM
 		return nil, err
 	}
 	scope, ok := claims.Claims["scope"].(string)
-	if !ok || (scope != "owned" && scope != "all") {
+	if !ok || scope != "owned" {
 		return nil, ErrInvalid
 	}
 	number, ok := claims.Claims["max_members"].(float64)

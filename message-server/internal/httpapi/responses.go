@@ -22,6 +22,7 @@ type successResponse struct {
 	Success bool `json:"success"`
 }
 
+// sendResponse is the service-token sync plaintext result shape only.
 type sendResponse struct {
 	Message          store.Message    `json:"message"`
 	Deliveries       []store.Delivery `json:"deliveries"`
@@ -52,31 +53,41 @@ type outboxListResponse struct {
 	NextCursor *string         `json:"nextCursor,omitempty"`
 }
 
+type outboxFanoutResponse struct {
+	State             string  `json:"state"`
+	AudienceKind      string  `json:"audienceKind"`
+	GroupID           *string `json:"groupId,omitempty"`
+	MembershipVersion *int    `json:"membershipVersion,omitempty"`
+	RecipientLimit    int     `json:"recipientLimit"`
+	TargetCount       int     `json:"targetCount"`
+	DeliveredCount    int     `json:"deliveredCount"`
+	Attempts          int     `json:"attempts"`
+	LastError         *string `json:"lastError,omitempty"`
+	FailedAt          *int64  `json:"failedAt,omitempty"`
+}
+
+// outboxDetailResponse intentionally omits notification email jobs, skip
+// reasons, preference outcomes, and all email-job pagination fields.
 type outboxDetailResponse struct {
 	Message              store.Message          `json:"message"`
 	Deliveries           []store.Delivery       `json:"deliveries"`
-	EmailJobs            []store.EmailJob       `json:"emailJobs"`
 	Group                *store.GroupRef        `json:"group,omitempty"`
-	Thread               *store.ThreadRef       `json:"thread,omitempty"`
-	Fanout               *store.FanoutSummary   `json:"fanout,omitempty"`
+	Thread               *store.ThreadSummary   `json:"thread,omitempty"`
+	Fanout               *outboxFanoutResponse  `json:"fanout,omitempty"`
 	RecipientLimit       int                    `json:"recipientLimit"`
 	DeliverySummary      *store.DeliverySummary `json:"deliverySummary,omitempty"`
-	EmailJobSummary      *store.EmailJobSummary `json:"emailJobSummary,omitempty"`
 	NextDeliveriesCursor *string                `json:"nextDeliveriesCursor,omitempty"`
-	NextEmailJobsCursor  *string                `json:"nextEmailJobsCursor,omitempty"`
 	DeliveriesHasMore    bool                   `json:"deliveriesHasMore"`
-	EmailJobsHasMore     bool                   `json:"emailJobsHasMore"`
 }
 
 type addressResponse struct {
-	Address        *string `json:"address"`
-	Verified       bool    `json:"verified"`
-	ForwardToEmail bool    `json:"forwardToEmail"`
+	Address  *string `json:"address"`
+	Verified bool    `json:"verified"`
 }
 
 type preferencesResponse struct {
-	Success        bool `json:"success"`
-	ForwardToEmail bool `json:"forwardToEmail"`
+	Success     bool                          `json:"success"`
+	Preferences store.NotificationPreferences `json:"preferences"`
 }
 
 type settingsListResponse struct {
@@ -159,11 +170,8 @@ type groupMessagesResponse struct {
 }
 
 type threadResponse struct {
-	Thread store.Thread `json:"thread"`
-	// CallerIsParticipant is present only for standalone threads and reports
-	// whether the caller is in the participant set, so clients never have to
-	// scan the participant directory to decide reply eligibility.
-	CallerIsParticipant *bool `json:"callerIsParticipant,omitempty"`
+	Thread              store.Thread `json:"thread"`
+	CallerIsParticipant *bool        `json:"callerIsParticipant,omitempty"`
 }
 
 type threadMessagesResponse struct {

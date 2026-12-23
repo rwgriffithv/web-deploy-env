@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -159,7 +160,7 @@ func (e *env) anonymous(t *testing.T, method, path string, body []byte) (*http.R
 }
 
 func (e *env) signRead(subject, box string) string {
-	return e.auth.Sign("message_read", map[string]any{"box": box}, func(c *authkitjwt.Claims) {
+	return e.auth.Sign("message_box", map[string]any{"box": box}, func(c *authkitjwt.Claims) {
 		c.Subject = "user:" + subject
 		c.ClientID = "app-client"
 	})
@@ -173,7 +174,11 @@ func (e *env) signSend(subject string, maxRecipients int) string {
 }
 
 func (e *env) signReadGroupScope(subject, scope string) string {
-	return e.auth.Sign("message_read", map[string]any{"box": "none", "group_scope": scope}, func(c *authkitjwt.Claims) {
+	claims := map[string]any{"box": "none", "group_scope": scope}
+	if scope == "" {
+		claims = map[string]any{"box": "none"}
+	}
+	return e.auth.Sign("message_box", claims, func(c *authkitjwt.Claims) {
 		c.Subject = "user:" + subject
 		c.ClientID = "app-client"
 	})
@@ -187,7 +192,7 @@ func (e *env) signGroupManage(subject, scope string, maxMembers int) string {
 }
 
 func (e *env) signAddress(subject string) string {
-	return e.auth.Sign("message_address", map[string]any{"action": "manage"}, func(c *authkitjwt.Claims) {
+	return e.auth.Sign("message_notifications", map[string]any{"action": "manage"}, func(c *authkitjwt.Claims) {
 		c.Subject = "user:" + subject
 		c.ClientID = "app-client"
 	})
@@ -213,23 +218,39 @@ func wantError(t *testing.T, response *http.Response, payload []byte, status int
 	}
 }
 
-func sendPayload(t *testing.T, recipients []string, key string, mutators ...func(map[string]any)) []byte {
-	t.Helper()
-	payload := map[string]any{
-		"recipients":     recipients,
-		"kind":           "qa_reply",
-		"subject":        "Your question was answered",
-		"body":           "An admin replied in the app.",
-		"idempotencyKey": key,
-	}
+func encodeEnvelope(raw string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+const testEnvelope = "eyJ2IjoxfQ" // {"v":1} canonical unpadded base64url
+
+func withFields(base map[string]any, mutators ...func(map[string]any)) []byte {
 	for _, mutate := range mutators {
-		mutate(payload)
+		mutate(base)
 	}
-	encoded, err := json.Marshal(payload)
+	encoded, err := json.Marshal(base)
 	if err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
 	return encoded
+}
+
+func envelopeFields(key string, mutators ...func(map[string]any)) []byte {
+	return withFields(map[string]any{
+		"idempotencyKey":    key,
+		"contentProtection": "plaintext",
+		"contentEnvelope":   testEnvelope,
+	}, mutators...)
+}
+
+func serviceSendPayload(recipients []string, key string, mutators ...func(map[string]any)) []byte {
+	return withFields(map[string]any{
+		"sourceApp":         "sys-app",
+		"recipients":        recipients,
+		"idempotencyKey":    key,
+		"contentProtection": "plaintext",
+		"contentEnvelope":   testEnvelope,
+	}, mutators...)
 }
 
 func wantKeys(t *testing.T, label string, object map[string]any, keys ...string) {
@@ -257,10 +278,9 @@ func sortedKeys(object map[string]any) []string {
 	return keys
 }
 
-// Direct service send helper used by tests that only need stored rows.
 func (e *env) serviceSend(t *testing.T, sourceApp string, recipients []string, key string, mutators ...func(map[string]any)) map[string]any {
 	t.Helper()
-	body := sendPayload(t, recipients, key, func(p map[string]any) {
+	body := serviceSendPayload(recipients, key, func(p map[string]any) {
 		if sourceApp != "" {
 			p["sourceApp"] = sourceApp
 		}
@@ -276,12 +296,45 @@ func (e *env) serviceSend(t *testing.T, sourceApp string, recipients []string, k
 	return decodeJSON(t, payload)
 }
 
-func (e *env) capabilitySend(t *testing.T, subject string, recipients []string, key string, mutators ...func(map[string]any)) map[string]any {
+func groupPayload(label, kind, displayName, protection, policy, visibility string, limit int, extra ...func(map[string]any)) []byte {
+	return withFields(map[string]any{
+		"label":             label,
+		"kind":              kind,
+		"displayName":       displayName,
+		"contentProtection": protection,
+		"postPolicy":        policy,
+		"memberVisibility":  visibility,
+		"memberLimit":       limit,
+	}, extra...)
+}
+
+func (e *env) createGroup(t *testing.T, token string, payload []byte) map[string]any {
 	t.Helper()
-	body := sendPayload(t, recipients, key, mutators...)
-	response, payload := e.capability(t, http.MethodPost, "/message/api/v1/messages", e.signSend(subject, 100), body)
+	response, raw := e.capability(t, http.MethodPost, "/message/api/v1/groups", token, payload)
 	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("capability send = %d %s", response.StatusCode, payload)
+		t.Fatalf("create group = %d %s", response.StatusCode, raw)
 	}
-	return decodeJSON(t, payload)
+	return decodeJSON(t, raw)
+}
+
+func (e *env) createDirectGroup(t *testing.T, token string, payload []byte) map[string]any {
+	t.Helper()
+	response, raw := e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", token, payload)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("create direct group = %d %s", response.StatusCode, raw)
+	}
+	return decodeJSON(t, raw)
+}
+
+func (e *env) sendGroup(t *testing.T, token, groupID string, payload []byte) map[string]any {
+	t.Helper()
+	response, raw := e.capability(t, http.MethodPost, "/message/api/v1/groups/"+groupID+"/messages", token, payload)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("group send = %d %s", response.StatusCode, raw)
+	}
+	return decodeJSON(t, raw)
+}
+
+func jsonMarshal(value any) ([]byte, error) {
+	return json.Marshal(value)
 }

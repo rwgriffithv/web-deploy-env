@@ -11,16 +11,16 @@ import (
 
 func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 	value := authcontract.Contract()
-	if value.Version != 1 || value.Audience != "message" {
+	if value.Version != 2 || value.Audience != "message" {
 		t.Fatalf("contract = %+v", value)
 	}
 	want := []struct {
 		name               string
 		ttl, maxTTL, mints int
 	}{
-		{authcontract.PurposeRead, 600, 3600, 6000},
+		{authcontract.PurposeBox, 600, 3600, 6000},
 		{authcontract.PurposeSend, 900, 3600, 600},
-		{authcontract.PurposeAddress, 600, 3600, 600},
+		{authcontract.PurposeNotifications, 600, 3600, 600},
 		{authcontract.PurposeGroupManage, 900, 3600, 600},
 	}
 	if len(value.Purposes) != len(want) {
@@ -39,7 +39,7 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 			t.Fatalf("purpose %s schema: %v", purpose.Name, err)
 		}
 		switch purpose.Name {
-		case authcontract.PurposeRead:
+		case authcontract.PurposeBox:
 			for _, claims := range []map[string]any{
 				{"box": "inbox"},
 				{"box": "none", "group_scope": "member"},
@@ -67,7 +67,7 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 					t.Fatalf("send max %v accepted", value)
 				}
 			}
-		case authcontract.PurposeAddress:
+		case authcontract.PurposeNotifications:
 			if err := authkitcap.ValidateClaims(schema, map[string]any{"action": "manage"}); err != nil {
 				t.Fatal(err)
 			}
@@ -75,18 +75,14 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 				t.Fatal("address action read accepted")
 			}
 		case authcontract.PurposeGroupManage:
-			for _, claims := range []map[string]any{
-				{"scope": "owned", "max_members": float64(1)},
-				{"scope": "all", "max_members": float64(1_000_000)},
-			} {
-				if err := authkitcap.ValidateClaims(schema, claims); err != nil {
-					t.Fatalf("group manage claims %v: %v", claims, err)
-				}
+			if err := authkitcap.ValidateClaims(schema, map[string]any{"scope": "owned", "max_members": float64(1)}); err != nil {
+				t.Fatalf("group manage claims: %v", err)
 			}
 			for _, claims := range []map[string]any{
-				{}, {"scope": "member", "max_members": float64(1)},
-				{"scope": "all", "max_members": float64(0)},
-				{"scope": "all", "max_members": float64(1_000_001)},
+				{}, {"scope": "owned", "max_members": float64(0)},
+				{"scope": "owned", "max_members": float64(1_000_001)},
+				{"scope": "all", "max_members": float64(1)},
+				{"scope": "member", "max_members": float64(1)},
 			} {
 				if err := authkitcap.ValidateClaims(schema, claims); err == nil {
 					t.Fatalf("group manage claims %v accepted", claims)
@@ -96,7 +92,7 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 	}
 	// Returned contract copies can be mutated without changing package state.
 	value.Purposes[0].Name = "mutated"
-	if authcontract.Contract().Purposes[0].Name != authcontract.PurposeRead {
+	if authcontract.Contract().Purposes[0].Name != authcontract.PurposeBox {
 		t.Fatal("contract purposes shared mutable backing array")
 	}
 	if _, ok := authcontract.Purpose("message_group_manage"); !ok {
@@ -107,7 +103,7 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 	}
 	var decoded map[string]any
 	raw, _ := json.Marshal(authcontract.Contract())
-	if err := json.Unmarshal(raw, &decoded); err != nil || decoded["version"] != float64(1) {
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded["version"] != float64(2) {
 		t.Fatalf("contract JSON = %s, %v", raw, err)
 	}
 }

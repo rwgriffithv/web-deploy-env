@@ -68,36 +68,6 @@ func (s *Store) GetAddress(ctx context.Context, authSub string) (*EmailAddress, 
 		`SELECT `+addressColumns+` FROM email_addresses WHERE auth_sub = ?`, authSub))
 }
 
-func (s *Store) GetPreference(ctx context.Context, authSub string) (bool, error) {
-	var forward int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT forward_to_email FROM email_preferences WHERE auth_sub = ?`, authSub,
-	).Scan(&forward)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return forward == 1, nil
-}
-
-func (s *Store) SetPreference(ctx context.Context, authSub string, forward bool, now int64) error {
-	value := 0
-	if forward {
-		value = 1
-	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO email_preferences (auth_sub, forward_to_email, updated_at)
-		 VALUES (?, ?, ?)
-		 ON CONFLICT(auth_sub) DO UPDATE SET
-		   forward_to_email = excluded.forward_to_email,
-		   updated_at = excluded.updated_at`,
-		authSub, value, now,
-	)
-	return err
-}
-
 // UpsertAddressAndEnqueueVerification replaces the subject's address with an
 // unverified snapshot and enqueues a durable verification job in the same
 // transaction. A resend inside the cooldown returns *CooldownError without
@@ -207,9 +177,9 @@ func (s *Store) ConfirmAddress(ctx context.Context, authSub, tokenHash string, n
 	return changed == 1, nil
 }
 
-// RemoveAddress deletes the subject's address if present. Forwarding
-// preference rows are left untouched; pending forward jobs are skipped by the
-// worker when they are next validated.
+// RemoveAddress deletes the subject's address if present. Recipient
+// notification preference rows are preserved; pending notification jobs are
+// skipped by the worker when revalidated.
 func (s *Store) RemoveAddress(ctx context.Context, authSub string) (bool, error) {
 	result, err := s.db.ExecContext(ctx,
 		`DELETE FROM email_addresses WHERE auth_sub = ?`, authSub)

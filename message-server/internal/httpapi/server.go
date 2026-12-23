@@ -122,20 +122,20 @@ func (s *Server) routes() {
 	api := "/message/api/v1"
 	s.mux.HandleFunc("/healthz", s.wrap(s.health))
 	s.mux.HandleFunc(api+"/capability-contract", s.wrap(s.contract))
-	s.mux.HandleFunc(api+"/messages", s.wrap(s.sendCapabilityMessage))
 	s.mux.HandleFunc(api+"/inbox", s.wrap(s.inboxList))
 	s.mux.HandleFunc(api+"/inbox/{id}", s.wrap(s.inboxItem))
 	s.mux.HandleFunc(api+"/outbox", s.wrap(s.outboxList))
 	s.mux.HandleFunc(api+"/outbox/{id}", s.wrap(s.outboxItem))
+	s.mux.HandleFunc(api+"/outbox/{id}/fanout/retry", s.wrap(s.senderRetryFanout))
 	s.mux.HandleFunc(api+"/addresses", s.wrap(s.addresses))
 	s.mux.HandleFunc(api+"/addresses/confirm", s.wrap(s.confirmAddress))
 	s.mux.HandleFunc(api+"/preferences", s.wrap(s.preferences))
 	s.mux.HandleFunc(api+"/service/messages", s.wrap(s.sendServiceMessage))
+	s.mux.HandleFunc(api+"/direct-groups", s.wrap(s.createDirectGroup))
 	s.mux.HandleFunc(api+"/admin/stats", s.wrap(s.adminStats))
 	s.mux.HandleFunc(api+"/admin/settings", s.wrap(s.adminSettings))
 	s.mux.HandleFunc(api+"/admin/email/{job_id}/retry", s.wrap(s.adminRetryEmail))
 	s.mux.HandleFunc(api+"/admin/fanout", s.wrap(s.adminFanoutList))
-	s.mux.HandleFunc(api+"/admin/fanout/{message_id}/retry", s.wrap(s.adminRetryFanout))
 	s.mux.HandleFunc(api+"/admin/maintenance/gc", s.wrap(s.adminGC))
 	s.mux.HandleFunc(api+"/groups", s.wrap(s.groups))
 	s.mux.HandleFunc(api+"/groups/{id}", s.wrap(s.groupItem))
@@ -236,8 +236,20 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrCapabilityScope):
 		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "capability_scope"})
 		return
-	case errors.Is(err, store.ErrGroupLabelTaken):
-		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "group_label_taken"})
+	case errors.Is(err, store.ErrInvalidContentEnvelope):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_content_envelope"})
+		return
+	case errors.Is(err, store.ErrInvalidNotificationPath):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_notification_path"})
+		return
+	case errors.Is(err, store.ErrContentProtectionUnsupported):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "content_protection_unsupported"})
+		return
+	case errors.Is(err, store.ErrContentProtectionMismatch):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "content_protection_mismatch"})
+		return
+	case errors.Is(err, store.ErrGroupMembersImmutable):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "group_members_immutable"})
 		return
 	case errors.Is(err, store.ErrGroupDirectoryForbidden):
 		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "group_directory_forbidden"})
@@ -406,6 +418,18 @@ func (s *Server) decodeInboxCursor(raw string) (*store.SeqCursor, error) {
 	return &store.SeqCursor{Seq: seq}, nil
 }
 
+func (s *Server) encodeSeqCursor(route string, seq int64) (string, error) {
+	return s.cursors.SealSeq(route, seq)
+}
+
+func (s *Server) decodeSeqCursor(route, raw string) (*store.SeqCursor, error) {
+	seq, err := s.cursors.OpenSeq(route, raw)
+	if err != nil {
+		return nil, mapCursorDecodeError(err)
+	}
+	return &store.SeqCursor{Seq: seq}, nil
+}
+
 func (s *Server) encodeAuthSubCursor(route, authSub string) (string, error) {
 	return s.cursors.SealAuthSub(route, authSub)
 }
@@ -534,11 +558,12 @@ func (s *Server) StartWorkers(ctx context.Context, sender email.Sender) {
 		return
 	}
 	w := worker.New(worker.Deps{
-		DB:       s.db,
-		Settings: s.settings,
-		Sender:   sender,
-		Logger:   s.logger,
-		Now:      s.nowTime,
+		DB:           s.db,
+		Settings:     s.settings,
+		Sender:       sender,
+		Logger:       s.logger,
+		Now:          s.nowTime,
+		PublicOrigin: s.cfg.PublicOrigin,
 	})
 	f := worker.NewFanout(worker.FanoutDeps{
 		DB:           s.db,

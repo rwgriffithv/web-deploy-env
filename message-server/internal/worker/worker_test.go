@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"log/slog"
 	"net/textproto"
@@ -14,6 +15,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/email"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
+
+const testSourceApp = "app-client"
 
 type mapPolicy map[string]int
 
@@ -40,6 +43,10 @@ func testPolicy() mapPolicy {
 		"email_global_per_minute":              1000,
 		"email_per_recipient_per_hour":         1000,
 		"verification_resend_cooldown_seconds": 0,
+		"fanout_max_attempts":                  3,
+		"fanout_batch_size":                    10,
+		"fanout_retry_base_seconds":            10,
+		"fanout_retry_max_seconds":             60,
 	}
 }
 
@@ -71,17 +78,135 @@ func createVerificationJob(t *testing.T, db *store.Store, now int64) *store.Emai
 }
 
 func newTestWorker(db *store.Store, policy mapPolicy, sender email.Sender, clock *int64) (*Worker, *strings.Builder) {
+	return newTestWorkerOrigin(db, policy, sender, clock, "https://app.example")
+}
+
+func newTestWorkerOrigin(db *store.Store, policy mapPolicy, sender email.Sender, clock *int64, origin string) (*Worker, *strings.Builder) {
 	var logs strings.Builder
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	w := New(Deps{
-		DB:       db,
-		Settings: policy,
-		Sender:   sender,
-		Logger:   logger,
-		Now:      func() time.Time { return time.Unix(*clock, 0).UTC() },
-		Jitter:   func(int64) int64 { return 0 },
+		DB:           db,
+		Settings:     policy,
+		Sender:       sender,
+		Logger:       logger,
+		Now:          func() time.Time { return time.Unix(*clock, 0).UTC() },
+		Jitter:       func(int64) int64 { return 0 },
+		PublicOrigin: origin,
 	})
 	return w, &logs
+}
+
+func ptr(value string) *string { return &value }
+
+func envelope(raw string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func verifyWorkerAddress(t *testing.T, db *store.Store, authSub, address string, now int64) {
+	t.Helper()
+	ctx := context.Background()
+	_, _, err := db.UpsertAddressAndEnqueueVerification(ctx, store.AddressUpsertInput{
+		AuthSub: authSub, Address: address, VerificationHash: "verify-" + authSub,
+		VerificationURL: "https://app.example/confirm?token=" + authSub,
+		Now:             now, ExpiresAt: now + 3600,
+	})
+	if err != nil {
+		t.Fatalf("upsert address %s: %v", authSub, err)
+	}
+	if ok, err := db.ConfirmAddress(ctx, authSub, "verify-"+authSub, now+1); err != nil || !ok {
+		t.Fatalf("confirm %s = %v, %v", authSub, ok, err)
+	}
+	// Clear the pending verification job (it is skipped as address_changed).
+	if job, err := db.ClaimNextEmailJob(ctx, now+1, store.EmailLimits{LeaseSeconds: 60}, true); err != nil || job != nil {
+		t.Fatalf("clear verification job %s = %+v, %v", authSub, job, err)
+	}
+}
+
+func conversationLimits(now int64, emailEnabled bool) store.ConversationLimits {
+	return store.ConversationLimits{
+		GrantMaxRecipients:               100,
+		RuntimeMaxGroupRecipients:        100,
+		RuntimeMaxSyncRecipients:         100,
+		MaxGroupBatchRecipients:          100,
+		FanoutMaxPendingDeliveries:       0,
+		FanoutMaxPendingJobsPerPrincipal: 0,
+		MaxOpenAudiencesPerPrincipal:     0,
+		MaxGroupMembers:                  100,
+		EmailEnabled:                     emailEnabled,
+		Now:                              now,
+	}
+}
+
+func createTestGroup(t *testing.T, db *store.Store, actor, protection, displayName string, initial []string, now int64) *store.Group {
+	t.Helper()
+	res, err := db.CreateGroup(context.Background(), store.CreateGroupInput{
+		SourceApp: testSourceApp, ActorAuthSub: actor,
+		Label: "ops", Kind: store.GroupKindRoom, DisplayName: displayName,
+		ContentProtection: protection,
+		PostPolicy:        store.GroupPostPolicyMembers, MemberVisibility: store.GroupVisibilityMembers,
+		MemberLimit: 100, InitialMembers: initial,
+		Scope: store.GroupManageScopeOwned, GrantMaxMembers: 100,
+		RuntimeMaxGroupSize: 100, MaxBatchEntries: 100, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &res.Group
+}
+
+func sendGroupMessage(t *testing.T, db *store.Store, groupID, sender string, content store.ConversationContent, key string, now int64, emailEnabled bool) *store.ConversationResult {
+	t.Helper()
+	hash, err := store.MessageSendRequestHash(store.MessageSendHashPayload{
+		SourceApp: testSourceApp, GroupID: groupID,
+		ContentProtection: content.ContentProtection, ContentEnvelope: content.ContentEnvelope,
+		NotificationPath: content.NotificationPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := db.SendGroupMessage(context.Background(), store.GroupMessageInput{
+		SourceApp: testSourceApp, SenderPrincipal: "user:" + sender, SenderAuthSub: sender,
+		IdempotencyKey: key, RequestHash: hash, GroupID: groupID, Content: content,
+		Limits: conversationLimits(now, emailEnabled),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func runFanout(t *testing.T, db *store.Store, now int64, emailEnabled bool) {
+	t.Helper()
+	f := NewFanout(FanoutDeps{
+		DB: db, Settings: testPolicy(), EmailEnabled: emailEnabled,
+		Now:    func() time.Time { return time.Unix(now, 0).UTC() },
+		Jitter: func(int64) int64 { return 0 }, Interval: 2 * time.Second,
+	})
+	for i := 0; i < 20; i++ {
+		processed, err := f.ProcessNext(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !processed {
+			return
+		}
+	}
+	t.Fatal("fanout worker did not drain")
+}
+
+func notificationJobs(t *testing.T, db *store.Store, authSub string) []store.EmailJob {
+	t.Helper()
+	jobs, err := db.ListEmailJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []store.EmailJob{}
+	for _, job := range jobs {
+		if job.Purpose == store.EmailPurposeNotification && job.AuthSub == authSub {
+			out = append(out, job)
+		}
+	}
+	return out
 }
 
 func TestWorkerSendsVerificationAndDoesNotLogPayloads(t *testing.T) {
@@ -100,7 +225,8 @@ func TestWorkerSendsVerificationAndDoesNotLogPayloads(t *testing.T) {
 	}
 	message := sender.calls[0]
 	if message.To != "alice@example.com" || message.MessageID != job.ID ||
-		message.Subject == "" || !strings.Contains(message.Text, "https://app.example/confirm?token=secret-token-value") {
+		!strings.Contains(message.Text, "Confirm your email address") ||
+		!strings.Contains(message.Text, "https://app.example/confirm?token=secret-token-value") {
 		t.Fatalf("verification email = %+v", message)
 	}
 	stored, err := db.GetEmailJob(ctx, job.ID)
@@ -111,7 +237,6 @@ func TestWorkerSendsVerificationAndDoesNotLogPayloads(t *testing.T) {
 		*stored.SentAt != clock || stored.ClaimToken != nil {
 		t.Fatalf("stored job = %+v", stored)
 	}
-	// Logs contain identifiers and state only, never address, URL, token, subject, or body.
 	for _, secret := range []string{"alice@example.com", "secret-token-value", "app.example", "Confirm your forwarding address"} {
 		if strings.Contains(logs.String(), secret) {
 			t.Fatalf("log leaked %q:\n%s", secret, logs.String())
@@ -122,84 +247,394 @@ func TestWorkerSendsVerificationAndDoesNotLogPayloads(t *testing.T) {
 	}
 }
 
-func TestWorkerForwardsMessageAndSkipsStaleVerification(t *testing.T) {
+func TestWorkerNotificationUsesOnlyMetadataAndSkipsSelf(t *testing.T) {
 	ctx := context.Background()
 	db := openStore(t)
 	clock := int64(2000)
-	// Upsert creates a pending verification job; confirming the address makes
-	// that job stale so the worker skips it while claiming the forward job.
-	_, verificationJob, err := db.UpsertAddressAndEnqueueVerification(ctx, store.AddressUpsertInput{
-		AuthSub: "alice", Address: "alice@example.com", VerificationHash: "verification-hash",
-		VerificationURL: "https://app.example/confirm?token=t", Now: clock, ExpiresAt: clock + 3600,
-	})
-	if err != nil {
-		t.Fatal(err)
+	verifyWorkerAddress(t, db, "alice", "alice@example.com", clock)
+	group := createTestGroup(t, db, "bob", store.ContentProtectionManaged, "Ops Team", []string{"alice"}, clock)
+	secretJSON := `{"subject":"SECRET_ROOT_SUBJECT","body":"SECRET_ROOT_BODY"}`
+	content := store.ConversationContent{
+		ContentProtection: store.ContentProtectionManaged,
+		ContentEnvelope:   envelope(secretJSON),
+		NotificationPath:  ptr("/messages/conversations/ops-1"),
+		SenderDisplayName: ptr("Bob Support"),
 	}
-	if ok, err := db.ConfirmAddress(ctx, "alice", "verification-hash", clock+1); err != nil || !ok {
-		t.Fatalf("confirm = %v, %v", ok, err)
+	sent := sendGroupMessage(t, db, group.ID, "bob", content, "notify-group-key", clock+1, true)
+	runFanout(t, db, clock+2, true)
+
+	jobs := notificationJobs(t, db, "alice")
+	if len(jobs) != 1 {
+		t.Fatalf("alice notification jobs = %+v", jobs)
 	}
-	if err := db.SetPreference(ctx, "alice", true, clock+1); err != nil {
-		t.Fatal(err)
+	if bobJobs := notificationJobs(t, db, "bob"); len(bobJobs) != 0 {
+		t.Fatalf("self notification job created: %+v", bobJobs)
 	}
-	hash, err := store.RequestHash(store.CanonicalSendPayload{
-		Recipients: []string{"alice"}, Kind: "qa_reply", Subject: "Your question was answered",
-		Body: "An admin replied in the app.", ActionURL: "https://app.example/threads/42",
-		ForwardToEmail: true,
-	})
-	if err != nil {
-		t.Fatal(err)
+	if jobs[0].DeliveryID == nil {
+		t.Fatalf("notification job missing delivery: %+v", jobs[0])
 	}
-	result, err := db.SendMessage(ctx, store.SendInput{
-		SourceApp: "app-client", SenderPrincipal: "user:admin", SenderKind: store.SenderKindUser,
-		SenderAuthSub: ptr("admin"), Kind: "qa_reply", Subject: "Your question was answered",
-		Body: "An admin replied in the app.", ActionURL: ptr("https://app.example/threads/42"),
-		RequestHash: hash, IdempotencyKey: "forward-test-key", Recipients: []string{"alice"},
-		ForwardToEmail: true, EmailEnabled: true, Now: clock + 1,
-	})
-	if err != nil {
-		t.Fatal(err)
+	deliveries, err := db.GetDeliveriesForMessage(ctx, sent.Message.ID)
+	if err != nil || len(deliveries) != 1 {
+		t.Fatalf("deliveries = %+v, %v", deliveries, err)
 	}
-	if len(result.EmailJobs) != 1 {
-		t.Fatalf("forward jobs = %+v", result.EmailJobs)
-	}
-	forwardJob := result.EmailJobs[0]
-	clock = clock + 1
+
+	clock = clock + 3
 	sender := &fakeSender{}
-	w, _ := newTestWorker(db, testPolicy(), sender, &clock)
-	claimed, err := w.ProcessNext(ctx)
-	if err != nil || !claimed {
+	w, logs := newTestWorkerOrigin(db, testPolicy(), sender, &clock, "https://claim.example")
+	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
 		t.Fatalf("ProcessNext = %v, %v", claimed, err)
 	}
 	if len(sender.calls) != 1 {
-		t.Fatalf("sender calls = %d, want 1 forward", len(sender.calls))
+		t.Fatalf("sender calls = %d, want 1", len(sender.calls))
 	}
-	message := sender.calls[0]
-	if message.To != "alice@example.com" || message.MessageID != forwardJob.ID ||
-		message.Subject != "Your question was answered" ||
-		!strings.Contains(message.Text, "An admin replied in the app.") ||
-		!strings.Contains(message.Text, "Open: https://app.example/threads/42") {
-		t.Fatalf("forward email = %+v", message)
+	mail := sender.calls[0]
+	if mail.To != "alice@example.com" || mail.MessageID != jobs[0].ID ||
+		mail.Subject != "New message notification" {
+		t.Fatalf("notification email = %+v", mail)
 	}
-	stale, err := db.GetEmailJob(ctx, verificationJob.ID)
+	for _, want := range []string{
+		"You have a new message from Bob Support.",
+		"Conversation: Ops Team",
+		"Open: https://claim.example/messages/conversations/ops-1",
+	} {
+		if !strings.Contains(mail.Text, want) {
+			t.Fatalf("notification text missing %q:\n%s", want, mail.Text)
+		}
+	}
+	for _, forbidden := range []string{
+		secretJSON, "SECRET_ROOT_SUBJECT", "SECRET_ROOT_BODY", content.ContentEnvelope,
+		"actionUrl", "alice@example.com", "bob@example.com",
+	} {
+		if strings.Contains(mail.Text, forbidden) || strings.Contains(logs.String(), forbidden) {
+			t.Fatalf("notification leaked %q:\ntext=%s\nlogs=%s", forbidden, mail.Text, logs.String())
+		}
+	}
+}
+
+func TestWorkerThreadNotificationUsesThreadLabelOnly(t *testing.T) {
+	ctx := context.Background()
+	db := openStore(t)
+	clock := int64(3000)
+	verifyWorkerAddress(t, db, "alice", "alice@example.com", clock)
+	group := createTestGroup(t, db, "bob", store.ContentProtectionE2EE, "Encrypted Ops", []string{"alice"}, clock)
+	rootContent := store.ConversationContent{
+		ContentProtection: store.ContentProtectionE2EE,
+		ContentEnvelope:   envelope(`{"subject":"ROOT_TITLE_SECRET","body":"ROOT_BODY_SECRET"}`),
+		SenderDisplayName: ptr("Bob Root"),
+	}
+	root := sendGroupMessage(t, db, group.ID, "bob", rootContent, "root-thread-key", clock+1, false)
+	runFanout(t, db, clock+2, false)
+
+	replyContent := store.ConversationContent{
+		ContentProtection: store.ContentProtectionE2EE,
+		ContentEnvelope:   envelope(`{"subject":"REPLY_TITLE_SECRET","body":"REPLY_BODY_SECRET"}`),
+		NotificationPath:  ptr("/messages/threads/ops-1"),
+		SenderDisplayName: ptr("Bob Reply"),
+	}
+	hash, err := store.MessageSendRequestHash(store.MessageSendHashPayload{
+		SourceApp: testSourceApp, GroupID: group.ID, RootMessageID: root.Message.ID,
+		ContentProtection: replyContent.ContentProtection, ContentEnvelope: replyContent.ContentEnvelope,
+		NotificationPath: replyContent.NotificationPath,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stale.State != store.EmailStateSkipped || stale.SkipReason == nil || *stale.SkipReason != "address_changed" {
-		t.Fatalf("stale verification job = %+v", stale)
+	reply, err := db.CreateThread(ctx, store.CreateThreadInput{
+		SourceApp: testSourceApp, SenderPrincipal: "user:bob", SenderAuthSub: "bob",
+		IdempotencyKey: "reply-thread-key", RequestHash: hash, RootMessageID: root.Message.ID,
+		Label: ptr("support-topic"), Content: replyContent,
+		Limits: conversationLimits(clock+3, true),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runFanout(t, db, clock+4, true)
+	if reply.Thread == nil || reply.Thread.Label == nil || *reply.Thread.Label != "support-topic" {
+		t.Fatalf("thread create = %+v", reply)
+	}
+	jobs := notificationJobs(t, db, "alice")
+	pending := []store.EmailJob{}
+	for _, job := range jobs {
+		if job.State == store.EmailStatePending && job.DeliveryID != nil {
+			if delivery, _ := db.GetInboxDelivery(ctx, "alice", *job.DeliveryID); delivery != nil && delivery.Message.ID == reply.Message.ID {
+				pending = append(pending, job)
+			}
+		}
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending thread notification jobs = %+v (all=%+v)", pending, jobs)
+	}
+	clock = clock + 5
+	sender := &fakeSender{}
+	w, logs := newTestWorker(db, testPolicy(), sender, &clock)
+	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
+		t.Fatalf("ProcessNext = %v, %v", claimed, err)
+	}
+	if len(sender.calls) != 1 {
+		t.Fatalf("sender calls = %d, want 1", len(sender.calls))
+	}
+	mail := sender.calls[0]
+	for _, want := range []string{
+		"You have a new message from Bob Reply.",
+		"Conversation: Encrypted Ops",
+		"Thread: support-topic",
+		"Open: https://app.example/messages/threads/ops-1",
+	} {
+		if !strings.Contains(mail.Text, want) {
+			t.Fatalf("thread notification missing %q:\n%s", want, mail.Text)
+		}
+	}
+	for _, forbidden := range []string{
+		"ROOT_TITLE_SECRET", "ROOT_BODY_SECRET", "REPLY_TITLE_SECRET", "REPLY_BODY_SECRET",
+		rootContent.ContentEnvelope, replyContent.ContentEnvelope, "bob@example.com",
+	} {
+		if strings.Contains(mail.Text, forbidden) || strings.Contains(logs.String(), forbidden) {
+			t.Fatalf("thread notification leaked %q:\ntext=%s\nlogs=%s", forbidden, mail.Text, logs.String())
+		}
+	}
+}
+
+func TestWorkerNotificationServiceSenderUsesCategoryOnly(t *testing.T) {
+	ctx := context.Background()
+	db := openStore(t)
+	clock := int64(3500)
+	verifyWorkerAddress(t, db, "alice", "alice@example.com", clock)
+	hash, err := store.MessageSendRequestHash(store.MessageSendHashPayload{
+		SourceApp: testSourceApp, Recipients: []string{"alice"},
+		ContentProtection: store.ContentProtectionPlaintext,
+		ContentEnvelope:   envelope(`{"body":"SERVICE_SECRET"}`),
+		NotificationPath:  ptr("/messages/inbox/1"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SendMessage(ctx, store.SendInput{
+		SourceApp: testSourceApp, SenderPrincipal: "service:api", SenderKind: store.SenderKindService,
+		ContentProtection: store.ContentProtectionPlaintext,
+		ContentEnvelope:   envelope(`{"body":"SERVICE_SECRET"}`),
+		NotificationPath:  ptr("/messages/inbox/1"), RequestHash: hash,
+		IdempotencyKey: "service-notify-key", Recipients: []string{"alice"},
+		EmailEnabled: true, Now: clock + 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock + 2
+	sender := &fakeSender{}
+	w, logs := newTestWorker(db, testPolicy(), sender, &clock)
+	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
+		t.Fatalf("ProcessNext = %v, %v", claimed, err)
+	}
+	if len(sender.calls) != 1 {
+		t.Fatalf("sender calls = %d, want 1", len(sender.calls))
+	}
+	mail := sender.calls[0]
+	if !strings.Contains(mail.Text, "Automated service") ||
+		!strings.Contains(mail.Text, "Conversation: Direct message") ||
+		!strings.Contains(mail.Text, "Open: https://app.example/messages/inbox/1") ||
+		strings.Contains(mail.Text, "SERVICE_SECRET") {
+		t.Fatalf("service notification = %+v", mail)
+	}
+	if strings.Contains(logs.String(), "SERVICE_SECRET") {
+		t.Fatalf("log leaked content: %s", logs.String())
+	}
+}
+
+func TestWorkerNotificationPreferenceAndSourceRechecks(t *testing.T) {
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T, db *store.Store, clock int64, messageID string)
+		wantReason string
+	}{
+		{
+			name: "category disabled at claim",
+			setup: func(t *testing.T, db *store.Store, clock int64, messageID string) {
+				prefs, err := db.GetNotificationPreferences(context.Background(), "alice")
+				if err != nil {
+					t.Fatal(err)
+				}
+				prefs.Direct = false
+				if _, err := db.PutNotificationPreferences(context.Background(), "alice", prefs, clock+2); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: "notifications_disabled",
+		},
+		{
+			name: "sender muted at claim",
+			setup: func(t *testing.T, db *store.Store, clock int64, messageID string) {
+				prefs, err := db.GetNotificationPreferences(context.Background(), "alice")
+				if err != nil {
+					t.Fatal(err)
+				}
+				prefs.MutedDirect = []string{"bob"}
+				if _, err := db.PutNotificationPreferences(context.Background(), "alice", prefs, clock+2); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: "sender_muted",
+		},
+		{
+			name: "source delivery deleted at claim",
+			setup: func(t *testing.T, db *store.Store, clock int64, messageID string) {
+				deliveries, err := db.GetDeliveriesForMessage(context.Background(), messageID)
+				if err != nil || len(deliveries) != 1 {
+					t.Fatalf("deliveries = %+v, %v", deliveries, err)
+				}
+				if err := db.SoftDeleteDelivery(context.Background(), "alice", deliveries[0].ID, clock+2); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: "source_unavailable",
+		},
+		{
+			name: "address removed at claim",
+			setup: func(t *testing.T, db *store.Store, clock int64, messageID string) {
+				if ok, err := db.RemoveAddress(context.Background(), "alice"); err != nil || !ok {
+					t.Fatalf("remove address = %v, %v", ok, err)
+				}
+			},
+			wantReason: "no_verified_address",
+		},
+		{
+			name: "address changed at claim",
+			setup: func(t *testing.T, db *store.Store, clock int64, messageID string) {
+				if _, _, err := db.UpsertAddressAndEnqueueVerification(context.Background(), store.AddressUpsertInput{
+					AuthSub: "alice", Address: "new@example.com", VerificationHash: "verify-new",
+					VerificationURL: "https://app.example/confirm?token=new", Now: clock + 2,
+					ExpiresAt: clock + 3600,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := db.ConfirmAddress(context.Background(), "alice", "verify-new", clock+3); err != nil || !ok {
+					t.Fatalf("confirm new address = %v, %v", ok, err)
+				}
+			},
+			wantReason: "address_changed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db := openStore(t)
+			clock := int64(4000)
+			verifyWorkerAddress(t, db, "alice", "alice@example.com", clock)
+			direct, err := db.CreateDirectGroup(ctx, store.DirectGroupInput{
+				SourceApp: testSourceApp, ActorAuthSub: "bob", Recipients: []string{"alice"},
+				DisplayName: "Direct Chat", ContentProtection: store.ContentProtectionManaged,
+				Scope: store.GroupManageScopeOwned, GrantMaxRecipients: 100,
+				RuntimeMaxGroupSize: 100, MaxBatchEntries: 100, Now: clock,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			content := store.ConversationContent{
+				ContentProtection: store.ContentProtectionManaged,
+				ContentEnvelope:   envelope(`{"body":"SECRET"}`),
+				SenderDisplayName: ptr("Bob"),
+			}
+			sent := sendGroupMessage(t, db, direct.Group.ID, "bob", content, "pref-recheck-key", clock+1, true)
+			runFanout(t, db, clock+2, true)
+			jobs := notificationJobs(t, db, "alice")
+			if len(jobs) != 1 || jobs[0].State != store.EmailStatePending {
+				t.Fatalf("alice notification jobs = %+v", jobs)
+			}
+			tc.setup(t, db, clock, sent.Message.ID)
+			clock = clock + 5
+			sender := &fakeSender{}
+			w, _ := newTestWorker(db, testPolicy(), sender, &clock)
+			if claimed, err := w.ProcessNext(ctx); err != nil || claimed {
+				t.Fatalf("ProcessNext = %v, %v (want skipped before claim)", claimed, err)
+			}
+			if len(sender.calls) != 0 {
+				t.Fatalf("sender calls = %d, want 0", len(sender.calls))
+			}
+			stored, err := db.GetEmailJob(ctx, jobs[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.State != store.EmailStateSkipped || stored.SkipReason == nil || *stored.SkipReason != tc.wantReason {
+				t.Fatalf("stored job = %+v, want skipped %s", stored, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestWorkerNotificationSourceUnavailableWhenGroupDeleted(t *testing.T) {
+	ctx := context.Background()
+	db := openStore(t)
+	clock := int64(4500)
+	verifyWorkerAddress(t, db, "alice", "alice@example.com", clock)
+	group := createTestGroup(t, db, "bob", store.ContentProtectionPlaintext, "Soon Deleted", []string{"alice"}, clock)
+	content := store.ConversationContent{
+		ContentProtection: store.ContentProtectionPlaintext,
+		ContentEnvelope:   envelope(`{"body":"hello"}`),
+		SenderDisplayName: ptr("Bob"),
+	}
+	sendGroupMessage(t, db, group.ID, "bob", content, "deleted-group-key", clock+1, true)
+	runFanout(t, db, clock+2, true)
+	if _, err := db.DeleteGroup(ctx, store.DeleteGroupInput{
+		SourceApp: testSourceApp, GroupID: group.ID, ActorAuthSub: "bob",
+		Scope: store.GroupManageScopeOwned, Now: clock + 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock = clock + 4
+	sender := &fakeSender{}
+	w, _ := newTestWorker(db, testPolicy(), sender, &clock)
+	if claimed, err := w.ProcessNext(ctx); err != nil || claimed {
+		t.Fatalf("ProcessNext = %v, %v", claimed, err)
+	}
+	jobs := notificationJobs(t, db, "alice")
+	if len(jobs) != 1 || jobs[0].State != store.EmailStateSkipped ||
+		jobs[0].SkipReason == nil || *jobs[0].SkipReason != "source_unavailable" {
+		t.Fatalf("deleted group notification = %+v", jobs)
+	}
+}
+
+func TestWorkerOriginChangesApplyToQueuedNotification(t *testing.T) {
+	ctx := context.Background()
+	db := openStore(t)
+	clock := int64(4600)
+	verifyWorkerAddress(t, db, "alice", "alice@example.com", clock)
+	hash, _ := store.MessageSendRequestHash(store.MessageSendHashPayload{
+		SourceApp: testSourceApp, Recipients: []string{"alice"},
+		ContentProtection: store.ContentProtectionPlaintext,
+		ContentEnvelope:   envelope(`{"body":"hello"}`),
+	})
+	if _, err := db.SendMessage(ctx, store.SendInput{
+		SourceApp: testSourceApp, SenderPrincipal: "service:api", SenderKind: store.SenderKindService,
+		ContentProtection: store.ContentProtectionPlaintext,
+		ContentEnvelope:   envelope(`{"body":"hello"}`), RequestHash: hash,
+		IdempotencyKey: "origin-queue-key", Recipients: []string{"alice"},
+		EmailEnabled: true, Now: clock + 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock += 2
+	sender := &fakeSender{}
+	w, _ := newTestWorkerOrigin(db, testPolicy(), sender, &clock, "https://new-origin.example")
+	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
+		t.Fatalf("ProcessNext = %v, %v", claimed, err)
+	}
+	if len(sender.calls) != 1 {
+		t.Fatalf("sender calls = %d", len(sender.calls))
+	}
+	if !strings.Contains(sender.calls[0].Text, "\nOpen: https://new-origin.example\n") ||
+		strings.Contains(sender.calls[0].Text, "https://app.example") {
+		t.Fatalf("notification link not rendered from claim-time origin: %q", sender.calls[0].Text)
 	}
 }
 
 func TestWorkerTransientBackoffPermanentAndRetry(t *testing.T) {
 	ctx := context.Background()
 	db := openStore(t)
-	clock := int64(3000)
+	clock := int64(5000)
 	job := createVerificationJob(t, db, clock)
 	sender := &fakeSender{send: func(context.Context, email.Email) (string, error) {
 		return "", &textproto.Error{Code: 450, Msg: "temporary"}
 	}}
 	w, logs := newTestWorker(db, testPolicy(), sender, &clock)
 
-	// Attempt 1: transient -> pending with base backoff 10s.
 	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
 		t.Fatalf("attempt 1 = %v, %v", claimed, err)
 	}
@@ -212,11 +647,9 @@ func TestWorkerTransientBackoffPermanentAndRetry(t *testing.T) {
 	if stderr := logs.String(); strings.Contains(stderr, "alice@example.com") {
 		t.Fatalf("failure log leaked address: %s", stderr)
 	}
-	// Not due yet.
 	if claimed, err := w.ProcessNext(ctx); err != nil || claimed {
 		t.Fatalf("early retry = %v, %v", claimed, err)
 	}
-	// Attempt 2 at next_attempt: delay doubles to 20s.
 	clock = clock + 10
 	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
 		t.Fatalf("attempt 2 = %v, %v", claimed, err)
@@ -225,7 +658,6 @@ func TestWorkerTransientBackoffPermanentAndRetry(t *testing.T) {
 	if stored.Attempts != 2 || stored.NextAttemptAt == nil || *stored.NextAttemptAt != clock+20 {
 		t.Fatalf("after attempt 2 = %+v", stored)
 	}
-	// Attempt 3: capped at max 25s.
 	clock = *stored.NextAttemptAt
 	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
 		t.Fatalf("attempt 3 = %v, %v", claimed, err)
@@ -234,7 +666,6 @@ func TestWorkerTransientBackoffPermanentAndRetry(t *testing.T) {
 	if stored.Attempts != 3 || stored.NextAttemptAt == nil || *stored.NextAttemptAt != clock+25 {
 		t.Fatalf("after attempt 3 = %+v", stored)
 	}
-	// Permanent 5xx stops immediately even below max attempts.
 	clock = *stored.NextAttemptAt
 	sender.send = func(context.Context, email.Email) (string, error) {
 		return "", &textproto.Error{Code: 550, Msg: "user unknown"}
@@ -247,7 +678,6 @@ func TestWorkerTransientBackoffPermanentAndRetry(t *testing.T) {
 		stored.LastError == nil || *stored.LastError != "smtp_550" || stored.ClaimToken != nil {
 		t.Fatalf("after permanent failure = %+v", stored)
 	}
-	// Admin retry resets attempts and error; next send succeeds.
 	if _, err := db.RetryFailedEmailJob(ctx, job.ID, clock); err != nil {
 		t.Fatal(err)
 	}
@@ -257,14 +687,14 @@ func TestWorkerTransientBackoffPermanentAndRetry(t *testing.T) {
 	}
 	stored, _ = db.GetEmailJob(ctx, job.ID)
 	if stored.State != store.EmailStateSent || stored.Attempts != 1 || stored.LastError != nil {
-		t.Fatalf("after admin retry = %+v", stored)
+		t.Fatalf("after retry = %+v", stored)
 	}
 }
 
 func TestWorkerExhaustsMaxAttempts(t *testing.T) {
 	ctx := context.Background()
 	db := openStore(t)
-	clock := int64(4000)
+	clock := int64(6000)
 	job := createVerificationJob(t, db, clock)
 	policy := testPolicy()
 	policy["email_max_attempts"] = 2
@@ -291,15 +721,13 @@ func TestWorkerExhaustsMaxAttempts(t *testing.T) {
 func TestWorkerDiscardsStaleResultAndReclaimsLease(t *testing.T) {
 	ctx := context.Background()
 	db := openStore(t)
-	clock := int64(5000)
+	clock := int64(7000)
 	job := createVerificationJob(t, db, clock)
 	var logs strings.Builder
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	sender := &fakeSender{}
 	var reclaimed bool
 	sender.send = func(ctx context.Context, message email.Email) (string, error) {
-		// Simulate a slow send whose lease expires and is reclaimed by another
-		// worker before the first worker records its result.
 		if _, err := db.ReclaimExpiredEmailJobs(ctx, clock+store.EmailLeaseSeconds+1); err != nil {
 			return "", err
 		}
@@ -315,6 +743,7 @@ func TestWorkerDiscardsStaleResultAndReclaimsLease(t *testing.T) {
 	w := New(Deps{
 		DB: db, Settings: testPolicy(), Sender: sender, Logger: logger,
 		Now: func() time.Time { return time.Unix(clock, 0).UTC() }, Jitter: func(int64) int64 { return 0 },
+		PublicOrigin: "https://app.example",
 	})
 	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
 		t.Fatalf("ProcessNext = %v, %v", claimed, err)
@@ -326,7 +755,6 @@ func TestWorkerDiscardsStaleResultAndReclaimsLease(t *testing.T) {
 		t.Fatalf("stale discard was not logged: %s", logs.String())
 	}
 	stored, _ := db.GetEmailJob(ctx, job.ID)
-	// The stale completion was discarded; the job is still owned by the second claim.
 	if stored.State != store.EmailStateSending || stored.Attempts != 2 || stored.ClaimToken == nil {
 		t.Fatalf("stored after stale discard = %+v", stored)
 	}
@@ -334,7 +762,7 @@ func TestWorkerDiscardsStaleResultAndReclaimsLease(t *testing.T) {
 
 func TestWorkerShutdownWaitsForInflightSend(t *testing.T) {
 	db := openStore(t)
-	clock := int64(6000)
+	clock := int64(8000)
 	createVerificationJob(t, db, clock)
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -345,8 +773,9 @@ func TestWorkerShutdownWaitsForInflightSend(t *testing.T) {
 	}}
 	w := New(Deps{
 		DB: db, Settings: testPolicy(), Sender: sender,
-		Now: func() time.Time { return time.Unix(clock, 0).UTC() }, Interval: time.Millisecond,
-		Jitter: func(int64) int64 { return 0 },
+		Now:      func() time.Time { return time.Unix(clock, 0).UTC() },
+		Interval: time.Millisecond, Jitter: func(int64) int64 { return 0 },
+		PublicOrigin: "https://app.example",
 	})
 	w.Start(context.Background())
 	<-started
@@ -362,26 +791,21 @@ func TestWorkerShutdownWaitsForInflightSend(t *testing.T) {
 		t.Fatalf("shutdown after release = %v", err)
 	}
 	jobs, err := db.ListEmailJobs(context.Background())
-	if err != nil || len(jobs) != 1 {
+	if err != nil || len(jobs) != 1 || jobs[0].State != store.EmailStateSent {
 		t.Fatalf("jobs after shutdown = %+v, %v", jobs, err)
-	}
-	if jobs[0].State != store.EmailStateSent {
-		t.Fatalf("in-flight job state after shutdown = %+v, want sent", jobs[0])
 	}
 }
 
 func TestWorkerRateCapDefersJob(t *testing.T) {
 	ctx := context.Background()
 	db := openStore(t)
-	clock := int64(7000)
+	clock := int64(9000)
 	createVerificationJob(t, db, clock)
 	sender := &fakeSender{}
 	policy := testPolicy()
-	policy["email_global_per_minute"] = 0 // disabled; per-recipient test
+	policy["email_global_per_minute"] = 0
 	policy["email_per_recipient_per_hour"] = 1
 	w, _ := newTestWorker(db, policy, sender, &clock)
-	// Seed one sent job for alice in the last hour by directly completing a
-	// claim from another subject; then alice's job should be deferred.
 	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
 		t.Fatalf("first send = %v, %v", claimed, err)
 	}
@@ -408,13 +832,11 @@ func TestWorkerRateCapDefersJob(t *testing.T) {
 func TestWorkerReclaimsExpiredLeaseOnTick(t *testing.T) {
 	db := openStore(t)
 	var clock atomic.Int64
-	clock.Store(8000)
+	clock.Store(10000)
 	job := createVerificationJob(t, db, clock.Load())
-	// Simulate a worker that claimed the job, sent nothing, and crashed.
 	claimed, err := db.ClaimNextEmailJob(context.Background(), clock.Load(),
 		store.EmailLimits{LeaseSeconds: 1}, true)
-	if err != nil || claimed == nil || claimed.ID != job.ID ||
-		claimed.State != store.EmailStateSending {
+	if err != nil || claimed == nil || claimed.ID != job.ID || claimed.State != store.EmailStateSending {
 		t.Fatalf("initial claim = %+v, %v", claimed, err)
 	}
 	sent := make(chan email.Email, 1)
@@ -425,8 +847,8 @@ func TestWorkerReclaimsExpiredLeaseOnTick(t *testing.T) {
 	w := New(Deps{
 		DB: db, Settings: testPolicy(), Sender: sender,
 		Now:      func() time.Time { return time.Unix(clock.Load(), 0).UTC() },
-		Interval: 10 * time.Millisecond,
-		Jitter:   func(int64) int64 { return 0 },
+		Interval: 10 * time.Millisecond, Jitter: func(int64) int64 { return 0 },
+		PublicOrigin: "https://app.example",
 	})
 	w.Start(context.Background())
 	stopped := false
@@ -442,8 +864,6 @@ func TestWorkerReclaimsExpiredLeaseOnTick(t *testing.T) {
 		}
 	}
 	defer stop()
-
-	// Startup and early ticks run while the lease is still valid.
 	select {
 	case message := <-sent:
 		t.Fatalf("sent while lease valid: %+v", message)
@@ -471,13 +891,13 @@ func TestWorkerReclaimsExpiredLeaseOnTick(t *testing.T) {
 func TestWorkerBuildEmailErrorClassification(t *testing.T) {
 	ctx := context.Background()
 	db := openStore(t)
-	clock := int64(9000)
+	clock := int64(11000)
 	w, _ := newTestWorker(db, testPolicy(), &fakeSender{}, &clock)
 
 	invalid := []*store.EmailJob{
 		{Purpose: store.EmailPurposeVerification},
-		{Purpose: store.EmailPurposeForward},
-		{Purpose: store.EmailPurposeForward, DeliveryID: ptr("missing-delivery")},
+		{Purpose: store.EmailPurposeNotification},
+		{Purpose: store.EmailPurposeNotification, DeliveryID: ptr("missing-delivery")},
 		{Purpose: "unknown"},
 	}
 	for _, job := range invalid {
@@ -488,150 +908,28 @@ func TestWorkerBuildEmailErrorClassification(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// A store failure is operational, not permanently invalid; the worker
-	// leaves the job sending so lease reclaim can retry it.
 	_, err := w.buildEmail(ctx, &store.EmailJob{
-		Purpose: store.EmailPurposeForward, DeliveryID: ptr("some-delivery"),
+		Purpose: store.EmailPurposeNotification, DeliveryID: ptr("some-delivery"),
 	})
 	if err == nil || errors.Is(err, errInvalidJob) {
 		t.Fatalf("closed-db buildEmail = %v, want operational error", err)
 	}
 }
 
-func ptr(value string) *string { return &value }
-
-func verifyWorkerAddress(t *testing.T, db *store.Store, authSub, address string, now int64) {
-	t.Helper()
-	ctx := context.Background()
-	_, _, err := db.UpsertAddressAndEnqueueVerification(ctx, store.AddressUpsertInput{
-		AuthSub: authSub, Address: address, VerificationHash: "verify-" + authSub,
-		VerificationURL: "https://app.example/confirm?token=" + authSub,
-		Now:             now, ExpiresAt: now + 3600,
-	})
-	if err != nil {
-		t.Fatalf("upsert address %s: %v", authSub, err)
-	}
-	if ok, err := db.ConfirmAddress(ctx, authSub, "verify-"+authSub, now+1); err != nil || !ok {
-		t.Fatalf("confirm %s = %v, %v", authSub, ok, err)
-	}
-	if err := db.SetPreference(ctx, authSub, true, now+2); err != nil {
-		t.Fatalf("preference %s: %v", authSub, err)
-	}
-}
-
-func TestWorkerForwardThreadHeadersLogicalMessageIDs(t *testing.T) {
+func TestFanoutWorkerBoundedBatchesReleasesAndCreatesNotifications(t *testing.T) {
 	ctx := context.Background()
 	db := openStore(t)
 	clock := int64(20_000)
-	verifyWorkerAddress(t, db, "alice", "alice@example.com", clock)
-	verifyWorkerAddress(t, db, "bob", "bob@example.com", clock)
-	limits := store.ConversationLimits{
-		GrantMaxRecipients: 10, RuntimeMaxGroupRecipients: 100,
-		RuntimeMaxSyncRecipients: 100, MaxGroupBatchRecipients: 100,
-		EmailEnabled: true, Now: clock,
-	}
-	content := store.ConversationContent{
-		Kind: "demo_note", Subject: "Thread subject", Body: "Root body",
-		ForwardToEmail: true,
-	}
-	bobList := []string{"bob"}
-	rootHash, err := store.ConversationRequestHash(store.ConversationHashPayload{
-		Op: "thread_create_standalone", Kind: content.Kind, Subject: content.Subject,
-		Body: content.Body, ForwardToEmail: content.ForwardToEmail, Recipients: bobList,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := db.CreateThread(ctx, store.CreateThreadInput{
-		SourceApp: "app-client", SenderPrincipal: "user:alice", SenderAuthSub: "alice",
-		IdempotencyKey: "worker-thread-root", RequestHash: rootHash, Recipients: &bobList,
-		Content: content, Limits: limits,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	replyLimits := limits
-	replyLimits.Now = clock + 10
-	replyContent := content
-	replyContent.Subject = "Re: Thread subject"
-	replyContent.Body = "Reply body"
-	rootMessageID := root.Message.ID
-	replyHash, err := store.ConversationRequestHash(store.ConversationHashPayload{
-		Op: "thread_reply", ThreadID: root.Thread.ID,
-		ReplyToMessageID: &rootMessageID, Kind: replyContent.Kind,
-		Subject: replyContent.Subject, Body: replyContent.Body,
-		ForwardToEmail: replyContent.ForwardToEmail,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	reply, err := db.SendThreadMessage(ctx, store.ThreadMessageInput{
-		SourceApp: "app-client", SenderPrincipal: "user:bob", SenderAuthSub: "bob",
-		IdempotencyKey: "worker-thread-reply", RequestHash: replyHash,
-		ThreadID: root.Thread.ID, ReplyToMessageID: &rootMessageID,
-		Content: replyContent, Limits: replyLimits,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	clock = clock + 10
-	sender := &fakeSender{}
-	w, logs := newTestWorker(db, testPolicy(), sender, &clock)
-	for i := 0; i < 10; i++ {
-		claimed, err := w.ProcessNext(ctx)
-		if err != nil {
-			t.Fatalf("ProcessNext %d: %v", i, err)
-		}
-		if !claimed {
-			break
-		}
-	}
-	if len(sender.calls) != 2 {
-		t.Fatalf("sender calls = %d, want 2: %+v", len(sender.calls), sender.calls)
-	}
-	byTo := map[string]email.Email{}
-	for _, call := range sender.calls {
-		byTo[call.To] = call
-	}
-	rootEmail, ok := byTo["bob@example.com"]
-	if !ok {
-		t.Fatalf("missing root forward email: %+v", sender.calls)
-	}
-	replyEmail, ok := byTo["alice@example.com"]
-	if !ok {
-		t.Fatalf("missing reply forward email: %+v", sender.calls)
-	}
-	if rootEmail.MessageID != root.Message.ID || rootEmail.InReplyTo != "" ||
-		len(rootEmail.References) != 0 || rootEmail.Subject != "Thread subject" ||
-		!strings.Contains(rootEmail.Text, "Root body") {
-		t.Fatalf("root forward email = %+v", rootEmail)
-	}
-	if replyEmail.MessageID != reply.Message.ID || replyEmail.InReplyTo != root.Message.ID ||
-		len(replyEmail.References) != 1 || replyEmail.References[0] != root.Message.ID ||
-		replyEmail.Subject != "Re: Thread subject" ||
-		!strings.Contains(replyEmail.Text, "Reply body") {
-		t.Fatalf("reply forward email = %+v", replyEmail)
-	}
-	for _, secret := range []string{"Root body", "Reply body", "alice@example.com", "bob@example.com"} {
-		if strings.Contains(logs.String(), secret) {
-			t.Fatalf("worker log leaked %q: %s", secret, logs.String())
-		}
-	}
-}
-
-func TestFanoutWorkerBoundedBatchesReleasesAndForwards(t *testing.T) {
-	ctx := context.Background()
-	db := openStore(t)
-	clock := int64(30_000)
 	verifyWorkerAddress(t, db, "m01", "m01@example.com", clock)
 	now := clock
-	created, err := db.CreateOrGetGroup(ctx, store.CreateGroupInput{
-		SourceApp: "app-client", ActorAuthSub: "alice", Label: "fanout-worker",
-		Kind: store.GroupKindRoom, PostPolicy: store.GroupPostPolicyMembers,
-		MemberVisibility: store.GroupVisibilityMembers, MemberLimit: 100,
-		Scope: store.GroupManageScopeOwned, GrantMaxMembers: 100,
-		RuntimeMaxGroupSize: 100, Now: now,
+	created, err := db.CreateGroup(ctx, store.CreateGroupInput{
+		SourceApp: testSourceApp, ActorAuthSub: "alice",
+		Label: "fanout-worker", Kind: store.GroupKindRoom, DisplayName: "Fanout Group",
+		ContentProtection: store.ContentProtectionPlaintext,
+		PostPolicy:        store.GroupPostPolicyMembers,
+		MemberVisibility:  store.GroupVisibilityMembers,
+		MemberLimit:       100, Scope: store.GroupManageScopeOwned,
+		GrantMaxMembers: 100, RuntimeMaxGroupSize: 100, MaxBatchEntries: 100, Now: now,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -639,32 +937,28 @@ func TestFanoutWorkerBoundedBatchesReleasesAndForwards(t *testing.T) {
 	members := []string{"m01", "m02", "m03", "m04", "m05", "m06",
 		"m07", "m08", "m09", "m10", "m11"}
 	if _, err := db.BatchMembers(ctx, store.MembershipBatchInput{
-		SourceApp: "app-client", GroupID: created.Group.ID, ActorAuthSub: "alice",
+		SourceApp: testSourceApp, GroupID: created.Group.ID, ActorAuthSub: "alice",
 		Scope: store.GroupManageScopeOwned, Add: members,
 		GrantMaxMembers: 100, RuntimeMaxGroupSize: 100, MaxBatchEntries: 100, Now: now + 1,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	content := store.ConversationContent{
-		Kind: "announcement", Subject: "Bounded fanout", Body: "Body",
-		ForwardToEmail: true,
+		ContentProtection: store.ContentProtectionPlaintext,
+		ContentEnvelope:   envelope(`{"body":"bounded"}`),
+		SenderDisplayName: ptr("Alice Owner"),
 	}
-	hash, err := store.ConversationRequestHash(store.ConversationHashPayload{
-		Op: "group_message", GroupID: created.Group.ID, Kind: content.Kind,
-		Subject: content.Subject, Body: content.Body, ForwardToEmail: true,
+	hash, err := store.MessageSendRequestHash(store.MessageSendHashPayload{
+		SourceApp: testSourceApp, GroupID: created.Group.ID,
+		ContentProtection: content.ContentProtection, ContentEnvelope: content.ContentEnvelope,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sent, err := db.SendGroupMessage(ctx, store.GroupMessageInput{
-		SourceApp: "app-client", SenderPrincipal: "user:alice", SenderAuthSub: "alice",
+		SourceApp: testSourceApp, SenderPrincipal: "user:alice", SenderAuthSub: "alice",
 		IdempotencyKey: "worker-fanout-key", RequestHash: hash, GroupID: created.Group.ID,
-		Content: content,
-		Limits: store.ConversationLimits{
-			GrantMaxRecipients: 100, RuntimeMaxGroupRecipients: 100,
-			RuntimeMaxSyncRecipients: 100, MaxGroupBatchRecipients: 100,
-			EmailEnabled: true, Now: now + 2,
-		},
+		Content: content, Limits: conversationLimits(now+2, true),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -672,17 +966,11 @@ func TestFanoutWorkerBoundedBatchesReleasesAndForwards(t *testing.T) {
 	policy := testPolicy()
 	policy["fanout_max_attempts"] = 3
 	policy["fanout_batch_size"] = 1
-	policy["fanout_retry_base_seconds"] = 10
-	policy["fanout_retry_max_seconds"] = 60
 	clock = now + 3
 	f := NewFanout(FanoutDeps{
 		DB: db, Settings: policy, Now: func() time.Time { return time.Unix(clock, 0).UTC() },
-		Interval: 2 * time.Second, Jitter: func(int64) int64 { return 0 },
-		EmailEnabled: true,
+		Interval: 2 * time.Second, Jitter: func(int64) int64 { return 0 }, EmailEnabled: true,
 	})
-
-	// One claim processes at most 10 batches (10 deliveries) and releases the
-	// job to pending without consuming a retry attempt.
 	processed, err := f.ProcessNext(ctx)
 	if err != nil || !processed {
 		t.Fatalf("first ProcessNext = %v, %v", processed, err)
@@ -700,17 +988,22 @@ func TestFanoutWorkerBoundedBatchesReleasesAndForwards(t *testing.T) {
 	if err != nil || len(deliveries) != 10 {
 		t.Fatalf("after first claim deliveries = %d, %v", len(deliveries), err)
 	}
-	forwardJobs, err := db.GetEmailJobsForMessage(ctx, sent.Message.ID)
-	if err != nil || len(forwardJobs) != 1 || forwardJobs[0].AuthSub != "m01" ||
-		forwardJobs[0].Purpose != store.EmailPurposeForward {
-		t.Fatalf("forward jobs after first claim = %+v, %v", forwardJobs, err)
+	jobs, err := db.ListEmailJobs(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Not due yet at the same clock.
+	createdJobs := []store.EmailJob{}
+	for _, candidate := range jobs {
+		if candidate.Purpose == store.EmailPurposeNotification && candidate.AuthSub == "m01" {
+			createdJobs = append(createdJobs, candidate)
+		}
+	}
+	if len(createdJobs) != 1 || createdJobs[0].State != store.EmailStatePending {
+		t.Fatalf("notification jobs after first claim = %+v", createdJobs)
+	}
 	if processed, err := f.ProcessNext(ctx); err != nil || processed {
 		t.Fatalf("early ProcessNext = %v, %v", processed, err)
 	}
-
-	// Next tick completes the final recipient, reconciles, and finishes.
 	clock = *job.NextAttemptAt
 	if err := f.RunOnce(ctx); err != nil {
 		t.Fatal(err)
@@ -726,10 +1019,6 @@ func TestFanoutWorkerBoundedBatchesReleasesAndForwards(t *testing.T) {
 	deliveries, err = db.GetDeliveriesForMessage(ctx, sent.Message.ID)
 	if err != nil || len(deliveries) != 11 {
 		t.Fatalf("completed deliveries = %d, %v", len(deliveries), err)
-	}
-	forwardJobs, err = db.GetEmailJobsForMessage(ctx, sent.Message.ID)
-	if err != nil || len(forwardJobs) != 1 {
-		t.Fatalf("completed forward jobs = %+v, %v", forwardJobs, err)
 	}
 	if err := f.RunOnce(ctx); err != nil {
 		t.Fatal(err)

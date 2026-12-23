@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,25 +37,27 @@ type Policy interface {
 }
 
 type Deps struct {
-	DB       *store.Store
-	Settings Policy
-	Sender   email.Sender
-	Logger   *slog.Logger
-	Now      func() time.Time
-	Interval time.Duration
+	DB           *store.Store
+	Settings     Policy
+	Sender       email.Sender
+	Logger       *slog.Logger
+	Now          func() time.Time
+	Interval     time.Duration
+	PublicOrigin string
 	// Jitter returns extra delay seconds in [0, delay/2]. Nil uses random
 	// jitter; tests pass a deterministic function.
 	Jitter func(delay int64) int64
 }
 
 type Worker struct {
-	db       *store.Store
-	settings Policy
-	sender   email.Sender
-	logger   *slog.Logger
-	now      func() time.Time
-	interval time.Duration
-	jitter   func(int64) int64
+	db           *store.Store
+	settings     Policy
+	sender       email.Sender
+	logger       *slog.Logger
+	now          func() time.Time
+	interval     time.Duration
+	jitter       func(int64) int64
+	publicOrigin string
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -79,13 +82,14 @@ func New(deps Deps) *Worker {
 		jitter = defaultJitter
 	}
 	return &Worker{
-		db:       deps.DB,
-		settings: deps.Settings,
-		sender:   deps.Sender,
-		logger:   logger,
-		now:      now,
-		interval: interval,
-		jitter:   jitter,
+		db:           deps.DB,
+		settings:     deps.Settings,
+		sender:       deps.Sender,
+		logger:       logger,
+		now:          now,
+		interval:     interval,
+		jitter:       jitter,
+		publicOrigin: deps.PublicOrigin,
 	}
 }
 
@@ -310,33 +314,38 @@ func (w *Worker) buildEmail(ctx context.Context, job *store.EmailJob) (email.Ema
 			return message, fmt.Errorf("%w: verification job missing URL", errInvalidJob)
 		}
 		message.Subject = "Confirm your email address"
-		message.Text = "Confirm your forwarding address by visiting this link:\n\n" +
+		message.Text = "Confirm your email address by visiting this link:\n\n" +
 			*job.VerificationURL +
 			"\n\nThis link expires in 1 hour and can be used once. If you did not request it, ignore this email."
-	case store.EmailPurposeForward:
+	case store.EmailPurposeNotification:
 		if job.DeliveryID == nil || *job.DeliveryID == "" {
-			return message, fmt.Errorf("%w: forward job missing delivery", errInvalidJob)
+			return message, fmt.Errorf("%w: notification job missing delivery", errInvalidJob)
 		}
-		content, err := w.db.GetForwardContent(ctx, *job.DeliveryID)
+		content, err := w.db.GetNotificationContent(ctx, *job.DeliveryID)
 		if err != nil {
 			return message, err
 		}
 		if content == nil {
-			return message, fmt.Errorf("%w: forward content missing", errInvalidJob)
+			return message, fmt.Errorf("%w: notification content unavailable", errInvalidJob)
 		}
-		message.Subject = content.Subject
-		if content.Threaded {
-			message.MessageID = content.MessageID
-			if content.InReplyTo != nil {
-				message.InReplyTo = *content.InReplyTo
-			}
-			message.References = append([]string(nil), content.References...)
+		message.Subject = "New message notification"
+		link := store.NotificationLink(w.publicOrigin, content.NotificationPath)
+		var b strings.Builder
+		b.WriteString("You have a new message from ")
+		b.WriteString(content.SenderDisplayName)
+		b.WriteString(".\n\n")
+		b.WriteString("Conversation: ")
+		b.WriteString(content.GroupDisplayName)
+		b.WriteString("\n")
+		if content.ThreadLabel != nil && *content.ThreadLabel != "" {
+			b.WriteString("Thread: ")
+			b.WriteString(*content.ThreadLabel)
+			b.WriteString("\n")
 		}
-		text := content.Body
-		if content.ActionURL != nil && *content.ActionURL != "" {
-			text += "\n\nOpen: " + *content.ActionURL
-		}
-		message.Text = text
+		b.WriteString("\nOpen: ")
+		b.WriteString(link)
+		b.WriteString("\n")
+		message.Text = b.String()
 	default:
 		return message, fmt.Errorf("%w: unknown email purpose", errInvalidJob)
 	}

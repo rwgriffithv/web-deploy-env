@@ -37,7 +37,6 @@ const (
 	RouteInbox              = "inbox"
 	RouteOutbox             = "outbox"
 	RouteOutboxDeliveries   = "outbox_deliveries"
-	RouteOutboxEmailJobs    = "outbox_email_jobs"
 	RouteGroups             = "groups"
 	RouteGroupMembers       = "group_members"
 	RouteGroupMessages      = "group_messages"
@@ -52,11 +51,13 @@ var ErrInvalid = errors.New("invalid cursor")
 
 var (
 	createdRoutes = map[string]bool{
-		RouteOutbox:         true,
-		RouteGroups:         true,
+		RouteOutbox:      true,
+		RouteGroups:      true,
+		RouteAdminFanout: true,
+	}
+	seqRoutes = map[string]bool{
 		RouteGroupMessages:  true,
 		RouteThreadMessages: true,
-		RouteAdminFanout:    true,
 	}
 	authSubRoutes = map[string]bool{
 		RouteGroupMembers:       true,
@@ -64,7 +65,6 @@ var (
 	}
 	outboxRoutes = map[string]bool{
 		RouteOutboxDeliveries: true,
-		RouteOutboxEmailJobs:  true,
 	}
 )
 
@@ -208,6 +208,30 @@ func (c *Codec) SealInbox(seq int64) (string, error) {
 // OpenInbox validates and opens an inbox cursor.
 func (c *Codec) OpenInbox(raw string) (int64, error) {
 	body, err := c.open(RouteInbox, "", raw)
+	if err != nil {
+		return 0, err
+	}
+	if body.Seq == nil || *body.Seq <= 0 || body.MessageID != nil ||
+		body.AuthSub != nil || body.CreatedAt != nil || body.ID != nil {
+		return 0, ErrInvalid
+	}
+	return *body.Seq, nil
+}
+
+// SealSeq encodes a group/thread message seq page position bound to its route.
+func (c *Codec) SealSeq(route string, seq int64) (string, error) {
+	if !seqRoutes[route] || seq <= 0 {
+		return "", ErrInvalid
+	}
+	return c.seal(route, "", payload{Seq: &seq})
+}
+
+// OpenSeq validates and opens a route-bound message seq cursor.
+func (c *Codec) OpenSeq(route, raw string) (int64, error) {
+	if !seqRoutes[route] {
+		return 0, ErrInvalid
+	}
+	body, err := c.open(route, "", raw)
 	if err != nil {
 		return 0, err
 	}

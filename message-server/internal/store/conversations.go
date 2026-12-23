@@ -6,19 +6,16 @@ import (
 	"errors"
 )
 
-// ConversationContent is the validated immutable content shared by all
-// conversation send routes.
+// ConversationContent is the validated opaque envelope and routing metadata
+// shared by conversation send routes. The service never parses the envelope.
 type ConversationContent struct {
-	Kind           string
-	Subject        string
-	Body           string
-	Data           []byte
-	ActionURL      *string
-	SourceRef      *string
-	ForwardToEmail bool
+	ContentProtection string
+	ContentEnvelope   string
+	NotificationPath  *string
+	SenderDisplayName *string
 }
 
-// ConversationLimits carries current runtime settings and capability bounds.
+// ConversationLimits carries runtime settings and capability bounds.
 type ConversationLimits struct {
 	GrantMaxRecipients               int
 	RuntimeMaxGroupRecipients        int
@@ -27,6 +24,7 @@ type ConversationLimits struct {
 	FanoutMaxPendingDeliveries       int
 	FanoutMaxPendingJobsPerPrincipal int
 	MaxOpenAudiencesPerPrincipal     int
+	MaxGroupMembers                  int
 	EmailEnabled                     bool
 	Now                              int64
 }
@@ -38,22 +36,21 @@ type GroupMessageInput struct {
 	IdempotencyKey  string
 	RequestHash     string
 	GroupID         string
-	ThreadLabel     *string
 	Content         ConversationContent
 	Limits          ConversationLimits
 }
 
 type CreateThreadInput struct {
-	SourceApp       string
-	SenderPrincipal string
-	SenderAuthSub   string
-	IdempotencyKey  string
-	RequestHash     string
-	RootMessageID   *string
-	Label           *string
-	Recipients      *[]string
-	Content         ConversationContent
-	Limits          ConversationLimits
+	SourceApp        string
+	SenderPrincipal  string
+	SenderAuthSub    string
+	IdempotencyKey   string
+	RequestHash      string
+	RootMessageID    string
+	Label            *string
+	ReplyToMessageID *string
+	Content          ConversationContent
+	Limits           ConversationLimits
 }
 
 type ThreadMessageInput struct {
@@ -92,6 +89,9 @@ func normalizeConversationLimits(l ConversationLimits) ConversationLimits {
 	}
 	if l.RuntimeMaxGroupRecipients <= 0 {
 		l.RuntimeMaxGroupRecipients = 100000
+	}
+	if l.MaxGroupMembers <= 0 {
+		l.MaxGroupMembers = 100000
 	}
 	return l
 }
@@ -138,51 +138,75 @@ func cloneStringPtr(value *string) *string {
 	return &copied
 }
 
+func normalizeMessageContent(content *ConversationContent, senderKind string) error {
+	if content.ContentProtection != ContentProtectionE2EE &&
+		content.ContentProtection != ContentProtectionManaged &&
+		content.ContentProtection != ContentProtectionPlaintext {
+		return ErrContentProtectionUnsupported
+	}
+	if err := ValidateContentEnvelope(content.ContentEnvelope); err != nil {
+		return err
+	}
+	if content.NotificationPath != nil {
+		if err := ValidateNotificationPath(*content.NotificationPath); err != nil {
+			return err
+		}
+	}
+	if senderKind == SenderKindService {
+		if content.SenderDisplayName != nil {
+			return ErrInvalidRequest
+		}
+		return nil
+	}
+	if content.SenderDisplayName != nil {
+		clean, err := ValidateSenderDisplayName(*content.SenderDisplayName)
+		if err != nil {
+			return err
+		}
+		content.SenderDisplayName = &clean
+	}
+	return nil
+}
+
 func makeConversationMessage(id, sourceApp, principal, authSub, key, hash string,
 	content ConversationContent, groupID, threadID, replyTo *string,
 	recipientLimit int, now int64) Message {
 	sender := authSub
 	return Message{
-		ID:               id,
-		SourceApp:        sourceApp,
-		SenderPrincipal:  principal,
-		SenderAuthSub:    &sender,
-		SenderKind:       SenderKindUser,
-		Kind:             content.Kind,
-		Subject:          content.Subject,
-		Body:             content.Body,
-		Data:             content.Data,
-		ActionURL:        cloneStringPtr(content.ActionURL),
-		SourceRef:        cloneStringPtr(content.SourceRef),
-		RequestHash:      hash,
-		IdempotencyKey:   key,
-		CreatedAt:        now,
-		GroupID:          cloneStringPtr(groupID),
-		ThreadID:         cloneStringPtr(threadID),
-		ReplyToMessageID: cloneStringPtr(replyTo),
-		ForwardToEmail:   content.ForwardToEmail,
-		RecipientLimit:   recipientLimit,
+		ID:                id,
+		SourceApp:         sourceApp,
+		SenderPrincipal:   principal,
+		SenderAuthSub:     &sender,
+		SenderKind:        SenderKindUser,
+		SenderDisplayName: cloneStringPtr(content.SenderDisplayName),
+		ContentProtection: content.ContentProtection,
+		ContentEnvelope:   content.ContentEnvelope,
+		NotificationPath:  cloneStringPtr(content.NotificationPath),
+		RequestHash:       hash,
+		IdempotencyKey:    key,
+		CreatedAt:         now,
+		GroupID:           cloneStringPtr(groupID),
+		ThreadID:          cloneStringPtr(threadID),
+		ReplyToMessageID:  cloneStringPtr(replyTo),
+		RecipientLimit:    recipientLimit,
 	}
 }
 
 func insertMessageRow(ctx context.Context, tx *sql.Tx, message Message) error {
-	var dataArg any
-	if len(message.Data) > 0 {
-		dataArg = string(message.Data)
-	}
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO messages
-		 (id, source_app, sender_principal, sender_auth_sub, sender_kind, kind,
-		  subject, body, data, action_url, source_ref, request_hash, idempotency_key, created_at,
-		  group_id, thread_id, reply_to_message_id, forward_to_email, recipient_limit)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		message.ID, message.SourceApp, message.SenderPrincipal, nullString(message.SenderAuthSub),
-		message.SenderKind, message.Kind, message.Subject, message.Body, dataArg,
-		nullString(message.ActionURL), nullString(message.SourceRef),
+		 (id, source_app, sender_principal, sender_auth_sub, sender_kind,
+		  sender_display_name, content_protection, content_envelope,
+		  notification_path, request_hash, idempotency_key, created_at,
+		  group_id, thread_id, reply_to_message_id, recipient_limit)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		message.ID, message.SourceApp, message.SenderPrincipal,
+		nullString(message.SenderAuthSub), message.SenderKind,
+		nullString(message.SenderDisplayName), message.ContentProtection,
+		message.ContentEnvelope, nullString(message.NotificationPath),
 		message.RequestHash, message.IdempotencyKey, message.CreatedAt,
 		nullString(message.GroupID), nullString(message.ThreadID),
-		nullString(message.ReplyToMessageID), boolInt(message.ForwardToEmail),
-		message.RecipientLimit,
+		nullString(message.ReplyToMessageID), message.RecipientLimit,
 	)
 	return err
 }
@@ -190,9 +214,11 @@ func insertMessageRow(ctx context.Context, tx *sql.Tx, message Message) error {
 func insertThreadRow(ctx context.Context, tx *sql.Tx, thread Thread) error {
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO threads
-		 (id, source_app, group_id, label, root_message_id, created_by_auth_sub, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, NULL, ?, ?, ?)`,
-		thread.ID, thread.SourceApp, nullString(thread.GroupID), nullString(thread.Label),
+		 (id, source_app, group_id, label, root_message_id,
+		  created_by_auth_sub, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		thread.ID, thread.SourceApp, nullString(thread.GroupID),
+		nullString(thread.Label), thread.RootMessageID,
 		thread.CreatedByAuthSub, thread.CreatedAt, thread.UpdatedAt,
 	)
 	return err
@@ -245,12 +271,29 @@ func existingConversationResult(ctx context.Context, q queryer, sourceApp, princ
 func conversationResultHelper(ctx context.Context, q queryer, message *Message) (*ConversationResult, error) {
 	result := &ConversationResult{Message: message, Replay: true}
 	if message.ThreadID != nil {
-		thread, err := scanThread(q.QueryRowContext(ctx,
-			`SELECT `+threadColumns+` FROM threads WHERE id = ?`, *message.ThreadID))
+		thread, err := loadThreadByID(ctx, q, message.SourceApp, *message.ThreadID)
 		if err != nil {
 			return nil, err
 		}
+		protection, err := deriveThreadProtection(ctx, q, thread)
+		if err != nil {
+			return nil, err
+		}
+		thread.ContentProtection = protection
 		result.Thread = thread
+	} else if message.GroupID != nil {
+		thread, err := loadThreadByRoot(ctx, q, message.SourceApp, message.ID)
+		if err != nil {
+			return nil, err
+		}
+		if thread != nil {
+			protection, err := deriveThreadProtection(ctx, q, thread)
+			if err != nil {
+				return nil, err
+			}
+			thread.ContentProtection = protection
+			result.Thread = thread
+		}
 	}
 	job, err := getFanoutJobQ(ctx, q, message.ID)
 	if err != nil {
@@ -315,8 +358,6 @@ func checkFanoutAdmission(ctx context.Context, tx *sql.Tx, principal string, tar
 	return nil
 }
 
-// groupFanoutPlan is the prepared group-snapshot audience and budget shared
-// by all asynchronous group fan-out send sites.
 type groupFanoutPlan struct {
 	AudienceID        string
 	TargetCount       int
@@ -324,9 +365,6 @@ type groupFanoutPlan struct {
 	MembershipVersion int
 }
 
-// prepareGroupFanout resolves a group membership snapshot, enforces the
-// budget and fan-out admission, and inserts a group audience directly in sent
-// state inside the caller's transaction. It runs before message construction.
 func prepareGroupFanout(ctx context.Context, tx *sql.Tx, group *Group,
 	senderAuthSub, senderPrincipal string, limits ConversationLimits) (*groupFanoutPlan, error) {
 	now := limits.nowOr()
@@ -361,7 +399,6 @@ func prepareGroupFanout(ctx context.Context, tx *sql.Tx, group *Group,
 	}, nil
 }
 
-// finalizeGroupFanout inserts the single fan-out job after the message row.
 func finalizeGroupFanout(ctx context.Context, tx *sql.Tx, plan *groupFanoutPlan, messageID string, now int64) error {
 	return insertAudienceFanoutJob(ctx, tx, messageID, plan.AudienceID, now)
 }
@@ -391,28 +428,21 @@ func insertSyncDeliveries(ctx context.Context, tx *sql.Tx, message *Message, rec
 		if err := insertDelivery(ctx, tx, delivery); err != nil {
 			return err
 		}
-		if !message.ForwardToEmail {
-			continue
-		}
-		job, err := prepareForwardJobForDelivery(ctx, tx, recipient, delivery.ID, now, limits.EmailEnabled)
-		if err != nil {
-			return err
-		}
-		if job == nil {
-			continue
-		}
-		if err := insertEmailJob(ctx, tx, *job); err != nil {
+		if err := prepareNotificationJob(ctx, tx, message, delivery.ID, recipient, now, limits.EmailEnabled); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// SendGroupMessage creates a group top-level message or starts a group thread.
+// SendGroupMessage creates a top-level group message (no inline thread).
 func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (*ConversationResult, error) {
 	input.Limits = normalizeConversationLimits(input.Limits)
 	now := input.Limits.nowOr()
 	input.Limits.Now = now
+	if err := normalizeMessageContent(&input.Content, SenderKindUser); err != nil {
+		return nil, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -434,6 +464,9 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 	if group.DeletedAt != nil {
 		return nil, ErrNotFound
 	}
+	if input.Content.ContentProtection != group.ContentProtection {
+		return nil, ErrContentProtectionMismatch
+	}
 	role, err := activeRole(ctx, tx, group.ID, input.SenderAuthSub)
 	if err != nil {
 		return nil, err
@@ -449,27 +482,9 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 		return nil, err
 	}
 	messageID := NewID()
-	var thread *Thread
-	var threadID *string
-	if input.ThreadLabel != nil {
-		id := NewID()
-		threadID = &id
-		thread = &Thread{
-			ID:               id,
-			SourceApp:        input.SourceApp,
-			GroupID:          cloneStringPtr(&group.ID),
-			Label:            cloneStringPtr(input.ThreadLabel),
-			CreatedByAuthSub: input.SenderAuthSub,
-			CreatedAt:        now,
-			UpdatedAt:        now,
-		}
-		if err := insertThreadRow(ctx, tx, *thread); err != nil {
-			return nil, err
-		}
-	}
 	message := makeConversationMessage(messageID, input.SourceApp, input.SenderPrincipal,
 		input.SenderAuthSub, input.IdempotencyKey, input.RequestHash, input.Content,
-		&group.ID, threadID, nil, plan.RecipientLimit, now)
+		&group.ID, nil, nil, plan.RecipientLimit, now)
 	if err := insertMessageRow(ctx, tx, message); err != nil {
 		if IsUniqueViolation(err) {
 			_ = tx.Rollback()
@@ -481,15 +496,6 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 	if err := finalizeGroupFanout(ctx, tx, plan, messageID, now); err != nil {
 		return nil, err
 	}
-	if thread != nil {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE threads SET root_message_id = ?, updated_at = ? WHERE id = ?`,
-			messageID, now, thread.ID,
-		); err != nil {
-			return nil, err
-		}
-		thread.RootMessageID = &messageID
-	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -497,7 +503,7 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 	if err != nil {
 		return nil, err
 	}
-	return &ConversationResult{Message: &message, Thread: thread, Fanout: job}, nil
+	return &ConversationResult{Message: &message, Fanout: job}, nil
 }
 
 func (s *Store) existingConversationAfterConflict(ctx context.Context, sourceApp, principal, key, hash string, now int64) (*ConversationResult, error) {
@@ -511,17 +517,43 @@ func (s *Store) existingConversationAfterConflict(ctx context.Context, sourceApp
 	return existing, nil
 }
 
-// CreateThread creates a standalone thread or attaches an existing root message.
+func validateReplyTo(ctx context.Context, q queryer, sourceApp, threadID, rootMessageID, actor, targetID string) error {
+	target, err := scanMessage(q.QueryRowContext(ctx,
+		`SELECT `+messageColumns+` FROM messages WHERE id = ? AND source_app = ?`,
+		targetID, sourceApp,
+	))
+	if err != nil {
+		return err
+	}
+	if target == nil {
+		return ErrInvalidRequest
+	}
+	if target.ID != rootMessageID && (target.ThreadID == nil || *target.ThreadID != threadID) {
+		return ErrInvalidRequest
+	}
+	visible, err := messageVisibleTo(ctx, q, target, actor)
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return ErrInvalidRequest
+	}
+	return nil
+}
+
+// CreateThread creates a thread anchored to an existing visible root and
+// inserts its first reply atomically. Root messages stay top-level.
 func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*ConversationResult, error) {
 	input.Limits = normalizeConversationLimits(input.Limits)
 	now := input.Limits.nowOr()
 	input.Limits.Now = now
-	if input.Recipients != nil {
-		if err := validateRecipientList(*input.Recipients, input.SenderAuthSub, input.Limits.MaxGroupBatchRecipients); err != nil {
-			return nil, err
-		}
+	if !visibleOpaque(input.RootMessageID) {
+		return nil, ErrInvalidRequest
 	}
-	if input.RootMessageID == nil && input.Recipients == nil {
+	if err := normalizeMessageContent(&input.Content, SenderKindUser); err != nil {
+		return nil, err
+	}
+	if input.Label != nil && !labelPattern.MatchString(*input.Label) {
 		return nil, ErrInvalidRequest
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -538,90 +570,19 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 		_ = tx.Rollback()
 		return existing, nil
 	}
-
-	if input.RootMessageID == nil {
-		recipients := append([]string(nil), (*input.Recipients)...)
-		participants := make([]string, 0, len(recipients)+1)
-		participants = append(participants, input.SenderAuthSub)
-		participants = append(participants, recipients...)
-		participantLimit := input.Limits.MaxGroupBatchRecipients
-		if input.Limits.RuntimeMaxSyncRecipients < participantLimit {
-			participantLimit = input.Limits.RuntimeMaxSyncRecipients
-		}
-		if len(participants) > participantLimit {
-			return nil, ErrThreadParticipantLimit
-		}
-		recipientLimit, err := evaluateConversationBudget(len(recipients), true, input.Limits)
-		if err != nil {
-			return nil, err
-		}
-		threadID := NewID()
-		thread := &Thread{
-			ID:               threadID,
-			SourceApp:        input.SourceApp,
-			Label:            cloneStringPtr(input.Label),
-			CreatedByAuthSub: input.SenderAuthSub,
-			CreatedAt:        now,
-			UpdatedAt:        now,
-		}
-		if err := insertThreadRow(ctx, tx, *thread); err != nil {
-			return nil, err
-		}
-		messageID := NewID()
-		message := makeConversationMessage(messageID, input.SourceApp, input.SenderPrincipal,
-			input.SenderAuthSub, input.IdempotencyKey, input.RequestHash, input.Content,
-			nil, &threadID, nil, recipientLimit, now)
-		if err := insertMessageRow(ctx, tx, message); err != nil {
-			if IsUniqueViolation(err) {
-				_ = tx.Rollback()
-				return s.existingConversationAfterConflict(ctx, input.SourceApp, input.SenderPrincipal,
-					input.IdempotencyKey, input.RequestHash, now)
-			}
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE threads SET root_message_id = ?, updated_at = ? WHERE id = ?`,
-			messageID, now, threadID,
-		); err != nil {
-			return nil, err
-		}
-		thread.RootMessageID = &messageID
-		for _, participant := range participants {
-			if err := insertThreadMember(ctx, tx, threadID, participant, input.SenderAuthSub, now, false); err != nil {
-				return nil, err
-			}
-		}
-		if err := insertSyncDeliveries(ctx, tx, &message, recipients, input.Limits, now); err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return &ConversationResult{Message: &message, Thread: thread}, nil
-	}
-
-	rootID := *input.RootMessageID
 	root, err := scanMessage(tx.QueryRowContext(ctx,
-		`SELECT `+messageColumns+` FROM messages WHERE id = ?`, rootID))
+		`SELECT `+messageColumns+` FROM messages WHERE id = ? AND source_app = ?`,
+		input.RootMessageID, input.SourceApp,
+	))
 	if err != nil {
 		return nil, err
 	}
-	if root == nil || root.SourceApp != input.SourceApp {
+	if root == nil || root.ThreadID != nil {
 		return nil, ErrNotFound
 	}
-	visible, err := messageVisibleTo(ctx, tx, root, input.SenderAuthSub)
-	if err != nil {
-		return nil, err
-	}
-	if !visible {
-		return nil, ErrNotFound
-	}
-	if root.ThreadID != nil {
-		return nil, ErrThreadExists
-	}
-
+	var group *Group
 	if root.GroupID != nil {
-		group, err := loadGroupByID(ctx, tx, input.SourceApp, *root.GroupID)
+		group, err = loadGroupByID(ctx, tx, input.SourceApp, *root.GroupID)
 		if err != nil {
 			return nil, err
 		}
@@ -638,171 +599,114 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 		if group.PostPolicy == GroupPostPolicyOwners && *role != GroupRoleOwner {
 			return nil, ErrGroupPostForbidden
 		}
-
-		if input.Recipients != nil {
-			for _, recipient := range *input.Recipients {
-				ok, err := groupActiveMember(ctx, tx, group.ID, recipient)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					return nil, ErrRecipientNotMember
-				}
-			}
-			return s.createGroupThreadWithRoot(ctx, tx, input, group, root, now, false)
+		if input.Content.ContentProtection != group.ContentProtection {
+			return nil, ErrContentProtectionMismatch
 		}
-		return s.createGroupThreadWithRoot(ctx, tx, input, group, root, now, true)
-	}
-
-	// Standalone thread attached to a visible root message.
-	seed := map[string]bool{}
-	if root.SenderAuthSub != nil {
-		seed[*root.SenderAuthSub] = true
-	}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT recipient_auth_sub FROM deliveries
-		 WHERE message_id = ? AND deleted_at IS NULL ORDER BY recipient_auth_sub ASC`, rootID)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var recipient string
-		if err := rows.Scan(&recipient); err != nil {
-			_ = rows.Close()
+	} else {
+		visible, err := messageVisibleTo(ctx, tx, root, input.SenderAuthSub)
+		if err != nil {
 			return nil, err
 		}
-		seed[recipient] = true
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	_ = rows.Close()
-	seed[input.SenderAuthSub] = true
-	participantLimit := input.Limits.MaxGroupBatchRecipients
-	if input.Limits.RuntimeMaxSyncRecipients < participantLimit {
-		participantLimit = input.Limits.RuntimeMaxSyncRecipients
-	}
-	if len(seed) > participantLimit {
-		return nil, ErrThreadParticipantLimit
-	}
-	participants := make([]string, 0, len(seed))
-	for participant := range seed {
-		participants = append(participants, participant)
-	}
-	sortStrings(participants)
-	allParticipants := append([]string(nil), participants...)
-	if input.Recipients != nil {
-		for _, recipient := range *input.Recipients {
-			if !seed[recipient] {
-				allParticipants = append(allParticipants, recipient)
-				seed[recipient] = true
-			}
+		if !visible {
+			return nil, ErrNotFound
 		}
-		sortStrings(allParticipants)
-		if len(allParticipants) > participantLimit {
-			return nil, ErrThreadParticipantLimit
+		if input.Content.ContentProtection == ContentProtectionE2EE || root.ContentProtection == ContentProtectionE2EE {
+			return nil, ErrContentProtectionUnsupported
+		}
+		if input.Content.ContentProtection != root.ContentProtection {
+			return nil, ErrContentProtectionMismatch
 		}
 	}
-	var deliveries []string
-	if input.Recipients != nil {
-		deliveries = append([]string(nil), (*input.Recipients)...)
-	} else {
-		for _, participant := range participants {
-			if participant != input.SenderAuthSub {
-				deliveries = append(deliveries, participant)
-			}
-		}
-	}
-	recipientLimit, err := evaluateConversationBudget(len(deliveries), true, input.Limits)
+	existingThread, err := loadThreadByRoot(ctx, tx, input.SourceApp, root.ID)
 	if err != nil {
 		return nil, err
 	}
+	if existingThread != nil {
+		return nil, ErrThreadExists
+	}
+
 	threadID := NewID()
 	thread := &Thread{
 		ID:               threadID,
 		SourceApp:        input.SourceApp,
 		Label:            cloneStringPtr(input.Label),
-		RootMessageID:    &rootID,
+		RootMessageID:    root.ID,
 		CreatedByAuthSub: input.SenderAuthSub,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
-	if err := insertThreadRow(ctx, tx, *thread); err != nil {
-		if IsUniqueViolation(err) {
-			return nil, ErrThreadExists
-		}
-		return nil, err
+	if group != nil {
+		thread.GroupID = cloneStringPtr(&group.ID)
 	}
-	messageID := NewID()
-	message := makeConversationMessage(messageID, input.SourceApp, input.SenderPrincipal,
-		input.SenderAuthSub, input.IdempotencyKey, input.RequestHash, input.Content,
-		nil, &threadID, &rootID, recipientLimit, now)
-	if err := insertMessageRow(ctx, tx, message); err != nil {
-		if IsUniqueViolation(err) {
-			_ = tx.Rollback()
-			return s.existingConversationAfterConflict(ctx, input.SourceApp, input.SenderPrincipal,
-				input.IdempotencyKey, input.RequestHash, now)
-		}
-		return nil, err
-	}
-	if err := attachRootMessage(ctx, tx, rootID, threadID); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE threads SET root_message_id = ?, updated_at = ? WHERE id = ?`,
-		rootID, now, threadID,
-	); err != nil {
-		return nil, err
-	}
-	for _, participant := range allParticipants {
-		if err := insertThreadMember(ctx, tx, threadID, participant, input.SenderAuthSub, now, false); err != nil {
-			return nil, err
-		}
-	}
-	if err := insertSyncDeliveries(ctx, tx, &message, deliveries, input.Limits, now); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &ConversationResult{Message: &message, Thread: thread}, nil
-}
 
-func (s *Store) createGroupThreadWithRoot(ctx context.Context, tx *sql.Tx, input CreateThreadInput,
-	group *Group, root *Message, now int64, async bool) (*ConversationResult, error) {
 	var (
 		plan           *groupFanoutPlan
 		recipientLimit int
 		deliveries     []string
-		fanoutJob      *FanoutJob
+		participants   []string
+		async          bool
 	)
-	if async {
-		var err error
+	if group != nil {
 		plan, err = prepareGroupFanout(ctx, tx, group, input.SenderAuthSub, input.SenderPrincipal, input.Limits)
 		if err != nil {
 			return nil, err
 		}
 		recipientLimit = plan.RecipientLimit
+		async = true
 	} else {
-		deliveries = append([]string(nil), (*input.Recipients)...)
-		var err error
-		recipientLimit, err = evaluateConversationBudget(len(deliveries), true, input.Limits)
+		participantLimit := input.Limits.MaxGroupBatchRecipients
+		if input.Limits.RuntimeMaxSyncRecipients < participantLimit {
+			participantLimit = input.Limits.RuntimeMaxSyncRecipients
+		}
+		seed := map[string]bool{}
+		if root.SenderAuthSub != nil {
+			seed[*root.SenderAuthSub] = true
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT recipient_auth_sub FROM deliveries
+			 WHERE message_id = ? AND deleted_at IS NULL ORDER BY recipient_auth_sub ASC`, root.ID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var recipient string
+			if err := rows.Scan(&recipient); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			seed[recipient] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+		seed[input.SenderAuthSub] = true
+		if len(seed) > participantLimit {
+			return nil, ErrThreadParticipantLimit
+		}
+		for participant := range seed {
+			participants = append(participants, participant)
+		}
+		sortStrings(participants)
+		for _, participant := range participants {
+			if participant != input.SenderAuthSub {
+				deliveries = append(deliveries, participant)
+			}
+		}
+		// A standalone thread rooted in a message delivered only to the
+		// caller has no other participant to notify; it still validates the
+		// grant/runtime limits used to populate recipient_limit.
+		if len(deliveries) == 0 {
+			recipientLimit, err = evaluateConversationBudget(1, true, input.Limits)
+		} else {
+			recipientLimit, err = evaluateConversationBudget(len(deliveries), true, input.Limits)
+		}
 		if err != nil {
 			return nil, err
 		}
 	}
-	threadID := NewID()
-	thread := &Thread{
-		ID:               threadID,
-		SourceApp:        input.SourceApp,
-		GroupID:          cloneStringPtr(&group.ID),
-		Label:            cloneStringPtr(input.Label),
-		RootMessageID:    cloneStringPtr(&root.ID),
-		CreatedByAuthSub: input.SenderAuthSub,
-		CreatedAt:        now,
-		UpdatedAt:        now,
-	}
+
 	if err := insertThreadRow(ctx, tx, *thread); err != nil {
 		if IsUniqueViolation(err) {
 			return nil, ErrThreadExists
@@ -812,7 +716,14 @@ func (s *Store) createGroupThreadWithRoot(ctx context.Context, tx *sql.Tx, input
 	messageID := NewID()
 	message := makeConversationMessage(messageID, input.SourceApp, input.SenderPrincipal,
 		input.SenderAuthSub, input.IdempotencyKey, input.RequestHash, input.Content,
-		&group.ID, &threadID, &root.ID, recipientLimit, now)
+		thread.GroupID, &threadID, &root.ID, recipientLimit, now)
+	if input.ReplyToMessageID != nil {
+		if err := validateReplyTo(ctx, tx, input.SourceApp, threadID, root.ID,
+			input.SenderAuthSub, *input.ReplyToMessageID); err != nil {
+			return nil, err
+		}
+		message.ReplyToMessageID = cloneStringPtr(input.ReplyToMessageID)
+	}
 	if err := insertMessageRow(ctx, tx, message); err != nil {
 		if IsUniqueViolation(err) {
 			_ = tx.Rollback()
@@ -825,17 +736,12 @@ func (s *Store) createGroupThreadWithRoot(ctx context.Context, tx *sql.Tx, input
 		if err := finalizeGroupFanout(ctx, tx, plan, messageID, now); err != nil {
 			return nil, err
 		}
-	}
-	if err := attachRootMessage(ctx, tx, root.ID, threadID); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE threads SET root_message_id = ?, updated_at = ? WHERE id = ?`,
-		root.ID, now, threadID,
-	); err != nil {
-		return nil, err
-	}
-	if !async {
+	} else {
+		for _, participant := range participants {
+			if err := insertThreadMember(ctx, tx, threadID, participant, input.SenderAuthSub, now, false); err != nil {
+				return nil, err
+			}
+		}
 		if err := insertSyncDeliveries(ctx, tx, &message, deliveries, input.Limits, now); err != nil {
 			return nil, err
 		}
@@ -843,35 +749,15 @@ func (s *Store) createGroupThreadWithRoot(ctx context.Context, tx *sql.Tx, input
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	thread.ContentProtection = cloneStringPtr(&message.ContentProtection)
+	var job *FanoutJob
 	if async {
-		job, err := s.GetFanoutJob(ctx, messageID)
+		job, err = s.GetFanoutJob(ctx, messageID)
 		if err != nil {
 			return nil, err
 		}
-		fanoutJob = job
 	}
-	return &ConversationResult{Message: &message, Thread: thread, Fanout: fanoutJob}, nil
-}
-
-func attachRootMessage(ctx context.Context, tx *sql.Tx, rootID, threadID string) error {
-	result, err := tx.ExecContext(ctx,
-		`UPDATE messages SET thread_id = ? WHERE id = ? AND thread_id IS NULL`,
-		threadID, rootID,
-	)
-	if err != nil {
-		if IsUniqueViolation(err) {
-			return ErrThreadExists
-		}
-		return err
-	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if changed == 0 {
-		return ErrThreadExists
-	}
-	return nil
+	return &ConversationResult{Message: &message, Thread: thread, Fanout: job}, nil
 }
 
 func messageVisibleTo(ctx context.Context, q queryer, message *Message, actor string) (bool, error) {
@@ -888,11 +774,14 @@ func messageVisibleTo(ctx context.Context, q queryer, message *Message, actor st
 	return exists == 1, err
 }
 
-// SendThreadMessage posts a reply in an existing group-bound or standalone thread.
+// SendThreadMessage posts a flat reply in an existing thread.
 func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput) (*ConversationResult, error) {
 	input.Limits = normalizeConversationLimits(input.Limits)
 	now := input.Limits.nowOr()
 	input.Limits.Now = now
+	if err := normalizeMessageContent(&input.Content, SenderKindUser); err != nil {
+		return nil, err
+	}
 	if input.Recipients != nil {
 		if err := validateRecipientList(*input.Recipients, input.SenderAuthSub, input.Limits.MaxGroupBatchRecipients); err != nil {
 			return nil, err
@@ -948,24 +837,23 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 			return nil, ErrNotFound
 		}
 	}
+	protection, err := deriveThreadProtection(ctx, tx, thread)
+	if err != nil {
+		return nil, err
+	}
+	if protection == nil {
+		return nil, ErrInvalidState
+	}
+	if group == nil && *protection == ContentProtectionE2EE {
+		return nil, ErrContentProtectionUnsupported
+	}
+	if input.Content.ContentProtection != *protection {
+		return nil, ErrContentProtectionMismatch
+	}
 	if input.ReplyToMessageID != nil {
-		var visible int
-		err := tx.QueryRowContext(ctx,
-			`SELECT EXISTS (
-				SELECT 1 FROM messages m
-				WHERE m.id = ? AND m.thread_id = ? AND m.source_app = ? AND (
-					m.sender_auth_sub = ? OR EXISTS (
-						SELECT 1 FROM deliveries d
-						WHERE d.message_id = m.id AND d.recipient_auth_sub = ? AND d.deleted_at IS NULL
-					)
-				)
-			)`, *input.ReplyToMessageID, thread.ID, input.SourceApp, input.SenderAuthSub, input.SenderAuthSub,
-		).Scan(&visible)
-		if err != nil {
+		if err := validateReplyTo(ctx, tx, input.SourceApp, thread.ID, thread.RootMessageID,
+			input.SenderAuthSub, *input.ReplyToMessageID); err != nil {
 			return nil, err
-		}
-		if visible == 0 {
-			return nil, ErrInvalidRequest
 		}
 	}
 
@@ -973,8 +861,8 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 		plan           *groupFanoutPlan
 		recipientLimit int
 		deliveries     []string
+		async          bool
 	)
-	asyncGroup := thread.GroupID != nil && input.Recipients == nil
 	if thread.GroupID != nil {
 		if input.Recipients != nil {
 			deliveries = append([]string(nil), (*input.Recipients)...)
@@ -997,6 +885,7 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 				return nil, err
 			}
 			recipientLimit = plan.RecipientLimit
+			async = true
 		}
 	} else {
 		participantLimit := input.Limits.MaxGroupBatchRecipients
@@ -1038,7 +927,11 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 					deliveries = append(deliveries, participant)
 				}
 			}
-			recipientLimit, err = evaluateConversationBudget(len(deliveries), true, input.Limits)
+			if len(deliveries) == 0 {
+				recipientLimit, err = evaluateConversationBudget(1, true, input.Limits)
+			} else {
+				recipientLimit, err = evaluateConversationBudget(len(deliveries), true, input.Limits)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1057,7 +950,7 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 		}
 		return nil, err
 	}
-	if asyncGroup {
+	if async {
 		if err := finalizeGroupFanout(ctx, tx, plan, messageID, now); err != nil {
 			return nil, err
 		}
@@ -1067,17 +960,18 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 	); err != nil {
 		return nil, err
 	}
-	if !asyncGroup {
+	if !async {
 		if err := insertSyncDeliveries(ctx, tx, &message, deliveries, input.Limits, now); err != nil {
 			return nil, err
 		}
 	}
 	thread.UpdatedAt = now
+	thread.ContentProtection = cloneStringPtr(protection)
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	var job *FanoutJob
-	if asyncGroup {
+	if async {
 		job, err = s.GetFanoutJob(ctx, messageID)
 		if err != nil {
 			return nil, err
