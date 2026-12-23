@@ -1,6 +1,6 @@
 # API Response Contracts
 
-- **Date:** 2026-12-19
+- **Date:** 2026-12-23
 - **Status:** Active.
 - **Scope:** `auth-server/internal/httpapi`, `media-server/internal/httpapi`,
   and `message-server/internal/httpapi`.
@@ -60,7 +60,7 @@ structs, their contract tests, and the web client guards together.
 | all API errors | `errorResponse` |
 | `login` banned account | `bannedLoginResponse` |
 | `createUser`, `getUser`, `patchUser`, `restoreUser`, `banUser`, `unbanUser`, `patchMe` | `store.IdentityUser` |
-| `listUsers` | `identityListResponse` |
+| `listUsers` | `identityListResponse` (`items`, `total`, `limit`, `offset`, optional `nextCursor` keyset page link) |
 | `deleteUser` (soft) | `successResponse` |
 | `deleteUser?purge=true` | `deleteUserResponse` |
 | `adminResetPassword` | `successChangedResponse` |
@@ -140,78 +140,80 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `GET /healthz` | `healthResponse` |
 | API errors | `errorResponse` |
 | `GET /capability-contract` | `contract.Contract` from `go-authkit/contract` |
-| `sendMessage`, `sendServiceMessage` | `sendResponse` (`message`, `deliveries`, `idempotentReplay`) |
-| `listInbox` | `inboxListResponse` (`items` of `inboxItemResponse`, optional `nextCursor`) |
-| `getInboxItem` | `inboxDetailResponse` |
+| `sendServiceMessage` | `sendResponse` (`message`, `deliveries`, `idempotentReplay`); service-token sync plaintext only |
+| `listInbox` | `inboxListResponse` (`items` of `inboxItemResponse`, optional `nextCursor`); strict `includeContent=false` default omits `message.contentEnvelope` |
+| `getInboxItem` | `inboxDetailResponse` (`delivery`, `message`) |
 | `patchInboxItem` | `deliveryResponse` |
-| `deleteInboxItem`, `confirmAddress`, `putAddress`, `deleteAddress` | `successResponse` |
-| `listOutbox` | `outboxListResponse` (`items`, optional `nextCursor`) |
-| `getOutboxItem` | `outboxDetailResponse` (`message`, `deliveries`, `emailJobs`, optional `group`, `thread`, `fanout`, `deliverySummary`, `emailJobSummary`, `nextDeliveriesCursor`, `nextEmailJobsCursor`; `recipientLimit`, `deliveriesHasMore`, `emailJobsHasMore`) |
-| `getAddress` | `addressResponse` (`address` nullable string, `verified`, `forwardToEmail`) |
-| `patchPreferences` | `preferencesResponse` (`success`, `forwardToEmail`) |
+| `deleteInboxItem`, `putAddress`, `confirmAddress`, `deleteAddress` | `successResponse` |
+| `listOutbox` | `outboxListResponse` (`items` of `store.Message`, optional `nextCursor`); strict `includeContent=false` default omits `message.contentEnvelope` |
+| `getOutboxItem` | `outboxDetailResponse` (`message`, `deliveries`, `recipientLimit`, `deliveriesHasMore`, optional `group`, `thread`, `fanout`, `deliverySummary`, `nextDeliveriesCursor`); intentionally omits notification email jobs, skip reasons, and recipient preference outcomes |
+| `retrySenderFanout` (`message_box` outbox) | `fanoutRetryResponse` (`success`, `job` of `fanoutAdminJob`); sender-only failed-fanout retry, no body; service-token callers and the removed admin retry route return `404` |
+| `getAddress` | `addressResponse` (`address` nullable string, `verified`) |
+| `getPreferences`, `putPreferences` | `preferencesResponse` (`success`, `preferences` with strict six fields `direct`/`group`/`thread` booleans and canonical `mutedDirect`/`mutedGroup`/`mutedThread` string arrays) |
 | `listGroups` | `groupListResponse` (`groups` of `store.Group`, optional `nextCursor`) |
-| `createGroup` | `createGroupResponse` (`group`, `created`) |
+| `createGroup`, `createDirectGroup` | `createGroupResponse` (`group`, `created`); `201` for a new group and `200` for a client-key replay |
 | `getGroup`, `patchGroup`, `deleteGroup` | `groupResponse` (`group` of `store.Group`) |
 | `listGroupMembers` | `groupMembersResponse` (`members` of `store.GroupMember`, optional `nextCursor`) |
 | `batchGroupMembers` | `membershipBatchResponse` (`added`, `removed`, `unchanged`, `memberCount`, `membershipVersion`) |
 | `patchGroupMember` | `groupMemberResponse` (`member` of `store.GroupMember`) |
-| `listGroupMessages`, `listThreadMessages` | `groupMessagesResponse` / `threadMessagesResponse` (`messages` of `messageItemResponse` with `message` + optional `delivery`/`thread`, optional `nextCursor`) |
+| `listGroupMessages`, `listThreadMessages` | `groupMessagesResponse` / `threadMessagesResponse` (`messages` of `messageItemResponse` with `message` + optional caller `delivery` projection / `thread` summary, optional `nextCursor`); strict `includeContent=false` default is metadata-only |
 | `sendGroupMessage`, `createThread`, `sendThreadMessage`, `sendAudienceMessage` | `conversationResponse` (`message`, optional `thread`, optional `fanout`, `idempotentReplay`; no `deliveries`); `fanout` is present iff the send is asynchronous (group snapshot or staged explicit audience) and carries `audienceKind` plus optional `groupId`/`membershipVersion` for group audiences |
 | `createAudience` | `createAudienceResponse` (`audience` of `audienceMetadataResponse`, `created`) |
 | `getAudience`, `sealAudience` | `audienceMetadataResponse` (explicit: `entryCount`, optional `targetCount`/`sealedAt`/`sentAt`/`messageId`; group: `groupId`/`membershipVersion`/`targetCount` and never `entryCount`; `messageId` joined while the job exists) |
 | `addAudienceEntries` | `store.AudienceEntriesResult` (`added`, `unchanged`, `entryCount`) |
 | `deleteAudience` | `successResponse` |
-| `getThread` | `threadResponse` (`thread` of `store.Thread`, optional `callerIsParticipant` for standalone threads) |
+| `getThread` | `threadResponse` (`thread` of `store.Thread` with required `rootMessageId`, optional derived `contentProtection`, optional `label`/`groupId`, optional `callerIsParticipant` for group-less standalone threads) |
 | `listThreadParticipants` | `threadParticipantsResponse` (`participants` of `store.ThreadParticipant`, optional `nextCursor`) |
-| `listFanoutJobs` (service) | `fanoutListResponse` (`jobs` of `fanoutAdminJob`, optional `nextCursor`); jobs always carry `audienceKind`, with optional `groupId`/`membershipVersion` for group audiences and joined `targetCount` |
-| `retryFanoutJob` (service) | `fanoutRetryResponse` (`success`, `job` of `fanoutAdminJob`) |
+| `listFanoutJobs` (service `GET /admin/fanout`) | `fanoutListResponse` (`jobs` of `fanoutAdminJob`, optional `nextCursor`); read-only, jobs always carry `audienceKind`, with optional `groupId`/`membershipVersion` for group audiences and joined `targetCount` |
 | `getSettings` | `settingsListResponse` (`settings` map, `definitions` — 36 definitions) |
 | `patchSettings` | `settingsUpdateResponse` (`settings` map) |
-| `stats` | `statsResponse` (`uptimeSeconds`, `metrics.CounterSnapshot`, `messageStorageStats`, `store.EmailJobStats`) |
+| `stats` | `statsResponse` (`uptimeSeconds`, `counters` `metrics.CounterSnapshot`, `storage` `messageStorageStats` with `messages`/`deliveries`/`unread`/`read`/`archived`/`softDeleted`/`addresses`/`tombstones`/`preferences`, `emailJobs` `store.EmailJobStats`) |
 | `retryEmail` | `retryEmailResponse` (`success`, `emailJob`) |
 | `maintenanceGC` | `gcResponse` (`result` of `store.GcResult`) |
 
-`store.EmailJob` serializes `id`, `purpose`, `authSub`, `deliveryId`, `state`,
-`skipReason`, `attempts`, `nextAttemptAt`, `leasedUntil`, `sentAt`, `lastError`,
-`createdAt`, and `updatedAt`; `toAddress`, `verificationUrl`, and `claimToken`
-are internal (`json:"-"`). The app display-allowlists `purpose`, `state`,
+`store.EmailJob` serializes `id`, `purpose`, `authSub`, optional `deliveryId`,
+`state`, optional `skipReason`, `attempts`, optional `nextAttemptAt`,
+`leasedUntil`, optional `sentAt`, optional `lastError`, `createdAt`, and
+`updatedAt`; `toAddress`, `verificationUrl`, and `claimToken` are internal
+(`json:"-"`). The admin email retry UI display-allowlists `purpose`, `state`,
 `attempts`, and optional `skipReason`, `lastError`, `nextAttemptAt`, `sentAt`,
-`createdAt`, and `updatedAt`; `id`, `authSub`, `deliveryId`, and `leasedUntil`
-serialize but are not rendered. `store.Message` adds optional `groupId`,
-`threadId`, and `replyToMessageId` (absent for direct messages); its
-`requestHash`, `forwardToEmail`, and `recipientLimit` columns are internal
-(`json:"-"`). `store.Delivery` and `store.EmailAddress` internal fields are
-likewise omitted. Empty lists (inbox/outbox/group/thread messages, deliveries,
-email jobs, groups, members, participants, admin fan-out jobs) marshal as `[]`,
-and optional `nextCursor`/`nextDeliveriesCursor`/`nextEmailJobsCursor` keys are
-omitted on the last page.
+`createdAt`, and `updatedAt`. Sender outbox responses never include email jobs,
+skip reasons, or recipient preferences. `store.Message` serializes `sourceApp`,
+`senderPrincipal`, optional `senderAuthSub`, `senderKind`,
+`contentProtection`, optional `contentEnvelope` (present only when content is
+included), optional `notificationPath`, `idempotencyKey`, `createdAt`, and
+optional `groupId`/`threadId`/`replyToMessageId`; `seq`, `senderDisplayName`,
+`requestHash`, and `recipientLimit` are internal (`json:"-"`).
+`store.Delivery` and `store.EmailAddress` internal fields are likewise omitted.
+Empty lists (inbox/outbox/group/thread messages, deliveries, groups, members,
+participants, admin fan-out jobs) marshal as `[]`, and optional
+`nextCursor`/`nextDeliveriesCursor` keys are omitted on the last page.
 
 Outbox detail pagination/summaries:
 
-- `deliveriesLimit` and `emailJobsLimit` are 1–100 (default 100);
-  `deliveriesHasMore`/`emailJobsHasMore` signal continuation and the matching
-  optional cursor is present only when true. Ordering uses the internal
-  delivery `seq` everywhere (inbox newest-first `seq DESC`; outbox deliveries
-  and joined email jobs ascending `seq ASC`); there is no per-message ordering
-  mode. Cursors are sealed AES-256-GCM envelopes (HKDF-SHA256 key from
+- `deliveriesLimit` is 1–100 (default 100); `deliveriesHasMore` signals
+  continuation and `nextDeliveriesCursor` is present only when true. Ordering
+  uses the internal delivery `seq` (inbox newest-first `seq DESC`; outbox
+  deliveries ascending `seq ASC`); there is no per-message ordering mode.
+  Cursors are sealed AES-256-GCM envelopes (HKDF-SHA256 key from
   `MESSAGE_CURSOR_KEY`, 12-byte random nonce, AAD bound to route plus message
   id for outbox routes, 2048-byte service bound; parent bound 1024 characters)
-  wrapping strict `{v:1, route, ...}` JSON (`outbox_deliveries` and
-  `outbox_email_jobs` are distinct routes, payload `{route, messageId, seq}`
-  with `seq > 0`). Malformed, legacy/unsealed, tampered, wrong-route,
-  wrong-message, or oversized cursors return `400 invalid_cursor`. The same
-  sealed envelope covers inbox (`{route:"inbox", seq}`), directory cursors
-  (`{route, authSub}`, encrypted so no readable `auth_sub` reaches a browser
-  link), and created-at list cursors (`{route, createdAt?, id?}`); there is no
+  wrapping strict `{v:1, route, ...}` JSON. The outbox delivery route
+  (`outbox_deliveries`) payload is `{route, messageId, seq}` with `seq > 0`.
+  Malformed, legacy/unsealed, tampered, wrong-route, wrong-message, or
+  oversized cursors return `400 invalid_cursor`. The same sealed envelope
+  covers inbox (`{route:"inbox", seq}`), group/thread message seq routes
+  (`group_messages`/`thread_messages`), directory cursors (`group_members`/
+  `thread_participants`, `{route, authSub}`, encrypted so no readable
+  `auth_sub` reaches a browser link), and created-at keyset list cursors
+  (`outbox`, `groups`, `admin_fanout`, `{route, createdAt, id}`); there is no
   envelope version/key id or old-cursor compatibility. Rotating
   `MESSAGE_CURSOR_KEY` invalidates all outstanding cursors while leaving
   service-token clients working; rotating `MESSAGE_API_TOKEN` rejects service
   clients while existing cursors remain valid.
-- `deliverySummary` (`unread`, `read`, `archived`, `deleted`, `total`) and
-  `emailJobSummary` (`pending`, `sending`, `sent`, `failed`, `skipped`,
-  `total`) are computed over all rows only when the message has ≤10,000
-  delivery/target rows (`outboxSummaryMaxRows = 10000`; target joined from
-  `audiences.target_count`); larger fan-out messages omit both summaries and
+- `deliverySummary` (`unread`, `read`, `archived`, `deleted`, `total`) is
+  computed over all deliveries only when the message has ≤10,000 delivery rows
+  (`outboxSummaryMaxRows = 10000`); larger fan-out messages omit it and
   clients use the O(1) `fanout` counters (`targetCount`, `deliveredCount`) plus
   pages. `fanout` also reports `state`, `audienceKind`, optional `groupId` and
   `membershipVersion` (present only for group audiences), `recipientLimit`, and
@@ -219,16 +221,16 @@ Outbox detail pagination/summaries:
 - `messageItemResponse` on group/thread message lists contains `message` plus
   optional non-deleted caller `delivery` projection (`id`, `state`, optional
   `readAt`/`archivedAt`, `createdAt`, `updatedAt`) and optional `thread`
-  summary (`id`, optional `label`, optional `rootMessageId`).
+  summary (`id`, optional `label`, `rootMessageId`, derived
+  `contentProtection`, `replyCount`).
 - Group/thread message list responses are byte-bounded to ≤1 MiB JSON per
   page: rows are appended until the next would cross the cap (at least one
   row for a non-empty page), with `nextCursor` from the last included row.
-- `conversationResponse` omits `deliveries` and `emailJobs`. Recipient paths
-  are vocabulary-distinct: immediate recipients (direct sends, standalone
-  thread create/reply with supplied or omitted recipients, group-thread
-  root-attach/reply with supplied recipients) are synchronous and omit
-  `fanout`; group snapshot sends (top-level group sends and group-thread
-  omitted-recipient sends/replies) and staged-audience sends are asynchronous
+- `conversationResponse` omits `deliveries` and email-job data. Immediate sends
+  (standalone group-less thread creation/replies, and thread replies with
+  explicit recipients) are synchronous and omit `fanout`; group snapshot sends
+  (top-level group sends, group-bound thread first replies, and group-bound
+  thread replies without recipients) and staged-audience sends are asynchronous
   and include `fanout` (`state`, `audienceKind`, optional `groupId`/
   `membershipVersion` for group audiences, `recipientLimit`, `targetCount`,
   `deliveredCount`, `attempts`), plus optional `thread`. The response status is
@@ -276,23 +278,23 @@ The web app models these envelopes in `src/lib/auth-client.ts`,
 `src/lib/message-contract.ts`. Each client guards the whole envelope at the
 boundary, including fields the UI does not render yet, and unwraps to a leaf
 only where the public function intentionally returns one. The message contract
-guard requires the `message` audience, valid purpose shape, and unique purpose
-names; the deployment seed additionally requires the four purpose names
-(`message_read`, `message_send`, `message_address`,
-`message_group_manage`) and drift-checks each stored definition against the
-service's published contract. The seed fixture mirrors the `message_send`
-description (audience preparation/send; version stays 1). The client-safe manifest guards in `src/lib/media-manifest.ts`
+guard requires contract version 2, the `message` audience, valid purpose shape,
+and unique purpose names; the deployment seed additionally requires the four
+purpose names (`message_box`, `message_send`, `message_notifications`,
+`message_group_manage`, with owned-only `message_group_manage.scope`) and
+drift-checks each stored definition against the service's published contract.
+The client-safe manifest guards in `src/lib/media-manifest.ts`
 (shared with status polling) validate `MediaManifest` single/batch responses
 (common fields, branch presence by kind, format/variant order, container MIME,
 nullable sizes and dimensions, enum statuses); the media client imports them
 and guards settings definitions/variants, stats derivative counters, and error
-codes. `message-client.ts` validates the message list/detail/send/address/
+codes. `message-client.ts` validates the message list/detail/send/address/preferences/
 groups/members/threads/participants/conversation/outbox-pagination/admin-fanout/
 settings/stats/GC/audience envelopes and display-allowlists rows through view
 models, with distinct immediate/group-snapshot/selected-subset/staged-audience
 operations and presence/absence checks for `fanout`; `message-audiences.ts`
 wraps staged-audience calls and terminal cleanup; `message-contract.ts`
-validates the four-purpose version-1 capability contract. `getMediaStats()`
+validates the four-purpose version-2 capability contract. `getMediaStats()`
 remains a reference implementation for a read-only consumer: it validates the
 stats envelope and applies a finite timeout. Add a field to the Go struct and
 this record first, then extend the corresponding client type and guard.

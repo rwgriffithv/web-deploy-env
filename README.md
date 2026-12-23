@@ -69,7 +69,7 @@ Seven long-running Docker services plus a one-shot seed job, connected over thre
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, tus uploads, capability-gated private reads |
 | **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
 | **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
-| **message** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=message-server` (Go) | backend + egress | Inbox/outbox, durable groups/threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, optional email forwarding with double opt-in verification and threaded headers, durable email job queue, and backend-only capability/service-token API; no Caddy route. `egress` carries outbound SMTP only and is not published |
+| **message** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=message-server` (Go) | backend + egress | Opaque-envelope inbox/outbox, durable groups/flat threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, recipient notification preferences, optional metadata-only notification email with double opt-in address verification, durable email job queue, and backend-only capability/service-token API; no Caddy route, no content key. `egress` carries outbound SMTP only and is not published |
 | **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration, first-account initialization, media/speech/message capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after auth, media, speech, and message health and before the app is (re)started |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
@@ -240,7 +240,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
 | **Speech service** | Shared speech server (`speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
-| **Message service** | Shared message server (`message-server/`): backend-only inbox/outbox, durable groups/threads, send-time explicit audiences, fan-out worker, optional verified email forwarding with threaded headers, durable email job queue, sealed cursor pagination, and capability/service-token API (four purposes). |
+| **Message service** | Shared message server (`message-server/`): backend-only opaque-envelope inbox/outbox, durable groups/flat threads, send-time explicit audiences, fan-out worker, recipient notification preferences, metadata-only notification email over optional verified SMTP, durable email job queue, sealed cursor pagination, and capability/service-token API (four purposes: `message_box`, `message_send`, `message_notifications`, `message_group_manage`). |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
@@ -269,13 +269,13 @@ Configuration is split across seven files, all created by `bootstrap.sh` (mode 6
 
 | File | Loaded by | Ownership |
 |---|---|---|
-| `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values, host paths, and shared service tokens |
+| `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values, host paths, shared service tokens, and the app-only `MESSAGE_CONTENT_KEY` (exact 64 lowercase hex for managed content; Compose forwards it only to the app) |
 | `.env.app` | `app` only | App runtime and application configuration |
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
 | `.env.media` | `media` only | Media runtime and tuning |
 | `.env.auth` | `auth` only | Auth runtime, issuer, and tuning; signing keys self-generate under `data/auth/keys` |
 | `.env.speech` | `speech` only | Speech runtime, tuning, recognition/persona limits, and phrase-profile policy |
-| `.env.message` | `message` only | Message SMTP/forwarding settings, required service-only `MESSAGE_CURSOR_KEY`, and first-boot rate-limit/retention/email seeds |
+| `.env.message` | `message` only | Message SMTP notification settings, required service-only `MESSAGE_CURSOR_KEY`, and first-boot rate-limit/retention/email seeds (no content key) |
 
 The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), [`templates/.env.auth.example`](templates/.env.auth.example), [`templates/.env.speech.example`](templates/.env.speech.example), and [`templates/.env.message.example`](templates/.env.message.example). This README describes ownership and precedence, not a second copy of that list.
 
@@ -294,7 +294,7 @@ TUNNEL_TOKEN=
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
-`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media, auth, speech, and message management tokens). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the auth service generates and persists an Ed25519 key set under `AUTH_KEY_DIR` on first boot. The deployment seed registers the media, speech, and message contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, forwarding, retention, limits).
+`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media, auth, speech, and message management tokens). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the auth service generates and persists an Ed25519 key set under `AUTH_KEY_DIR` on first boot. The deployment seed registers the media, speech, and message contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
 
 Application variables can be added to the owning service file and reach the container through `env_file` without touching `docker-compose.yml`.
 
@@ -527,7 +527,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.
 * **`docs/media-server.md`**: Media service API (including manifests), storage/schema layout, derivative processing, uploads, and private-media access.
 * **`docs/speech-server.md`**: Speech service API, recognition and synthesis protocols, phrase profiles, and limits.
-* **`docs/message-server.md`**: Message service API, credentials, exposure, forwarding/email queue, retention, rate limits, and failure modes.
+* **`docs/message-server.md`**: Message service API, credentials, exposure, opaque envelopes/groups/threads, notification preferences/email queue, retention, rate limits, and failure modes.
 * **`docs/auth-server.md`**: Auth service API, session/JWKS/capability model, key management, revocation, identity-vs-roles boundary, and app integration.
 * **`docs/go-authkit.md`**: Shared Go backend library for services consuming `auth-server`: packages, public options/accessors, JWKS cache behavior, and backend-only scope.
 * **`docs/cloudflare-setup.md`**: Step-by-step Cloudflare configuration guide.
