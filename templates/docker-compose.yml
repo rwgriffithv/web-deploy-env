@@ -74,6 +74,8 @@ services:
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
       - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
       - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
+      # App-managed message content key (server-only; app container only).
+      - MESSAGE_CONTENT_KEY=${MESSAGE_CONTENT_KEY:-}
     networks:
       - backend
     # deploy.sh runs the seed job after the backend services are healthy and
@@ -202,8 +204,9 @@ services:
       retries: 3
       start_period: 15s
 
-  # The Message Server (backend-only inbox/outbox, optional email forwarding;
-  # capability- and service-token-gated; no Caddy route, no public surface)
+  # The Message Server (backend-only opaque-envelope inbox/outbox, durable
+  # groups/threads, optional metadata-only notification email; capability- and
+  # service-token-gated; no Caddy route, no public surface, no content key)
   message:
     build:
       context: ./web-deploy-env
@@ -220,8 +223,9 @@ services:
       <<: *deployment-labels
       com.web-deploy-env.role: "message"
     volumes:
-      # All message-service state: messages, deliveries, addresses, email jobs,
-      # settings, and idempotency tombstones.
+      # All message-service state: opaque envelopes/route metadata, deliveries,
+      # groups/memberships, flat threads, audiences/fan-out, notification
+      # addresses/preferences, email jobs, settings, and idempotency tombstones.
       - ${HOST_MESSAGE_DATA_DIR:-./data/message}:/app/data/message
     env_file:
       - .env.message

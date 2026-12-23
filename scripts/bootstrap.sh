@@ -208,6 +208,7 @@ ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
 ensure_env_secret "$ENV_FILE" AUTH_API_TOKEN
 ensure_env_secret "$ENV_FILE" SPEECH_API_TOKEN
 ensure_env_secret "$ENV_FILE" MESSAGE_API_TOKEN
+ensure_env_secret "$ENV_FILE" MESSAGE_CONTENT_KEY
 ensure_env_secret "$MESSAGE_ENV_FILE" MESSAGE_CURSOR_KEY
 
 for var in DOMAIN TUNNEL_TOKEN; do
