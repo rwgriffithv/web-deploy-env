@@ -135,10 +135,10 @@ jobs:
         with:
           go-version: '1.27.5'
           cache-dependency-path: media-server/go.sum
-      # govips is CGO and needs libvips headers; ffmpeg drives the video
-      # poster extraction tests. The runtime libraries come from the service
-      # image.
-      - run: sudo apt-get update && sudo apt-get install -y libvips-dev ffmpeg
+      # govips is CGO and needs libvips headers; the aomenc plugin provides the AVIF
+      # encoder used by tests and production, and ffmpeg drives video/audio poster
+      # extraction. The runtime libraries come from the service image.
+      - run: sudo apt-get update && sudo apt-get install -y libvips-dev libheif-plugin-aomenc ffmpeg
       - name: Format
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
