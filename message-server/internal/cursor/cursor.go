@@ -169,8 +169,13 @@ func (c *Codec) open(route, messageID, raw string) (*payload, error) {
 	if raw == "" || len(raw) > MaxLength {
 		return nil, ErrInvalid
 	}
-	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(raw)
 	if err != nil {
+		return nil, ErrInvalid
+	}
+	// Re-encoding enforces the canonical form (zero trailing bits and no
+	// ignored newlines), matching the documented base64url contract.
+	if base64.RawURLEncoding.EncodeToString(decoded) != raw {
 		return nil, ErrInvalid
 	}
 	nonceSize := c.aead.NonceSize()

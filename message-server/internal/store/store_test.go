@@ -577,11 +577,6 @@ func TestGCSkipsPendingFanoutAndClearsExpiredVerificationHash(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 	// Pending fanout message with no deliveries retains its message and delivery exemption.
-	hash, _ := MessageSendRequestHash(MessageSendHashPayload{
-		SourceApp: testSourceApp, Recipients: []string{"alice"},
-		ContentProtection: ContentProtectionPlaintext,
-		ContentEnvelope:   opaqueEnvelope(`{"body":"hi"}`),
-	})
 	group, err := s.CreateGroup(ctx, CreateGroupInput{
 		SourceApp: testSourceApp, ActorAuthSub: "alice", Label: "ops", Kind: GroupKindRoom,
 		DisplayName: "Ops", ContentProtection: ContentProtectionPlaintext,
@@ -592,7 +587,7 @@ func TestGCSkipsPendingFanoutAndClearsExpiredVerificationHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, _ = MessageSendRequestHash(MessageSendHashPayload{
+	hash, _ := MessageSendRequestHash(MessageSendHashPayload{
 		SourceApp: testSourceApp, GroupID: group.Group.ID,
 		ContentProtection: ContentProtectionPlaintext,
 		ContentEnvelope:   opaqueEnvelope(`{"body":"pending"}`),

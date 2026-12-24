@@ -172,6 +172,7 @@ func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error)
 		}
 		number, ok := toNumber(raw)
 		if !ok || math.IsNaN(number) || math.IsInf(number, 0) ||
+			number != math.Trunc(number) ||
 			number < float64(def.Min) || number > float64(def.Max) {
 			return nil, apierr.New(400, "invalid_setting")
 		}

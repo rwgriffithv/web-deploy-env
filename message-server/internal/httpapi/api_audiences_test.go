@@ -127,6 +127,9 @@ func TestAudienceLifecycleCreatorScopeAndSend(t *testing.T) {
 		"/message/api/v1/audiences/"+audienceID+"/seal", aliceSend, []byte(`{"x":1}`))
 	wantError(t, response, payload, 400, "invalid_request")
 	response, payload = e.capability(t, http.MethodPost,
+		"/message/api/v1/audiences/"+audienceID+"/seal", aliceSend, []byte(`{}`))
+	wantError(t, response, payload, 400, "invalid_request")
+	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/audiences/"+audienceID+"/entries", aliceSend,
 		mustJSON(map[string]any{"add": []string{"erin"}}))
 	wantError(t, response, payload, 409, "invalid_state")
@@ -198,6 +201,9 @@ func TestAudienceLifecycleCreatorScopeAndSend(t *testing.T) {
 	// GET after send reports sent metadata.
 	response, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/audiences/"+audienceID, aliceSend, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("sent audience metadata = %d %s", response.StatusCode, payload)
+	}
 	sentMeta := decodeJSON(t, payload)
 	if sentMeta["state"] != "sent" || sentMeta["messageId"] != messageID || sentMeta["sentAt"] == nil {
 		t.Fatalf("sent audience metadata = %v", sentMeta)

@@ -86,6 +86,9 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 		response, payload = e.service(t, http.MethodPatch, "/message/api/v1/admin/settings", []byte(body))
 		wantError(t, response, payload, 400, "invalid_setting")
 	}
+	response, payload = e.service(t, http.MethodPatch, "/message/api/v1/admin/settings",
+		[]byte(`{"rate_limit_send":1.5}`))
+	wantError(t, response, payload, 400, "invalid_setting")
 	for _, body := range []string{`{`, `[]`, `null`, `{"rate_limit_send":1} {}`} {
 		response, payload = e.service(t, http.MethodPatch, "/message/api/v1/admin/settings", []byte(body))
 		wantError(t, response, payload, 400, "invalid_json_body")
@@ -101,6 +104,8 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 	// Admin email retry.
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/email/missing-job/retry", nil)
 	wantError(t, response, payload, 404, "not_found")
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/email/missing-job/retry", []byte(`{}`))
+	wantError(t, response, payload, 400, "invalid_request")
 	response, payload = e.service(t, http.MethodGet, "/message/api/v1/admin/email/any/retry", nil)
 	wantError(t, response, payload, 404, "not_found")
 	response, payload = e.anonymous(t, http.MethodPost, "/message/api/v1/admin/email/any/retry", nil)
@@ -192,6 +197,8 @@ func TestAdminGCRetentionTombstoneAndMaxAge(t *testing.T) {
 	response, payload = e.service(t, http.MethodGet, "/message/api/v1/admin/maintenance/gc", nil)
 	wantError(t, response, payload, 404, "not_found")
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc?x=1", nil)
+	wantError(t, response, payload, 400, "invalid_request")
+	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", []byte(`{}`))
 	wantError(t, response, payload, 400, "invalid_request")
 
 	sent := e.serviceSend(t, "sys-app", []string{"alice"}, "gc-max-age-key")

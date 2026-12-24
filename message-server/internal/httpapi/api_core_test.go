@@ -1,8 +1,6 @@
 package httpapi
 
 import (
-	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -328,19 +326,13 @@ func TestServiceSendValidationReplayConflictAndBounds(t *testing.T) {
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", body)
 	wantError(t, response, payload, 409, "idempotency_conflict")
 
-	// Ensure request hash stored is a raw SHA-256 hex, not prefixed.
-	cursorID := messageID
-	_ = cursorID
+	// A new idempotency key with a different envelope stores a separate message.
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages",
 		serviceSendPayload([]string{"bob"}, "envelope-digest-key", func(p map[string]any) {
 			p["contentEnvelope"] = encodeEnvelope("hello")
 		}))
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("digest send = %d %s", response.StatusCode, payload)
-	}
-	sum := sha256.Sum256([]byte("hello"))
-	if len(sum) != 32 {
-		t.Fatal("unreachable")
 	}
 
 	// Admin fanout discovery includes service sends as completed explicit jobs,
@@ -676,6 +668,3 @@ func TestAuthUnavailableFailsClosed(t *testing.T) {
 		t.Fatalf("stats during auth outage = %d %s", response.StatusCode, payload)
 	}
 }
-
-// Keep imported packages referenced through tests above/build tags.
-var _ = context.Background

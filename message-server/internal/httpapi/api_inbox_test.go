@@ -187,7 +187,7 @@ func TestInboxTransitionsOwnershipAndMetadataProjection(t *testing.T) {
 	// Filters.
 	response, payload = patch("archived")
 	if response.StatusCode != http.StatusOK {
-		t.Fatal("archive failed")
+		t.Fatalf("archive failed = %d %s", response.StatusCode, payload)
 	}
 	_, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox", aliceRead, nil)
 	if len(decodeJSON(t, payload)["items"].([]any)) != 0 {
@@ -210,13 +210,33 @@ func TestInboxTransitionsOwnershipAndMetadataProjection(t *testing.T) {
 	if len(validCursor) > 1024 {
 		t.Fatalf("sealed inbox cursor length = %d", len(validCursor))
 	}
+	tamperedCursor := []byte(validCursor)
+	if tamperedCursor[0] == 'A' {
+		tamperedCursor[0] = 'B'
+	} else {
+		tamperedCursor[0] = 'A'
+	}
+	sealedBytes, err := base64.RawURLEncoding.DecodeString(validCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sealedBytes)%3 == 0 {
+		t.Fatalf("inbox cursor has no trailing base64 bits: %d bytes", len(sealedBytes))
+	}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastIndex := strings.IndexByte(alphabet, validCursor[len(validCursor)-1])
+	if lastIndex < 0 || lastIndex+1 >= len(alphabet) {
+		t.Fatalf("unexpected cursor final character %q", validCursor[len(validCursor)-1])
+	}
+	nonCanonicalCursor := validCursor[:len(validCursor)-1] + string(alphabet[lastIndex+1])
 	badCursors := []string{
 		"not-base64!",
 		base64.RawURLEncoding.EncodeToString([]byte(`not-json`)),
 		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x"}`)),
 		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","seq":1,"extra":1}`)),
 		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"outbox","seq":1}`)),
-		validCursor[:len(validCursor)-1] + "A",
+		string(tamperedCursor),
+		nonCanonicalCursor,
 	}
 	for _, cursor := range badCursors {
 		response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox?cursor="+cursor, aliceRead, nil)

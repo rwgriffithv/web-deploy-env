@@ -120,6 +120,9 @@ func (s *Server) audienceItem(w http.ResponseWriter, r *http.Request) error {
 		s.writeJSON(w, http.StatusOK, audienceMetadataFromStore(audience))
 		return nil
 	case http.MethodDelete:
+		if err := requireEmptyBody(w, r); err != nil {
+			return err
+		}
 		if err := s.acquireGroupSend(w, grant.Principal); err != nil {
 			return err
 		}
@@ -207,14 +210,8 @@ func (s *Server) audienceSeal(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if r.ContentLength != 0 {
-		fields, err := readFields(w, r)
-		if err != nil {
-			return err
-		}
-		if len(fields) > 0 {
-			return apierr.New(400, "invalid_request")
-		}
+	if err := requireEmptyBody(w, r); err != nil {
+		return err
 	}
 	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
 		return err

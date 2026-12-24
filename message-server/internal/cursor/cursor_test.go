@@ -250,6 +250,48 @@ func TestTamperLegacyAndMalformedCursorsRejected(t *testing.T) {
 func int64Ptr(value int64) *int64 { return &value }
 func strPtr(value string) *string { return &value }
 
+func TestNonCanonicalBase64URLRejected(t *testing.T) {
+	c := testCodec(t, testSecretA)
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	for seq := int64(1); seq < 1000; seq++ {
+		valid, err := c.SealInbox(seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := base64.RawURLEncoding.DecodeString(valid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(decoded)%3 == 0 {
+			continue
+		}
+		last := valid[len(valid)-1]
+		index := strings.IndexByte(alphabet, last)
+		if index < 0 || index+1 >= len(alphabet) {
+			t.Fatalf("unexpected final cursor character %q", last)
+		}
+		// The canonical final symbol has zero trailing bits; the next alphabet
+		// character keeps the significant bits and sets one.
+		nonCanonical := valid[:len(valid)-1] + string(alphabet[index+1])
+		if nonCanonical == valid {
+			t.Fatalf("non-canonical cursor %q equals canonical %q", nonCanonical, valid)
+		}
+		sameBytes, err := base64.RawURLEncoding.DecodeString(nonCanonical)
+		if err != nil || string(sameBytes) != string(decoded) {
+			t.Fatalf("non-canonical variant should decode to the same bytes: %v", err)
+		}
+		if _, err := c.OpenInbox(nonCanonical); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("non-canonical cursor accepted: %v", err)
+		}
+		wrapped := valid[:len(valid)/2] + "\n" + valid[len(valid)/2:]
+		if _, err := c.OpenInbox(wrapped); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("cursor with ignored newline accepted: %v", err)
+		}
+		return
+	}
+	t.Fatal("could not construct a cursor with trailing base64 bits")
+}
+
 func TestMaximumShapeSealedCursorsFitParentBound(t *testing.T) {
 	c := testCodec(t, testSecretA)
 	longID := strings.Repeat("x", 128)

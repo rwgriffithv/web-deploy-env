@@ -109,14 +109,6 @@ func writeJSONString(out *bytes.Buffer, value string) {
 	out.Write(bytes.TrimSuffix(scratch.Bytes(), []byte("\n")))
 }
 
-func canonicalJSON(value any) (string, error) {
-	var out bytes.Buffer
-	if err := writeCanonicalJSON(&out, value); err != nil {
-		return "", err
-	}
-	return out.String(), nil
-}
-
 func sha256HexRaw(input string) string {
 	sum := sha256.Sum256([]byte(input))
 	return hex.EncodeToString(sum[:])
@@ -127,12 +119,6 @@ func sha256HexRaw(input string) string {
 func EnvelopeSHA256(envelope string) string {
 	sum := sha256.Sum256([]byte(envelope))
 	return hex.EncodeToString(sum[:])
-}
-
-func sortedStringsCopy(values []string) []string {
-	out := append([]string(nil), values...)
-	sort.Strings(out)
-	return out
 }
 
 // MessageSendHashPayload enumerates the canonical send-route metadata hashed

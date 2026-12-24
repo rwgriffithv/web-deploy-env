@@ -204,6 +204,9 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 		t.Fatalf("alice group count = %d, want 6", len(aliceList["groups"].([]any)))
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups?limit=50", bobRead, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("bob groups = %d %s", response.StatusCode, payload)
+	}
 	bobGroupIDs := map[string]bool{}
 	for _, raw := range decodeJSON(t, payload)["groups"].([]any) {
 		group := raw.(map[string]any)
@@ -233,7 +236,7 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 	// Admin groups never include group-less messages; list requires scope.
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups", e.signRead("alice", "inbox"), nil)
 	wantError(t, response, payload, 403, "capability_scope")
-	for _, query := range []string{"limit=0", "limit=51", "includeDeleted=yes", "includeContent=maybe", "x=1"} {
+	for _, query := range []string{"limit=0", "limit=51", "includeDeleted=yes", "includeContent=true", "includeContent=false", "includeContent=maybe", "x=1"} {
 		response, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups?"+query, aliceRead, nil)
 		wantError(t, response, payload, 400, "invalid_request")
 	}
@@ -324,12 +327,18 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 		keyedBody("Keyed", []string{"bob"}))
 	wantError(t, response, payload, 409, "invalid_state")
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups?limit=50", aliceRead, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("deleted group list = %d %s", response.StatusCode, payload)
+	}
 	for _, raw := range decodeJSON(t, payload)["groups"].([]any) {
 		if raw.(map[string]any)["id"] == keyedID {
 			t.Fatal("deleted group visible in default list")
 		}
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups?limit=50&includeDeleted=true", adminAll, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("includeDeleted list = %d %s", response.StatusCode, payload)
+	}
 	foundDeleted := false
 	for _, raw := range decodeJSON(t, payload)["groups"].([]any) {
 		if raw.(map[string]any)["id"] == keyedID {
@@ -389,6 +398,9 @@ func TestGroupMembersRolesVisibilityAndDeletedState(t *testing.T) {
 
 	// Batch validation.
 	response, payload = e.capability(t, http.MethodPost,
+		"/message/api/v1/groups/"+groupID+"/members?x=1", aliceOwned, []byte(`{"add":["bob"]}`))
+	wantError(t, response, payload, 400, "invalid_request")
+	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/groups/"+groupID+"/members", aliceOwned, []byte(`{}`))
 	wantError(t, response, payload, 400, "invalid_request")
 	for _, raw := range []string{
@@ -434,6 +446,9 @@ func TestGroupMembersRolesVisibilityAndDeletedState(t *testing.T) {
 	wantError(t, response, payload, 409, "group_member_limit")
 
 	// Role update validation and last-owner guard.
+	response, payload = e.capability(t, http.MethodPatch,
+		"/message/api/v1/groups/"+groupID+"/members/bob?x=1", aliceOwned, []byte(`{"role":"member"}`))
+	wantError(t, response, payload, 400, "invalid_request")
 	response, payload = e.capability(t, http.MethodPatch,
 		"/message/api/v1/groups/"+groupID+"/members/alice", aliceOwned, []byte(`{"role":"member"}`))
 	wantError(t, response, payload, 409, "group_owner_required")
@@ -548,6 +563,9 @@ func TestGroupMembershipSnapshotAndMemberDeliveryFilter(t *testing.T) {
 	// Sender reads own message before fanout; delivery appears after worker.
 	response, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/groups/"+groupID+"/messages", aliceRead, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("sender group messages = %d %s", response.StatusCode, payload)
+	}
 	if len(decodeJSON(t, payload)["messages"].([]any)) != 1 {
 		t.Fatalf("sender group messages = %s", payload)
 	}

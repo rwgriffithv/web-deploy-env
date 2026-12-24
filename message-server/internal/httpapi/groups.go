@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
@@ -59,7 +58,7 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) error {
 	if err := requireGroupScope(grant); err != nil {
 		return err
 	}
-	values, err := queryValues(r, "limit", "cursor", "includeDeleted", "includeContent")
+	values, err := queryValues(r, "limit", "cursor", "includeDeleted")
 	if err != nil {
 		return err
 	}
@@ -72,9 +71,6 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) error {
 	}
 	includeDeleted, err := parseIncludeDeleted(values.Get("includeDeleted"))
 	if err != nil {
-		return err
-	}
-	if _, err := parseIncludeContent(values); err != nil {
 		return err
 	}
 	var createdCursor *store.Cursor
@@ -346,6 +342,9 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 		if _, err := queryValues(r); err != nil {
 			return err
 		}
+		if err := requireEmptyBody(w, r); err != nil {
+			return err
+		}
 		if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
 			return err
 		}
@@ -420,6 +419,9 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 	case http.MethodPost:
 		grant, err := s.groupManageGrant(r)
 		if err != nil {
+			return err
+		}
+		if _, err := queryValues(r); err != nil {
 			return err
 		}
 		fields, err := readFields(w, r)
@@ -501,6 +503,9 @@ func (s *Server) groupMemberItem(w http.ResponseWriter, r *http.Request) error {
 	}
 	grant, err := s.groupManageGrant(r)
 	if err != nil {
+		return err
+	}
+	if _, err := queryValues(r); err != nil {
 		return err
 	}
 	fields, err := readFields(w, r)
@@ -588,6 +593,3 @@ func (s *Server) listGroupMessages(w http.ResponseWriter, r *http.Request, id st
 	}
 	return s.writeGroupMessagePage(w, rows, next)
 }
-
-// Keep json imported for request helper compatibility in older build tags.
-var _ = json.RawMessage{}

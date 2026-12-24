@@ -176,6 +176,8 @@ func TestUpdateValidationAndPersistence(t *testing.T) {
 		{"rate_limit_send": 100001},
 		{"rate_limit_send": true},
 		{"rate_limit_send": "nope"},
+		{"rate_limit_send": 1.5},
+		{"rate_limit_send": "1.5"},
 		{"rate_limit_send": math.NaN()},
 		{"rate_limit_send": math.Inf(1)},
 		{"rate_limit_send": float64(20), "unknown_key": 1},

@@ -119,6 +119,9 @@ func TestNotificationPreferencesStrictApiAndDefaults(t *testing.T) {
 		t.Fatalf("mutedThread = %v", stored["mutedThread"])
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/preferences", aliceAddr, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("get preferences = %d %s", response.StatusCode, payload)
+	}
 	got := decodeJSON(t, payload)["preferences"].(map[string]any)
 	if got["direct"] != false || got["mutedDirect"].([]any)[0] != "alice" {
 		t.Fatalf("get stored preferences = %v", got)
@@ -245,6 +248,9 @@ func TestAddressLifecycleCooldownConfirmAndPreferencePreservation(t *testing.T) 
 	}
 	// Address stored (unverified) and verification job queued.
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/addresses", aliceAddr, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("pending address = %d %s", response.StatusCode, payload)
+	}
 	gotAddr := decodeJSON(t, payload)
 	if gotAddr["address"] != "alice@example.com" || gotAddr["verified"] != false {
 		t.Fatalf("pending address = %v", gotAddr)
@@ -289,8 +295,8 @@ func TestAddressLifecycleCooldownConfirmAndPreferencePreservation(t *testing.T) 
 		mustJSON(map[string]any{"token": token}))
 	wantError(t, response, payload, 400, "invalid_verification")
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/addresses", aliceAddr, nil)
-	if decodeJSON(t, payload)["verified"] != true {
-		t.Fatalf("verified address = %s", payload)
+	if response.StatusCode != http.StatusOK || decodeJSON(t, payload)["verified"] != true {
+		t.Fatalf("verified address = %d %s", response.StatusCode, payload)
 	}
 
 	// Preferences preserved across verification, replacement, removal, reverify.
@@ -315,6 +321,9 @@ func TestAddressLifecycleCooldownConfirmAndPreferencePreservation(t *testing.T) 
 		t.Fatalf("replace address = %d %s", response.StatusCode, payload)
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/addresses", aliceAddr, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("replaced address = %d %s", response.StatusCode, payload)
+	}
 	replaced := decodeJSON(t, payload)
 	if replaced["address"] != "alice2@example.com" || replaced["verified"] != false {
 		t.Fatalf("replaced address = %v", replaced)
@@ -328,11 +337,17 @@ func TestAddressLifecycleCooldownConfirmAndPreferencePreservation(t *testing.T) 
 		t.Fatalf("repeat delete = %d %s", response.StatusCode, payload)
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/addresses", aliceAddr, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("removed address = %d %s", response.StatusCode, payload)
+	}
 	removed := decodeJSON(t, payload)
 	if removed["address"] != nil || removed["verified"] != false {
 		t.Fatalf("removed address = %v", removed)
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/preferences", aliceAddr, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("prefs after removal = %d %s", response.StatusCode, payload)
+	}
 	after := decodeJSON(t, payload)["preferences"].(map[string]any)
 	if after["direct"] != false || after["thread"] != false ||
 		len(after["mutedDirect"].([]any)) != 2 ||
@@ -364,6 +379,9 @@ func TestAddressLifecycleCooldownConfirmAndPreferencePreservation(t *testing.T) 
 		t.Fatalf("reconfirm = %d %s", response.StatusCode, payload)
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/preferences", aliceAddr, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("prefs after reverify = %d %s", response.StatusCode, payload)
+	}
 	finalPrefs := decodeJSON(t, payload)["preferences"].(map[string]any)
 	if finalPrefs["direct"] != false || finalPrefs["mutedGroup"].([]any)[0] != "carol" {
 		t.Fatalf("prefs after reverify = %v", finalPrefs)

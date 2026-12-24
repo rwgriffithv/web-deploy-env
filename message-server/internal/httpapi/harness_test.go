@@ -317,15 +317,6 @@ func (e *env) createGroup(t *testing.T, token string, payload []byte) map[string
 	return decodeJSON(t, raw)
 }
 
-func (e *env) createDirectGroup(t *testing.T, token string, payload []byte) map[string]any {
-	t.Helper()
-	response, raw := e.capability(t, http.MethodPost, "/message/api/v1/direct-groups", token, payload)
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("create direct group = %d %s", response.StatusCode, raw)
-	}
-	return decodeJSON(t, raw)
-}
-
 func (e *env) sendGroup(t *testing.T, token, groupID string, payload []byte) map[string]any {
 	t.Helper()
 	response, raw := e.capability(t, http.MethodPost, "/message/api/v1/groups/"+groupID+"/messages", token, payload)

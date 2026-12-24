@@ -36,10 +36,6 @@ var (
 	ErrGroupMembersImmutable        = errors.New("group_members_immutable")
 )
 
-func validContentProtection(value string) bool {
-	return value == ContentProtectionE2EE || value == ContentProtectionManaged || value == ContentProtectionPlaintext
-}
-
 // ValidateContentEnvelope verifies only the outer opaque envelope: canonical
 // unpadded base64url, non-empty, encoded <= 174,763 chars, decoded <= 131,072
 // bytes. The service never parses the decoded bytes.

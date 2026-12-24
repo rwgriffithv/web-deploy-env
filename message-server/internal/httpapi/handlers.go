@@ -6,11 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/mail"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
@@ -211,6 +209,9 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 		if _, err := queryValues(r); err != nil {
 			return err
 		}
+		if err := requireEmptyBody(w, r); err != nil {
+			return err
+		}
 		if err := s.acquire(w, "read", grant.Principal); err != nil {
 			return err
 		}
@@ -385,11 +386,8 @@ func (s *Server) senderRetryFanout(w http.ResponseWriter, r *http.Request) error
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
-	if r.ContentLength != 0 {
-		body, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
-		if readErr != nil || len(body) != 0 {
-			return apierr.New(400, "invalid_request")
-		}
+	if err := requireEmptyBody(w, r); err != nil {
+		return err
 	}
 	if err := s.acquireSend(w, grant.Principal); err != nil {
 		return err
@@ -516,11 +514,8 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if r.Method == http.MethodDelete {
-		if r.ContentLength != 0 {
-			body, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1))
-			if readErr != nil || len(body) != 0 {
-				return apierr.New(400, "invalid_request")
-			}
+		if err := requireEmptyBody(w, r); err != nil {
+			return err
 		}
 		if _, err := s.db.RemoveAddress(r.Context(), grant.AuthSub); err != nil {
 			return err
@@ -784,6 +779,9 @@ func (s *Server) adminRetryEmail(w http.ResponseWriter, r *http.Request) error {
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
+	if err := requireEmptyBody(w, r); err != nil {
+		return err
+	}
 	id := r.PathValue("job_id")
 	if id == "" {
 		return apierr.New(404, "not_found")
@@ -806,6 +804,9 @@ func (s *Server) adminGC(w http.ResponseWriter, r *http.Request) error {
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
+	if err := requireEmptyBody(w, r); err != nil {
+		return err
+	}
 	if err := s.acquire(w, "gc", servicePrincipal); err != nil {
 		return err
 	}
@@ -816,5 +817,3 @@ func (s *Server) adminGC(w http.ResponseWriter, r *http.Request) error {
 	s.writeJSON(w, http.StatusOK, gcResponse{Result: result})
 	return nil
 }
-
-var _ = strconv.Itoa

@@ -289,7 +289,9 @@ invalid_notification_path`. Absent is stored as SQL NULL.
   otherwise); recipient arrays are rejected on `POST /threads`. Group-less root
   threads accept only explicit `managed`/`plaintext` matching the root. The
   root id survives root purge and is retained in thread metadata; replies
-  remain readable via derived protection.
+  remain readable via derived protection. `GET /threads/{id}/participants`
+  serves standalone threads only; group-bound threads return `400
+  invalid_request` and use the group membership directory.
 - **Read matrices:** group/thread reads require `group_scope`; `member` sees
   groups where the caller has an active membership and reads only own-app
   resources; `all` (admin read-only) sees all groups in the verified source app
@@ -341,10 +343,10 @@ Notification semantics are recipient-controlled (P9) and metadata-only
   verified address/SMTP disabled produce internal skipped reasons. These
   suppressions are visible only to the service/workers and are never exposed to
   senders or in outbox views.
-- The rendered email contains only sender display snapshot (sanitized and
+- The rendered email contains only the sender display snapshot (sanitized and
   truncated), bounded group display name, thread catalog label only (never root
-  subject/title), message timestamp/context, and a safe link. It never includes
-  content, `actionUrl`, envelope/ciphertext, or root subject in any protection
+  subject/title), and a safe link. It never includes content, `actionUrl`,
+  envelope/ciphertext, message identifiers, or root subject in any protection
   mode. The link is built at claim time from the current canonical
   `PUBLIC_ORIGIN` plus optional stored `notificationPath`; absent path uses the
   origin root without a trailing slash. Long links fold safely in plain text.
@@ -444,8 +446,9 @@ afterward. There are **36** definitions (replace keys through
 | Email | `verification_resend_cooldown_seconds=60`, `email_max_attempts=5`, `email_backoff_base_seconds=30`, `email_backoff_max_seconds=3600`, `email_global_per_minute=60`, `email_per_recipient_per_hour=20` |
 | Groups/audiences | `max_group_members=100000`, `max_group_recipients=100000`, `max_group_batch_recipients=1000`, `max_sync_recipients=1000`, `fanout_batch_size=1000`, `fanout_max_attempts=5`, `fanout_retry_base_seconds=30`, `fanout_retry_max_seconds=3600`, `fanout_max_pending_deliveries=1000000`, `fanout_max_pending_jobs_per_principal=10`, `max_open_audiences_per_principal=4` |
 
-Settings require the service token (`MESSAGE_API_TOKEN`), are validated against
-each definition's min/max (`invalid_setting` for unknown/invalid), and are
+Settings require the service token (`MESSAGE_API_TOKEN`), are validated as
+integers against each definition's min/max (`invalid_setting` for
+unknown/invalid values, including fractional numbers and strings), and are
 updateable only through the admin API. Rate limits key on the verified
 principal (`user:<auth_sub>` or `service:<source_app>`), never client IP;
 verification resend cooldown uses auth_sub.
@@ -487,8 +490,9 @@ Run on a host with the updated submodule and deployment files:
    `npm run config:check` must pass and Compose must forward
    `MESSAGE_CONTENT_KEY` only to the app service (use a redacted presence check,
    never print raw Compose config).
-2. Build/test Go: `gofmt -w`, `go vet ./...`, `go test ./...`, `go build ./...`
-   in both `message-server` and `auth-server`.
+2. Build/test Go in both `message-server` and `auth-server`: `gofmt -w`,
+   `go vet ./...`, `staticcheck ./...` (must pass clean), `go test ./...`, and
+   `go build ./...`.
 3. Stop the deployment; wipe `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR`
    (destructive per the reset above); delete all `auth_sub`-keyed app rows or
    reset the app DB; redeploy matching images and run the seed; verify auth
