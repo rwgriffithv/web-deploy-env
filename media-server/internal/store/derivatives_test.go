@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -27,103 +26,44 @@ func admitVideo(t *testing.T, db *Store, blobID, assetID string, limit int, tran
 	})
 }
 
-func TestOpenValidatesCurrentTableShapeWithoutVersionTracking(t *testing.T) {
-	dir := t.TempDir()
-
-	// A fresh database initializes the current schema and leaves user_version
-	// untouched because the media store no longer tracks schema versions.
-	freshPath := filepath.Join(dir, "fresh.db")
-	fresh, err := Open(freshPath)
-	if err != nil {
-		t.Fatalf("fresh open: %v", err)
-	}
-	var version int
-	if err := fresh.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != 0 {
-		t.Fatalf("fresh user_version = %d, want 0", version)
-	}
-	tables := map[string]bool{}
-	rows, err := fresh.db.Query(
-		`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+func TestOpenInitializesCurrentSchemaIdempotently(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fresh.db")
+	for attempt := range 2 {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("open %d: %v", attempt, err)
+		}
+		rows, err := s.db.Query(
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
+		)
+		if err != nil {
 			t.Fatal(err)
 		}
-		tables[name] = true
-	}
-	_ = rows.Close()
-	if !tables["upload_sessions"] || tables["upload_grants"] {
-		t.Fatalf("fresh tables = %v", tables)
-	}
-	if err := fresh.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// A current-shape database is accepted even if user_version contains an
-	// unrelated value: the guard validates tables, not a version number.
-	raw, err := sql.Open("sqlite", "file:"+freshPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec("PRAGMA user_version = 99"); err != nil {
-		t.Fatal(err)
-	}
-	if err := raw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := Open(freshPath)
-	if err != nil {
-		t.Fatalf("current-shape reopen: %v", err)
-	}
-	_ = reopened.Close()
-
-	// Old grant tables are rejected with the fresh-data error.
-	oldPath := filepath.Join(dir, "old.db")
-	raw, err = sql.Open("sqlite", "file:"+oldPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec("CREATE TABLE upload_grants (jti TEXT PRIMARY KEY)"); err != nil {
-		t.Fatal(err)
-	}
-	_ = raw.Close()
-	if _, err := Open(oldPath); !errors.Is(err, ErrIncompatibleSchema) {
-		t.Fatalf("old shape error = %v", err)
-	}
-
-	// A missing required table is rejected.
-	missingPath := filepath.Join(dir, "missing.db")
-	missing, err := Open(missingPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := missing.db.Exec("DROP TABLE upload_sessions"); err != nil {
-		t.Fatal(err)
-	}
-	_ = missing.Close()
-	if _, err := Open(missingPath); !errors.Is(err, ErrIncompatibleSchema) {
-		t.Fatalf("missing table error = %v", err)
-	}
-
-	// An unexpected extra user table is rejected.
-	extraPath := filepath.Join(dir, "extra.db")
-	extra, err := Open(extraPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := extra.db.Exec("CREATE TABLE upload_grants (jti TEXT PRIMARY KEY)"); err != nil {
-		t.Fatal(err)
-	}
-	_ = extra.Close()
-	if _, err := Open(extraPath); !errors.Is(err, ErrIncompatibleSchema) {
-		t.Fatalf("extra table error = %v", err)
+		tables := map[string]bool{}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			tables[name] = true
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{
+			"asset_refs", "assets", "blobs", "derivatives",
+			"file_deletions", "settings", "upload_sessions",
+		} {
+			if !tables[name] {
+				t.Fatalf("open %d missing table %s: %v", attempt, name, tables)
+			}
+		}
+		if len(tables) != 7 {
+			t.Fatalf("open %d tables = %v", attempt, tables)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

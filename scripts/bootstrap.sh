@@ -195,7 +195,7 @@ SPEECH_ENV_FILE="${PROJECT_DIR}/.env.speech"
 MESSAGE_ENV_FILE="${PROJECT_DIR}/.env.message"
 
 # Real env files are provisioned from the authoritative examples on first run.
-# Existing files are never overwritten, blanked, or merged.
+# Existing files are never overwritten, modified, merged, or migrated.
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.example" "$ENV_FILE"
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.app.example" "$APP_ENV_FILE"
 init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.seed.example" "$SEED_ENV_FILE"

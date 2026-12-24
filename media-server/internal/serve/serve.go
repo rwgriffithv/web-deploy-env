@@ -19,7 +19,7 @@ type Options struct {
 }
 
 // contentTypeForExt maps stored extensions to their serving type. GIF is
-// intentionally absent: the media service rejects it as a legacy format (see
+// intentionally absent: the media service rejects it (see
 // docs/media-server.md, "Security model").
 func contentTypeForExt(ext string) string {
 	switch ext {

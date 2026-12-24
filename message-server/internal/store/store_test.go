@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"errors"
 	"path/filepath"
@@ -60,18 +59,11 @@ func serviceSendInput(t *testing.T, recipients []string, key string, now int64) 
 	}
 }
 
-func TestSchemaShapeAndFreshDataGuard(t *testing.T) {
+func TestSchemaIsCurrentShape(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "message.db")
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
-	}
-	var version int
-	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	if version != SchemaVersion || SchemaVersion != 1 {
-		t.Fatalf("user_version = %d, want 1", version)
 	}
 	var journal string
 	if err := s.db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != "wal" {
@@ -97,7 +89,12 @@ func TestSchemaShapeAndFreshDataGuard(t *testing.T) {
 	if len(seen) != 14 {
 		t.Fatalf("table count = %d, want 14: %v", len(seen), seen)
 	}
-	for _, table := range expectedTables {
+	for _, table := range []string{
+		"audience_entries", "audiences", "deliveries", "email_addresses",
+		"email_jobs", "email_preferences", "fanout_jobs", "group_memberships",
+		"groups", "idempotency_tombstones", "messages", "settings",
+		"thread_members", "threads",
+	} {
 		ddl, ok := seen[table]
 		if !ok {
 			t.Fatalf("missing table %s", table)
@@ -150,45 +147,17 @@ func TestSchemaShapeAndFreshDataGuard(t *testing.T) {
 			t.Fatalf("malformed insert %d accepted: %s", i, statement)
 		}
 	}
-	_ = s.Close()
-
-	badVersionPath := filepath.Join(t.TempDir(), "v2.db")
-	raw, err := sql.Open("sqlite", badVersionPath)
-	if err != nil {
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := raw.Exec("PRAGMA user_version = 2"); err != nil {
-		t.Fatal(err)
-	}
-	_ = raw.Close()
-	if _, err := Open(badVersionPath); err == nil || !strings.Contains(err.Error(), "delete and recreate") {
-		t.Fatalf("wrong user_version error = %v", err)
 	}
 
-	extraPath := filepath.Join(t.TempDir(), "extra.db")
-	s2, err := Open(extraPath)
+	// Reopening a current schema is idempotent.
+	reopened, err := Open(path)
 	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := s2.db.Exec(`CREATE TABLE stray (id TEXT)`); err != nil {
-		t.Fatal(err)
-	}
-	_ = s2.Close()
-	if _, err := Open(extraPath); err == nil || !strings.Contains(err.Error(), "delete and recreate") {
-		t.Fatalf("extra table error = %v", err)
-	}
-
-	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
-	legacy, err := sql.Open("sqlite", legacyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := legacy.Exec(`CREATE TABLE messages (id TEXT PRIMARY KEY)`); err != nil {
-		t.Fatal(err)
-	}
-	_ = legacy.Close()
-	if _, err := Open(legacyPath); err == nil || !strings.Contains(err.Error(), "delete and recreate") {
-		t.Fatalf("legacy table error = %v", err)
 	}
 }
 

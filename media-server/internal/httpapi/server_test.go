@@ -590,7 +590,7 @@ func TestContractMediaCoreEnvelopes(t *testing.T) {
 	assertReferenceObject(t, "listReferences.items[0].ref", rawObject(t, "listReferences.items[0].ref", item["ref"]))
 	assertMediaRowObject(t, "listReferences.items[0].asset", rawObject(t, "listReferences.items[0].asset", item["asset"]))
 
-	// The old HMAC issuance endpoints are gone, not aliased.
+	// The HMAC issuance endpoints are absent (no alias).
 	response, _ = e.api(t, http.MethodPost, "/media/api/v1/media/"+mediaID+"/sign", []byte(`{}`))
 	if response.StatusCode != http.StatusNotFound {
 		t.Fatalf("sign endpoint = %d, want 404", response.StatusCode)

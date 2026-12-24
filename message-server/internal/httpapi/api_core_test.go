@@ -387,7 +387,7 @@ func TestCredentialSeparationAndRenamedPurposes(t *testing.T) {
 		map[string]string{"Authorization": "Capability " + e.signRead("alice", "both")}, nil)
 	wantError(t, response, payload, 401, "unauthorized")
 
-	// Wrong capability purposes and old purpose names are invalid.
+	// Wrong capability purposes are invalid.
 	for _, token := range []string{
 		e.signRead("alice", "both"),
 		e.signAddress("alice"),

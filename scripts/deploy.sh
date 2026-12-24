@@ -39,6 +39,9 @@ source "${SCRIPT_DIR}/lib/docker.sh"
 # shellcheck source=lib/host-guard.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/host-guard.sh"
+# shellcheck source=lib/services.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/services.sh"
 
 # Anchor relative paths (.env, data/, backups/) to the parent project root even
 # when this script is invoked through a symlink or from another directory.
@@ -139,33 +142,30 @@ info "Using: ${compose_cmd[*]}"
 # Build
 ########################################
 
-# Data directories are bootstrap.sh's job (validated paths + ownership); apply
-# the same small, user-scoped validator here and fail fast instead of mounting
-# an unvalidated path.
-validate_data_dir_or_fail() {
-    local name="$1" value="$2"
-    validate_data_dir "$value" "$PROJECT_DIR" "$name"
-}
-if ! HOST_APP_DATA_DIR="$(validate_data_dir_or_fail HOST_APP_DATA_DIR "${HOST_APP_DATA_DIR:-./data/app}")"; then
-    fail "Refusing to use HOST_APP_DATA_DIR as a data directory."
-fi
-if ! HOST_MEDIA_DATA_DIR="$(validate_data_dir_or_fail HOST_MEDIA_DATA_DIR "${HOST_MEDIA_DATA_DIR:-./data/media}")"; then
-    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
-fi
-if ! HOST_AUTH_DATA_DIR="$(validate_data_dir_or_fail HOST_AUTH_DATA_DIR "${HOST_AUTH_DATA_DIR:-./data/auth}")"; then
-    fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
-fi
-if ! HOST_SPEECH_DATA_DIR="$(validate_data_dir_or_fail HOST_SPEECH_DATA_DIR "${HOST_SPEECH_DATA_DIR:-./data/speech}")"; then
-    fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
-fi
-if ! HOST_MESSAGE_DATA_DIR="$(validate_data_dir_or_fail HOST_MESSAGE_DATA_DIR "${HOST_MESSAGE_DATA_DIR:-./data/message}")"; then
-    fail "Refusing to use HOST_MESSAGE_DATA_DIR as a data directory."
-fi
+# The Compose service list is the current deployment shape. Only services in
+# the model own data directories and participate in seed startup.
+compose_services_output="$(compose_services "${compose_cmd[@]}")" \
+    || fail "Unable to read the Compose services from ${COMPOSE_FILE}."
 
-for dir in "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR" "$HOST_SPEECH_DATA_DIR" "$HOST_MESSAGE_DATA_DIR"; do
-    if [[ ! -d "$dir" ]]; then
-        fail "Data directory '$dir' does not exist. Run ./web-deploy-env/scripts/bootstrap.sh first."
+data_services=()
+while IFS= read -r service; do
+    [[ -n "$service" ]] || continue
+    data_services+=("$service")
+done <<<"$(present_data_services "$compose_services_output")"
+
+# Data directories are bootstrap.sh's job (validated paths + ownership); apply
+# the same small, user-scoped validator to every present data-owning service
+# and fail fast instead of mounting an unvalidated or missing path.
+for service in "${data_services[@]}"; do
+    data_dir_var="$(data_service_env_var "$service")"
+    data_dir_value="${!data_dir_var:-$(data_service_default_dir "$service")}"
+    if ! data_dir_resolved="$(validate_data_dir "$data_dir_value" "$PROJECT_DIR" "$data_dir_var")"; then
+        fail "Refusing to use ${data_dir_var} as a data directory."
     fi
+    if [[ ! -d "$data_dir_resolved" ]]; then
+        fail "Data directory '${data_dir_resolved}' for service '${service}' does not exist. Run ./web-deploy-env/scripts/bootstrap.sh first."
+    fi
+    printf -v "$data_dir_var" '%s' "$data_dir_resolved"
 done
 
 if [[ "$SKIP_BUILD" == true ]]; then
@@ -183,19 +183,22 @@ fi
 # Deploy
 ########################################
 
-# The template provides an optional one-shot seed service. Keep deploy.sh
-# compatible with projects that removed it: only take the service-first path
-# when the service exists in the composed model.
-seed_services="$("${compose_cmd[@]}" --profile seed config --services)"
-SEED_SERVICE=false
-if grep -qx seed <<<"$seed_services"; then
-    SEED_SERVICE=true
-fi
+# The template provides an optional one-shot seed service. When it is present,
+# start and health-wait only the backend services present in the current
+# deployment, then run the seed job before starting the long-running stack.
+if service_in_list seed "$compose_services_output"; then
+    seed_backends=()
+    for service in auth media speech message; do
+        if service_in_list "$service" "$compose_services_output"; then
+            seed_backends+=("$service")
+        fi
+    done
 
-if [[ "$SEED_SERVICE" == true ]]; then
-    info "Starting auth, media, speech, and message and waiting for them to become healthy..."
-    if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 300 auth media speech message; then
-        fail "Auth, media, speech, or message did not become healthy; the seed job was not run."
+    if (( ${#seed_backends[@]} > 0 )); then
+        info "Starting ${seed_backends[*]} and waiting for them to become healthy..."
+        if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 300 "${seed_backends[@]}"; then
+            fail "${seed_backends[*]} did not become healthy; the seed job was not run."
+        fi
     fi
 
     info "Initializing the configured account and capability contracts..."

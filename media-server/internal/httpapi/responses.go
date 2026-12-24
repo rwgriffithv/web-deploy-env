@@ -57,9 +57,8 @@ type manifestBatchResponse struct {
 	Items []derivatives.Manifest `json:"items"`
 }
 
-// storageStats keeps the historical wire names Media (referenced assets) and
-// Assets (total asset rows). The old variants count is replaced by derivative
-// status counts and ready derivative storage bytes.
+// storageStats exposes Media (referenced assets) and Assets (total asset rows)
+// counts plus derivative status counts and ready derivative storage bytes.
 type derivativeStorageStats struct {
 	Pending int   `json:"pending"`
 	Running int   `json:"running"`

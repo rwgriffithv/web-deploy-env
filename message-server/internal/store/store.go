@@ -8,23 +8,16 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-// SchemaVersion is the current message database shape. It is recorded in
-// PRAGMA user_version. A mismatch is a hard startup error: the service never
-// migrates an old database at runtime (migration-standards.md).
-const SchemaVersion = 1
-
 var schemaObjects = []string{
-	`CREATE TABLE messages (
+	`CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,
   source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
@@ -46,13 +39,13 @@ var schemaObjects = []string{
   CHECK (sender_kind <> 'service' OR sender_auth_sub IS NULL),
   CHECK (sender_kind <> 'service' OR sender_display_name IS NULL)
 ) STRICT`,
-	`CREATE UNIQUE INDEX uq_messages_idempotency ON messages(source_app, sender_principal, idempotency_key)`,
-	`CREATE INDEX idx_messages_sender_created ON messages(sender_principal, created_at, id)`,
-	`CREATE INDEX idx_messages_group_seq ON messages(group_id, seq)`,
-	`CREATE INDEX idx_messages_thread_seq ON messages(thread_id, seq)`,
-	`CREATE INDEX idx_messages_source_created ON messages(source_app, created_at, id)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_idempotency ON messages(source_app, sender_principal, idempotency_key)`,
+	`CREATE INDEX IF NOT EXISTS idx_messages_sender_created ON messages(sender_principal, created_at, id)`,
+	`CREATE INDEX IF NOT EXISTS idx_messages_group_seq ON messages(group_id, seq)`,
+	`CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq)`,
+	`CREATE INDEX IF NOT EXISTS idx_messages_source_created ON messages(source_app, created_at, id)`,
 
-	`CREATE TABLE idempotency_tombstones (
+	`CREATE TABLE IF NOT EXISTS idempotency_tombstones (
   source_app TEXT NOT NULL,
   sender_principal TEXT NOT NULL,
   idempotency_key TEXT NOT NULL,
@@ -62,9 +55,9 @@ var schemaObjects = []string{
   expires_at INTEGER NOT NULL,
   PRIMARY KEY (source_app, sender_principal, idempotency_key)
 ) STRICT`,
-	`CREATE INDEX idx_idempotency_tombstones_expires ON idempotency_tombstones(expires_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_idempotency_tombstones_expires ON idempotency_tombstones(expires_at)`,
 
-	`CREATE TABLE deliveries (
+	`CREATE TABLE IF NOT EXISTS deliveries (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -76,14 +69,14 @@ var schemaObjects = []string{
   created_at INTEGER NOT NULL CHECK (created_at >= 0),
   updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT`,
-	`CREATE UNIQUE INDEX uq_deliveries_message_recipient ON deliveries(message_id, recipient_auth_sub)`,
-	`CREATE INDEX idx_deliveries_recipient_state_created ON deliveries(recipient_auth_sub, state, created_at, id)`,
-	`CREATE INDEX idx_deliveries_recipient_seq ON deliveries(recipient_auth_sub, seq)`,
-	`CREATE INDEX idx_deliveries_recipient_message ON deliveries(recipient_auth_sub, message_id)`,
-	`CREATE INDEX idx_deliveries_message_seq ON deliveries(message_id, seq)`,
-	`CREATE INDEX idx_deliveries_message_state_deleted ON deliveries(message_id, state, deleted_at)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS uq_deliveries_message_recipient ON deliveries(message_id, recipient_auth_sub)`,
+	`CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_state_created ON deliveries(recipient_auth_sub, state, created_at, id)`,
+	`CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_seq ON deliveries(recipient_auth_sub, seq)`,
+	`CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_message ON deliveries(recipient_auth_sub, message_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_deliveries_message_seq ON deliveries(message_id, seq)`,
+	`CREATE INDEX IF NOT EXISTS idx_deliveries_message_state_deleted ON deliveries(message_id, state, deleted_at)`,
 
-	`CREATE TABLE email_jobs (
+	`CREATE TABLE IF NOT EXISTS email_jobs (
   id TEXT PRIMARY KEY,
   purpose TEXT NOT NULL CHECK (purpose IN ('verification','notification')),
   auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
@@ -103,11 +96,11 @@ var schemaObjects = []string{
   CHECK (purpose <> 'notification' OR delivery_id IS NOT NULL),
   CHECK (purpose <> 'verification' OR delivery_id IS NULL)
 ) STRICT`,
-	`CREATE INDEX idx_email_jobs_state_next ON email_jobs(state, next_attempt_at)`,
-	`CREATE INDEX idx_email_jobs_auth_sub ON email_jobs(auth_sub)`,
-	`CREATE UNIQUE INDEX uq_email_jobs_notification_delivery ON email_jobs(delivery_id) WHERE delivery_id IS NOT NULL`,
+	`CREATE INDEX IF NOT EXISTS idx_email_jobs_state_next ON email_jobs(state, next_attempt_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_email_jobs_auth_sub ON email_jobs(auth_sub)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS uq_email_jobs_notification_delivery ON email_jobs(delivery_id) WHERE delivery_id IS NOT NULL`,
 
-	`CREATE TABLE email_addresses (
+	`CREATE TABLE IF NOT EXISTS email_addresses (
   auth_sub TEXT PRIMARY KEY,
   address TEXT NOT NULL COLLATE NOCASE CHECK (length(address) BETWEEN 3 AND 254),
   verified_at INTEGER,
@@ -118,7 +111,7 @@ var schemaObjects = []string{
   updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT`,
 
-	`CREATE TABLE email_preferences (
+	`CREATE TABLE IF NOT EXISTS email_preferences (
   auth_sub TEXT PRIMARY KEY CHECK (length(auth_sub) BETWEEN 1 AND 128),
   notify_direct INTEGER NOT NULL DEFAULT 1 CHECK (notify_direct IN (0, 1)),
   notify_group INTEGER NOT NULL DEFAULT 1 CHECK (notify_group IN (0, 1)),
@@ -129,13 +122,13 @@ var schemaObjects = []string{
   updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT`,
 
-	`CREATE TABLE settings (
+	`CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT`,
 
-	`CREATE TABLE groups (
+	`CREATE TABLE IF NOT EXISTS groups (
   id TEXT PRIMARY KEY,
   source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
   label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 64 AND substr(label, 1, 1) GLOB '[a-z]' AND label NOT GLOB '*[^a-z0-9._-]*'),
@@ -155,10 +148,10 @@ var schemaObjects = []string{
   CHECK ((kind = 'direct' AND label = 'direct') OR (kind IN ('list','room') AND label <> 'direct')),
   CHECK ((client_key IS NULL AND client_request_hash IS NULL) OR (client_key IS NOT NULL AND client_request_hash IS NOT NULL))
 ) STRICT`,
-	`CREATE UNIQUE INDEX uq_groups_source_creator_client ON groups(source_app, created_by_auth_sub, client_key) WHERE client_key IS NOT NULL`,
-	`CREATE INDEX idx_groups_source_created ON groups(source_app, created_at, id)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS uq_groups_source_creator_client ON groups(source_app, created_by_auth_sub, client_key) WHERE client_key IS NOT NULL`,
+	`CREATE INDEX IF NOT EXISTS idx_groups_source_created ON groups(source_app, created_at, id)`,
 
-	`CREATE TABLE group_memberships (
+	`CREATE TABLE IF NOT EXISTS group_memberships (
   group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
   auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
   role TEXT NOT NULL CHECK (role IN ('owner','member')),
@@ -170,10 +163,10 @@ var schemaObjects = []string{
   PRIMARY KEY (group_id, auth_sub, added_version),
   CHECK ((removed_version IS NULL AND removed_at IS NULL) OR (removed_version IS NOT NULL AND removed_at IS NOT NULL AND removed_at >= added_at))
 ) STRICT`,
-	`CREATE UNIQUE INDEX uq_group_memberships_active ON group_memberships(group_id, auth_sub) WHERE removed_version IS NULL`,
-	`CREATE INDEX idx_group_memberships_snapshot ON group_memberships(group_id, auth_sub, added_version, removed_version)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS uq_group_memberships_active ON group_memberships(group_id, auth_sub) WHERE removed_version IS NULL`,
+	`CREATE INDEX IF NOT EXISTS idx_group_memberships_snapshot ON group_memberships(group_id, auth_sub, added_version, removed_version)`,
 
-	`CREATE TABLE threads (
+	`CREATE TABLE IF NOT EXISTS threads (
   id TEXT PRIMARY KEY,
   source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
   group_id TEXT REFERENCES groups(id) ON DELETE RESTRICT,
@@ -183,19 +176,19 @@ var schemaObjects = []string{
   created_at INTEGER NOT NULL CHECK (created_at >= 0),
   updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT`,
-	`CREATE INDEX idx_threads_group_created ON threads(group_id, created_at, id)`,
-	`CREATE INDEX idx_threads_source_created ON threads(source_app, created_at, id)`,
+	`CREATE INDEX IF NOT EXISTS idx_threads_group_created ON threads(group_id, created_at, id)`,
+	`CREATE INDEX IF NOT EXISTS idx_threads_source_created ON threads(source_app, created_at, id)`,
 
-	`CREATE TABLE thread_members (
+	`CREATE TABLE IF NOT EXISTS thread_members (
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
   added_at INTEGER NOT NULL,
   added_by_auth_sub TEXT NOT NULL CHECK (length(added_by_auth_sub) BETWEEN 1 AND 128),
   PRIMARY KEY (thread_id, auth_sub)
 ) STRICT`,
-	`CREATE INDEX idx_thread_members_auth_thread ON thread_members(auth_sub, thread_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_thread_members_auth_thread ON thread_members(auth_sub, thread_id)`,
 
-	`CREATE TABLE audiences (
+	`CREATE TABLE IF NOT EXISTS audiences (
   id TEXT PRIMARY KEY,
   source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
   client_key TEXT CHECK (client_key IS NULL OR length(client_key) BETWEEN 1 AND 128),
@@ -247,19 +240,19 @@ var schemaObjects = []string{
       ))
   )
 ) STRICT`,
-	`CREATE UNIQUE INDEX uq_audiences_source_creator_client ON audiences(source_app, created_by_auth_sub, client_key) WHERE client_key IS NOT NULL`,
-	`CREATE INDEX idx_audiences_group ON audiences(group_id) WHERE group_id IS NOT NULL`,
-	`CREATE INDEX idx_audiences_state_updated ON audiences(state, updated_at)`,
-	`CREATE INDEX idx_audiences_creator_state ON audiences(source_app, created_by_auth_sub, state)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS uq_audiences_source_creator_client ON audiences(source_app, created_by_auth_sub, client_key) WHERE client_key IS NOT NULL`,
+	`CREATE INDEX IF NOT EXISTS idx_audiences_group ON audiences(group_id) WHERE group_id IS NOT NULL`,
+	`CREATE INDEX IF NOT EXISTS idx_audiences_state_updated ON audiences(state, updated_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_audiences_creator_state ON audiences(source_app, created_by_auth_sub, state)`,
 
-	`CREATE TABLE audience_entries (
+	`CREATE TABLE IF NOT EXISTS audience_entries (
   audience_id TEXT NOT NULL REFERENCES audiences(id) ON DELETE CASCADE,
   auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
   added_at INTEGER NOT NULL,
   PRIMARY KEY (audience_id, auth_sub)
 ) STRICT`,
 
-	`CREATE TABLE fanout_jobs (
+	`CREATE TABLE IF NOT EXISTS fanout_jobs (
   message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
   audience_id TEXT NOT NULL UNIQUE REFERENCES audiences(id) ON DELETE RESTRICT,
   cursor_auth_sub TEXT CHECK (cursor_auth_sub IS NULL OR length(cursor_auth_sub) BETWEEN 1 AND 128),
@@ -275,28 +268,11 @@ var schemaObjects = []string{
   failed_at INTEGER,
   completed_at INTEGER
 ) STRICT`,
-	`CREATE INDEX idx_fanout_jobs_state_next ON fanout_jobs(state, next_attempt_at)`,
-	`CREATE INDEX idx_fanout_jobs_created ON fanout_jobs(created_at, message_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_fanout_jobs_state_next ON fanout_jobs(state, next_attempt_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_fanout_jobs_created ON fanout_jobs(created_at, message_id)`,
 }
 
 var schema = strings.Join(schemaObjects, ";\n") + ";\n"
-
-var expectedTables = []string{
-	"audience_entries",
-	"audiences",
-	"deliveries",
-	"email_addresses",
-	"email_jobs",
-	"email_preferences",
-	"fanout_jobs",
-	"group_memberships",
-	"groups",
-	"idempotency_tombstones",
-	"messages",
-	"settings",
-	"thread_members",
-	"threads",
-}
 
 // Domain errors mapped to the documented HTTP error codes by httpapi.
 var (
@@ -328,8 +304,8 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open creates the current schema on an empty database and rejects any other
-// version or table shape. It never upgrades or repairs an old database.
+// Open opens SQLite and initializes absent tables and indexes for the current
+// schema.
 func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, err
@@ -358,170 +334,9 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-func tableSet(db *sql.DB) (map[string]bool, error) {
-	rows, err := db.Query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	found := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		found[name] = true
-	}
-	return found, rows.Err()
-}
-
-func validateTableSet(found map[string]bool) error {
-	want := append([]string(nil), expectedTables...)
-	got := make([]string, 0, len(found))
-	for name := range found {
-		got = append(got, name)
-	}
-	sort.Strings(want)
-	sort.Strings(got)
-	if strings.Join(want, ",") != strings.Join(got, ",") {
-		return fmt.Errorf(
-			"message database tables [%s] do not match this release [%s]; delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
-			strings.Join(got, ", "), strings.Join(want, ", "),
-		)
-	}
-	return nil
-}
-
-func normalizeSQL(sql string) string {
-	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(sql))), " ")
-}
-
-func schemaObjectKey(ddl string) (string, error) {
-	fields := strings.Fields(ddl)
-	if len(fields) < 3 || !strings.EqualFold(fields[0], "CREATE") {
-		return "", fmt.Errorf("unrecognized schema statement")
-	}
-	index := 1
-	kind := ""
-	if strings.EqualFold(fields[index], "UNIQUE") {
-		index++
-	}
-	if index+1 >= len(fields) {
-		return "", fmt.Errorf("unrecognized schema statement")
-	}
-	switch strings.ToUpper(fields[index]) {
-	case "TABLE":
-		kind = "table"
-	case "INDEX":
-		kind = "index"
-	default:
-		return "", fmt.Errorf("unrecognized schema statement")
-	}
-	name := strings.Trim(fields[index+1], "`\"")
-	return kind + ":" + name, nil
-}
-
-func expectedSchemaObjects() (map[string]string, error) {
-	out := map[string]string{}
-	for _, ddl := range schemaObjects {
-		key, err := schemaObjectKey(ddl)
-		if err != nil {
-			return nil, err
-		}
-		out[key] = normalizeSQL(ddl)
-	}
-	return out, nil
-}
-
-func validateSchemaShape(db *sql.DB) error {
-	expected, err := expectedSchemaObjects()
-	if err != nil {
-		return err
-	}
-	rows, err := db.Query(
-		`SELECT type, name, COALESCE(sql, '') FROM sqlite_master
-		 WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY type, name`,
-	)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-	seen := map[string]bool{}
-	for rows.Next() {
-		var objectType, name, ddl string
-		if err := rows.Scan(&objectType, &name, &ddl); err != nil {
-			return err
-		}
-		key := objectType + ":" + name
-		seen[key] = true
-		want, ok := expected[key]
-		if !ok {
-			return fmt.Errorf(
-				"message database contains unexpected %s %q; delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
-				objectType, name,
-			)
-		}
-		if normalizeSQL(ddl) != want {
-			return fmt.Errorf(
-				"message database %s %q does not match this release; delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
-				objectType, name,
-			)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for key := range expected {
-		if !seen[key] {
-			parts := strings.SplitN(key, ":", 2)
-			return fmt.Errorf(
-				"message database is missing %s %q; delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
-				parts[0], parts[1],
-			)
-		}
-	}
-	return nil
-}
-
 func initSchema(db *sql.DB) error {
-	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	var tables int
-	if err := db.QueryRow(
-		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-	).Scan(&tables); err != nil {
-		return err
-	}
-	if version == 0 && tables == 0 {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback() }()
-		if _, err := tx.Exec(schema); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}
-	if version != SchemaVersion {
-		return fmt.Errorf(
-			"message database schema version %d is incompatible with this release (%d); delete and recreate the message data directory (destructive reset; no backup or migration path; see docs/message-server.md)",
-			version, SchemaVersion,
-		)
-	}
-	found, err := tableSet(db)
-	if err != nil {
-		return err
-	}
-	if err := validateTableSet(found); err != nil {
-		return err
-	}
-	return validateSchemaShape(db)
+	_, err := db.Exec(schema)
+	return err
 }
 
 func (s *Store) Close() error {

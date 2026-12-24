@@ -83,7 +83,7 @@ type Store struct {
 // caps holds deployment-enforced upper bounds (e.g. max_upload_mb from
 // MEDIA_MAX_UPLOAD_MB). Caps apply to both seeds and loaded rows, but the
 // stored row itself is never rewritten: the effective value is bounded in
-// memory so lowering an environment cap takes effect without a migration.
+// memory so lowering an environment cap takes effect immediately.
 func New(ctx context.Context, db *store.Store, caps map[string]int, seeds map[string]string) (*Store, error) {
 	s := &Store{db: db, caps: caps, values: map[string]int{}}
 	for _, def := range definitions {

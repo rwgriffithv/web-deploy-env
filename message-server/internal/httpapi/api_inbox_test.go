@@ -442,7 +442,7 @@ func TestSenderRetryAdminReadOnlyAndFanoutDiscovery(t *testing.T) {
 		t.Fatalf("fail job = %q, %v", state, err)
 	}
 
-	// Service token and removed admin retry routes are 404.
+	// Service-token-only admin retry routes are 404.
 	for _, path := range []string{
 		"/message/api/v1/admin/fanout/" + messageID + "/retry",
 		"/message/api/v1/outbox/" + messageID + "/fanout/retry",
@@ -590,7 +590,7 @@ func TestSenderRetryServiceSenderIsNotRetryable(t *testing.T) {
 	messageID := sent["message"].(map[string]any)["id"].(string)
 	// Service sends are complete explicit fanout jobs; even though no sender
 	// capability can match sender_principal service:sys-app, a capability for
-	// alice must get 404, and the old admin route is absent.
+	// alice must get 404, and the admin retry route is absent.
 	response, payload := e.capability(t, http.MethodPost,
 		"/message/api/v1/outbox/"+messageID+"/fanout/retry", e.signRead("alice", "both"), nil)
 	wantError(t, response, payload, 404, "not_found")

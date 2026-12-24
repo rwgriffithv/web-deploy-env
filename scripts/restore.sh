@@ -27,6 +27,9 @@ source "${SCRIPT_DIR}/lib/deployment-name.sh"
 # shellcheck source=lib/data-dir.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/data-dir.sh"
+# shellcheck source=lib/services.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/services.sh"
 
 # Anchor relative paths (.env, data/, backups/) to the parent project root even
 # when this script is invoked through a symlink or from another directory.
@@ -69,8 +72,10 @@ $BACKUP_DIR/db_backup_*.tar.gz is used.
 
 The script requires Docker (to prove the deployment is stopped), requires the
 backup's .sha256 checksum, and refuses to run while the deployment has running
-containers. Each configured data directory must be absent or empty. Stop the
-deployment and move the old data aside before restoring.
+containers. The backup must contain the data paths for the data-owning services
+present in the current Compose model, and each of those target directories must
+be absent or empty. Stop the deployment and move the old data aside before
+restoring.
 
 Options:
   --yes, -y   Do not prompt for confirmation
@@ -160,29 +165,47 @@ check_empty() {
     fi
 }
 
-# Apply the same small, user-scoped data-dir rule before copying or chmodding.
-validate_or_fail() {
-    local name="$1" value="$2"
-    validate_data_dir "$value" "$PROJECT_DIR" "$name"
-}
-if ! HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"; then
-    fail "Refusing to use HOST_APP_DATA_DIR as a data directory."
+docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
+export DEPLOYMENT_NAME
+
+COMPOSE_FILE="${PROJECT_DIR}/docker-compose.yml"
+ENV_FILE="${PROJECT_DIR}/.env"
+[[ -f "$COMPOSE_FILE" ]] || fail "Missing ${COMPOSE_FILE}. Run ./web-deploy-env/scripts/bootstrap.sh first."
+compose_cmd=(
+    docker compose
+    -p "$DEPLOYMENT_NAME"
+    -f "$COMPOSE_FILE"
+    --project-directory "$PROJECT_DIR"
+)
+if [[ -f "$ENV_FILE" ]]; then
+    compose_cmd+=(--env-file "$ENV_FILE")
 fi
-if ! HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"; then
-    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
-fi
-if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"; then
-    fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
-fi
-if ! HOST_SPEECH_DATA_DIR="$(validate_or_fail HOST_SPEECH_DATA_DIR "$HOST_SPEECH_DATA_DIR")"; then
-    fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
-fi
-if ! HOST_MESSAGE_DATA_DIR="$(validate_or_fail HOST_MESSAGE_DATA_DIR "$HOST_MESSAGE_DATA_DIR")"; then
-    fail "Refusing to use HOST_MESSAGE_DATA_DIR as a data directory."
-fi
-check_empty "$HOST_APP_DATA_DIR" "HOST_APP_DATA_DIR"
-check_empty "$HOST_MEDIA_DATA_DIR" "HOST_MEDIA_DATA_DIR"
-check_empty "$HOST_AUTH_DATA_DIR" "HOST_AUTH_DATA_DIR"
+
+compose_services_output="$(compose_services "${compose_cmd[@]}")" \
+    || fail "Unable to read the Compose services from ${COMPOSE_FILE}."
+
+data_services=()
+while IFS= read -r service; do
+    [[ -n "$service" ]] || continue
+    data_services+=("$service")
+done <<<"$(present_data_services "$compose_services_output")"
+(( ${#data_services[@]} > 0 )) \
+    || fail "The Compose model defines no data-owning services (app, media, auth, speech, message)."
+
+# Apply the same small, user-scoped data-dir rule before copying or chmodding,
+# and require the target directory for every present data-owning service to be
+# absent or empty.
+declare -A SERVICE_DIRS=()
+for service in "${data_services[@]}"; do
+    data_dir_var="$(data_service_env_var "$service")"
+    data_dir_value="${!data_dir_var:-$(data_service_default_dir "$service")}"
+    if ! data_dir_resolved="$(validate_data_dir "$data_dir_value" "$PROJECT_DIR" "$data_dir_var")"; then
+        fail "Refusing to use ${data_dir_var} as a data directory."
+    fi
+    printf -v "$data_dir_var" '%s' "$data_dir_resolved"
+    SERVICE_DIRS[$service]="$data_dir_resolved"
+    check_empty "$data_dir_resolved" "$data_dir_var"
+done
 
 ########################################
 # Extract and restore
@@ -207,33 +230,23 @@ rm -f "$STAGING_DIR/.entries"
 log "Extracting $BACKUP_FILE..."
 tar -xzf "$BACKUP_FILE" -C "$STAGING_DIR"
 
-for path in data/app data/media data/auth; do
-    [[ -d "$STAGING_DIR/$path" ]] || fail "Backup is missing '$path'."
+for service in "${data_services[@]}"; do
+    [[ -d "$STAGING_DIR/data/$service" ]] \
+        || fail "Backup is missing 'data/${service}' required by the current Compose service set."
 done
-HAS_SPEECH=false
-if [[ -d "$STAGING_DIR/data/speech" ]]; then
-    HAS_SPEECH=true
-    check_empty "$HOST_SPEECH_DATA_DIR" "HOST_SPEECH_DATA_DIR"
-else
-    warn "Backup has no data/speech; skipping speech config restore."
-fi
-HAS_MESSAGE=false
-if [[ -d "$STAGING_DIR/data/message" ]]; then
-    HAS_MESSAGE=true
-    check_empty "$HOST_MESSAGE_DATA_DIR" "HOST_MESSAGE_DATA_DIR"
-else
-    warn "Backup has no data/message; skipping message data restore."
-fi
+while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    name="$(basename "$entry")"
+    if [[ -z "${SERVICE_DIRS[$name]:-}" ]]; then
+        fail "Backup contains 'data/${name}', which is not part of the current Compose service set."
+    fi
+done < <(find "$STAGING_DIR/data" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
 
 if [[ "$ASSUME_YES" != true ]]; then
-    printf 'Restore %s into:\n  %s\n  %s\n  %s\n' \
-        "$BACKUP_FILE" "$HOST_APP_DATA_DIR" "$HOST_MEDIA_DATA_DIR" "$HOST_AUTH_DATA_DIR"
-    if [[ "$HAS_SPEECH" == true ]]; then
-        printf '  %s\n' "$HOST_SPEECH_DATA_DIR"
-    fi
-    if [[ "$HAS_MESSAGE" == true ]]; then
-        printf '  %s\n' "$HOST_MESSAGE_DATA_DIR"
-    fi
+    printf 'Restore %s into:\n' "$BACKUP_FILE"
+    for service in "${data_services[@]}"; do
+        printf '  %s\n' "${SERVICE_DIRS[$service]}"
+    done
     printf 'Continue? [y/N] '
     read -r reply || fail "No confirmation received; use --yes to run non-interactively."
     if [[ ! "$reply" =~ ^[Yy]$ ]]; then
@@ -266,22 +279,18 @@ restore_dir() {
 # Signing keys require 0700/0600; the generic data permissions would fail the
 # auth service's fail-closed key checks.
 secure_auth_keys() {
-    local key_dir="${HOST_AUTH_DATA_DIR}/keys"
+    local key_dir="${SERVICE_DIRS[auth]}/keys"
     [[ -d "$key_dir" ]] || return 0
     chmod 700 "$key_dir"
     find "$key_dir" -type f -exec chmod 600 {} +
 }
 
-restore_dir "$STAGING_DIR/data/app" "$HOST_APP_DATA_DIR" "app data"
-restore_dir "$STAGING_DIR/data/media" "$HOST_MEDIA_DATA_DIR" "media data"
-restore_dir "$STAGING_DIR/data/auth" "$HOST_AUTH_DATA_DIR" "auth data"
-if [[ "$HAS_SPEECH" == true ]]; then
-    restore_dir "$STAGING_DIR/data/speech" "$HOST_SPEECH_DATA_DIR" "speech config"
+for service in "${data_services[@]}"; do
+    restore_dir "$STAGING_DIR/data/$service" "${SERVICE_DIRS[$service]}" "${service} data"
+done
+if [[ -n "${SERVICE_DIRS[auth]:-}" ]]; then
+    secure_auth_keys
 fi
-if [[ "$HAS_MESSAGE" == true ]]; then
-    restore_dir "$STAGING_DIR/data/message" "$HOST_MESSAGE_DATA_DIR" "message data"
-fi
-secure_auth_keys
 
 integrity_check() {
     local db="$1" result
@@ -299,13 +308,14 @@ integrity_check() {
 
 log "Checking restored SQLite databases..."
 shopt -s nullglob
-restored_dbs=(
-    "$HOST_APP_DATA_DIR"/sqlite/*.db
-    "$HOST_MEDIA_DATA_DIR"/db/*.db
-    "$HOST_AUTH_DATA_DIR"/db/*.db
-    "$HOST_SPEECH_DATA_DIR"/db/*.db
-    "$HOST_MESSAGE_DATA_DIR"/db/*.db
-)
+restored_dbs=()
+for service in "${data_services[@]}"; do
+    if [[ "$service" == "app" ]]; then
+        restored_dbs+=("${SERVICE_DIRS[$service]}"/sqlite/*.db)
+    else
+        restored_dbs+=("${SERVICE_DIRS[$service]}"/db/*.db)
+    fi
+done
 shopt -u nullglob
 if (( ${#restored_dbs[@]} > 0 )); then
     for db in "${restored_dbs[@]}"; do

@@ -28,6 +28,8 @@ jobs:
         run: bash scripts/tests/docker_test.sh
       - name: Test Compose and script wiring
         run: bash scripts/tests/compose_test.sh
+      - name: Test lifecycle service-set contracts
+        run: bash scripts/tests/lifecycle_test.sh
 
   images:
     runs-on: ubuntu-latest

@@ -34,7 +34,7 @@ func TestOpenSelfInitializes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.Version != SchemaVersion || meta.SeededAt != "" {
+	if meta.SeededAt != "" {
 		t.Fatalf("schema meta = %+v", meta)
 	}
 	seeded, err := db.Seeded(ctx)
@@ -175,7 +175,7 @@ func TestSeedWithoutProfile(t *testing.T) {
 
 func TestSchemaMetaIsSingleRow(t *testing.T) {
 	db := openTest(t)
-	if _, err := db.db.Exec(`INSERT INTO schema_meta (id, version) VALUES (2, 1)`); err == nil {
+	if _, err := db.db.Exec(`INSERT INTO schema_meta (id) VALUES (2)`); err == nil {
 		t.Fatal("expected the single-row constraint to reject id 2")
 	}
 }

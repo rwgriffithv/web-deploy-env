@@ -36,8 +36,6 @@ const (
 	VisibilityPrivate Visibility = "private"
 )
 
-var ErrIncompatibleSchema = errors.New("incompatible media database schema")
-
 // BlobRow is immutable content metadata, keyed by the sha256 of the bytes.
 type BlobRow struct {
 	ID         string    `json:"id"`
@@ -294,53 +292,6 @@ func Open(dbPath string) (*Store, error) {
 		if _, err := db.Exec("PRAGMA " + pragma); err != nil {
 			_ = db.Close()
 			return nil, err
-		}
-	}
-	expectedTables := map[string]bool{
-		"blobs": true, "assets": true, "asset_refs": true, "derivatives": true,
-		"settings": true, "upload_sessions": true, "file_deletions": true,
-	}
-	rows, err := db.Query(
-		`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
-	)
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	tables := []string{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			_ = rows.Close()
-			_ = db.Close()
-			return nil, err
-		}
-		tables = append(tables, name)
-	}
-	if err := rows.Close(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if len(tables) > 0 {
-		compatible := len(tables) == len(expectedTables)
-		if compatible {
-			for _, table := range tables {
-				if !expectedTables[table] {
-					compatible = false
-					break
-				}
-			}
-		}
-		if !compatible {
-			_ = db.Close()
-			return nil, fmt.Errorf(
-				"%w: media database tables %v do not match the current schema (%d required tables); fresh media data required — wipe the media data directory and restart",
-				ErrIncompatibleSchema, tables, len(expectedTables),
-			)
 		}
 	}
 	if _, err := db.Exec(schema); err != nil {

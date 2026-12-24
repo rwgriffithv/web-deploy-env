@@ -15,13 +15,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// SchemaVersion is the current auth database shape. It is recorded in
-// PRAGMA user_version. A mismatch is a hard startup error: the service never
-// migrates an old database at runtime (migration-standards.md).
-const SchemaVersion = 1
-
+// schema is the current auth database shape, initialized with IF NOT EXISTS.
 const schema = `
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS users (
   sub TEXT PRIMARY KEY,
   username TEXT NOT NULL COLLATE NOCASE,
   banned_until INTEGER,
@@ -33,9 +29,9 @@ CREATE TABLE users (
   updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
   deleted_at INTEGER
 ) STRICT;
-CREATE UNIQUE INDEX uq_users_username ON users(username);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username ON users(username);
 
-CREATE TABLE clients (
+CREATE TABLE IF NOT EXISTS clients (
   client_id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('first_party', 'service')),
@@ -45,7 +41,7 @@ CREATE TABLE clients (
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
-CREATE TABLE client_secrets (
+CREATE TABLE IF NOT EXISTS client_secrets (
   id TEXT PRIMARY KEY,
   client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
   secret_hash TEXT NOT NULL UNIQUE,
@@ -53,15 +49,15 @@ CREATE TABLE client_secrets (
   expires_at INTEGER,
   revoked_at INTEGER
 ) STRICT;
-CREATE INDEX idx_client_secrets_client ON client_secrets(client_id);
+CREATE INDEX IF NOT EXISTS idx_client_secrets_client ON client_secrets(client_id);
 
-CREATE TABLE client_audiences (
+CREATE TABLE IF NOT EXISTS client_audiences (
   client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
   audience TEXT NOT NULL,
   PRIMARY KEY (client_id, audience)
 ) STRICT;
 
-CREATE TABLE client_scopes (
+CREATE TABLE IF NOT EXISTS client_scopes (
   client_id TEXT NOT NULL,
   audience TEXT NOT NULL,
   scope TEXT NOT NULL,
@@ -70,7 +66,7 @@ CREATE TABLE client_scopes (
     REFERENCES client_audiences(client_id, audience) ON DELETE CASCADE
 ) STRICT;
 
-CREATE TABLE sessions (
+CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
   token_hash TEXT NOT NULL UNIQUE,
@@ -84,11 +80,11 @@ CREATE TABLE sessions (
   user_agent TEXT,
   client_ip TEXT
 ) STRICT;
-CREATE INDEX idx_sessions_sub ON sessions(sub) WHERE revoked_at IS NULL;
-CREATE INDEX idx_sessions_absolute_expires ON sessions(absolute_expires_at);
-CREATE INDEX idx_sessions_idle_expires ON sessions(idle_expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_sub ON sessions(sub) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_absolute_expires ON sessions(absolute_expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_idle_expires ON sessions(idle_expires_at);
 
-CREATE TABLE account_tokens (
+CREATE TABLE IF NOT EXISTS account_tokens (
   jti TEXT PRIMARY KEY,
   sub TEXT NOT NULL REFERENCES users(sub) ON DELETE CASCADE,
   purpose TEXT NOT NULL,
@@ -97,9 +93,9 @@ CREATE TABLE account_tokens (
   consumed_at INTEGER,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
-CREATE INDEX idx_account_tokens_sub_purpose ON account_tokens(sub, purpose);
+CREATE INDEX IF NOT EXISTS idx_account_tokens_sub_purpose ON account_tokens(sub, purpose);
 
-CREATE TABLE audit_events (
+CREATE TABLE IF NOT EXISTS audit_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sub TEXT REFERENCES users(sub) ON DELETE SET NULL,
   type TEXT NOT NULL,
@@ -107,16 +103,16 @@ CREATE TABLE audit_events (
   ip TEXT,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
-CREATE INDEX idx_audit_events_sub_created ON audit_events(sub, created_at DESC);
-CREATE INDEX idx_audit_events_created ON audit_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_sub_created ON audit_events(sub, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_created ON audit_events(created_at DESC);
 
-CREATE TABLE settings (
+CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
-CREATE TABLE capability_purposes (
+CREATE TABLE IF NOT EXISTS capability_purposes (
   name TEXT PRIMARY KEY,
   audience TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
@@ -131,19 +127,19 @@ CREATE TABLE capability_purposes (
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
-CREATE TABLE capability_purpose_minters (
+CREATE TABLE IF NOT EXISTS capability_purpose_minters (
   purpose TEXT NOT NULL REFERENCES capability_purposes(name) ON DELETE CASCADE,
   client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
   PRIMARY KEY (purpose, client_id)
 ) STRICT;
 
-CREATE TABLE capability_purpose_session_minters (
+CREATE TABLE IF NOT EXISTS capability_purpose_session_minters (
   purpose TEXT NOT NULL REFERENCES capability_purposes(name) ON DELETE CASCADE,
   client_id TEXT NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
   PRIMARY KEY (purpose, client_id)
 ) STRICT;
 
-CREATE TABLE revoked_capabilities (
+CREATE TABLE IF NOT EXISTS revoked_capabilities (
   jti TEXT PRIMARY KEY,
   purpose TEXT NOT NULL,
   client_id TEXT NOT NULL,
@@ -152,7 +148,7 @@ CREATE TABLE revoked_capabilities (
   revoked_at INTEGER NOT NULL,
   reason TEXT
 ) STRICT;
-CREATE INDEX idx_revoked_capabilities_expires ON revoked_capabilities(expires_at);
+CREATE INDEX IF NOT EXISTS idx_revoked_capabilities_expires ON revoked_capabilities(expires_at);
 `
 
 func formatTimestamp(seconds int64) string {
@@ -263,43 +259,10 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// initSchema creates the current schema on an empty database and rejects any
-// other version. It never upgrades or repairs an old shape.
+// initSchema creates absent tables and indexes for the current schema.
 func initSchema(db *sql.DB) error {
-	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	var tables int
-	if err := db.QueryRow(
-		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-	).Scan(&tables); err != nil {
-		return err
-	}
-	if version == 0 && tables == 0 {
-		// Create the schema and stamp the version in one transaction. A crash
-		// between the two statements would otherwise leave current tables with
-		// version 0, which the next startup must reject as an unknown shape.
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback() }()
-		if _, err := tx.Exec(schema); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}
-	if version != SchemaVersion {
-		return fmt.Errorf(
-			"auth database schema version %d is incompatible with this release (%d); back up and recreate the auth data directory (see docs/auth-server.md)",
-			version, SchemaVersion,
-		)
-	}
-	return nil
+	_, err := db.Exec(schema)
+	return err
 }
 
 func (s *Store) Close() error {

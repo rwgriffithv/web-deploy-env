@@ -183,7 +183,7 @@ for pattern in 'HOST_MESSAGE_DATA_DIR' '\.env\.message' 'ensure_env_secret.*MESS
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done
 deploy="${ROOT}/scripts/deploy.sh"
-for pattern in 'HOST_MESSAGE_DATA_DIR' 'HOST_SPEECH_DATA_DIR' 'up -d --wait --wait-timeout 300 auth media speech message' 'DOMAIN is required to derive DEPLOYMENT_NAME'; do
+for pattern in 'lib/services\.sh' 'compose_services ' 'present_data_services ' 'service_in_list seed ' 'DOMAIN is required to derive DEPLOYMENT_NAME'; do
     assert_grep "$pattern" "$deploy" "scripts/deploy.sh"
 done
 for forbidden in 'REQUIRED_VARS' 'is_known_placeholder' 'Missing required environment variables' 'TUNNEL_TOKEN'; do
@@ -200,10 +200,18 @@ guarded="$(
 )"
 [[ "$guarded" == "\${DEPLOYMENT_NAME:?" ]] ||
     fail_test "primary Compose may use :? only for DEPLOYMENT_NAME, found: ${guarded:-none}"
+
+# Backup and restore derive the deployed data set from the Compose model via
+# the shared service-set helpers; behavior with full/subset service sets is
+# covered by scripts/tests/lifecycle_test.sh.
 for script in backup.sh restore.sh; do
-    for pattern in 'HOST_MESSAGE_DATA_DIR' 'data/message'; do
+    for pattern in 'lib/services\.sh' 'compose_services ' 'present_data_services '; do
         assert_grep "$pattern" "${ROOT}/scripts/${script}" "scripts/${script}"
     done
+done
+services_lib="${ROOT}/scripts/lib/services.sh"
+for service in app media auth speech message; do
+    assert_grep "${service}\)" "$services_lib" "scripts/lib/services.sh (${service})"
 done
 
 printf 'compose wiring tests passed\n'

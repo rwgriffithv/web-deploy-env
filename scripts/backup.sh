@@ -2,9 +2,10 @@
 #
 # scripts/backup.sh
 #
-# Creates a backup of the deployed web-app data.
+# Creates a backup of the deployed web-app data for the services in the
+# current Compose model.
 # For SQLite, uses `sqlite3 .backup` when available to avoid inconsistent copies.
-# Includes media and auth files and writes a SHA-256 checksum.
+# Writes a SHA-256 checksum.
 #
 set -euo pipefail
 
@@ -25,6 +26,9 @@ source "${SCRIPT_DIR}/lib/env.sh"
 # shellcheck source=lib/data-dir.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/data-dir.sh"
+# shellcheck source=lib/services.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/services.sh"
 
 # Anchor relative paths (.env, data/, backups/) to the parent project root even
 # when this script is invoked through a symlink or from another directory.
@@ -83,31 +87,45 @@ done
 # Pre-flight checks
 ########################################
 
-# The same small, user-scoped validator as bootstrap/deploy/restore: a backup
-# should not read or archive a path that a typo turned into the project root.
-validate_or_fail() {
-    local name="$1" value="$2"
-    validate_data_dir "$value" "$PROJECT_DIR" "$name"
-}
-if ! HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"; then
-    fail "Refusing to use HOST_APP_DATA_DIR as a data directory."
-fi
-if ! HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"; then
-    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
-fi
-if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"; then
-    fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
-fi
-if ! HOST_SPEECH_DATA_DIR="$(validate_or_fail HOST_SPEECH_DATA_DIR "$HOST_SPEECH_DATA_DIR")"; then
-    fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
-fi
-if ! HOST_MESSAGE_DATA_DIR="$(validate_or_fail HOST_MESSAGE_DATA_DIR "$HOST_MESSAGE_DATA_DIR")"; then
-    fail "Refusing to use HOST_MESSAGE_DATA_DIR as a data directory."
+COMPOSE_FILE="${PROJECT_DIR}/docker-compose.yml"
+ENV_FILE="${PROJECT_DIR}/.env"
+[[ -f "$COMPOSE_FILE" ]] || fail "Missing ${COMPOSE_FILE}. Run ./web-deploy-env/scripts/bootstrap.sh first."
+command -v docker >/dev/null 2>&1 || fail "Docker CLI is not available; it is required to read the Compose service set."
+docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
+
+compose_cmd=(
+    docker compose
+    -f "$COMPOSE_FILE"
+    --project-directory "$PROJECT_DIR"
+)
+if [[ -f "$ENV_FILE" ]]; then
+    compose_cmd+=(--env-file "$ENV_FILE")
 fi
 
-if [[ ! -d "$HOST_APP_DATA_DIR" && ! -d "$HOST_MEDIA_DATA_DIR" && ! -d "$HOST_AUTH_DATA_DIR" && ! -d "$HOST_SPEECH_DATA_DIR" && ! -d "$HOST_MESSAGE_DATA_DIR" ]]; then
-    fail "None of '$HOST_APP_DATA_DIR', '$HOST_MEDIA_DATA_DIR', '$HOST_AUTH_DATA_DIR', '$HOST_SPEECH_DATA_DIR', or '$HOST_MESSAGE_DATA_DIR' exists. Nothing to back up."
-fi
+compose_services_output="$(compose_services "${compose_cmd[@]}")" \
+    || fail "Unable to read the Compose services from ${COMPOSE_FILE}."
+
+data_services=()
+while IFS= read -r service; do
+    [[ -n "$service" ]] || continue
+    data_services+=("$service")
+done <<<"$(present_data_services "$compose_services_output")"
+(( ${#data_services[@]} > 0 )) \
+    || fail "The Compose model defines no data-owning services (app, media, auth, speech, message)."
+
+# Validate and require the data directory for every present data-owning
+# service. Missing directories for absent services are ignored.
+for service in "${data_services[@]}"; do
+    data_dir_var="$(data_service_env_var "$service")"
+    data_dir_value="${!data_dir_var:-$(data_service_default_dir "$service")}"
+    if ! data_dir_resolved="$(validate_data_dir "$data_dir_value" "$PROJECT_DIR" "$data_dir_var")"; then
+        fail "Refusing to use ${data_dir_var} as a data directory."
+    fi
+    if [[ ! -d "$data_dir_resolved" ]]; then
+        fail "Data directory for service '${service}' (${data_dir_var}) does not exist: ${data_dir_resolved}. Nothing to back up for that service."
+    fi
+    printf -v "$data_dir_var" '%s' "$data_dir_resolved"
+done
 
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S_%N")
 BACKUP_FILE="${BACKUP_DIR}/db_backup_${TIMESTAMP}.tar.gz"
@@ -127,11 +145,10 @@ trap cleanup EXIT
 
 if [[ "$DRY_RUN" == "true" ]]; then
     log "[DRY-RUN] Would create: $BACKUP_FILE"
-    log "[DRY-RUN] App data dir: $HOST_APP_DATA_DIR"
-    log "[DRY-RUN] Media storage dir: $HOST_MEDIA_DATA_DIR"
-    log "[DRY-RUN] Auth storage dir: $HOST_AUTH_DATA_DIR"
-    log "[DRY-RUN] Speech config dir: $HOST_SPEECH_DATA_DIR"
-    log "[DRY-RUN] Message storage dir: $HOST_MESSAGE_DATA_DIR"
+    for service in "${data_services[@]}"; do
+        data_dir_var="$(data_service_env_var "$service")"
+        log "[DRY-RUN] ${service} data dir (${data_dir_var}): ${!data_dir_var}"
+    done
     log "[DRY-RUN] Would rotate backups older than $ROTATION_KEEP days"
     exit 0
 fi
@@ -143,12 +160,11 @@ mkdir -p "$BACKUP_DIR"
 ########################################
 
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/app-backup.XXXXXX")"
-mkdir -p "$STAGING_DIR/data/app/sqlite" "$STAGING_DIR/data/media" "$STAGING_DIR/data/auth"
-if [[ -d "$HOST_SPEECH_DATA_DIR" ]]; then
-    mkdir -p "$STAGING_DIR/data/speech"
-fi
-if [[ -d "$HOST_MESSAGE_DATA_DIR" ]]; then
-    mkdir -p "$STAGING_DIR/data/message"
+for service in "${data_services[@]}"; do
+    mkdir -p "$STAGING_DIR/data/$service"
+done
+if service_in_list app "$compose_services_output"; then
+    mkdir -p "$STAGING_DIR/data/app/sqlite"
 fi
 
 backup_sqlite_db() {
@@ -173,20 +189,20 @@ backup_sqlite_db() {
     fi
 }
 
-# App-owned SQLite databases.
-shopt -s nullglob
-app_dbs=("$HOST_APP_DATA_DIR"/sqlite/*.db)
-shopt -u nullglob
-if (( ${#app_dbs[@]} > 0 )); then
-    for db_file in "${app_dbs[@]}"; do
-        backup_sqlite_db "$db_file" "$STAGING_DIR/data/app/sqlite"
-    done
-else
-    warn "No SQLite DBs found in '$HOST_APP_DATA_DIR/sqlite'."
-fi
+# App-owned SQLite databases and other files.
+if service_in_list app "$compose_services_output"; then
+    shopt -s nullglob
+    app_dbs=("$HOST_APP_DATA_DIR"/sqlite/*.db)
+    shopt -u nullglob
+    if (( ${#app_dbs[@]} > 0 )); then
+        for db_file in "${app_dbs[@]}"; do
+            backup_sqlite_db "$db_file" "$STAGING_DIR/data/app/sqlite"
+        done
+    else
+        warn "No SQLite DBs found in '$HOST_APP_DATA_DIR/sqlite'."
+    fi
 
-# Other app-owned files (everything except the SQLite dir).
-if [[ -d "$HOST_APP_DATA_DIR" ]]; then
+    # Other app-owned files (everything except the SQLite dir).
     for entry in "$HOST_APP_DATA_DIR"/*; do
         [[ -e "$entry" ]] || continue
         [[ "$(basename "$entry")" == "sqlite" ]] && continue
@@ -195,7 +211,7 @@ if [[ -d "$HOST_APP_DATA_DIR" ]]; then
 fi
 
 # Media service state: files first, then consistent DB copies.
-if [[ -d "$HOST_MEDIA_DATA_DIR" ]]; then
+if service_in_list media "$compose_services_output"; then
     for entry in "$HOST_MEDIA_DATA_DIR"/*; do
         [[ -e "$entry" ]] || continue
         case "$(basename "$entry")" in
@@ -210,12 +226,10 @@ if [[ -d "$HOST_MEDIA_DATA_DIR" ]]; then
     for db_file in "${media_dbs[@]}"; do
         backup_sqlite_db "$db_file" "$STAGING_DIR/data/media/db"
     done
-else
-    warn "Media storage dir '$HOST_MEDIA_DATA_DIR' not found; skipping media."
 fi
 
 # Auth service state: consistent DB copies plus the signing key directory.
-if [[ -d "$HOST_AUTH_DATA_DIR" ]]; then
+if service_in_list auth "$compose_services_output"; then
     if [[ -d "$HOST_AUTH_DATA_DIR/keys" ]]; then
         mkdir -p "$STAGING_DIR/data/auth/keys"
         cp -a "$HOST_AUTH_DATA_DIR/keys/." "$STAGING_DIR/data/auth/keys/"
@@ -226,33 +240,27 @@ if [[ -d "$HOST_AUTH_DATA_DIR" ]]; then
     for db_file in "${auth_dbs[@]}"; do
         backup_sqlite_db "$db_file" "$STAGING_DIR/data/auth/db"
     done
-else
-    warn "Auth storage dir '$HOST_AUTH_DATA_DIR' not found; skipping auth."
 fi
 
 # Message service state: messages, deliveries, addresses, email jobs, and
 # settings in one SQLite DB.
-if [[ -d "$HOST_MESSAGE_DATA_DIR" ]]; then
+if service_in_list message "$compose_services_output"; then
     shopt -s nullglob
     message_dbs=("$HOST_MESSAGE_DATA_DIR"/db/*.db)
     shopt -u nullglob
     for db_file in "${message_dbs[@]}"; do
         backup_sqlite_db "$db_file" "$STAGING_DIR/data/message/db"
     done
-else
-    warn "Message storage dir '$HOST_MESSAGE_DATA_DIR' not found; skipping message."
 fi
 
 # Speech config state: one settings/profile DB, no audio or transcripts.
-if [[ -d "$HOST_SPEECH_DATA_DIR" ]]; then
+if service_in_list speech "$compose_services_output"; then
     shopt -s nullglob
     speech_dbs=("$HOST_SPEECH_DATA_DIR"/db/*.db)
     shopt -u nullglob
     for db_file in "${speech_dbs[@]}"; do
         backup_sqlite_db "$db_file" "$STAGING_DIR/data/speech/db"
     done
-else
-    warn "Speech config dir '$HOST_SPEECH_DATA_DIR' not found; skipping speech."
 fi
 
 ########################################

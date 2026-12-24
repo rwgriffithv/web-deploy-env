@@ -47,7 +47,7 @@ type Options struct {
 	Visibility   store.Visibility
 	AllowedKinds []store.MediaKind
 	// UploadSessionID is the durable upload ledger row completed by this
-	// ingest. Empty keeps the legacy direct-ingest path for internal tests.
+	// ingest. Empty is the single-request ingest path used by internal tests.
 	UploadSessionID string
 }
 

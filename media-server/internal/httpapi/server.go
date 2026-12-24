@@ -239,7 +239,7 @@ func (s *Server) wakeDeletions() {
 	}
 }
 
-// Close is the test/legacy convenience lifecycle: stop background loops,
+// Close is the test-convenience lifecycle: stop background loops,
 // cancel workers, and close SQLite.
 func (s *Server) Close() error {
 	s.StopMaintenance()

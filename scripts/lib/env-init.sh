@@ -17,9 +17,8 @@
 # slugs) or values already valid for `.env` syntax. Values needing spaces, `#`,
 # or `$` are quoted by the caller per env-standards.md.
 #
-# Required assignments in examples ship empty; `init_env_file_from_example`
-# still blanks any active value defensively so a legacy placeholder cannot be
-# copied into the real file.
+# Example files own their values: required active assignments ship empty, and
+# `init_env_file_from_example` copies the example bytes verbatim.
 
 random_hex() {
     local value
@@ -129,11 +128,10 @@ ensure_env_secret() {
     info "Generated ${key} in $(basename -- "$file")."
 }
 
-# Create the real env file from its example when the target is absent. Every
-# active (uncommented) assignment is required and ships empty in the example, so
-# its value is empty in the real file; any active value is blanked defensively.
-# Full-line comments and commented examples are preserved. An existing target is
-# only re-moded to 600; its bytes are never changed.
+# Create the real env file from its example when the target is absent. The
+# example is copied verbatim; required active assignments ship empty in the
+# example. An existing target is only re-moded to 600; its bytes are never
+# changed.
 init_env_file_from_example() {
     local example="${1:?init_env_file_from_example: example required}"
     local target="${2:?init_env_file_from_example: target required}"
@@ -149,7 +147,7 @@ init_env_file_from_example() {
     fi
 
     tmp="$(mktemp "${target}.XXXXXX")" || fail "Could not create a temporary file for ${target}."
-    if ! sed -E 's/^([[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*)=.*$/\1=/' "$example" >"$tmp"; then
+    if ! cp -- "$example" "$tmp"; then
         rm -f "$tmp"
         fail "Could not read ${example}."
     fi

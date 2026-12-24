@@ -602,7 +602,7 @@ func TestGroupMembershipSnapshotAndMemberDeliveryFilter(t *testing.T) {
 			envelopeFields("filtered-bad-display-key", func(p map[string]any) { p["senderDisplayName"] = raw }))
 		wantError(t, response, payload, 400, "invalid_request")
 	}
-	// Unknown/legacy fields and missing protection/envelope fields.
+	// Unknown fields and missing protection/envelope fields.
 	for _, body := range [][]byte{
 		mustJSON(map[string]any{"idempotencyKey": "legacy-key-1", "kind": "x", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
 		mustJSON(map[string]any{"idempotencyKey": "legacy-key-2", "subject": "x", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),

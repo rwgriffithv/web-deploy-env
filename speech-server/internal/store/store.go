@@ -16,11 +16,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// SchemaVersion is the current self-initialized schema version recorded in
-// schema_meta. It is not a migration counter; the service has no migration
-// tooling.
-const SchemaVersion = 1
-
 const schema = `
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -36,7 +31,6 @@ CREATE TABLE IF NOT EXISTS phrase_profiles (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS schema_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  version INTEGER NOT NULL,
   seeded_at TEXT
 ) STRICT;
 `
@@ -54,7 +48,6 @@ type PhraseProfile struct {
 // SchemaMeta is the single-row initialization record used by readiness
 // checks.
 type SchemaMeta struct {
-	Version  int
 	SeededAt string
 }
 
@@ -100,8 +93,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 	if _, err := db.Exec(
-		`INSERT INTO schema_meta (id, version) VALUES (1, ?) ON CONFLICT(id) DO NOTHING`,
-		SchemaVersion,
+		`INSERT INTO schema_meta (id) VALUES (1) ON CONFLICT(id) DO NOTHING`,
 	); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -137,8 +129,8 @@ func (s *Store) SchemaMeta(ctx context.Context) (SchemaMeta, error) {
 		seededAt sql.NullString
 	)
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT version, seeded_at FROM schema_meta WHERE id = 1`,
-	).Scan(&meta.Version, &seededAt); err != nil {
+		`SELECT seeded_at FROM schema_meta WHERE id = 1`,
+	).Scan(&seededAt); err != nil {
 		return SchemaMeta{}, err
 	}
 	if seededAt.Valid {

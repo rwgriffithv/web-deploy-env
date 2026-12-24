@@ -2,10 +2,8 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -594,80 +592,20 @@ func TestEventsAndSettings(t *testing.T) {
 	}
 }
 
-func TestSchemaGuard(t *testing.T) {
-	t.Run("legacy database is rejected", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "auth.db")
-		db, err := sql.Open("sqlite", "file:"+path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(`CREATE TABLE legacy (id TEXT PRIMARY KEY)`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "incompatible") {
-			t.Fatalf("legacy database must be rejected, got %v", err)
-		}
-	})
-
-	t.Run("current tables without a version are rejected", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "auth.db")
-		db, err := sql.Open("sqlite", "file:"+path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(schema); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "incompatible") {
-			t.Fatalf("unversioned current schema must be rejected, got %v", err)
-		}
-	})
-
-	t.Run("future version is rejected", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "auth.db")
-		db, err := sql.Open("sqlite", "file:"+path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(`PRAGMA user_version = 99`); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "incompatible") {
-			t.Fatalf("future version must be rejected, got %v", err)
-		}
-	})
-
-	t.Run("fresh database records the schema version", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "auth.db")
+func TestOpenInitializesCurrentSchemaIdempotently(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.db")
+	for attempt := range 2 {
 		s, err := Open(path)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("open %d: %v", attempt, err)
+		}
+		if !s.Ping(context.Background()) {
+			t.Fatalf("ping %d failed", attempt)
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		db, err := sql.Open("sqlite", "file:"+path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = db.Close() }()
-		var version int
-		if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-			t.Fatal(err)
-		}
-		if version != SchemaVersion {
-			t.Fatalf("user_version = %d, want %d", version, SchemaVersion)
-		}
-	})
+	}
 }
 
 func ptr[T any](value T) *T {
