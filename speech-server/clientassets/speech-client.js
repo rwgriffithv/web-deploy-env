@@ -1938,12 +1938,13 @@
         reject: null
       };
       activePlayback = playback;
+      var stopOnExternalAbort = function () {
+        if (activePlayback === playback) {
+          stopSpeaking('aborted');
+        }
+      };
       if (signal) {
-        signal.addEventListener('abort', function () {
-          if (activePlayback === playback) {
-            stopSpeaking('aborted');
-          }
-        }, { once: true });
+        signal.addEventListener('abort', stopOnExternalAbort, { once: true });
       }
       var stopForward = function () {
         playback.abortController.abort();
@@ -2077,6 +2078,7 @@
       } finally {
         if (signal) {
           signal.removeEventListener('abort', stopForward);
+          signal.removeEventListener('abort', stopOnExternalAbort);
         }
         if (activePlayback === playback) {
           activePlayback = null;

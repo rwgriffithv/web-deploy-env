@@ -1012,6 +1012,43 @@ test('TTS-only capability refresh sends no phrases body and merges only TTS', as
   }
 });
 
+test('speak removes its listener from a caller abort signal after playback', async () => {
+  const env = installFakeEnvironment({
+    fetch: (call, options, url) => {
+      if (url === '/speech/synthesis') {
+        return Promise.resolve(synthesisResponse(false));
+      }
+      return Promise.resolve(jsonResponse(makeCapabilities({
+        stt: false,
+        interrupt: false,
+        tts: true
+      })));
+    }
+  });
+  const controller = SpeechClient.createSpeechController({
+    capabilityUrl: '/api/speech/capability',
+    tts: { enabled: true }
+  });
+  const listeners = new Set();
+  const signal = {
+    aborted: false,
+    addEventListener(type, handler) {
+      if (type === 'abort') listeners.add(handler);
+    },
+    removeEventListener(type, handler) {
+      if (type === 'abort') listeners.delete(handler);
+    }
+  };
+  try {
+    await controller.start();
+    await controller.speak('Hello there', { signal });
+    assert.equal(listeners.size, 0);
+  } finally {
+    controller.stop();
+    env.restore();
+  }
+});
+
 test('phrases baseline routes text and phrase events, switches to interrupt for TTS, and returns to phrases', async () => {
   const env = installFakeEnvironment({
     fetch: (call, options, url) => {
