@@ -6,7 +6,7 @@
 ./backup.sh
 ```
 
-`backup.sh` resolves the parent project root, so it can be run from any directory (including cron). This creates a compressed tarball of the app data, media storage, auth storage, speech config, and message data at `./backups/` with a timestamped filename:
+`backup.sh` resolves the parent project root, so it can be run from any directory (including cron). It derives the data-owning services present in the current Compose model (`app`, `media`, `auth`, `speech`, `message` in the template) and archives exactly their host data directories as a compressed tarball at `./backups/` with a timestamped filename. A present service's configured directory must exist; a missing directory fails the backup instead of producing a partial archive, and directories for services absent from the Compose model are ignored. Backups from deployments with a subset of backend services are therefore supported.
 
 ```
 backups/
@@ -17,13 +17,13 @@ backups/
 
 Backups are stored **outside** the Docker volumes (`./backups/`) and are written with mode `600` because they contain credentials material and private media. Copy them off-host for disk-failure recovery.
 
-The archive mirrors the host layout:
+The archive contains one `data/<service>/` directory for each data-owning service present in the current Compose model:
 
 - `data/app/` → `HOST_APP_DATA_DIR` (SQLite databases under `sqlite/`, plus any other app files)
 - `data/media/` → `HOST_MEDIA_DATA_DIR` (media files plus a consistent `db/media.db`; `tmp/` excluded)
 - `data/auth/` → `HOST_AUTH_DATA_DIR` (a consistent `db/auth.db` plus the `keys/` signing-key directory)
-- `data/speech/` → `HOST_SPEECH_DATA_DIR` (a consistent `db/speech.db` holding only settings and phrase-profile configuration; no audio, transcripts, or TTS text is stored). Included only when the directory exists, so backups from deployments without the speech service still restore.
-- `data/message/` → `HOST_MESSAGE_DATA_DIR` (a consistent `db/message.db` holding opaque message envelopes and route metadata, deliveries, durable groups/memberships, flat threads, explicit-audience/seal state, fan-out jobs, notification addresses/preferences, email jobs, settings, and idempotency tombstones). Included only when the directory exists, so backups from deployments without the message service still restore. Envelopes and addresses purged from the live DB remain in backups until rotation (see [Message Server](message-server.md#reset-rollback-and-deletion-limitations)).
+- `data/speech/` → `HOST_SPEECH_DATA_DIR` (a consistent `db/speech.db` holding only settings and phrase-profile configuration; no audio, transcripts, or TTS text is stored), when `speech` is present
+- `data/message/` → `HOST_MESSAGE_DATA_DIR` (a consistent `db/message.db` holding opaque message envelopes and route metadata, deliveries, durable groups/memberships, flat threads, explicit-audience/seal state, fan-out jobs, notification addresses/preferences, email jobs, settings, and idempotency tombstones), when `message` is present. Envelopes and addresses purged from the live DB remain in backups until rotation (see [Message Server](message-server.md#reset-and-deletion-limitations)).
 
 Auth signing keys are credentials material: losing them invalidates outstanding access and capability tokens, and leaking them lets an attacker mint tokens. They are included in the archive and restored with the key directory at mode `0700` and private files at `0600`; the auth service refuses to start if those permissions are wrong.
 
@@ -73,21 +73,22 @@ to `.env` by `deploy.sh`; run them from the project root.
    ./down.sh
    ```
 
-2. **Move or empty the configured data directories**. `restore.sh` refuses to
-   run if `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`,
-   `HOST_SPEECH_DATA_DIR`, or `HOST_MESSAGE_DATA_DIR` exists and is non-empty,
-   so keep the old data until the restore is verified. A backup that contains
-   no `data/speech` skips the speech directory check and leaves it untouched;
-   the same applies to `data/message`.
-   With the default layout:
+2. **Move or empty the configured data directories**. `restore.sh` requires
+   the archive's `data/<service>` path set to exactly match the data-owning
+   services present in the current Compose model: a missing path or an extra
+   path fails, so backups from a different service subset or another shape
+   cannot be restored. For each present service it refuses to run if its
+   configured `HOST_*_DATA_DIR` path exists and is non-empty, so keep the old
+   data until the restore is verified. With the default layout for the full
+   template:
 
    ```bash
    mv ./data ./data.before-restore
    ```
 
-   If you overrode `HOST_APP_DATA_DIR`, `HOST_MEDIA_DATA_DIR`,
-   `HOST_AUTH_DATA_DIR`, `HOST_SPEECH_DATA_DIR`, or `HOST_MESSAGE_DATA_DIR`,
-   move those directories instead.
+   If you overrode any present service's `HOST_*_DATA_DIR`, move those
+   directories instead; directories for services absent from the Compose model
+   are not touched.
 
 3. **Restore** the newest backup, or pass a specific file. A relative path is
    resolved against the directory you run the command from:
@@ -101,8 +102,9 @@ to `.env` by `deploy.sh`; run them from the project root.
    The script requires Docker and fails if the daemon is unavailable, requires
    and verifies the `.sha256` checksum (a backup without one cannot be
    verified), checks that no containers for `DEPLOYMENT_NAME` are running, and
-   extracts `data/{app,media,auth}` (plus `data/speech` and `data/message` when
-   present) into the configured `HOST_*_DATA_DIR` paths. When `sqlite3` is available, it also runs `PRAGMA integrity_check` on
+   extracts exactly the `data/<service>` paths for the data-owning services
+   present in the current Compose model into their configured `HOST_*_DATA_DIR`
+   paths. When `sqlite3` is available, it also runs `PRAGMA integrity_check` on
    every restored database and fails on anything other than `ok`.
 
    If the script cannot chown the restored files to UID 1000, run
@@ -120,18 +122,20 @@ to `.env` by `deploy.sh`; run them from the project root.
    docker compose exec app node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
    ```
 
-   `/api/health` only proves the app can query the database. Check the restored
-   databases directly when `sqlite3` is available:
+   `/api/health` only proves the app can query the database. When `sqlite3` is
+   available, check each restored database for a present data-owning service
+   (for example):
 
    ```bash
-   sqlite3 ./data/app/sqlite/prod.db "PRAGMA integrity_check;"
-   sqlite3 ./data/media/db/media.db "PRAGMA integrity_check;"
-   sqlite3 ./data/auth/db/auth.db "PRAGMA integrity_check;"
-   sqlite3 ./data/speech/db/speech.db "PRAGMA integrity_check;"
-   sqlite3 ./data/message/db/message.db "PRAGMA integrity_check;"
+   sqlite3 "${HOST_APP_DATA_DIR:-./data/app}/sqlite/prod.db" "PRAGMA integrity_check;"
+   sqlite3 "${HOST_MEDIA_DATA_DIR:-./data/media}/db/media.db" "PRAGMA integrity_check;"
+   sqlite3 "${HOST_AUTH_DATA_DIR:-./data/auth}/db/auth.db" "PRAGMA integrity_check;"
+   # When speech/message are present:
+   sqlite3 "${HOST_SPEECH_DATA_DIR:-./data/speech}/db/speech.db" "PRAGMA integrity_check;"
+   sqlite3 "${HOST_MESSAGE_DATA_DIR:-./data/message}/db/message.db" "PRAGMA integrity_check;"
    ```
 
-   Each must print `ok`.
+   Each present database must print `ok`.
 
 6. **Clean up** the old data directory once the restore is verified:
 
@@ -141,11 +145,13 @@ to `.env` by `deploy.sh`; run them from the project root.
 
 ## Notes
 
-- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR/db`, `HOST_AUTH_DATA_DIR/db`, `HOST_SPEECH_DATA_DIR/db`, and `HOST_MESSAGE_DATA_DIR/db` using `sqlite3 .backup` when available, plus media files and other app data. The speech database holds configuration only; no audio, transcript, or TTS text is persisted.
+- Backups include every SQLite database under `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR/db`, `HOST_AUTH_DATA_DIR/db`, `HOST_SPEECH_DATA_DIR/db`, and `HOST_MESSAGE_DATA_DIR/db` for the present data-owning services using `sqlite3 .backup` when available, plus media files and other app data. The speech database holds configuration only; no audio, transcript, or TTS text is persisted.
 - The message database holds private opaque message envelopes, route metadata, recipients, notification addresses/preferences, and email job metadata. Live GC purges rows according to `soft_delete_retention_days`, optional `delivery_max_age_days`, email/fan-out/group-membership/audience retention, and tombstone expiry, but backups retain purged rows until `BACKUP_ROTATION_KEEP` removes the archive. Choose backup rotation and off-host retention to match your data-retention policy.
-- The message schema is validated exactly as fresh overwritten version 1 (14 tables) with no migration path, so an older message backup cannot be restored into newer binaries; the destructive auth/message/app-keyed reset in [Message Server](message-server.md#reset-rollback-and-deletion-limitations) applies instead. `MESSAGE_CONTENT_KEY` (app-only managed-content key) and `MESSAGE_CURSOR_KEY` are environment secrets not stored in backups, and E2EE private keys/backups are browser- and app-held; a restored app/message pair needs the matching `MESSAGE_CONTENT_KEY` to decode managed envelopes, while E2EE data requires the user's recovery-backed identity and wraps.
+- Backups are same-shape disaster recovery for the current Compose service set. A service initializes its current schema with `IF NOT EXISTS`; if a breaking schema revision makes existing data unsupported, delete/recreate the affected data directory as described in its service doc ([Message Server](message-server.md#storage-and-schema), [Media Server](media-server.md#schema), [Auth Server](auth-server.md#destructive-reset)) instead of restoring a backup of a different shape. `MESSAGE_CONTENT_KEY` (app-only managed-content key) and `MESSAGE_CURSOR_KEY` are environment secrets not stored in backups, and E2EE private keys/backups are browser- and app-held; a restored app/message pair needs the matching `MESSAGE_CONTENT_KEY` to decode managed envelopes, while E2EE data requires the user's recovery-backed identity and wraps.
 - `HOST_MEDIA_DATA_DIR/tmp` (in-progress uploads) is intentionally excluded.
 - Store `./backups/` off-host (encrypted) for disaster recovery.
 - Backups and restore are same-shape disaster recovery only; never restore an outdated backup or use restore as a migration or rollback path (see `agent-dev-env/rules/migration-standards.md`).
 - Test restore periodically; a backup that has never been restored is untrusted.
-- If you add new persistent data paths, confirm they are included in the backup script.
+- If you add a new data-owning service to the Compose model, extend the shared
+  service/data-directory mapping in `scripts/lib/services.sh` and the
+  backup/restore staging paths so it is included.

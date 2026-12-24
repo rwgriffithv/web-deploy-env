@@ -108,8 +108,8 @@ The `web-deploy-env` submodule acts as a toolkit for your project:
 
 * **`scripts/bootstrap.sh`**: The master orchestrator. It generates infrastructure files and creates symlinks (default) or copies (`--copy`) for configuration, plus symlinks for utility scripts.
 * **`scripts/deploy.sh`**: Symlinked to the project root. Handles the standardized multi-stage build and container orchestration.
-* **`scripts/backup.sh`**: Symlinked to the project root. Handles disaster recovery by snapshotting the app, media, auth, speech config, and message data directories, with automatic rotation and integrity verification.
-* **`scripts/restore.sh`**: Symlinked to the project root. Restores a backup into the configured data directories after checking that services are stopped and the targets are empty.
+* **`scripts/backup.sh`**: Symlinked to the project root. Handles disaster recovery by snapshotting the data directories for the data-owning services present in the current Compose model (the template defines app, media, auth, speech, and message), with automatic rotation and integrity verification.
+* **`scripts/restore.sh`**: Symlinked to the project root. Restores a same-shape backup into the configured data directories after checking that services are stopped and the targets are empty.
 
 ## 6. Maintenance Workflow
 

@@ -27,7 +27,7 @@ From the project root, with this repository present as `web-deploy-env/`:
 ./web-deploy-env/scripts/bootstrap.sh
 # bootstrap created .env, .env.app, .env.seed, .env.media, .env.auth, .env.speech, and .env.message from the examples.
 # Set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
-./deploy.sh   # starts auth, media, speech, and message, runs the one-shot seed job, then starts the stack
+./deploy.sh   # starts present backend services, runs the seed job when present, then starts the stack
 ```
 
 See [Installing into a Project](#installing-into-a-project) for configuration,
@@ -70,7 +70,7 @@ Seven long-running Docker services plus a one-shot seed job, connected over thre
 | **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
 | **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
 | **message** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=message-server` (Go) | backend + egress | Opaque-envelope inbox/outbox, durable groups/flat threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, recipient notification preferences, optional metadata-only notification email with double opt-in address verification, durable email job queue, and backend-only capability/service-token API; no Caddy route, no content key. `egress` carries outbound SMTP only and is not published |
-| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration, first-account initialization, media/speech/message capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after auth, media, speech, and message health and before the app is (re)started |
+| **seed** | Same as `app` (one-shot, profile `seed`) | backend only | First-party client registration, first-account initialization, media/speech/message capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after present backend services are healthy and before the app is (re)started (skipped when the service is absent from the Compose model) |
 
 The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
 
@@ -111,18 +111,16 @@ Every service — auth, media, speech, message, and the parent app alike — ini
 
 | Tier | Owner | What happens |
 |---|---|---|
-| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` files from the examples (required values blank), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
-| **2. Self-initialize** | Each service, at startup | Creates its current schema and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
-| **3. Seed content** | The parent project | Application-meaningful initial data: the first-party client and capability-contract registrations, the first admin account + app roles from `.env.seed` credentials, and the optional active interrupt profile, created by a one-shot seed job. `deploy.sh` runs it after auth, media, speech, and message health and before the app is (re)started; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
+| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` files by copying the examples verbatim (required active values ship empty), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs templates (symlink by default, `--copy` for project-owned files). Never writes database *content*. |
+| **2. Self-initialize** | Each service, at startup | Creates its current schema with `IF NOT EXISTS` and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: the first-party client and capability-contract registrations, the first admin account + app roles from `.env.seed` credentials, and the optional active interrupt profile, created by a one-shot seed job. `deploy.sh` runs the present backend services to health, runs `seed` when that service is present, and then starts the app; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. The app may keep a dev-only startup fallback. |
 
-The media and message schemas are **fresh-data only**: media startup validates
-the exact current user-table set (including `upload_sessions`) with no schema
-version tracking, and message startup validates its current schema through
-`PRAGMA user_version` and exact table/index definitions (see
-[docs/message-server.md](docs/message-server.md)); both reject old/unknown
-databases with an explicit fresh-data message (no migration or backfill). Wipe
-the service's data directory or restore a backup created in the current shape
-before deploying a revision that changes its schema.
+Each service owns its schema and initializes the current shape itself. If a
+breaking schema change makes existing data unsupported, delete and recreate
+that service's data directory; restore a backup only when it matches the
+current shape. Service-specific schema and breaking-change details live in
+each service doc: [auth](docs/auth-server.md), [media](docs/media-server.md),
+[speech](docs/speech-server.md), and [message](docs/message-server.md).
 
 The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping the first-party client, contracts, first admin and roles, and optional active profile from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Follow the parent project's `agent-dev-env/rules/seeding-standards.md` and `migration-standards.md` for initialization, breaking changes, and lifecycle rules.
 
@@ -325,13 +323,12 @@ Both scripts are idempotent — running them multiple times is safe. On first ru
 `.env.auth`, `.env.speech`, and `.env.message` from the matching
 `templates/.env*.example` files, with required
 values left empty and generated secrets filled in. Existing env files are never
-overwritten, blanked, merged, or migrated; `--force` may replace project-owned
+overwritten, modified, merged, or migrated; `--force` may replace project-owned
 templates and rebuild images, but never touches an env file. Edit the real files
 in the project root, not the examples.
 
-There is no migration or upgrade path for older env layouts. Old env files are
-discarded and recreated from the current templates; do not add compatibility
-branches for them.
+Env files are not migrated or merged. If their layout changes, recreate them
+from the current templates; do not add compatibility branches for old layouts.
 
 Templates are symlinked by default, so submodule updates propagate. Run
 `bootstrap.sh --copy` to replace the toolkit symlinks with copies of
@@ -357,7 +354,7 @@ symlinked; never copy them.
 | 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
 | 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media and speech builders and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
 | 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`, `HOST_SPEECH_DATA_DIR`, `HOST_MESSAGE_DATA_DIR`, and the empty mode-`0700` auth key directory exist and are owned by UID/GID 1000 |
-| 6 | **Create env files** — Copies `templates/.env*.example` to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent, blanks required values, sets mode 600, and never rewrites an existing file |
+| 6 | **Create env files** — Copies `templates/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
 | 7 | **Generate secrets** — Creates any missing shared or service secret in the file that owns it (idempotent) |
 | 8 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `Dockerfile`, `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root |
 | 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
@@ -389,7 +386,7 @@ Before deploying, verify these items:
 4. **Cloudflare tunnel** is created and pointing to `caddy:80` (HTTP)
 5. **DNS** resolves the domain to Cloudflare (nameservers or proxied DNS)
 6. **Backup** of existing data has been created (`./backup.sh`)
-7. **App-specific seed credentials** are set in `.env.seed`; `deploy.sh` runs the one-shot seed job before the app is (re)started
+7. **App-specific seed credentials** are set in `.env.seed` when the Compose model includes the `seed` service; `deploy.sh` runs the one-shot seed job before the app is (re)started
 
 ---
 
@@ -497,10 +494,10 @@ Run `shellcheck` on `scripts/` (CI enforces this) and `./deploy.sh` on a host be
 
 The toolkit exposes standard commands to the project root:
 
-* **Deploy:** `./deploy.sh` (Builds the app, runs the one-shot seed job, and starts the containers)
+* **Deploy:** `./deploy.sh` (Builds the app, runs the one-shot seed job when present, and starts the containers)
 * **Down:** `./down.sh` (Stops the containers)
-* **Backup:** `./backup.sh` (Snapshots the app, media, auth, speech, and message data directories to `./backups/`)
-* **Restore:** `./restore.sh` (Restores the newest backup, or a given file, into the configured data directories; see [docs/backup-restore.md](docs/backup-restore.md))
+* **Backup:** `./backup.sh` (Snapshots the data directories for the data-owning services present in the current Compose model — the template defines app, media, auth, speech, and message — to `./backups/`; fails if a present service's directory is missing)
+* **Restore:** `./restore.sh` (Restores a same-shape backup — the archive's data paths must match the present data-owning services — into the configured data directories; see [docs/backup-restore.md](docs/backup-restore.md))
 
 ---
 

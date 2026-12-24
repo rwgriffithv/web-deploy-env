@@ -410,11 +410,9 @@ TTS engine (management-only tests) returns `503 synthesis_unavailable` and
 omits `speech_tts` from the contract. The release voice is
 `vits-piper-en_US-ljspeech-medium` (22,050 Hz mono; MIT voice distribution,
 public-domain LJSpeech dataset), pinned in `models.lock` and warmed up at
-startup. A model load or warm-up failure is fatal to startup. The old
-provisional `en_US-lessac-medium` default was removed; an existing
-`.env.speech` that explicitly sets `SPEECH_TTS_VOICE_ID=en_US-lessac-medium`
-must update or remove that line, because `bootstrap.sh` never rewrites an
-existing env file.
+startup. A model load or warm-up failure is fatal to startup. An existing
+`.env.speech` that names a non-current voice id must update or remove that
+line, because `bootstrap.sh` never rewrites an existing env file.
 
 ### TTS limits (release image)
 
@@ -454,8 +452,7 @@ existing env file.
 | G4 | App integration (demo/admin UI, capability BFF, active interrupt profile, request-scoped phrases profile) passes host verification. | Passed (2026-12-15; phrases addendum 2026-12-16) |
 
 G2 passed with Opus-only synthesis, including a backup/restore and post-restore
-synthesis on the rebuilt image. The original run also exercised a PCM16
-synthesis fallback; it was removed afterward to keep one transport.
+synthesis on the rebuilt image.
 Recognition's separate PCM16 input fallback is unchanged. G4's checklist and
 evidence are owned by the consuming app; the request-scoped phrases addendum
 was confirmed on the host on 2026-12-16.
@@ -675,13 +672,8 @@ sqlite3 ./data/speech/db/speech.db 'PRAGMA integrity_check;'
 # ok
 ```
 
-`restore.sh` refuses non-empty data directories, so the move is required; the
-full procedure, including the pre-speech archive check, is in
-[Backup and restore](backup-restore.md).
-
-A pre-speech archive without `data/speech` must still restore the three
-existing directories and print the speech skip warning; see
-[Backup and restore](backup-restore.md).
+`restore.sh` refuses non-empty data directories, so the move is required;
+the full procedure is in [Backup and restore](backup-restore.md).
 
 ## Host smoke (G2)
 

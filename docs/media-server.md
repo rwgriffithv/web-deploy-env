@@ -2,18 +2,13 @@
 
 The shared media service for every site deployed with `web-deploy-env`. One container (`media`), built from `media-server/`, serving public and private media, generating image derivatives, producing durable video/audio derivatives, exposing plan-derived manifests, and accepting resumable uploads.
 
-## Fresh data requirement
+## Data initialization
 
-The media service owns a fresh current schema with no schema version tracking.
-At startup it queries the user-table set
-(`sqlite_master` excluding `sqlite_%`): an empty database is initialized, and a
-database with exactly the current tables (`blobs`, `assets`, `asset_refs`,
-`derivatives`, `settings`, `upload_sessions`, `file_deletions`) is accepted. Any
-other shape — an old table such as `upload_grants`, a missing table, or an
-unexpected extra user table — is rejected with an explicit "fresh media data
-required" error. There is no migration, compatibility read, alias, or backfill.
-Deploy against a fresh `HOST_MEDIA_DATA_DIR` (or restore a backup created in the
-current shape) before starting a revision that changes the media schema.
+The media service initializes its current schema itself at startup (current
+schema DDL with `IF NOT EXISTS`). Schema, storage, and startup shape details
+live in the [media storage layout](#storage-layout). If a breaking schema
+change makes existing data unsupported, delete and recreate the service's
+data directory (or restore a backup created in the current shape).
 
 ## Quick start
 
@@ -123,7 +118,7 @@ Runtime image/video/audio configuration:
 
 - `MEDIA_VARIANTS` defines responsive image width targets. Duplicate names, duplicate widths, malformed entries, and the reserved name `poster` are rejected. Manifests cap each target at the source width, drop collapsed duplicates (first configured target wins), and order files by ascending effective width.
 - `MEDIA_MAX_PIXELS` bounds image decode size; `MEDIA_STRIP_METADATA` controls sanitize re-encoding; `MEDIA_ALLOWED_MIME` overrides the built-in MIME allowlist but can never allow `image/svg+xml` or `image/gif`.
-- `MEDIA_POSTER_WIDTH` and `MEDIA_POSTER_SEEK_MS` configure video poster extraction. Poster quality is not configurable: image sanitize, lazy variants, and posters share one fixed code-owned quality preset table (AVIF 55, poster AVIF 60, WebP 80, JPEG 82). `MEDIA_POSTER_QUALITY` was removed; keep it out of `.env.media` and docs. The `poster` variant name stays reserved from `MEDIA_VARIANTS`.
+- `MEDIA_POSTER_WIDTH` and `MEDIA_POSTER_SEEK_MS` configure video poster extraction. Poster quality is not configurable: image sanitize, lazy variants, and posters share one fixed code-owned quality preset table (AVIF 55, poster AVIF 60, WebP 80, JPEG 82). The `poster` variant name stays reserved from `MEDIA_VARIANTS`.
 
 New or changed first-boot settings seeds:
 
@@ -189,8 +184,8 @@ image_pipeline_unavailable` otherwise). Optional HDR tone-map filters
 `blobs` hold immutable content facts (canonical MIME/extension, size, kind,
 nullable width/height/duration_ms). `assets` hold upload instances and
 visibility/lifecycle timestamps. `asset_refs` holds app-owned references and an
-opaque JSON payload. `derivatives` replaces the old table and is the only owner
-of derivative plans/rows/file names/statuses; each row carries blob id,
+opaque JSON payload. `derivatives` is the only
+owner of derivative plans/rows/file names/statuses; each row carries blob id,
 variant, format, role (`image`, `poster`, `video`, `audio`), status
 (`pending`, `running`, `ready`, `failed`), MIME, video/audio codecs, nullable
 dimensions/duration/size, attempts, last error, claim token/timestamp, and
@@ -199,8 +194,6 @@ timestamps. `upload_sessions` is the durable upload ledger: `upload_id`, nullabl
 received bytes, state (`active`, `completed`, `failed`, `aborted`, `expired`),
 and timestamps. `file_deletions` is the durable unlink outbox with kinds
 `original` and `derivative`; only ready rows enqueue derivative deletions.
-Startup validates the exact current user-table set before any schema access; no
-schema version number is read or written.
 
 ### Blobs, assets, and references
 
@@ -392,15 +385,11 @@ GET    /media/api/v1/stats                 counters, storage usage, derivative s
 POST   /media/api/v1/maintenance/gc        run all maintenance tasks; partial failures are reported
 ```
 
-`GET /media/api/v1/stats` keeps `storage.bytes`, `storage.media`,
-`storage.assets`, and exposes `storage.derivatives:
-{pending, running, ready, failed, bytes}` instead of the old variants count.
-`GET /media/api/v1/settings` still includes the configured `variants` array
+`GET /media/api/v1/stats` exposes `storage.bytes`, `storage.media`,
+`storage.assets`, and `storage.derivatives:
+{pending, running, ready, failed, bytes}`.
+`GET /media/api/v1/settings` includes the configured `variants` array
 used by the manifest planner.
-
-The old `POST /media/api/v1/media/:mediaId/sign` and
-`POST /media/api/v1/upload-grants` endpoints are removed; there is no alias or
-compatibility mode. Capabilities come from auth.
 
 ### Capability contract
 
@@ -573,7 +562,9 @@ a load-test script.
 
 - **Uploads and private reads are capability-authenticated.** The app authorizes its user, then asks auth for a scoped capability. The media service never accepts anonymous writes and never signs or mints a credential.
 - **Private media is enforced at the storage boundary**, not only by app routing: the private namespace requires a valid capability whose scope covers the asset/reference/namespace, and the public namespace checks the resolved asset's visibility.
-- **Untrusted content**: magic-byte sniffing plus stream probe for media containers, MIME allowlist, decode pixel cap and timeout, metadata stripping/EXIF orientation, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` for documents, CSP sandbox for documents. SVG uploads are rejected (`415 unsupported_media_type`) because SVG can carry script; no SVG is ever stored or served. GIF uploads are likewise rejected as a legacy format with no advantage over modern image/video formats. Both are hard-blocked even when listed in `MEDIA_ALLOWED_MIME`.
+- **Untrusted content**: magic-byte sniffing plus stream probe for media containers, MIME allowlist, decode pixel cap and timeout, metadata stripping/EXIF orientation, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` for documents, CSP sandbox for documents. SVG uploads are rejected (`415 unsupported_media_type`) because SVG can carry script; no SVG is ever stored or served. SVG and GIF are hard-blocked even when
+listed in `MEDIA_ALLOWED_MIME` (SVG can carry script; GIF is outside the
+modern image policy).
 - **ffmpeg/ffprobe work** runs through one adapter with argv arrays (no shell), a minimal subprocess environment (no service tokens or capability secrets), local-file protocol whitelist, selected stream indices, fixed thread caps, capped stderr tails, and context timeouts; timeouts/cancellation kill and wait for the child. The container already runs non-root with `cap_drop: ALL`, `no-new-privileges`, and a read-only root filesystem; transcode/poster work writes only to the media data directory.
 - **No media signing secret exists.** Media holds only public JWKS material (and an optional introspection client secret). Private keys stay in auth.
 - Paths are derived from validated ids only; derivative file names come from the fixed allowlist; there are no user-controlled path segments.
@@ -583,56 +574,6 @@ a load-test script.
 - Request bodies: 100 MB (Free/Pro), 200 MB (Business), up to 5 GB (Enterprise). Use tus chunks below the limit.
 - Cacheable responses: 512 MB on Free/Pro/Business.
 - Video and disproportionate large-file delivery are restricted by Cloudflare's terms for tunnel public hostnames; use a DNS-only hostname or private network route for large media.
-
-## Breaking changes
-
-This revision replaces the media delivery pipeline with durable typed
-derivatives, a manifest API, and modern image/video/audio standards. It
-requires **fresh media data**; there is no migration, fallback schema, alias,
-or dual-read mode.
-
-- **Schema:** `variants` is replaced by `derivatives` (row identity, role,
-  status, MIME/codecs, metadata, attempts, claim identity), blobs carry
-  canonical MIME/ext/dimensions/duration/kind, outbox deletion kinds are
-  `original`/`derivative`, and `upload_grants` is replaced by
-  `upload_sessions`. Startup validates the exact current user-table set (no
-  schema version number or version tracking) and rejects old/unknown databases
-  with a fresh-data message. Wipe `HOST_MEDIA_DATA_DIR` or restore a matching
-  backup before deploying.
-- **Media formats:** image/posters are AVIF → WebP → JPEG (responsive variants
-  for images; single-width poster chain plus native JPEG baseline for video).
-  Video is delivered as AV1+Opus WebM primary with H.264+AAC-LC MP4 fallback;
-  audio as Ogg Opus `.opus` primary with AAC-LC `.m4a` fallback. Originals are
-  download/document only and never primary UI playback. SVG/GIF stay rejected
-  even via `MEDIA_ALLOWED_MIME`.
-- **Processing:** slow video/audio transcodes are durable SQLite jobs with
-  bounded worker classes, per-class queue caps, attempts cap 3, ordered
-  shutdown/reset, and re-upload reset for failed rows; there is no retry
-  endpoint. Ingest validates probes/limits/decode and writes video posters
-  (AVIF/WebP/JPEG) synchronously.
-- **API:** new `GET /media/api/v1/manifests/:assetId` and `POST
-  /media/api/v1/manifests` endpoints return plan-derived manifests (`no-store`,
-  no URLs/tokens/paths). Pending/running/failed/missing derivative reads return
-  `404 not_found` with `no-store`. Stats expose derivative status counts/bytes.
-  Reference payloads remain opaque and app-owned; the demo stores `{}`.
-- **Config:** `MEDIA_POSTER_QUALITY` and `MEDIA_UPLOAD_GRANT_GRACE_HOURS` are
-  removed; quality comes from a fixed code-owned profile table and session
-  retention uses `MEDIA_UPLOAD_SESSION_RETENTION_HOURS`. New first-boot seeds
-  configure video/audio workers, queue caps, duration/edge limits, transform
-  labels, upload session/stream limits, and capability/service byte pacing.
-  Old settings keys from prior schemas are not migrated.
-- **Client:** manifests + strict runtime guards replace reference payload file
-  selection; server-first `<picture>`/`<video>`/`<audio>` components render
-  responsive/fallback sources, poster chains, statuses, and bounded status
-  polling. Private capabilities are reused per scope; the 600 s app capability
-  ceiling requires a page reload for media left open beyond the TTL.
-
-The capability cutover from HMAC credentials also still applies:
-`MEDIA_SIGNING_SECRET` is gone, media verifies auth-issued capabilities via
-JWKS or optional introspection, private reads use `?cap=<capability JWT>`, tus
-uses `Authorization: Upload <capability JWT>`, upload metadata must include
-`visibility` and a claimed `kind` must match, and references may include `:` in
-keys so library keys such as `library:<id>` work.
 
 ## Development
 

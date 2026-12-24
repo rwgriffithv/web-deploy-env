@@ -23,12 +23,10 @@ outer shape, the protection enum, and route derivation/matching. The parent app
 owns the user/admin UI and the canonical browser/server codec
 ([`docs/features/messages.md`](../../docs/features/messages.md)).
 
-The deployment seed registers the service's four purposes under contract
-**version 2**: `message_box`, `message_send`, `message_notifications`, and
-`message_group_manage` (`scope: "owned"` only). The previous purpose names
-(`message_read`, `message_address`) and group-manage `all` enum are removed
-with no compatibility path; deploying this revision requires the destructive
-message and auth data/contract resets documented below and in
+The deployment seed registers the service's four purposes:
+`message_box`, `message_send`, `message_notifications`, and
+`message_group_manage` (`scope: "owned"` only). Breaking message/auth
+contract changes require the destructive resets documented below and in
 [`auth-server.md`](auth-server.md). Canonical `PUBLIC_ORIGIN` is required at
 startup and used to validate verification-link origins and render
 notification links at claim time; SMTP sender identity is configured
@@ -55,14 +53,9 @@ WAL, `synchronous=NORMAL`, foreign keys on, a busy timeout, and a single writer
 connection. `MESSAGE_DATA_DIR` and `MESSAGE_DB_PATH` override container paths
 for local runs.
 
-The schema is **fresh overwritten version 1** (exact 14-table shape).
-`PRAGMA user_version` must be `0` on an empty database (the service creates the
-current schema) or exactly `1` with every table, column, constraint, check,
-foreign key, and index matching the expected definitions. Any other version,
-old/mutated table, stray table, or index mismatch is a hard startup error with
-destructive reset guidance and no writes. There is **no migration or
-backup/restore path**: back up anything needed outside this app, then wipe
-`HOST_MESSAGE_DATA_DIR` before deploying this revision.
+The message service initializes its current schema itself at startup (current
+schema DDL with `IF NOT EXISTS`). There is no migration or legacy-shape
+detection; schema details are listed below.
 
 Tables:
 
@@ -106,9 +99,7 @@ Tables:
   `content_protection`, `post_policy`, `member_visibility`, `member_limit`,
   `membership_version`, creator, optional `client_key` +
   `client_request_hash` (partial unique per `(source_app, created_by_auth_sub,
-  client_key)`), timestamps, soft-delete `deleted_at`. There is no
-  `direct_key`, no unique `(source_app, label)`, and no auto-title or
-  `counterpartAuthSub` column.
+  client_key)`), timestamps, soft-delete `deleted_at`.
 - `group_memberships` — versioned membership intervals with one active interval
   per `(group_id, auth_sub)`, role `owner`/`member`, adder, added/removed
   timestamps. Deleted auth accounts remain inert membership rows (P20).
@@ -137,7 +128,7 @@ Class: **backend-only** per [service-exposure.md](service-exposure.md).
 | `message_box` capability | `Authorization: Capability <jwt>` | inbox/outbox read/state/delete, sender fan-out retry, group/thread reads and message lists, directories | Required `box`: `inbox`/`outbox`/`both`/`none`; optional `group_scope`: `member`/`all`. Sender retry requires `box` covering outbox and no body. Admin scope `all` reads all groups including direct/deleted; group-less messages are excluded from scope-all reads. |
 | `message_send` capability | `Authorization: Capability <jwt>` | `/direct-groups`, group/thread sends, `/audiences` create/get/entries/seal/messages/delete | Required `max_recipients` 1–1,000,000; enforced as total delivery budget at entry add/seal/send and bounded by runtime limits. Audience operations are creator-only (`(source_app, created_by_auth_sub)`); non-owner gets 404. |
 | `message_notifications` capability | `Authorization: Capability <jwt>` | `/addresses`, `/addresses/confirm`, `/preferences` | Required `action: "manage"` (exact schema). Caller-only. |
-| `message_group_manage` capability | `Authorization: Capability <jwt>` | group create/patch/delete, membership batch, role update | Required `scope: "owned"` only and `max_members` 1–1,000,000. Cross-user `all` is removed. |
+| `message_group_manage` capability | `Authorization: Capability <jwt>` | group create/patch/delete, membership batch, role update | Required `scope: "owned"` only and `max_members` 1–1,000,000. |
 
 Capabilities are minted by auth for audience `message` with one of the four
 purposes; the service verifies signature, issuer, audience, purpose, time
@@ -175,7 +166,7 @@ shapes and error mapping.
 | Method | Route | Auth | Purpose |
 |---|---|---|---|
 | GET | `/healthz` | none | Health |
-| GET | `/capability-contract` | service | Contract version 2 and purposes |
+| GET | `/capability-contract` | service | Versioned contract and purposes |
 | GET | `/inbox` | `message_box` inbox | List inbox deliveries (`state=active\|archived\|all`, `limit` ≤50, `cursor`, `includeContent=false` omits envelope) |
 | GET/PATCH/DELETE | `/inbox/{delivery_id}` | `message_box` inbox | Detail / state transition (`read`/`unread`/`archived`) / soft delete |
 | GET | `/outbox` | `message_box` outbox | List own sent messages (`limit` ≤50, `cursor`, `includeContent`) |
@@ -206,10 +197,6 @@ shapes and error mapping.
 | GET | `/admin/fanout` | service | Read-only failed/all fan-out discovery including direct/expanded/service rows |
 | POST | `/admin/maintenance/gc` | service | Run one retention/GC pass |
 
-The old admin fan-out retry route (`POST /admin/fanout/{message_id}/retry`),
-the old user `/messages` direct-send route, and old combined direct-start
-paths are removed (404).
-
 ## Send content and protection
 
 Every human/service send carries `idempotencyKey`, explicit
@@ -217,9 +204,7 @@ Every human/service send carries `idempotencyKey`, explicit
 `senderDisplayName` is an optional human-only presence-strict field (1–128
 visible/trimmed chars, reject control/format/line/paragraph; explicit null or
 non-string rejects) stored internally for notification context and excluded
-from hashes; service sends reject it. Unknown/legacy content fields
-(`kind`/`subject`/`body`/`data`/`actionUrl`/`sourceRef`/old snake_case names/
-old sender notification flags) are rejected.
+from hashes; service sends reject it. Unknown content fields are rejected.
 
 The service validates the outer envelope only: canonical unpadded base64url
 characters, encoded length 1–174,763, and decoded length ≤131,072 bytes via
@@ -232,8 +217,7 @@ protection, else `409 content_protection_mismatch`. Protection is immutable.
 
 The parent app's codec owns the structured payload inside the opaque envelope
 and uses canonical wire names `kind`, `subject`, `body`, optional `data`,
-`actionUrl`, and `sourceRef` (snake_case names exist only for removed legacy
-database columns); fixed Preset A structured bounds are a parent-codec concern
+`actionUrl`, and `sourceRef`; fixed Preset A structured bounds are a parent-codec concern
 (canonical JSON payload ≤65,536 bytes, subject 1–200 UTF-8 bytes, body
 1–16,384 bytes, canonical `data` object ≤16,384 bytes, absolute http(s)
 `actionUrl` ≤2,048 bytes, `sourceRef` 1–128 bytes, optionals absent never null,
@@ -262,7 +246,7 @@ invalid_notification_path`. Absent is stored as SQL NULL.
   (caps from `max_group_batch_recipients`, `max_group_members`,
   `max_group_recipients`, and grant `max_recipients`). N=1 creates symmetric
   owners; N>1 creates the sender as owner and recipients as members. Every call
-  is a fresh `kind='direct'` group; there is no dedupe/pair reuse/`direct_key`.
+  is a fresh `kind='direct'` group; there is no dedupe or pair reuse.
   `clientKey` is creator-scoped retry idempotency (same payload replays; changed
   payload conflicts; deleted/inactive resource invalid state).
 - **General groups:** explicit `label` (configured catalog token), `kind`
@@ -453,11 +437,10 @@ updateable only through the admin API. Rate limits key on the verified
 principal (`user:<auth_sub>` or `service:<source_app>`), never client IP;
 verification resend cooldown uses auth_sub.
 
-## Reset, rollback, and deletion limitations
+## Reset and deletion limitations
 
-- This revision overwrites schema version 1 in place (same 14-table name set,
-  new columns/checks/indexes) and renames capabilities to version 2. Wiping
-  `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR` is required; there is no
+- Wiping `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR` is the destructive
+  reset for breaking message/auth contract or data changes; there is no
   backup/restore path from old message rows. Also delete every `auth_sub`-keyed
   app row (`user_roles`, `verified_identities`, message crypto identity/backup/
   wrap/prepared-send tables) or reset the app DB, preserving only non-keyed
@@ -495,22 +478,20 @@ Run on a host with the updated submodule and deployment files:
    `go build ./...`.
 3. Stop the deployment; wipe `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR`
    (destructive per the reset above); delete all `auth_sub`-keyed app rows or
-   reset the app DB; redeploy matching images and run the seed; verify auth
-   contract version 2 and the four renamed purposes with owned-only scope,
-   `/healthz` OK, and message SQLite `PRAGMA table_info`/schema checks matching
-   the overwritten 14-table shape.
+   reset the app DB; redeploy matching images and run the seed; verify the
+   auth capability purposes and the message contract registration, `/healthz`
+   OK, and the current message schema (initialized with `IF NOT EXISTS`).
 4. Reinitialize first account/roles and create non-admin test users A/B through
    the app/admin flow; each user establishes their own E2EE identity+backup.
    Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,
    managed/plaintext flows, admin read-only all-group visibility and opaque E2EE,
-   sender-only failed-fanout retry (old admin retry route 404; service-token
-   rows worker-only), metadata-only notification SMTP with recipient
+   sender-only failed-fanout retry (service-token rows worker-only), metadata-only
+   notification SMTP with recipient
    preferences/mutes/self exclusion, P19 first-reply threads/flat replies/board
    group, broadcast composer/auto-runner, cursor pagination recovery, and P20/
    P21 limitations.
-5. Inspect SQLite read-only: envelope/protection bounds, no legacy content
-   columns/digest/thread protection/`direct_key`/sender notify flag; required
-   group `display_name`; `threads.root_message_id NOT NULL UNIQUE` without
+5. Inspect SQLite read-only: envelope/protection bounds, required group
+   `display_name`; `threads.root_message_id NOT NULL UNIQUE` without
    `ON DELETE SET NULL`; root messages `thread_id NULL`; `email_preferences`
    categories/mute arrays; optional `notification_path` SQL NULL or valid
    relative path. For E2EE/managed flows, unique test plaintext/`actionUrl` must

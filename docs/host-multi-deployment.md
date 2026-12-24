@@ -80,8 +80,9 @@ git submodule update --init --recursive
 
 `.env*` is gitignored, so a new checkout starts without it. Copy the primary's
 files, then adjust the values that must differ. (If you run bootstrap first, it
-creates missing env files from the examples with required values blank; the copy
-procedure below remains the way to inherit the primary's settings.)
+creates missing env files verbatim from the examples with required active
+values empty; the copy procedure below remains the way to inherit the primary's
+settings.)
 
 ```bash
 cp ../my-app/.env ../my-app/.env.app ../my-app/.env.seed ../my-app/.env.media ../my-app/.env.auth ../my-app/.env.speech ../my-app/.env.message .
@@ -113,7 +114,7 @@ variable names and defaults live in the `.env*.example` templates; see
 Check for absolute host paths that would make the deployments share storage:
 
 ```bash
-grep -nE '^(HOST_(APP|MEDIA|AUTH|SPEECH)_DATA_DIR|BACKUP_DIR)=' .env
+grep -nE '^(HOST_(APP|MEDIA|AUTH|SPEECH|MESSAGE)_DATA_DIR|BACKUP_DIR)=' .env
 ```
 
 If any are set to absolute paths, point them inside the new directory or comment
@@ -176,7 +177,7 @@ See [Deployment strategy](deployment-strategy.md) for the image lineage.
 ./deploy.sh
 ```
 
-Bootstrap creates `./data/{app,media,auth,speech}`, generates missing secrets, builds
+Bootstrap creates `./data/{app,media,auth,speech,message}`, generates missing secrets, builds
 the base images under `IMAGE_REGISTRY`, and links the infrastructure templates;
 see [Setup and bootstrap](../README.md#3-setup-and-bootstrap) for the details and
 for `--copy` versus symlinks.

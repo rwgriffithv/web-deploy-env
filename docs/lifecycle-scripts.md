@@ -21,7 +21,7 @@ remain the source of truth for the constraints.
 
 ### Script shapes
 
-Four shapes replace the old "everything is an idempotent stage" assumption:
+The script shapes are:
 
 | Shape | Contract | Examples |
 |---|---|---|
@@ -30,12 +30,16 @@ Four shapes replace the old "everything is an idempotent stage" assumption:
 | Stack facade | Optional multi-command stack | `agent-dev-env/scripts/remote-dev.sh` |
 | Orchestrator | Ordered delegation only | parent `setup.sh` |
 
-Backup/restore keep their semantics and prefixed cron loggers. The orchestrator
-keeps a minimal local logger because it runs before submodules are available.
-`deploy.sh` starts auth, media, speech, and message, waits for their health
-checks, and runs the optional one-shot `seed` service before starting the rest
-of the new stack; on a redeploy, the previous release keeps serving until then, and a seed
-failure leaves it serving.
+Backup and restore derive their data paths from the data-owning services
+present in the current Compose model; prefixed cron loggers are unchanged.
+The orchestrator keeps a minimal local logger because it runs before
+submodules are available.
+`deploy.sh` derives the present backend services from the Compose model, starts
+and health-waits only those present among `auth`, `media`, `speech`, and
+`message`, runs the one-shot `seed` service only when it is present, and then
+starts the rest of the new stack; on a redeploy, the previous release keeps
+serving until then, and a seed failure leaves it serving. A project that removes
+`seed` from its Compose model skips seeding and runs `up -d` directly.
 
 ### Shared libraries
 
@@ -53,6 +57,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `health.sh` | Compose health wait (`ps --all`) |
 | `project-root.sh` | Project-root resolution from the invocation path |
 | `data-dir.sh` | Host data-directory validation |
+| `services.sh` | Compose service-set projection: `compose_services`, `service_in_list`, `present_data_services`, and data-service env/default mappings |
 
 `agent-dev-env/scripts/lib/paths.sh` is the single cross-submodule resolver. It
 checks the requested libraries, so version skew names the missing file instead
@@ -70,12 +75,13 @@ with an exported `REMOTE_DEV_PROJECT_NAME`.
 ### Env initialization
 
 `bootstrap.sh` and `remote-dev.sh init` create a real env file from its example
-only when absent. Active assignments in the example are required and ship
-empty; any active value is blanked defensively in the new file, while comments
-and commented examples are preserved. Generated secrets fill an empty/commented
-assignment in place and never overwrite a non-empty value. Existing files are
-never overwritten, merged, migrated, or repaired; `--force` never touches them.
-Files are written atomically with mode `600`. `.env.app` and `.env.seed` are
+only when absent. The example is copied verbatim (atomically, mode `600`);
+required active assignments ship empty in the template. Generated secrets
+fill an empty/commented assignment in place and never overwrite a non-empty
+value. Existing files are
+never overwritten, modified, merged, migrated, or repaired; `--force` never
+touches them.
+`.env.app` and `.env.seed` are
 intentionally co-owned: the toolkit seeds the generic templates, and the
 operator or the parent project's bootstrap step appends the parent's keys from
 its matching examples (`.env.example` and `.env.seed.example`). The parent
@@ -124,7 +130,7 @@ also runs the shared library tests.
 
 - `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down}.sh`
 - `web-deploy-env/scripts/lib/*.sh` (see the library table above)
-- `web-deploy-env/scripts/tests/{env_test,docker_test,health_test,compose_test}.sh`
+- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test}.sh`
 - `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
 - `agent-dev-env/scripts/lib/paths.sh`
 - `setup.sh` (`--check`, stage contract)
@@ -137,7 +143,8 @@ also runs the shared library tests.
 - [x] `-p` plus absolute `-f`/`--project-directory` and a conditional
   `--env-file` pin Compose; teardown works with a lost env file when the project
   name is exported.
-- [x] Env files are copy-on-create, mode 600, never merged or migrated.
+- [x] Env files are copy-on-create, verbatim byte copies with mode 600, and
+  existing files are never modified, merged, or migrated.
 - [x] Local base images are `:latest` only; bootstrap rebuilds them with
   `--force` after an update, with no version tags or release process.
 - [x] Generated secrets are idempotent and never overwrite a non-empty value.
@@ -146,4 +153,7 @@ also runs the shared library tests.
 - [x] ShellCheck (plain and `-x`) and `bash -n` pass; library tests pass.
 - [x] Consumer validation stays with the application/service; scripts check only
   logic/safety/identity and Compose uses `:?` only for script-owned invariants.
-- [x] Backup/restore semantics are unchanged.
+- [x] Backup/restore derive data paths from the data-owning services present in
+  the current Compose model: backup fails if a present service's directory is
+  missing; restore requires the archive path set to match and restores exactly
+  those paths.

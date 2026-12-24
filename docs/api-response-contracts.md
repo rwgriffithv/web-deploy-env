@@ -108,16 +108,16 @@ structs, their contract tests, and the web client guards together.
 | `getSettings` | `mediaSettingsResponse` |
 | `patchSettings` | `settingsUpdateResponse` |
 | `stats` | `mediaStatsResponse` (`storageStats` including `derivatives` status counts/bytes, `metrics.CounterSnapshot`, `maintenance.Status`) |
-| `maintenanceGC` (success) | `maintenance.GcResult` (`removedSessions` replaces `removedGrants`; `removedUploads` is unchanged) |
+| `maintenanceGC` (success) | `maintenance.GcResult` (`removedSessions`, `removedUploads`) |
 | `maintenanceGC` (partial) | `gcPartialResponse` |
 
 Both manifest endpoints set `Cache-Control: no-store`, return no URLs,
 capability tokens, or filesystem paths, and are validated as fixed-shape
 structs by Go contract tests plus the TypeScript runtime guards. The stats
-storage envelope keeps the historical `media`/`assets` names and adds
-`derivatives` (`pending`, `running`, `ready`, `failed`, `bytes`) in place of the
-old variants count; settings values are the documented dynamic map, and
-`variants` remains the configured image-width list used by the manifest plan.
+storage envelope keeps the `media`/`assets` counts and adds
+`derivatives` (`pending`, `running`, `ready`, `failed`, `bytes`); settings
+values are the documented dynamic map, and the manifest plan uses the
+configured image-width list (`variants`).
 
 Successful tus completion is not JSON: the final response carries
 `X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. These are
@@ -147,7 +147,7 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `deleteInboxItem`, `putAddress`, `confirmAddress`, `deleteAddress` | `successResponse` |
 | `listOutbox` | `outboxListResponse` (`items` of `store.Message`, optional `nextCursor`); strict `includeContent=false` default omits `message.contentEnvelope` |
 | `getOutboxItem` | `outboxDetailResponse` (`message`, `deliveries`, `recipientLimit`, `deliveriesHasMore`, optional `group`, `thread`, `fanout`, `deliverySummary`, `nextDeliveriesCursor`); intentionally omits notification email jobs, skip reasons, and recipient preference outcomes |
-| `retrySenderFanout` (`message_box` outbox) | `fanoutRetryResponse` (`success`, `job` of `fanoutAdminJob`); sender-only failed-fanout retry, no body; service-token callers and the removed admin retry route return `404` |
+| `retrySenderFanout` (`message_box` outbox) | `fanoutRetryResponse` (`success`, `job` of `fanoutAdminJob`); sender-only failed-fanout retry, no body; service-token callers return `404` |
 | `getAddress` | `addressResponse` (`address` nullable string, `verified`) |
 | `getPreferences`, `putPreferences` | `preferencesResponse` (`success`, `preferences` with strict six fields `direct`/`group`/`thread` booleans and canonical `mutedDirect`/`mutedGroup`/`mutedThread` string arrays) |
 | `listGroups` | `groupListResponse` (`groups` of `store.Group`, optional `nextCursor`) |
@@ -200,7 +200,7 @@ Outbox detail pagination/summaries:
   id for outbox routes, 2048-byte service bound; parent bound 1024 characters)
   wrapping strict `{v:1, route, ...}` JSON. The outbox delivery route
   (`outbox_deliveries`) payload is `{route, messageId, seq}` with `seq > 0`.
-  Malformed, legacy/unsealed, tampered, wrong-route, wrong-message, or
+  Malformed, unsealed, tampered, wrong-route, wrong-message, or
   oversized cursors return `400 invalid_cursor`. The same sealed envelope
   covers inbox (`{route:"inbox", seq}`), group/thread message seq routes
   (`group_messages`/`thread_messages`), directory cursors (`group_members`/

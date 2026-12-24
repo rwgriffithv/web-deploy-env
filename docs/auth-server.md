@@ -16,8 +16,8 @@ The current design is session-rooted and asymmetric:
 - **JWKS** publishes public keys so verifiers validate locally. Management,
   service, session, access, and capability credentials are not interchangeable.
 - A fresh database and an empty key directory are valid, self-initializing
-  states. An old auth database is rejected by a schema guard; there is no
-  in-app migration.
+  states. There is no in-app migration; each service initializes the current
+  schema with `IF NOT EXISTS`.
 
 ## Quick start
 
@@ -37,12 +37,12 @@ The current design is session-rooted and asymmetric:
    ./deploy.sh
    ```
 
-   `deploy.sh` starts auth, media, speech, and message, waits for their health
-   checks, runs the app image's one-shot seed service, then starts the rest of
-   the stack. The seed registers the app's first-party client through
-   `PUT /auth/api/v1/admin/clients/{clientId}`, reconciles the configured
-   account through the management API, and registers the media/speech/message
-   capability contracts. It never writes the auth database directly.
+   `deploy.sh` starts the present backend services, waits for their health
+   checks, runs the one-shot seed service when the model has one, then starts
+   the rest of the stack. The seed registers the app's first-party client
+   through `PUT /auth/api/v1/admin/clients/{clientId}`, reconciles the
+   configured account through the management API, and registers the present
+   services' capability contracts. It never writes the auth database directly.
 
 3. From the app's server code, log in and resolve the session:
 
@@ -158,8 +158,7 @@ are integers; fractional updates are rejected. Change settings through
 `PATCH /auth/api/v1/admin/settings` or an admin UI built on it. Already-issued
 tokens keep their baked-in lifetimes.
 
-There is no `AUTH_SIGNING_SECRET` and no refresh setting. Do not add legacy
-aliases.
+There is no `AUTH_SIGNING_SECRET` and no refresh setting.
 
 ## Credentials and trust boundaries
 
@@ -497,10 +496,10 @@ changes authorization; the route still requires the management token.
   `deleted_at` is mutable: a row re-deleted or otherwise moved to a newer
   timestamp sorts before the cursor and can be missed, while a key moved past
   the cursor can reappear. `total` can drift with such churn.
-- **Compatibility.** Existing offset callers and UI keep working unchanged
-  (including defaulted `limit`/`offset` behavior and empty offset-query
-  values); offset pages return the same page shape plus optional `nextCursor`
-  when more rows remain. This feature adds no auth schema version or secret.
+- Existing offset callers and UI keep working unchanged (including defaulted
+  `limit`/`offset` behavior and empty offset-query values); offset pages
+  return the same page shape plus optional `nextCursor` when more rows
+  remain.
 
 Creation rules: `username` is 3–254 chars (`[A-Za-z0-9._@+-]`, unique
 case-insensitively; email-shaped values are allowed), `name` is 1–128 chars,
@@ -603,61 +602,32 @@ compromise, not routine rotation.
 API. Back up the key directory with the database. Losing keys invalidates
 outstanding JWTs; existing sessions can mint new tokens once a key exists.
 
-## Schema guard and destructive reset
+## Destructive reset
 
-`PRAGMA user_version = 1` records the current schema. Startup behavior:
-
-- version 0 with no user tables → create the current schema and set version 1
-  in one transaction;
-- version 0 with old tables → fail with a reset message;
-- version 1 → proceed;
-- any other version → fail with a reset message.
-
-There is no in-app migration, no compatibility read, and no dual schema. This
-is an initialization guard per the toolkit's migration policy.
-
-Reset runbook (destructive: auth identities, sessions, capability contracts, and
-app rows keyed by the old `sub` values are lost):
+Reset is the operator procedure for breaking auth contract or data changes;
+it is destructive: auth identities, sessions, capability contracts, and app
+rows keyed by the old `sub` values are lost. There is no in-app migration,
+no compatibility read, and no dual schema.
 
 1. Back up the deployment (`./backup.sh`), including `data/auth/db` and
-   `data/auth/keys`, if anything must be preserved outside this app. No
-   in-place migration or compatibility path exists.
+   `data/auth/keys`, if anything must be preserved outside this app.
 2. Stop the deployment (`./down.sh`).
 3. Move or remove `HOST_AUTH_DATA_DIR` (this wipes the auth contract/purpose
-   registry, users, sessions, and signing keys). Destroyed keys cannot validate
-   old tokens, and no old purpose definitions (`message_read`,
-   `message_address`, or a `message_group_manage` schema containing `all`)
-   survive the reset.
+   registry, users, sessions, and signing keys). Destroyed keys cannot
+   validate old tokens.
 4. Delete every auth-subject-keyed app row (for example `user_roles`,
    `verified_identities`, message identity/backup/wrap/prepared-send rows) or
    reset the app database; new accounts receive new `sub` values, so old
    identities and E2EE material cannot be retained. Preserve only
-   non-auth-keyed settings such as `site_config` if desired. Also reset
-   message data when its schema changed (see `message-server.md`).
-5. Redeploy the updated seed, auth, message, and app together (`./deploy.sh`,
-   or start auth, media, speech, and message and run the seed job). Auth
-   initializes a fresh database and key set; the seed registers the first-party
-   client, the updated admin, and the bumped message capability contract with
-   purposes `message_box`, `message_send`, `message_notifications`, and
-   `message_group_manage` (`owned` only). The auth service stores purpose
-   definitions and claim schemas generically; the message service owns the
-   contract version bump and the seed validates and copies it. There is no
-   alias for `message_read` or `message_address`, no aliasing/transition path,
-   and old names/cross-user `all` claims are rejected after reset;
-   `message_box` `group_scope="all"` remains valid for admin read-only
-   visibility.
-6. Reconcile or recreate app-owned data keyed by the new `auth_sub` values
-   (roles, initial users, and test accounts) and verify the purpose registry
-   contains no old purpose names or group-manage `all` enum.
-7. Verify the reset is complete before traffic: `GET /auth/api/v1/admin/stats`
-   and `/admin/capability-purposes` show fresh counts/definitions, and existing
-   sessions/tokens fail closed. Rolling back requires matching fresh auth data;
-   restoring an old auth database alongside bumped contracts is unsupported.
+   non-auth-keyed settings such as `site_config` if desired.
 
-An identity-preserving migration is future operator tooling, not startup logic.
-The auth database schema itself remains `PRAGMA user_version = 1`; this reset is
-required for the contract/data cutover, not by an auth schema change, and adds
-no new auth secret.
+Redeploy the updated seed and auth together (`./deploy.sh`). Auth
+initializes a fresh database and key set; the seed registers the
+first-party client, the updated admin, and the reconciled capability
+purposes. Reconcile or recreate app-owned data keyed by the new `auth_sub`
+values (roles, initial users, and test accounts), and verify the purpose
+registry after redeploy. Existing sessions and tokens fail closed until the
+users sign in again.
 
 ## Recommended app integration
 
@@ -694,15 +664,11 @@ no new auth secret.
     purpose definitions and exposes them on a management endpoint. The seed
     copies absent purposes through auth's management API, fails on drift, and
     unions in each app's minter. Media's contract is the worked example.
-    Message publishes the bumped contract with four purposes: `message_box`
-    (renamed from `message_read`; `group_scope="all"` remains live for admin
-    read-only visibility), `message_send`, `message_notifications` (renamed
-    from `message_address`), and `message_group_manage` (`owned` only; the
-    `all` scope is removed). The seed registers absent purposes and fails
-    closed on message-owned drift. Old purpose names are not accepted or
-    aliased after the destructive auth contract/data reset described below;
-    the auth service never stores the message contract version itself. Exact
-    schemas live in [Message Server](message-server.md#purpose-registration).
+    Message publishes its capability contract with the purposes
+    `message_box`, `message_send`, `message_notifications`, and
+    `message_group_manage` (`owned` only). The seed registers absent purposes
+    and fails closed on message-owned drift. Exact schemas live in
+    [Message Server](message-server.md#purpose-registration).
 11. **Session UI:** list/revoke by public session id; show client, created,
     last seen, idle/absolute expiry, and the current marker. Admin routes can
     list/revoke another user's sessions.
@@ -781,10 +747,6 @@ policy is DB-backed.
   The session is the revocation unit.
 - The auth service does not perform app authorization, roles, permissions, or
   resource policy.
-- There is no migration path from the old HMAC/refresh schema. Use the
-  destructive reset runbook above.
-- Media's old HMAC grants and signed URLs are removed in the capability
-  cutover; they are not migrated or accepted alongside capabilities.
 - Multi-replica coordination, OIDC/third-party clients, and MFA/passkeys are out
   of scope. MFA/passkeys add enrollment/recovery complexity (and, for passkeys,
   platform authenticator and mobile-app support) disproportionate to this
