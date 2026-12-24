@@ -62,6 +62,7 @@ jobs:
       auth: ${{ steps.filter.outputs.auth }}
       speech: ${{ steps.filter.outputs.speech }}
       message: ${{ steps.filter.outputs.message }}
+      authkit: ${{ steps.filter.outputs.authkit }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -70,12 +71,51 @@ jobs:
           filters: |
             media:
               - 'media-server/**'
+              - 'go-authkit/**'
+              - 'go.work'
+              - 'go.work.sum'
             auth:
               - 'auth-server/**'
+              - 'go-authkit/**'
+              - 'go.work'
+              - 'go.work.sum'
             speech:
               - 'speech-server/**'
+              - 'go-authkit/**'
+              - 'go.work'
+              - 'go.work.sum'
             message:
               - 'message-server/**'
+              - 'go-authkit/**'
+              - 'go.work'
+              - 'go.work.sum'
+            authkit:
+              - 'go-authkit/**'
+              - 'go.work'
+              - 'go.work.sum'
+
+  authkit:
+    needs: changes
+    if: needs.changes.outputs.authkit == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: go-authkit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - name: Static analysis
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          staticcheck ./...
+      - run: go test -race ./...
+      - run: go build ./...
 
   media-server:
     needs: changes
