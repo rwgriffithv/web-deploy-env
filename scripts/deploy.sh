@@ -93,44 +93,13 @@ done
 require_host "Deploy"
 
 ########################################
-# Environment Variables
-########################################
-
-REQUIRED_VARS=("DOMAIN" "TUNNEL_TOKEN")
-missing_vars=false
-
-is_known_placeholder() {
-    local var="$1" value="$2"
-    case "${var}:${value}" in
-        DOMAIN:example.com|DOMAIN:*.example.com|DOMAIN:yourdomain.com|DOMAIN:app.yourdomain.com|\
-        TUNNEL_TOKEN:your_cloudflare_tunnel_token|TUNNEL_TOKEN:your_cloudflare_tunnel_token_here|TUNNEL_TOKEN:your_token)
-            return 0
-            ;;
-    esac
-    return 1
-}
-
-for var in "${REQUIRED_VARS[@]}"; do
-    if [[ -z "${!var:-}" ]]; then
-        warn "Required environment variable '$var' is not set.
-Please ensure it is defined in your .env file or set manually."
-        missing_vars=true
-        continue
-    fi
-    if is_known_placeholder "$var" "${!var}"; then
-        warn "Required environment variable '$var' still has an example placeholder.
-Set the real value in your .env file; required template fields ship empty so this cannot pass silently."
-        missing_vars=true
-    fi
-done
-
-if [[ "$missing_vars" == true ]]; then
-    fail "Missing required environment variables"
-fi
-
-########################################
 # Deployment Identity
 ########################################
+# DOMAIN is the deployment identity input. Its format, the tunnel token, and
+# service/app values are validated by the consuming process, not by this
+# script. Only presence is required here to derive DEPLOYMENT_NAME.
+[[ -n "${DOMAIN:-}" ]] ||
+    fail "DOMAIN is required to derive DEPLOYMENT_NAME; set DOMAIN in .env."
 
 # One deployment per project directory. The Compose project is namespaced by the
 # directory name and the deployment domain, so multiple deployments can share a

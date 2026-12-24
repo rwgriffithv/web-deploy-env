@@ -81,8 +81,11 @@ builds and runs the images on the host.
   `backups/`.
 - **Directory names are user-owned.** The basename is used as a readable prefix;
   no naming rule, enforcement, or migration is imposed.
-- **`DOMAIN` and `TUNNEL_TOKEN` are required only by `deploy.sh`.** Host setup
-  and `bootstrap.sh` do not need a domain.
+- **`DOMAIN` is an identity input for `deploy.sh`.** It must be non-empty to
+  derive `DEPLOYMENT_NAME`; its format is validated by the consuming
+  Caddy/app/message/speech processes. `TUNNEL_TOKEN` is not preflighted by
+  scripts: cloudflared consumes and validates it. Host setup and `bootstrap.sh`
+  do not need a domain; bootstrap may print a non-failing reminder.
 - **Reusing a `DOMAIN`, or the same directory basename and `DOMAIN`, is
   configuration error the toolkit does not detect.**
 - **The directory name and `DOMAIN` are fixed inputs.** `deploy.sh` treats them

@@ -100,7 +100,11 @@ DOMAIN=<the second public hostname>
 TUNNEL_TOKEN=<the second tunnel token>
 ```
 
-Use real values: `deploy.sh` rejects the documented example domains and tokens.
+Use real values. `DOMAIN` must be non-empty for `deploy.sh` to derive the
+deployment identity; invalid domain or tunnel token values are reported by the
+consuming process (Caddy/app/message/speech or cloudflared), and deploy's health
+wait reports a failed stack. Placeholder strings are not special-cased by the
+scripts.
 
 Edit the service files only if the two deployments need different behavior. The
 variable names and defaults live in the `.env*.example` templates; see

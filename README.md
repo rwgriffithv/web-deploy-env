@@ -224,7 +224,7 @@ healthchecked services must be `healthy` and services without a healthcheck must
 be `running`. `--all` includes stopped containers, so a service that exited
 immediately is reported instead of being omitted. Anything still not ready is
 reported and causes a non-zero exit. The detailed contract, including one-shot
-jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
+jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
 
 **Security note:** do not add debug/metrics endpoints to the public Caddy site. If external monitoring is required, prefer a separate authenticated endpoint, Cloudflare health checks to a dedicated non-sensitive path, or an internal-only listener.
 
@@ -279,7 +279,7 @@ Configuration is split across seven files, all created by `bootstrap.sh` (mode 6
 
 The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), [`templates/.env.auth.example`](templates/.env.auth.example), [`templates/.env.speech.example`](templates/.env.speech.example), and [`templates/.env.message.example`](templates/.env.message.example). This README describes ownership and precedence, not a second copy of that list.
 
-The shared configuration model and format-selection rules are in [`agent-dev-env/rules/config-standards.md`](../agent-dev-env/rules/config-standards.md). It explains when a value belongs in an env file, Compose, service code, or the database settings store.
+The shared configuration model and format-selection rules are in [`agent-dev-env/rules/config-standards.md`](../agent-dev-env/rules/config-standards.md). It explains when a value belongs in an env file, Compose, service code, or the database settings store. Lifecycle scripts and Compose do not preflight consumer-owned configuration: each application/service and cloudflared owns its validation and error messages, `deploy.sh` only requires a non-empty `DOMAIN` to derive the deployment identity, and `bootstrap.sh` warnings are informational.
 
 `MEDIA_MAX_UPLOAD_MB` is intentionally present in two files with two scopes: `.env` is the Caddy edge cap, and `.env.media` is the media service cap. They are independent; the lower effective limit applies.
 

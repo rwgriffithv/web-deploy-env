@@ -183,9 +183,23 @@ for pattern in 'HOST_MESSAGE_DATA_DIR' '\.env\.message' 'ensure_env_secret.*MESS
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done
 deploy="${ROOT}/scripts/deploy.sh"
-for pattern in 'HOST_MESSAGE_DATA_DIR' 'HOST_SPEECH_DATA_DIR' 'up -d --wait --wait-timeout 300 auth media speech message'; do
+for pattern in 'HOST_MESSAGE_DATA_DIR' 'HOST_SPEECH_DATA_DIR' 'up -d --wait --wait-timeout 300 auth media speech message' 'DOMAIN is required to derive DEPLOYMENT_NAME'; do
     assert_grep "$pattern" "$deploy" "scripts/deploy.sh"
 done
+for forbidden in 'REQUIRED_VARS' 'is_known_placeholder' 'Missing required environment variables' 'TUNNEL_TOKEN'; do
+    if grep -Fq -- "$forbidden" "$deploy"; then
+        fail_test "scripts/deploy.sh must pass consumer config through instead of preflighting '${forbidden}'"
+    fi
+done
+
+# Compose `:?` guards are reserved for script-owned identity/path invariants.
+# The primary template's only such value is DEPLOYMENT_NAME; consumer-owned
+# values must forward empty and fail in their consuming process.
+guarded="$(
+    { grep -Eo '\$\{[^}]*:\?' "$compose" || true; } | sort -u
+)"
+[[ "$guarded" == "\${DEPLOYMENT_NAME:?" ]] ||
+    fail_test "primary Compose may use :? only for DEPLOYMENT_NAME, found: ${guarded:-none}"
 for script in backup.sh restore.sh; do
     for pattern in 'HOST_MESSAGE_DATA_DIR' 'data/message'; do
         assert_grep "$pattern" "${ROOT}/scripts/${script}" "scripts/${script}"

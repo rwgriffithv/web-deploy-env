@@ -83,9 +83,17 @@ bootstrap may add missing keys only; it never overwrites an existing value or
 removes a key. The app service loads only `.env.app`; the seed job loads
 `.env.app` then `.env.seed`.
 
-`remote-dev.sh validate`, `down`, `status`, `logs`, and `shell` use inert
-placeholders so the Compose model validates and teardown stays reachable after
-`init` or a cleared secret; `up` still rejects empty required values.
+Consumer-owned configuration is validated by the process that uses it, not by
+lifecycle scripts or Compose. `deploy.sh` checks only that `DOMAIN` is present
+to derive `DEPLOYMENT_NAME`; `remote-dev.sh up` checks only that
+`REMOTE_DEV_DOMAIN` is present to derive `REMOTE_DEV_PROJECT_NAME` and that
+script-owned workspace/path invariants are safe. `bootstrap.sh` may warn about
+missing values without failing. Remote-dev Compose reserves `:?` for
+script-owned project/workspace/path values; consumer-owned values forward
+empty, so `validate`, `down`, `status`, `logs`, and `shell` need no inert
+placeholders and teardown stays reachable after `init` or a cleared value.
+Missing/invalid app, seed, service, tunnel, or protocol configuration is
+reported by that consumer.
 
 ### Base image rebuilds
 
@@ -136,4 +144,6 @@ also runs the shared library tests.
 - [x] Lifecycle scripts are always symlinked; `--copy` is declarative-only.
 - [x] Parent `setup.sh --check` is read-only and reports every failure.
 - [x] ShellCheck (plain and `-x`) and `bash -n` pass; library tests pass.
+- [x] Consumer validation stays with the application/service; scripts check only
+  logic/safety/identity and Compose uses `:?` only for script-owned invariants.
 - [x] Backup/restore semantics are unchanged.
