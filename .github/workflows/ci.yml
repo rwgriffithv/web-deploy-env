@@ -74,25 +74,30 @@ jobs:
               - 'go-authkit/**'
               - 'go.work'
               - 'go.work.sum'
+              - '.github/workflows/**'
             auth:
               - 'auth-server/**'
               - 'go-authkit/**'
               - 'go.work'
               - 'go.work.sum'
+              - '.github/workflows/**'
             speech:
               - 'speech-server/**'
               - 'go-authkit/**'
               - 'go.work'
               - 'go.work.sum'
+              - '.github/workflows/**'
             message:
               - 'message-server/**'
               - 'go-authkit/**'
               - 'go.work'
               - 'go.work.sum'
+              - '.github/workflows/**'
             authkit:
               - 'go-authkit/**'
               - 'go.work'
               - 'go.work.sum'
+              - '.github/workflows/**'
 
   authkit:
     needs: changes
