@@ -107,11 +107,13 @@ storage: callers provide a `Signer` or `KeySource`.
 - `Sign(signer, header, claims)` sets `alg=EdDSA` and the active `kid`; the
   default `typ` is `JWT`.
 - `Verify(source, raw, options)` rejects unsafe headers (`jku`, `x5u`, `jwk`,
-  `crit`, `enc`), requires Ed25519/EdDSA and a valid `kid`, and requires
-  `token_use`, `jti`, `sub`, `iat`, `nbf`, and `exp` with consistent
-  timestamps. Optional `Issuer`, `Audience`, `Purpose`, `TokenUse`, and `Typ`
-  values are checked when set; issuer matching ignores a trailing slash.
-  `Leeway` applies to time claims, and `MaxTokenBytes` defaults to 8192.
+  `crit`, `enc`), requires Ed25519/EdDSA and a valid `kid`, rejects
+  non-canonical base64url segments (padding, non-zero trailing bits, embedded
+  newlines), and requires `token_use`, `jti`, `sub`, `iat`, `nbf`, and `exp`
+  with consistent timestamps. Optional `Issuer`, `Audience`, `Purpose`,
+  `TokenUse`, and `Typ` values are checked when set; issuer matching ignores a
+  trailing slash. `Leeway` applies to time claims, and `MaxTokenBytes`
+  defaults to 8192.
 - `ErrInvalid` covers malformed or unacceptable tokens. `ErrUnknownKID` wraps it
   and signals that the verifier should refresh its key set once.
 - `NewID()` returns a random RFC 4122 v4 UUID for `jti` and `sid` values.

@@ -234,6 +234,71 @@ func TestVerifyStructureAndHeaderAllowlist(t *testing.T) {
 	}
 }
 
+func TestVerifyRejectsNonCanonicalSegments(t *testing.T) {
+	public, private := testKeys(t)
+	now := time.Now()
+	valid := mustSign(t, signer{kid: testKID, private: private}, testClaims(now))
+	parts := strings.Split(valid, ".")
+
+	paddedJSON := func(value any) []byte {
+		t.Helper()
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for len(encoded)%3 == 0 {
+			encoded = append(encoded, ' ')
+		}
+		return encoded
+	}
+	nonCanonicalEncoded := func(encoded string) string {
+		t.Helper()
+		rem := len(encoded) % 4
+		if rem != 2 && rem != 3 {
+			t.Fatalf("encoded length %d has no trailing bits", len(encoded))
+		}
+		const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		index := strings.IndexByte(alphabet, encoded[len(encoded)-1])
+		if index < 0 {
+			t.Fatal("invalid base64url alphabet")
+		}
+		return encoded[:len(encoded)-1] + string(alphabet[index^1])
+	}
+	nonCanonical := func(value []byte) string {
+		t.Helper()
+		return nonCanonicalEncoded(base64.RawURLEncoding.EncodeToString(value))
+	}
+	signSegments := func(header, payload string) string {
+		t.Helper()
+		signingInput := header + "." + payload
+		signature := ed25519.Sign(private, []byte(signingInput))
+		return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature)
+	}
+	headerJSON := paddedJSON(map[string]any{"alg": "EdDSA", "kid": testKID, "typ": "cap+jwt"})
+	headerSegment := base64.RawURLEncoding.EncodeToString(headerJSON)
+	payloadJSON := paddedJSON(testClaims(now))
+	payloadSegment := base64.RawURLEncoding.EncodeToString(payloadJSON)
+	nonCanonicalSignature := nonCanonicalEncoded(parts[2])
+
+	cases := map[string]string{
+		"non-canonical header trailing bits":  signSegments(nonCanonical(headerJSON), payloadSegment),
+		"non-canonical payload trailing bits": signSegments(headerSegment, nonCanonical(payloadJSON)),
+		"non-canonical signature trailing bits": parts[0] + "." + parts[1] + "." +
+			nonCanonicalSignature,
+		"newline in header":  signSegments(headerSegment[:4]+"\n"+headerSegment[4:], payloadSegment),
+		"newline in payload": signSegments(headerSegment, payloadSegment[:4]+"\n"+payloadSegment[4:]),
+		"newline in signature": parts[0] + "." + parts[1] + "." +
+			parts[2][:4] + "\n" + parts[2][4:],
+	}
+	for name, token := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := jwt.Verify(keySource{testKID: public}, token, options(now)); !errors.Is(err, jwt.ErrInvalid) {
+				t.Fatalf("err = %v, want ErrInvalid", err)
+			}
+		})
+	}
+}
+
 func TestNewID(t *testing.T) {
 	first := jwt.NewID()
 	second := jwt.NewID()

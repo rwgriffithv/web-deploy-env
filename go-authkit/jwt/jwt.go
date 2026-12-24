@@ -109,9 +109,9 @@ func Verify(source KeySource, raw string, options VerifyOptions) (*Claims, error
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 		return nil, ErrInvalid
 	}
-	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	headerJSON, err := decodeSegment(parts[0])
 	if err != nil {
-		return nil, ErrInvalid
+		return nil, err
 	}
 	if err := rejectUnsafeHeaderFields(headerJSON); err != nil {
 		return nil, err
@@ -129,14 +129,14 @@ func Verify(source KeySource, raw string, options VerifyOptions) (*Claims, error
 	if !ok || len(public) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownKID, header.KID)
 	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+	signature, err := decodeSegment(parts[2])
 	if err != nil || len(signature) != ed25519.SignatureSize ||
 		!ed25519.Verify(public, []byte(parts[0]+"."+parts[1]), signature) {
 		return nil, ErrInvalid
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payload, err := decodeSegment(parts[1])
 	if err != nil {
-		return nil, ErrInvalid
+		return nil, err
 	}
 	var claims Claims
 	if err := json.Unmarshal(payload, &claims); err != nil {
@@ -175,6 +175,19 @@ func Verify(source KeySource, raw string, options VerifyOptions) (*Claims, error
 		claims.Claims = map[string]any{}
 	}
 	return &claims, nil
+}
+
+func decodeSegment(segment string) ([]byte, error) {
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(segment)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	// Re-encoding enforces the canonical unpadded form (zero trailing bits and
+	// no ignored newlines).
+	if base64.RawURLEncoding.EncodeToString(decoded) != segment {
+		return nil, ErrInvalid
+	}
+	return decoded, nil
 }
 
 func trimIssuer(value string) string {
