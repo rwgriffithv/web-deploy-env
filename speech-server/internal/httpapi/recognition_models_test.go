@@ -385,7 +385,7 @@ func TestRecognitionModeSwitchResetGapModelBacked(t *testing.T) {
 	interrupt := env.interruptToken(t, "wake", nil)
 	conn := env.dial(t, recognitionPublicOrigin, "speech.v1", "bearer."+stt, "bearer."+interrupt)
 
-	sendText(t, conn, startFrame("stt", "wake"))
+	sendText(t, conn, startFrame("stt", ""))
 	expectEvent(t, conn, "ready", 15*time.Second)
 
 	packets := readPacketStream(t, "asr_sentence_48k_mono_stream.opus")
