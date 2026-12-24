@@ -146,5 +146,6 @@ to `.env` by `deploy.sh`; run them from the project root.
 - The message schema is validated exactly as fresh overwritten version 1 (14 tables) with no migration path, so an older message backup cannot be restored into newer binaries; the destructive auth/message/app-keyed reset in [Message Server](message-server.md#reset-rollback-and-deletion-limitations) applies instead. `MESSAGE_CONTENT_KEY` (app-only managed-content key) and `MESSAGE_CURSOR_KEY` are environment secrets not stored in backups, and E2EE private keys/backups are browser- and app-held; a restored app/message pair needs the matching `MESSAGE_CONTENT_KEY` to decode managed envelopes, while E2EE data requires the user's recovery-backed identity and wraps.
 - `HOST_MEDIA_DATA_DIR/tmp` (in-progress uploads) is intentionally excluded.
 - Store `./backups/` off-host (encrypted) for disaster recovery.
+- Backups and restore are same-shape disaster recovery only; never restore an outdated backup or use restore as a migration or rollback path (see `agent-dev-env/rules/migration-standards.md`).
 - Test restore periodically; a backup that has never been restored is untrusted.
 - If you add new persistent data paths, confirm they are included in the backup script.
