@@ -349,6 +349,11 @@ func TestCapabilityLifecycle(t *testing.T) {
 	if status != 200 || introspected["active"] != true {
 		t.Fatalf("introspect capability = %d %v", status, introspected)
 	}
+	if status, rejected := env.do(t, "POST", "/auth/api/v1/admin/capabilities/revoke", map[string]any{
+		"token": capabilityToken, "reason": 123,
+	}, serviceHeaders()); status != 400 || rejected["error"] != "invalid_reason" {
+		t.Fatalf("revoke wrong-typed reason = %d %v", status, rejected)
+	}
 	if status, revoked := env.do(t, "POST", "/auth/api/v1/admin/capabilities/revoke", map[string]any{
 		"token": capabilityToken, "reason": "test",
 	}, serviceHeaders()); status != 200 {

@@ -72,3 +72,22 @@ func TestInvalidPort(t *testing.T) {
 		t.Fatal("expected an error")
 	}
 }
+
+func TestInvalidIssuer(t *testing.T) {
+	for name, issuer := range map[string]string{
+		"relative":    "/auth",
+		"path":        "https://example.com/auth",
+		"query":       "https://example.com?x=1",
+		"empty query": "https://example.com?",
+		"fragment":    "https://example.com#x",
+		"bad scheme":  "ftp://example.com",
+		"userinfo":    "https://user:pass@example.com",
+		"no host":     "https://",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(getenv(map[string]string{"AUTH_ISSUER": issuer})); err == nil {
+				t.Fatalf("AUTH_ISSUER %q: expected an error", issuer)
+			}
+		})
+	}
+}

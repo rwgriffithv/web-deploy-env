@@ -144,7 +144,7 @@ Only a few values are deployment environment:
 | Variable | Owner | Meaning |
 |---|---|---|
 | `AUTH_API_TOKEN` | `.env` | Management/seed credential. Rotate deliberately. |
-| `AUTH_ISSUER` | `.env.auth` (optional) | `iss` value; defaults to the internal service URL. Set the public origin when external verifiers validate tokens. |
+| `AUTH_ISSUER` | `.env.auth` (optional) | `iss` value; defaults to the internal service URL. Set the public origin when external verifiers validate tokens. Must be an `http`/`https` origin with no path, query, fragment, or userinfo; malformed values fail startup. |
 | `AUTH_KEY_DIR` | `.env.auth` (optional) | Key directory; defaults to `AUTH_DATA_DIR/keys`. Compose fixes it at `/app/data/auth/keys`. |
 | `AUTH_DATA_DIR` / `AUTH_DB_PATH` | Compose | Fixed container paths. |
 | `AUTH_PORT` | `.env` | Internal listen port (default 8082). |
@@ -312,7 +312,9 @@ Access-token claims:
 ```
 
 JOSE header: `alg="EdDSA"`, `kid="<RFC 7638 thumbprint>"`, `typ="at+jwt"`.
-One audience per token. No `tv`, no `fam`, no token-version claim.
+One audience per token. No `tv`, no `fam`, no token-version claim. Every JWS
+segment is canonical unpadded base64url (zero trailing bits, no embedded
+newlines).
 
 Public keys:
 
@@ -396,8 +398,8 @@ DELETE /auth/api/v1/admin/capability-purposes/{name}
 PUT    /auth/api/v1/admin/capability-purposes/{name}/minters
 ```
 
-Each purpose defines `audience`, `description`, `defaultTtlSeconds`,
-`maxTtlSeconds`, a strict `claimSchema`, `revocable`,
+Each purpose defines `audience`, optional `description` (at most 512 chars),
+`defaultTtlSeconds`, `maxTtlSeconds`, a strict `claimSchema`, `revocable`,
 `requireIntrospection`, `maxMintsPerMinute`, `enabled`, and the service/session
 minter sets. Schemas are a deliberately small JSON subset: `required`,
 `properties` with `type` (`string`, `integer`, `number`, `boolean`), `enum`,
@@ -437,7 +439,8 @@ only when any purpose for that audience is acceptable. Invalid tokens return
 Revocation: short TTL is the primary control. Revoked `jti` values are stored
 for every verified capability and checked on introspection; a row for a
 purpose that does not use introspection has no runtime effect:
-`POST /auth/api/v1/admin/capabilities/revoke {token, reason?}`. Purposes with
+`POST /auth/api/v1/admin/capabilities/revoke {token, reason?}` (optional
+`reason`, at most 256 chars). Purposes with
 `requireIntrospection` must not be validated locally. Local verification is
 bounded by TTL or the verifier's explicit cache policy.
 
@@ -589,9 +592,12 @@ POST /auth/api/v1/admin/keys/emergency-rotate
 ```
 
 Activates a new key, removes every prior key from JWKS immediately, revokes all
-sessions, and audits the event. Existing access/capability JWTs fail
-verification; users must log in again. This is the response to key compromise,
-not routine rotation.
+sessions, and audits the event. Introspection and verifiers that fetch JWKS
+reject old-key tokens immediately; a verifier that already cached the prior
+public keys can keep accepting locally verified tokens until its cache expires
+(at most 300 seconds, from the JWKS `max-age`) or the service restarts. Existing
+sessions are revoked, so users must log in again. This is the response to key
+compromise, not routine rotation.
 
 `GET /admin/keys` returns metadata only; key files are never returned by the
 API. Back up the key directory with the database. Losing keys invalidates

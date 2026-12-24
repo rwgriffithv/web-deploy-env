@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,6 +53,16 @@ func intEnv(getenv Getenv, name string, fallback int) (int, error) {
 	return value, nil
 }
 
+func validateIssuer(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery ||
+		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return fmt.Errorf("AUTH_ISSUER must be an http(s) origin without path, query, or fragment")
+	}
+	return nil
+}
+
 func Load(getenv Getenv) (Config, error) {
 	port, err := intEnv(getenv, "AUTH_PORT", 8082)
 	if err != nil {
@@ -72,6 +83,9 @@ func Load(getenv Getenv) (Config, error) {
 	issuer := strings.TrimRight(stringEnv(getenv, "AUTH_ISSUER", "http://auth:8082"), "/")
 	if issuer == "" {
 		return Config{}, fmt.Errorf("AUTH_ISSUER must not be empty")
+	}
+	if err := validateIssuer(issuer); err != nil {
+		return Config{}, err
 	}
 	return Config{
 		Host:     stringEnv(getenv, "AUTH_HOST", "0.0.0.0"),

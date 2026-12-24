@@ -51,7 +51,10 @@ func (s *Server) upsertPurpose(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	description := ""
-	if request.Description.Present() {
+	if request.Description.Present() && !request.Description.Null() {
+		if !request.Description.Valid() {
+			return apierr.New(400, "invalid_description")
+		}
 		description = strings.TrimSpace(request.Description.Value())
 		if len(description) > 512 {
 			return apierr.New(400, "invalid_description")
@@ -475,7 +478,13 @@ func (s *Server) revokeCapability(w http.ResponseWriter, r *http.Request) error 
 	}
 	var reason *string
 	if request.Reason.Present() && !request.Reason.Null() {
+		if !request.Reason.Valid() {
+			return apierr.New(400, "invalid_reason")
+		}
 		value := strings.TrimSpace(request.Reason.Value())
+		if len(value) > 256 {
+			return apierr.New(400, "invalid_reason")
+		}
 		if value != "" {
 			reason = &value
 		}

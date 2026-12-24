@@ -235,6 +235,12 @@ func TestRequestFieldErrors(t *testing.T) {
 			headers: serviceHeaders(), status: 400, code: "audience_required",
 		},
 		{
+			name: "purpose description wrong type", method: "PUT", path: "/auth/api/v1/admin/capability-purposes/raw_asset_fetch",
+			body: map[string]any{"audience": "storage-proxy", "description": 123,
+				"claimSchema": map[string]any{"properties": map[string]any{"a": map[string]any{"type": "string"}}}},
+			headers: serviceHeaders(), status: 400, code: "invalid_description",
+		},
+		{
 			name: "purpose missing claim schema", method: "PUT", path: "/auth/api/v1/admin/capability-purposes/raw_asset_fetch",
 			body: map[string]any{"audience": "storage-proxy"}, headers: serviceHeaders(),
 			status: 400, code: "claimSchema_required",
