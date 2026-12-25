@@ -194,7 +194,7 @@ type IdentityUser struct {
 // UserRecord is the internal record for login and token paths.
 type UserRecord struct {
 	IdentityUser
-	PasswordHash string
+	PasswordHash string `json:"-"`
 }
 
 func (u *UserRecord) IsBanned(now int64) bool {
@@ -205,7 +205,7 @@ type NewUser struct {
 	Sub          string
 	Username     string
 	Name         string
-	PasswordHash string
+	PasswordHash string `json:"-"`
 }
 
 // UserCursor is the keyset position of the last user returned by an admin

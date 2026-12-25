@@ -9,7 +9,7 @@ import (
 type SessionRecord struct {
 	ID                string
 	Sub               string
-	TokenHash         string
+	TokenHash         string `json:"-"`
 	CreatedAt         int64
 	LastSeenAt        int64
 	IdleExpiresAt     int64
@@ -40,7 +40,7 @@ type SessionSummary struct {
 type NewSession struct {
 	ID                string
 	Sub               string
-	TokenHash         string
+	TokenHash         string `json:"-"`
 	CreatedAt         int64
 	LastSeenAt        int64
 	IdleExpiresAt     int64

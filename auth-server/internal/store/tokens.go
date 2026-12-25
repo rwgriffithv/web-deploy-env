@@ -11,7 +11,7 @@ type AccountTokenRow struct {
 	Jti        string
 	Sub        string
 	Purpose    string
-	TokenHash  string
+	TokenHash  string `json:"-"`
 	ExpiresAt  int64
 	ConsumedAt *string
 	CreatedAt  string
@@ -29,7 +29,7 @@ type NewAccountToken struct {
 	Jti       string
 	Sub       string
 	Purpose   string
-	TokenHash string
+	TokenHash string `json:"-"`
 	ExpiresAt int64
 }
 
