@@ -132,6 +132,7 @@ func Load(getenv Getenv) (Config, error) {
 			"account_mutation_rate_limit_per_ip":          trimmedEnv(getenv, "AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IP"),
 			"account_mutation_rate_limit_per_identifier":  trimmedEnv(getenv, "AUTH_ACCOUNT_MUTATION_RATE_LIMIT_PER_IDENTIFIER"),
 			"rate_limit_window_seconds":                   trimmedEnv(getenv, "AUTH_RATE_LIMIT_WINDOW_SECONDS"),
+			"rate_limit_max_entries":                      trimmedEnv(getenv, "AUTH_RATE_LIMIT_MAX_ENTRIES"),
 			"audit_retention_days":                        trimmedEnv(getenv, "AUTH_AUDIT_RETENTION_DAYS"),
 			"gc_interval_hours":                           trimmedEnv(getenv, "AUTH_GC_INTERVAL_HOURS"),
 		},

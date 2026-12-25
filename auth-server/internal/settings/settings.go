@@ -47,6 +47,7 @@ var definitions = []Definition{
 	{Key: "account_mutation_rate_limit_per_ip", Label: "Account mutation requests per IP", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "account_mutation_rate_limit_per_identifier", Label: "Account mutation requests per account", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "rate_limit_window_seconds", Label: "Rate limit window", Default: 60, Min: 1, Max: 3600, Unit: "seconds"},
+	{Key: "rate_limit_max_entries", Label: "Rate-limit tracker capacity", Default: 10000, Min: 100, Max: 1000000},
 	{Key: "audit_retention_days", Label: "Audit event retention (0 = keep forever)", Default: 365, Min: 0, Max: 3650, Unit: "days"},
 	{Key: "gc_interval_hours", Label: "Maintenance GC interval (0 = off)", Default: 24, Min: 0, Max: 720, Unit: "hours"},
 }

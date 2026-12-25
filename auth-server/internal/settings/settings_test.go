@@ -52,6 +52,9 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	if first.Get("session_idle_ttl_seconds") != 1800 {
 		t.Fatal("absent seed must fall back to the default")
 	}
+	if first.Get("rate_limit_max_entries") != 10000 {
+		t.Fatal("absent rate-limit capacity seed must fall back to the default")
+	}
 
 	// The database is authoritative afterwards.
 	if _, err := first.Update(context.Background(), Patch{"access_ttl_seconds": raw("300")}); err != nil {

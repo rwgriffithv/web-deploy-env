@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -23,10 +24,10 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/keys"
-	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/token"
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/ratelimit"
 )
 
 type counters struct {
@@ -84,7 +85,7 @@ func New(cfg config.Config) (*Server, error) {
 		db:       db,
 		settings: policy,
 		keys:     manager,
-		limiter:  ratelimit.New(10_000),
+		limiter:  ratelimit.New(),
 		mux:      http.NewServeMux(),
 		logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		started:  time.Now(),
@@ -254,8 +255,12 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	s.writeJSON(w, 500, errorResponse{Error: "internal_error"})
 }
 
+func (s *Server) hit(key string, limit int, window time.Duration, now time.Time) ratelimit.Result {
+	return s.limiter.Hit(key, limit, window, s.settings.Get("rate_limit_max_entries"), now)
+}
+
 func (s *Server) rateLimited(w http.ResponseWriter, resetAt time.Time) error {
-	retryAfter := int(time.Until(resetAt).Seconds())
+	retryAfter := int(math.Ceil(time.Until(resetAt).Seconds()))
 	if retryAfter < 1 {
 		retryAfter = 1
 	}

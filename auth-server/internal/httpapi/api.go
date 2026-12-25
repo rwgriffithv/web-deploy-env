@@ -454,7 +454,7 @@ func (s *Server) passwordResetRequest(w http.ResponseWriter, r *http.Request) er
 	}
 	identifier = strings.TrimSpace(identifier)
 	now := time.Now()
-	limited := s.limiter.Hit("password-reset-request:"+strings.ToLower(identifier),
+	limited := s.hit("password-reset-request:"+strings.ToLower(identifier),
 		s.settings.Get("login_rate_limit_per_identifier"), s.window(), now)
 	if !limited.Allowed {
 		return s.rateLimited(w, limited.ResetAt)
@@ -595,7 +595,7 @@ func (s *Server) runGC(ctx context.Context) (authMaintenanceGCResponse, error) {
 func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) error {
 	now := time.Now()
 	ip := clientIP(r)
-	limited := s.limiter.Hit("token-confirm-ip:"+ip, s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
+	limited := s.hit("token-confirm-ip:"+ip, s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
 	if !limited.Allowed {
 		return s.rateLimited(w, limited.ResetAt)
 	}

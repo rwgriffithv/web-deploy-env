@@ -51,10 +51,11 @@ func TestIssuerAndKeyDir(t *testing.T) {
 
 func TestWhitespaceValues(t *testing.T) {
 	cfg, err := Load(getenv(map[string]string{
-		"AUTH_PORT":               " 9091 ",
-		"AUTH_HOST":               " 127.0.0.1 ",
-		"LOG_LEVEL":               " DEBUG ",
-		"AUTH_ACCESS_TTL_SECONDS": " 3600 ",
+		"AUTH_PORT":                   " 9091 ",
+		"AUTH_HOST":                   " 127.0.0.1 ",
+		"LOG_LEVEL":                   " DEBUG ",
+		"AUTH_ACCESS_TTL_SECONDS":     " 3600 ",
+		"AUTH_RATE_LIMIT_MAX_ENTRIES": " 250 ",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +65,9 @@ func TestWhitespaceValues(t *testing.T) {
 	}
 	if got := cfg.SettingsSeeds["access_ttl_seconds"]; got != "3600" {
 		t.Fatalf("settings seed = %q, want %q", got, "3600")
+	}
+	if got := cfg.SettingsSeeds["rate_limit_max_entries"]; got != "250" {
+		t.Fatalf("rate-limit capacity seed = %q, want %q", got, "250")
 	}
 }
 

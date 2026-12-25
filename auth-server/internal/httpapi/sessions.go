@@ -51,7 +51,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	now := time.Now()
 	ip := clientIP(r)
 	window := s.window()
-	byIP := s.limiter.Hit("login-ip:"+ip, s.settings.Get("login_rate_limit_per_ip"), window, now)
+	byIP := s.hit("login-ip:"+ip, s.settings.Get("login_rate_limit_per_ip"), window, now)
 	if !byIP.Allowed {
 		return s.rateLimited(w, byIP.ResetAt)
 	}
@@ -72,7 +72,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	}
 	passwordOK := password.Verify(submitted, stored)
 	if user == nil || !passwordOK {
-		byID := s.limiter.Hit("login-id:"+strings.ToLower(identifier), s.settings.Get("login_rate_limit_per_identifier"), window, now)
+		byID := s.hit("login-id:"+strings.ToLower(identifier), s.settings.Get("login_rate_limit_per_identifier"), window, now)
 		if !byID.Allowed {
 			return s.rateLimited(w, byID.ResetAt)
 		}
@@ -240,7 +240,7 @@ func (s *Server) mintAccessToken(w http.ResponseWriter, r *http.Request) error {
 		value := int(seconds)
 		ttl = &value
 	}
-	limited := s.limiter.Hit(
+	limited := s.hit(
 		"access-token-mint:"+session.Record.ID,
 		s.settings.Get("access_token_mint_rate_limit_per_session"),
 		s.window(), time.Now(),
@@ -343,7 +343,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	}
 	now := time.Now()
 	ip := clientIP(r)
-	byIP := s.limiter.Hit("change-password-ip:"+ip, s.settings.Get("change_password_rate_limit_per_ip"), s.window(), now)
+	byIP := s.hit("change-password-ip:"+ip, s.settings.Get("change_password_rate_limit_per_ip"), s.window(), now)
 	if !byIP.Allowed {
 		return s.rateLimited(w, byIP.ResetAt)
 	}
@@ -356,7 +356,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(400, "currentPassword_required")
 	}
 	if !password.Verify(current, session.User.PasswordHash) {
-		byID := s.limiter.Hit("change-password-id:"+session.User.Sub, s.settings.Get("change_password_rate_limit_per_identifier"), s.window(), now)
+		byID := s.hit("change-password-id:"+session.User.Sub, s.settings.Get("change_password_rate_limit_per_identifier"), s.window(), now)
 		if !byID.Allowed {
 			return s.rateLimited(w, byID.ResetAt)
 		}
@@ -402,7 +402,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) passwordResetConfirm(w http.ResponseWriter, r *http.Request) error {
 	now := time.Now()
-	byIP := s.limiter.Hit("token-confirm-ip:"+clientIP(r), s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
+	byIP := s.hit("token-confirm-ip:"+clientIP(r), s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
 	if !byIP.Allowed {
 		return s.rateLimited(w, byIP.ResetAt)
 	}
@@ -499,11 +499,11 @@ func (s *Server) adminRevokeAllSessions(w http.ResponseWriter, r *http.Request) 
 func (s *Server) enforceAccountMutationLimit(w http.ResponseWriter, r *http.Request, sub string) error {
 	now := time.Now()
 	window := s.window()
-	byIP := s.limiter.Hit("account-mutation-ip:"+clientIP(r), s.settings.Get("account_mutation_rate_limit_per_ip"), window, now)
+	byIP := s.hit("account-mutation-ip:"+clientIP(r), s.settings.Get("account_mutation_rate_limit_per_ip"), window, now)
 	if !byIP.Allowed {
 		return s.rateLimited(w, byIP.ResetAt)
 	}
-	byID := s.limiter.Hit("account-mutation-id:"+sub, s.settings.Get("account_mutation_rate_limit_per_identifier"), window, now)
+	byID := s.hit("account-mutation-id:"+sub, s.settings.Get("account_mutation_rate_limit_per_identifier"), window, now)
 	if !byID.Allowed {
 		return s.rateLimited(w, byID.ResetAt)
 	}

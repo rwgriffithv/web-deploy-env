@@ -279,7 +279,7 @@ func (s *Server) mintCapability(w http.ResponseWriter, r *http.Request) error {
 	if global := s.settings.Get("capability_mint_rate_limit_per_client"); global < limit {
 		limit = global
 	}
-	limited := s.limiter.Hit("capability-mint:"+clientID+":"+purposeName,
+	limited := s.hit("capability-mint:"+clientID+":"+purposeName,
 		limit, s.window(), time.Now())
 	if !limited.Allowed {
 		return s.rateLimited(w, limited.ResetAt)
@@ -336,7 +336,7 @@ func (s *Server) introspectCapability(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	limited := s.limiter.Hit("capability-introspect:"+client.ClientID,
+	limited := s.hit("capability-introspect:"+client.ClientID,
 		s.settings.Get("capability_introspect_rate_limit_per_client"), s.window(), time.Now())
 	if !limited.Allowed {
 		return s.rateLimited(w, limited.ResetAt)
@@ -410,7 +410,7 @@ func (s *Server) introspectAccessToken(w http.ResponseWriter, r *http.Request) e
 	if err != nil {
 		return err
 	}
-	limited := s.limiter.Hit("access-introspect:"+client.ClientID,
+	limited := s.hit("access-introspect:"+client.ClientID,
 		s.settings.Get("access_introspect_rate_limit_per_client"), s.window(), time.Now())
 	if !limited.Allowed {
 		return s.rateLimited(w, limited.ResetAt)
