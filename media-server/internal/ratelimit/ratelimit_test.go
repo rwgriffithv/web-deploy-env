@@ -3,64 +3,7 @@ package ratelimit
 import (
 	"net/http/httptest"
 	"testing"
-	"time"
 )
-
-const maxEntries = 10_000
-
-func TestAllowsUpToLimitAndBlocks(t *testing.T) {
-	limiter := New()
-	now := time.Unix(1_000_000, 0)
-	for i := 0; i < 3; i++ {
-		if !limiter.Hit("ip", 3, time.Minute, maxEntries, now).Allowed {
-			t.Fatalf("request %d should be allowed", i)
-		}
-	}
-	blocked := limiter.Hit("ip", 3, time.Minute, maxEntries, now)
-	if blocked.Allowed || blocked.Remaining != 0 {
-		t.Fatalf("blocked = %+v", blocked)
-	}
-}
-
-func TestResetsAfterWindowAndIsolatesKeys(t *testing.T) {
-	limiter := New()
-	now := time.Unix(1_000_000, 0)
-	limiter.Hit("a", 1, time.Second, maxEntries, now)
-	if limiter.Hit("a", 1, time.Second, maxEntries, now).Allowed {
-		t.Fatal("second hit should be blocked")
-	}
-	if !limiter.Hit("b", 1, time.Second, maxEntries, now).Allowed {
-		t.Fatal("other key should be allowed")
-	}
-	if !limiter.Hit("a", 1, time.Second, maxEntries, now.Add(1001*time.Millisecond)).Allowed {
-		t.Fatal("window should have reset")
-	}
-}
-
-func TestCapsTrackedKeys(t *testing.T) {
-	limiter := New()
-	now := time.Unix(1_000_000, 0)
-	limiter.Hit("k0", 1, time.Minute, 1, now)
-	// Inserting k1 at capacity evicts k0, so k0's next hit starts fresh.
-	limiter.Hit("k1", 1, time.Minute, 1, now)
-	if !limiter.Hit("k0", 1, time.Minute, 1, now).Allowed {
-		t.Fatal("k0 should have been evicted at capacity")
-	}
-}
-
-func TestNeverEvictsTheRequestingKey(t *testing.T) {
-	limiter := New()
-	now := time.Unix(1_000_000, 0)
-	for i := 0; i < 3; i++ {
-		limiter.Hit("k"+string(rune('0'+i)), 2, time.Minute, 3, now)
-	}
-	if !limiter.Hit("k0", 2, time.Minute, 3, now).Allowed {
-		t.Fatal("first hit for k0 should be allowed")
-	}
-	if limiter.Hit("k0", 2, time.Minute, 3, now).Allowed {
-		t.Fatal("second hit for k0 should be blocked")
-	}
-}
 
 func TestClass(t *testing.T) {
 	cases := []struct {

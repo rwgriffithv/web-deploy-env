@@ -170,6 +170,9 @@ func TestToTusError(t *testing.T) {
 	if got := tusErr.HTTPResponse.Header["Retry-After"]; got != "12" {
 		t.Fatalf("Retry-After = %q", got)
 	}
+	if got := tusErr.HTTPResponse.Header["Cache-Control"]; got != "no-store" {
+		t.Fatalf("Cache-Control = %q", got)
+	}
 	var body map[string]string
 	if err := json.Unmarshal([]byte(tusErr.HTTPResponse.Body), &body); err != nil {
 		t.Fatalf("body %q: %v", tusErr.HTTPResponse.Body, err)

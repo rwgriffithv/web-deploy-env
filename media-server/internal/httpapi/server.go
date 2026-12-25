@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
@@ -22,7 +23,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/jobs"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/maintenance"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/metrics"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/ratelimit"
+	mediarate "github.com/rwgriffithv/web-deploy-env/media-server/internal/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/semaphore"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/singleflight"
@@ -276,25 +277,27 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) withRateLimit(w http.ResponseWriter, r *http.Request) {
 	s.counters.Requests().Add(1)
-	class := ratelimit.Class(r.URL.Path, r.Method)
+	class := mediarate.Class(r.URL.Path, r.Method)
 	if class == "" {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
 	limit := s.settings.Get("rate_limit_" + class)
 	window := time.Duration(s.settings.Get("rate_limit_window_seconds")) * time.Second
-	result := s.limiter.Hit(class+":"+ratelimit.ClientIP(r), limit, window, s.settings.Get("rate_limit_max_entries"), time.Now())
-	header := w.Header()
-	header.Set("RateLimit-Limit", strconv.Itoa(result.Limit))
-	header.Set("RateLimit-Remaining", strconv.Itoa(result.Remaining))
-	header.Set("RateLimit-Reset", strconv.Itoa(secondsUntil(result.ResetAt)))
+	result := s.limiter.Hit(
+		class+":"+mediarate.ClientIP(r),
+		limit,
+		window,
+		s.settings.Get("rate_limit_max_entries"),
+		time.Now(),
+	)
 	if !result.Allowed {
 		s.counters.RateLimited().Add(1)
 		retry := secondsUntil(result.ResetAt)
 		if retry < 1 {
 			retry = 1
 		}
-		header.Set("Retry-After", strconv.Itoa(retry))
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "rate_limited"})
 		return
 	}
@@ -330,6 +333,9 @@ func (s *Server) mgmt(fn handlerFunc) http.HandlerFunc {
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if payload == nil {
 		w.WriteHeader(status)
 		return

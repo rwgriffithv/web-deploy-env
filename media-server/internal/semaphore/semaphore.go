@@ -34,7 +34,7 @@ func (s *Semaphore) Acquire(ctx context.Context, concurrency, maxQueue int) (fun
 	}
 	if len(s.queue) >= maxQueue {
 		s.mu.Unlock()
-		return nil, apierr.New(503, "transform_queue_full")
+		return nil, apierr.NewRetryAfter(503, "transform_queue_full", 1)
 	}
 	w := &waiter{ready: make(chan struct{})}
 	s.queue = append(s.queue, w)

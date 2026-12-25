@@ -719,7 +719,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		}
 		var queueErr *store.QueueFullError
 		if errors.As(err, &queueErr) {
-			return nil, apierr.New(503, queueErr.Role+"_transcode_queue_full")
+			return nil, apierr.NewRetryAfter(503, queueErr.Role+"_transcode_queue_full", 1)
 		}
 		if errors.Is(err, store.ErrStorageQuotaExceeded) {
 			return nil, apierr.New(507, "storage_quota_exceeded")

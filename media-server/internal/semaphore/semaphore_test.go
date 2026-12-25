@@ -40,7 +40,7 @@ func TestRejectsWhenQueueFull(t *testing.T) {
 	defer release()
 	_, err = sem.Acquire(context.Background(), 1, 0)
 	var apiErr *apierr.Error
-	if !errors.As(err, &apiErr) || apiErr.Status != 503 || apiErr.Message != "transform_queue_full" {
+	if !errors.As(err, &apiErr) || apiErr.Status != 503 || apiErr.Message != "transform_queue_full" || apiErr.RetryAfter != 1 {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

@@ -740,7 +740,7 @@ func TestQueueFullRejectsBeforePublishingFiles(t *testing.T) {
 				OriginalName: testCase.name2, Visibility: store.VisibilityPublic,
 			})
 			var apiErr *apierr.Error
-			if !errors.As(err, &apiErr) || apiErr.Status != 503 || apiErr.Message != testCase.code {
+			if !errors.As(err, &apiErr) || apiErr.Status != 503 || apiErr.Message != testCase.code || apiErr.RetryAfter != 1 {
 				t.Fatalf("queue full error = %v", err)
 			}
 			if blob, _ := f.db.GetBlob(context.Background(), hash); blob != nil {

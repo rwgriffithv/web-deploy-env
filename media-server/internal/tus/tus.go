@@ -155,6 +155,7 @@ func (s *Service) writeError(w http.ResponseWriter, err error) {
 	}
 	encoded, _ := json.Marshal(map[string]string{"error": message})
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write(encoded)
 }
@@ -397,7 +398,10 @@ func toTusError(err error) error {
 	var apiErr *apierr.Error
 	if errors.As(err, &apiErr) {
 		encoded, _ := json.Marshal(map[string]string{"error": apiErr.Message})
-		header := tusdhandler.HTTPHeader{"Content-Type": "application/json; charset=utf-8"}
+		header := tusdhandler.HTTPHeader{
+			"Content-Type":  "application/json; charset=utf-8",
+			"Cache-Control": "no-store",
+		}
 		if apiErr.RetryAfter > 0 {
 			header["Retry-After"] = strconv.Itoa(apiErr.RetryAfter)
 		}

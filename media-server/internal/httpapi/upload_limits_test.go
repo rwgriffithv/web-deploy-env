@@ -235,6 +235,9 @@ func TestTusSessionCapRetryAfterAndRateLimitCounter(t *testing.T) {
 	if decode(t, payload)["error"] != "too_many_active_uploads" {
 		t.Fatalf("body = %s", payload)
 	}
+	if response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("session cap Cache-Control = %q", response.Header.Get("Cache-Control"))
+	}
 	retry, err := strconv.Atoi(response.Header.Get("Retry-After"))
 	if err != nil || retry < 1 || retry > 300 {
 		t.Fatalf("Retry-After = %q", response.Header.Get("Retry-After"))
@@ -280,6 +283,9 @@ func TestTusGlobalCapRetryAfterAndOverloadedCounter(t *testing.T) {
 	if decode(t, payload)["error"] != "upload_capacity_exhausted" {
 		t.Fatalf("body = %s", payload)
 	}
+	if response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("global cap Cache-Control = %q", response.Header.Get("Cache-Control"))
+	}
 	retry, err := strconv.Atoi(response.Header.Get("Retry-After"))
 	if err != nil || retry < 1 || retry > 300 {
 		t.Fatalf("Retry-After = %q", response.Header.Get("Retry-After"))
@@ -307,6 +313,9 @@ func TestTusTerminalAndExpiredResponses(t *testing.T) {
 	response, _ = e.tusHead(t, location, expired)
 	if response.StatusCode != http.StatusGone {
 		t.Fatalf("expired HEAD = %d", response.StatusCode)
+	}
+	if response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("expired HEAD Cache-Control = %q", response.Header.Get("Cache-Control"))
 	}
 	session := e.sessionForToken(t, expired)
 	if session == nil || session.State != store.UploadExpired {
@@ -406,6 +415,9 @@ func TestTusExtensionAdvertisementConcatAndCreationWithUpload(t *testing.T) {
 	if response.StatusCode != http.StatusBadRequest ||
 		decode(t, payload)["error"] != "concatenation_unsupported" {
 		t.Fatalf("concat = %d %s", response.StatusCode, payload)
+	}
+	if response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("concat Cache-Control = %q", response.Header.Get("Cache-Control"))
 	}
 	if session := e.sessionForToken(t, concat); session != nil {
 		t.Fatalf("concat rejection inserted a session: %+v", session)
@@ -528,6 +540,9 @@ func TestTusStreamSlotRejectsPatchAndCreationBeforeInsert(t *testing.T) {
 	}
 	if response.Header.Get("Retry-After") != "1" {
 		t.Fatalf("slot Retry-After = %q", response.Header.Get("Retry-After"))
+	}
+	if response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("slot Cache-Control = %q", response.Header.Get("Cache-Control"))
 	}
 
 	createToken := e.uploadTokenFor("user:stream", 1024*1024, "public", "")

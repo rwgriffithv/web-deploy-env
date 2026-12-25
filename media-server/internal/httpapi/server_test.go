@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -207,8 +208,13 @@ func TestSettingsContract(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("get settings = %d", response.StatusCode)
 	}
-	if response.Header.Get("RateLimit-Limit") == "" {
-		t.Fatal("missing rate limit header")
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := response.Header.Get(header); got != "" {
+			t.Fatalf("%s = %q, want absent", header, got)
+		}
+	}
+	if got := response.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
 	body := decode(t, payload)
 	if len(body["definitions"].([]any)) == 0 {
@@ -292,15 +298,26 @@ func TestRateLimit(t *testing.T) {
 	if first.StatusCode != http.StatusNotFound {
 		t.Fatalf("first = %d", first.StatusCode)
 	}
-	if first.Header.Get("RateLimit-Limit") != "1" {
-		t.Fatalf("limit header = %q", first.Header.Get("RateLimit-Limit"))
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := first.Header.Get(header); got != "" {
+			t.Fatalf("%s = %q, want absent", header, got)
+		}
 	}
 	second, payload := e.request(t, http.MethodGet, path, nil, nil)
 	if second.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("second = %d %s", second.StatusCode, payload)
 	}
-	if second.Header.Get("Retry-After") == "" {
-		t.Fatal("missing retry-after")
+	retry, err := strconv.Atoi(second.Header.Get("Retry-After"))
+	if err != nil || retry < 1 {
+		t.Fatalf("Retry-After = %q", second.Header.Get("Retry-After"))
+	}
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := second.Header.Get(header); got != "" {
+			t.Fatalf("rejected %s = %q, want absent", header, got)
+		}
+	}
+	if got := second.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("rejected Cache-Control = %q, want no-store", got)
 	}
 	if decode(t, payload)["error"] != "rate_limited" {
 		t.Fatalf("body = %s", payload)
