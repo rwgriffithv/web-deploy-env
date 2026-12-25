@@ -473,14 +473,29 @@ leaving your project-specific data and `.env` configuration untouched.
 Templates copied with `--copy` are project-owned and are only replaced with
 `--force`.
 
-### Image Version Policy
+### Dependency and Version Ownership
 
-Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific version tags in `templates/docker-compose.yml`. They do not auto-update, and `setup-host.sh` derives its pre-cache list from that file. Locally built bases (`web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-dev-base`) are `:latest` only; they do not self-update, so run `bootstrap.sh --force` after pulling changes or editing a Dockerfile. To update the infrastructure images:
+The shared audit and update workflow is owned by
+[`agent-dev-env/skills/update-dependencies/SKILL.md`](../agent-dev-env/skills/update-dependencies/SKILL.md).
+This map lists `web-deploy-env`-owned pin locations and checks; the owning files
+hold the version values. Infrastructure images (`caddy`, `cloudflare/cloudflared`)
+are pinned to version tags in `templates/docker-compose.yml`; they do not
+auto-update, and `setup-host.sh` derives its pre-cache list from that file. Locally
+built bases (`web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-dev-base`) are
+`:latest` only; they do not self-update, so run `bootstrap.sh --force` after pulling
+changes or editing a Dockerfile. The devcontainer is Dockerless: image builds,
+deploys, and host checks are operator-run.
 
-1. Check the latest stable tags on Docker Hub.
-2. Update the tag in `templates/docker-compose.yml` — the pre-cache step follows automatically.
-3. Update the version table and any version references in this README/docs.
-4. Run `./deploy.sh` to pull and deploy the new versions.
+| Pin class | Authoritative owner(s) | Mirrors / references | Agent audit / operator verification |
+|---|---|---|---|
+| Node/TypeScript base | `Dockerfile.ts-base` (`NODE_VERSION`) | Coupled owners: parent `.nvmrc`/`package.json`; this README's build/lifecycle references; `.github/workflows/ci.yml` verifies base runtime against `NODE_VERSION`; parent README/AGENTS and `docs/architecture/` references (see parent map) | Run `npm run check:node` and parent checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
+| Go toolchain | `go.work`; `go-authkit`, `auth-server`, `media-server`, `message-server`, `speech-server` `go.mod` files; `Dockerfile.dev-base` (`GO_VERSION`); `templates/Dockerfile.go-service` (`GO_IMAGE`) | `agent-dev-env/remote-dev/go.mod` and `agent-dev-env/remote-dev/Dockerfile` Go pins; `.github/workflows/ci.yml` `go-version` pins; `docs/deployment-strategy.md`, `docs/message-server.md`, `docs/go-authkit.md` references | Run `gofmt -l .`, `go vet`, `staticcheck`, `go test -race`, and `go build` per module (speech with its documented tags) in the devcontainer; operator rebuilds bases/images and runs host checks. |
+| Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files; workspace `go.work`/`go.work.sum` | Local `go-authkit` replace and all workspace consumers | Audit with `go list -m -u all` and `govulncheck` where available; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
+| Runtime/base images and native system packages | `Dockerfile.go-base` (dated Debian base); `Dockerfile.ts-base`; `Dockerfile.dev-base`; `templates/Dockerfile.ts` (app image bases); `media-server/Dockerfile`; `speech-server/Dockerfile` | Parent `docs/architecture/node-runtime.md`; `docs/deployment-strategy.md`; CI `images` job checks | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract. |
+| Infrastructure/deployment images | `templates/docker-compose.yml` (`caddy`, `cloudflare/cloudflared`) | `agent-dev-env/remote-dev/docker-compose.yml`; README service table; `agent-dev-env/remote-dev/README.md` command example and docs references (`scripts/tests/docker_test.sh` fixture is test data, not an owner) | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. Update the README tables and references with the tag change. |
+| CI tools and actions | `.github/workflows/ci.yml` action tags, `staticcheck` install pins, and shellcheck action | Staticcheck must match `agent-dev-env/.devcontainer/base/Dockerfile` (the devcontainer is the source of truth) | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
+| External data artifacts (speech models) | `speech-server/models.lock`; `speech-server/models/NOTICE-*` | `docs/speech-server.md`; Compose speech resource profile | **Report-only** in the dependency workflow: investigate and report candidates only; never edit here. An actual update requires a separate `design-change` with quality, checksum, license/NOTICE, resource-profile, and host voice evaluation. |
+| Unpinned system packages | Runtime/base Dockerfiles (for example media/speech apt packages) and Debian bases | CI `images` job | Report as base-image refresh items only; do not add version pins. Verify via operator/CI image builds and host deploy smoke. |
 
 **Template change checklist** — whenever `templates/` changes, keep these in sync:
 
