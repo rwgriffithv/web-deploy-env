@@ -76,7 +76,7 @@ The ports shown are defaults; each is configurable in `.env` (see [Configuration
 
 The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the app, media, auth, speech, and message services have no inbound internet exposure, and only caddy can reach them (and message has no caddy route). The **egress** network is non-internal but private to `message`: it has no published ports and no other service joins it, giving only the message SMTP worker outbound access to Gmail SMTP while all other services remain without internet egress.
 
-Caddy publishes **no host ports**: the Cloudflare Tunnel is the sole ingress. For local development, run your application's dev server outside the Dockerized deployment; the Dockerized deployment is reached through the tunnel hostname.
+Caddy publishes **no host ports**: the Cloudflare Tunnel is the sole ingress. For local development, run your application's dev server outside the Dockerized deployment; the Dockerized deployment is reached through the tunnel hostname. The shared development base and parent devcontainer provide the Node, Go, and native library toolchains for parent-owned local stacks and browser E2E suites to run natively without Docker. Host setup, deployment, backup, and restore remain host-only.
 
 Which routes are edge-public, capability-gated, or backend-only — and why — is
 documented once in [Service Exposure Model](docs/service-exposure.md). The
