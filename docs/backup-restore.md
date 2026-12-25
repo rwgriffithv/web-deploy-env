@@ -6,7 +6,16 @@
 ./backup.sh
 ```
 
-`backup.sh` resolves the parent project root, so it can be run from any directory (including cron). It derives the data-owning services present in the current Compose model (`app`, `media`, `auth`, `speech`, `message` in the template) and archives exactly their host data directories as a compressed tarball at `./backups/` with a timestamped filename. A present service's configured directory must exist; a missing directory fails the backup instead of producing a partial archive, and directories for services absent from the Compose model are ignored. Backups from deployments with a subset of backend services are therefore supported.
+`backup.sh` requires the Docker CLI and Compose v2 plugin (`docker compose`) to
+read the current Compose model. It resolves the parent project root, so it can be
+run from any directory (including cron). It derives the data-owning services
+present in the current Compose model (`app`, `media`, `auth`, `speech`, `message`
+in the template) and archives exactly their host data directories as a compressed
+tarball at `./backups/` with a timestamped filename. A present service's
+configured directory must exist; a missing directory fails the backup instead of
+producing a partial archive, and directories for services absent from the Compose
+model are ignored. Backups from deployments with a subset of backend services are
+therefore supported.
 
 ```
 backups/
@@ -99,13 +108,14 @@ to `.env` by `deploy.sh`; run them from the project root.
    # non-interactive: ./restore.sh --yes
    ```
 
-   The script requires Docker and fails if the daemon is unavailable, requires
-   and verifies the `.sha256` checksum (a backup without one cannot be
-   verified), checks that no containers for `DEPLOYMENT_NAME` are running, and
-   extracts exactly the `data/<service>` paths for the data-owning services
-   present in the current Compose model into their configured `HOST_*_DATA_DIR`
-   paths. When `sqlite3` is available, it also runs `PRAGMA integrity_check` on
-   every restored database and fails on anything other than `ok`.
+   The script requires Docker and the Compose v2 plugin (`docker compose`),
+   fails if the daemon is unavailable, requires and verifies the `.sha256`
+   checksum (a backup without one cannot be verified), checks that no
+   containers for `DEPLOYMENT_NAME` are running, and extracts exactly the
+   `data/<service>` paths for the data-owning services present in the current
+   Compose model into their configured `HOST_*_DATA_DIR` paths. When `sqlite3`
+   is available, it also runs `PRAGMA integrity_check` on every restored
+   database and fails on anything other than `ok`.
 
    If the script cannot chown the restored files to UID 1000, run
    `sudo chown -R 1000:1000` on the configured data directories.

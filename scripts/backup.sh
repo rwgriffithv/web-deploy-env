@@ -26,6 +26,9 @@ source "${SCRIPT_DIR}/lib/env.sh"
 # shellcheck source=lib/data-dir.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/data-dir.sh"
+# shellcheck source=lib/deployment-name.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/deployment-name.sh"
 # shellcheck source=lib/services.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/services.sh"
@@ -67,7 +70,9 @@ usage() {
 Usage: backup.sh
 
 Creates a backup of the configured data directories. Takes no arguments.
-Configure it with BACKUP_* environment variables (see docs/backup-restore.md).
+Requires Docker and the Compose v2 plugin to read the current Compose service
+set. Configure it with BACKUP_* environment variables (see
+docs/backup-restore.md).
 EOF
 }
 
@@ -87,6 +92,15 @@ done
 # Pre-flight checks
 ########################################
 
+if [[ -z "${DEPLOYMENT_NAME:-}" ]]; then
+    backup_domain="$(env_value .env DOMAIN || true)"
+    [[ -n "$backup_domain" ]] || fail "DEPLOYMENT_NAME is not set and DOMAIN is missing; cannot identify the deployment. Set DOMAIN in .env (or run ./deploy.sh once)."
+    DEPLOYMENT_NAME="$(deployment_name "$(basename "$PROJECT_DIR")" "$backup_domain")" \
+        || fail "Unable to derive DEPLOYMENT_NAME (sha256sum is required)."
+    log "DEPLOYMENT_NAME is not set; derived '${DEPLOYMENT_NAME}' from the project directory and DOMAIN."
+fi
+export DEPLOYMENT_NAME
+
 COMPOSE_FILE="${PROJECT_DIR}/docker-compose.yml"
 ENV_FILE="${PROJECT_DIR}/.env"
 [[ -f "$COMPOSE_FILE" ]] || fail "Missing ${COMPOSE_FILE}. Run ./web-deploy-env/scripts/bootstrap.sh first."
@@ -95,6 +109,7 @@ docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 plugin not fou
 
 compose_cmd=(
     docker compose
+    -p "$DEPLOYMENT_NAME"
     -f "$COMPOSE_FILE"
     --project-directory "$PROJECT_DIR"
 )

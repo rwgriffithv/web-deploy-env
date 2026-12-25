@@ -70,8 +70,9 @@ Usage: restore.sh [backup-file] [--yes]
 Restores a backup created by backup.sh. With no file, the newest
 $BACKUP_DIR/db_backup_*.tar.gz is used.
 
-The script requires Docker (to prove the deployment is stopped), requires the
-backup's .sha256 checksum, and refuses to run while the deployment has running
+The script requires Docker and the Compose v2 plugin (to prove the deployment
+is stopped and read the current Compose service set), requires the backup's
+.sha256 checksum, and refuses to run while the deployment has running
 containers. The backup must contain the data paths for the data-owning services
 present in the current Compose model, and each of those target directories must
 be absent or empty. Stop the deployment and move the old data aside before

@@ -151,6 +151,11 @@ run_in_project "$source_proj" "$source_services" \
     bash "$source_proj/web-deploy-env/scripts/backup.sh" >"$source_proj/out" 2>&1 \
     || fail_test "subset backup failed: $(cat "$source_proj/out")"
 
+expected_deployment="$(
+    cd "$source_proj" && bash -c 'source web-deploy-env/scripts/lib/deployment-name.sh; deployment_name "$(basename "$PWD")" example.test'
+)"
+assert_file_contains "$source_proj/docker.log" "-p ${expected_deployment}" "backup compose identity"
+
 shopt -s nullglob
 archives=("$source_proj"/backups/db_backup_*.tar.gz)
 shopt -u nullglob
