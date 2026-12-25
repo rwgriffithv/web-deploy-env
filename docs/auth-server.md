@@ -109,11 +109,12 @@ auth/
 
 - `db/auth.db` uses WAL. All timestamps are integer Unix seconds; the HTTP
   boundary maps identity/audit/account-token timestamps to ISO-8601.
-- The key directory is mode `0700`; private key files are `0600`. The service
-  refuses to start if metadata is corrupt, a key file is missing, or
-  permissions are too open.
+- The key directory is mode `0700`; private key files and metadata are `0600`.
+  Startup validates the canonical metadata/thumbprint/file matrix described in
+  [Key management](#key-management) and fails closed rather than generating a
+  replacement.
 - The database never stores signing keys. Back up the database **and** the key
-  directory together.
+  directory together; see [Backup & Restore](backup-restore.md).
 
 Tables:
 
@@ -149,8 +150,9 @@ Only a few values are deployment environment:
 | `AUTH_DATA_DIR` / `AUTH_DB_PATH` | Compose | Fixed container paths. |
 | `AUTH_PORT` | `.env` | Internal listen port (default 8082). |
 
-Everything else — session/access/capability TTLs, password minimum, rate
-limits, audit retention — is a **runtime setting** in the `settings` table.
+Everything else — session/access/capability TTLs, password minimum, password
+work capacity, rate limits, audit retention — is a **runtime setting** in the
+`settings` table.
 Env values only seed first boot; after that the database is authoritative and
 editing `.env.auth` does nothing. Malformed, out-of-range, or cross-field
 inconsistent seeds fail startup instead of falling back or clamping. Settings
@@ -258,6 +260,68 @@ response is `{token, expiresAt, audience, scopes, sessionId}`. TTL is capped at
 the `access_ttl_seconds` setting (default 900 s) and may not be below 60 s. A
 token carries at most 32 scopes; duplicates are removed before the limit is
 applied. The same limit applies when registering a client's scope allowlist.
+
+## Password handling
+
+Password hashing and verification use Argon2id in the canonical PHC format
+`$argon2id$v=19$m=<m>,t=<t>,p=<p>$<salt>$<hash>` owned by
+[`auth-server/internal/password`](../auth-server/internal/password/password.go).
+The stored parser accepts only that exact canonical grammar: six parts, exact
+version `v=19`, parameters in `m,t,p` order as canonical base-10 integers with
+the existing parameter bounds, and canonical raw-standard base64 salt/hash
+with re-encode equality and the existing length bounds. Non-canonical stored
+hashes fail closed; an administrator password reset is the recovery path.
+
+Request validation reuses [`validate.Password`](../auth-server/internal/validate/validate.go)
+with no separate maximum constant:
+
+- Login calls it with a zero minimum for `password`, and change-password does
+  the same for `currentPassword`: presence and a maximum of 1024 bytes apply,
+  but no minimum, so legacy short passwords still verify at login and compare
+  equal for admin reset. Errors are field-specific: `password_required` /
+  `currentPassword_required` for missing, null, wrong-type, or empty values,
+  and `password_too_long` / `currentPassword_too_long` above 1024 bytes. No
+  trimming is added.
+- New passwords (`create user`, `change-password`'s `newPassword`, and
+  password-reset confirmation) also enforce the live `password_min_length`;
+  below it returns `password_too_short` (and above 1024 bytes returns the
+  field's `*_too_long` code).
+- Admin reset validates presence and the 1024-byte maximum first, then compares
+  the submitted value with the stored hash: equality (including legacy short
+  passwords) returns `Changed:false` without revoking sessions; otherwise the
+  live minimum is enforced before hashing and the response is `Changed:true`
+  after updating the password and revoking sessions.
+
+Every Argon2id route uses a shared in-process password-work gate owned by
+[`auth-server/internal/password/gate.go`](../auth-server/internal/password/gate.go)
+and configured live by `password_concurrency` and `password_queue`. Their
+definitions, defaults, ranges, and units live in
+[`auth-server/internal/settings/settings.go`](../auth-server/internal/settings/settings.go),
+env seed mapping in [`auth-server/internal/config/config.go`](../auth-server/internal/config/config.go),
+and first-boot examples in [`templates/.env.auth.example`](../templates/.env.auth.example).
+The gate reads one settings snapshot per acquisition and is strict FIFO with
+no bypass while waiters are queued: lowering concurrency stops new grants until
+active work drains below the new limit, lowering queue length applies only to
+new admissions, queued work observes cancellation, and cancellation after a
+grant releases the slot once. Active slots bound the number of concurrent
+Argon2id operations (at baseline about 19 MiB each), not arbitrary stored
+parameter work within the parser ceiling; tune the concurrency to the host's
+memory budget.
+
+Admission order for password routes is decode/authenticate/field bounds →
+acquire the gate → caller-scoped rate bucket → password-related lookup/Argon2id
+work → release before DB writes, audit, session creation, and response
+encoding. A full active-slot set and queue returns
+`503 {"error":"password_busy"}` with `Cache-Control: no-store` and an integer
+`Retry-After: 1` (a documented minimum backoff, not a drain estimate); it does
+not charge caller buckets, run Argon2id, consume account tokens, write audit
+events, or mutate the database. Login rehash makes a nonblocking gate attempt:
+if no slot is available it logs and skips rehash without failing or delaying a
+valid login. Context cancellation is returned as cancellation, never mapped to
+`password_busy`. The `Retry-After` header is owned by
+[`httpapi.writeError`](../auth-server/internal/httpapi/server.go) via
+`internal/apierr.RetryAfter`; both caller-scoped `429 {"error":"rate_limited"}`
+and `503 password_busy` use it, and non-capacity errors omit it.
 
 ## Client registry
 
@@ -562,14 +626,41 @@ endpoint remains available for manual runs.
 
 ## Key management
 
-Keys live in `AUTH_KEY_DIR` (default `AUTH_DATA_DIR/keys`):
+Keys live in `AUTH_KEY_DIR` (default `AUTH_DATA_DIR/keys`) and are owned by
+[`auth-server/internal/keys`](../auth-server/internal/keys/keys.go):
 
 - The service self-initializes an empty directory with one active Ed25519 key.
-- Metadata `keys.json` records version, active `kid`, and per-key status
+- Metadata `keys.json` records version `1`, active `kid`, and per-key status
   (`active`, `retiring`, `retired`), creation/activation/retirement instants.
-- `kid` is the RFC 7638 thumbprint of the public key.
-- Startup fails closed on corrupt metadata, a missing active key, orphan key
-  files without metadata, or private-key permissions broader than `0600`.
+- A `kid` is a canonical 43-character unpadded base64url RFC 7638 thumbprint
+  of the Ed25519 public key. Entries are unique, at least one exists, exactly
+  one is `active`, and its `kid` equals `activeKid`.
+- Timestamps must satisfy `createdAt >= 0`,
+  `activatedAt >= createdAt`, and `retiresAt >= activatedAt` where present;
+  `retiresAt` is absent on active entries and required on retiring/retired
+  entries. Future timestamps are judged against the current time at load/GC,
+  not rejected structurally.
+
+Startup validation is fail-closed:
+
+- `keys.json` and every key file must be regular non-symlink files with no
+  group/other permission bits (same no-broader-than-`0600` policy). Metadata
+  must be byte-equal to the canonical JSON produced by the current writer:
+  unknown, trailing, duplicate, case-variant, null/default-mismatched fields
+  and trailing tokens are rejected.
+- The file-state matrix is:
+
+  | Entry state | `<kid>.pem` requirement | Content handling |
+  |---|---|---|
+  | `active` | required | valid PKCS#8 Ed25519 PEM; public thumbprint equals `kid`; loaded into memory |
+  | `retiring`, before `retiresAt` | required | same validation and load |
+  | `retiring`, at/after `retiresAt` | optional (crash-window tolerance) | file type/permissions checked; content not trusted or loaded; excluded from JWKS/memory |
+  | `retired` | optional (metadata-only) | file type/permissions checked; content not trusted or loaded; GC deletes it |
+
+- Any unreferenced `.pem` or any `.tmp` file in the key directory is forbidden
+  and fails startup. Recovery is restoring a valid current-shape key backup or
+  the [destructive reset](#destructive-reset); startup never generates a
+  replacement key over a suspect directory.
 
 Scheduled rotation:
 
@@ -590,17 +681,45 @@ Emergency rotation:
 POST /auth/api/v1/admin/keys/emergency-rotate
 ```
 
-Activates a new key, removes every prior key from JWKS immediately, revokes all
-sessions, and audits the event. Introspection and verifiers that fetch JWKS
-reject old-key tokens immediately; a verifier that already cached the prior
-public keys can keep accepting locally verified tokens until its cache expires
-(at most 300 seconds, from the JWKS `max-age`) or the service restarts. Existing
-sessions are revoked, so users must log in again. This is the response to key
-compromise, not routine rotation.
+Commits the new active key and marks every prior non-retired entry `retired`,
+then immediately evicts every prior key from memory and JWKS. The handler then
+revokes all sessions in the database, audits the event, and only after that
+best-effort deletes every retired `<kid>.pem` file (including previously
+retired leftovers). Cleanup failure is logged and non-fatal: retired metadata
+remains for GC retry. If database revocation fails, the metadata rotation
+remains committed and prior files are retained for retry/GC; old keys are
+already absent from memory/JWKS. `retiredKeys` in the response lists the newly
+retired keys. Introspection and verifiers that fetch JWKS reject old-key
+tokens immediately; a verifier that already cached the prior public keys can
+keep accepting locally verified tokens until its cache expires (at most 300
+seconds, from the JWKS `max-age`) or the service restarts. Existing sessions
+are revoked, so users must log in again. This is the response to key compromise,
+not routine rotation.
+
+Pruning and GC (`Prune` via the periodic loop or
+`POST /auth/api/v1/admin/maintenance/gc`) removes retired and expired-retiring
+entries: it evicts their keys from memory, unlinks their `.pem` files first
+(treating an already-missing file as removed), and only then commits reduced
+metadata. A deletion failure leaves metadata intact for the next retry; a
+metadata-write failure leaves old metadata whose missing files the next run
+tolerates. Routine rotation keeps an unexpired retiring key verifiable through
+its window.
 
 `GET /admin/keys` returns metadata only; key files are never returned by the
-API. Back up the key directory with the database. Losing keys invalidates
-outstanding JWTs; existing sessions can mint new tokens once a key exists.
+API. Key protection is permission-only (`0700` directory, `0600` files) plus
+non-root container execution, read-only root filesystem, and encrypted off-host
+backups; the application does not add envelope encryption or a KMS. Leaving
+keys unencrypted at rest is an accepted boundary that relies on host, volume,
+and backup controls. Back up the key directory with the database. Losing keys
+invalidates outstanding JWTs; existing sessions can mint new tokens once a key
+exists.
+
+Backups taken before an emergency rotation retain the prior private keys until
+archive rotation/destruction; treat those archives per the compromise policy.
+Restoring a pre-emergency backup is not a rollback path. Code rollback is
+supported only before an emergency rotation; after an emergency rotation prior
+code cannot load metadata-only retired entries and recovery is the destructive
+auth reset/recreate procedure, never backup restore as rollback.
 
 ## Destructive reset
 
@@ -684,7 +803,8 @@ admin here?".
 | Login | Per-IP and per-identifier fixed-window limits; generic errors; dummy password verify for unknown identifiers |
 | Authenticated mutations | Per-IP/per-account limits; failed current-password proofs counted and cleared on success |
 | Tokens | Short access TTL; session revocation; capability TTL caps and per-client rate limits |
-| Passwords | Argon2id (PHC string with per-hash parameters), configurable minimum, per-user salts; successful logins rehash if parameters change |
+| Passwords | Argon2id (canonical PHC string with per-hash parameters), strict stored-hash parsing, configurable minimum and 1024-byte maximum, per-user salts; successful logins rehash if parameters change |
+| Password work | Shared strict-FIFO gate bounds active Argon2id slots and waiting requests from live settings; a full queue returns `503 {"error":"password_busy"}` with `Retry-After: 1` and does not charge caller buckets or mutate state |
 | Storage | Session/account tokens and client secrets hashed at rest; JWTs asymmetric |
 | Recovery | Account tokens single-use, purpose-bound, superseded; reset revokes all sessions; requests rate-limited |
 
@@ -714,13 +834,27 @@ and first-boot examples by [`templates/.env.auth.example`](../templates/.env.aut
 | Access-token minting | Per session | — |
 | Capability minting and introspection | Per service client (and purpose for minting) | — |
 
+Password hash/verify routes also acquire the shared password-work gate after
+request decode/authentication/field bounds and before caller rate buckets,
+password-related DB lookups, or Argon2id work; the slot is released before DB
+writes, audit, session creation, or response encoding. Its live
+`password_concurrency` and `password_queue` settings read one snapshot per
+acquisition. A full active-slot set and queue returns
+`503 {"error":"password_busy"}` with `Cache-Control: no-store` and integer
+`Retry-After: 1`; login rehash remains nonblocking and skips with a log entry
+when saturated, and context cancellation is not mapped to busy. See
+[Password handling](#password-handling).
+
 Every caller-scoped refusal is `429 {"error":"rate_limited"}` with
 `Cache-Control: no-store`, an integer `Retry-After` computed by rounding the
 reset delay up with a minimum of one second, and no legacy `RateLimit-*`
-headers. Missing or malformed credentials and unknown identifiers keep their
-generic error contract; the rate-limit response never reveals whether an
-account exists. Successful login and password-change resets clear only the
-failed-attempt bucket, not the per-IP flood bucket.
+headers. Both `429 rate_limited` and `503 password_busy` emit `Retry-After`
+through the single [`httpapi.writeError`](../auth-server/internal/httpapi/server.go)
+owner using [`apierr.RetryAfter`](../auth-server/internal/apierr/apierr.go);
+non-capacity errors omit it. Missing or malformed credentials and unknown
+identifiers keep their generic error contract; the rate-limit response never
+reveals whether an account exists. Successful login and password-change resets
+clear only the failed-attempt bucket, not the per-IP flood bucket.
 
 ## Security model
 
@@ -736,9 +870,10 @@ failed-attempt bucket, not the per-IP flood bucket.
 - **Strict token classes.** `token_use` and JOSE `typ` separate access and
   capability tokens; session tokens are opaque and rejected by verifier paths.
   Negative tests cover cross-class confusion.
-- **Keys fail closed.** Corrupt metadata, missing keys, or open permissions stop
-  startup rather than generating a replacement that invalidates outstanding
-  tokens.
+- **Keys fail closed.** Corrupt or non-canonical metadata, invalid/multiple/
+  duplicate entries, thumbprint mismatches, missing required keys, orphan
+  `.pem`/`.tmp` files, or open/symlink permissions stop startup rather than
+  generating a replacement that invalidates outstanding tokens.
 - **Sensitive responses are not cacheable.** JSON responses default to
   `Cache-Control: no-store`; only the public JWKS overrides it with a short
   public cache lifetime.
