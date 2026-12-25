@@ -470,7 +470,10 @@ Runtime configuration is environment-only and split by ownership:
   owns profile definitions and grammar, not the app's active selection.
 - `.env.speech` is loaded only by the speech container and supplies model
   paths, auth/JWKS, first-boot settings seeds, and the optional phrase-profile
-  seed.
+  seed. Optional logging uses the shared `LOG_LEVEL` convention (default
+  `info`; see [Service Logging](service-logging.md)). Management, asset, and
+  health requests have no access log; recognition and synthesis emit only
+  metadata-only session and outcome events.
 - Compose supplies the shared `PUBLIC_ORIGIN`, backend auth URL, data paths,
   and the database path.
 
