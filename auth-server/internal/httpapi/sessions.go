@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -38,9 +39,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	identifier = strings.TrimSpace(identifier)
-	submitted := request.Password.Value()
-	if !request.Password.Valid() || submitted == "" {
-		return apierr.New(400, "password_required")
+	submitted, err := validate.Password(request.Password, "password", 0)
+	if err != nil {
+		return err
 	}
 	clientID, err := validate.String(request.ClientID, "clientId", 128)
 	if err != nil {
@@ -48,22 +49,30 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	}
 	clientID = strings.TrimSpace(clientID)
 
+	release, err := s.acquirePasswordSlot(r.Context())
+	if err != nil {
+		return err
+	}
 	now := time.Now()
 	ip := clientIP(r)
 	window := s.window()
 	byIP := s.hit("login-ip:"+ip, s.settings.Get("login_rate_limit_per_ip"), window, now)
 	if !byIP.Allowed {
-		return s.rateLimited(w, byIP.ResetAt)
+		release()
+		return s.rateLimited(byIP.ResetAt)
 	}
 	client, err := s.db.GetClient(r.Context(), clientID)
 	if err != nil {
+		release()
 		return err
 	}
 	if client == nil || !client.Enabled || client.Kind != "first_party" {
+		release()
 		return apierr.New(401, "invalid_client")
 	}
 	user, err := s.db.GetUserByUsername(r.Context(), identifier)
 	if err != nil {
+		release()
 		return err
 	}
 	stored := dummyPasswordHash
@@ -71,10 +80,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		stored = user.PasswordHash
 	}
 	passwordOK := password.Verify(submitted, stored)
+	release()
 	if user == nil || !passwordOK {
 		byID := s.hit("login-id:"+strings.ToLower(identifier), s.settings.Get("login_rate_limit_per_identifier"), window, now)
 		if !byID.Allowed {
-			return s.rateLimited(w, byID.ResetAt)
+			return s.rateLimited(byID.ResetAt)
 		}
 		s.metrics.loginFailures.Add(1)
 		access.Audit(r.Context(), s.db, subOrNil(user), "login.failed", nil, &ip)
@@ -92,13 +102,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		s.writeJSON(w, 403, bannedLoginResponse{Error: "account_banned", BannedUntil: user.BannedUntil})
 		return nil
 	}
-	if password.NeedsRehash(user.PasswordHash) {
-		if next, hashErr := password.Hash(submitted); hashErr != nil {
-			s.logger.Warn("password rehash failed", "err", hashErr)
-		} else if err := s.db.UpdatePasswordHash(r.Context(), user.Sub, next, now.Unix()); err != nil {
-			s.logger.Warn("password rehash write failed", "err", err)
-		}
-	}
+	s.rehashPassword(r.Context(), user, submitted, now)
 
 	userAgent := strings.TrimSpace(r.UserAgent())
 	if len(userAgent) > 512 {
@@ -121,6 +125,26 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		User:         user.IdentityUser,
 	})
 	return nil
+}
+
+func (s *Server) rehashPassword(ctx context.Context, user *store.UserRecord, submitted string, now time.Time) {
+	if !password.NeedsRehash(user.PasswordHash) {
+		return
+	}
+	release, ok := s.passwordGate.TryAcquire()
+	if !ok {
+		s.logger.Warn("password rehash skipped", "reason", "password_busy")
+		return
+	}
+	next, err := password.Hash(submitted)
+	release()
+	if err != nil {
+		s.logger.Warn("password rehash failed", "err", err)
+		return
+	}
+	if err := s.db.UpdatePasswordHash(ctx, user.Sub, next, now.Unix()); err != nil {
+		s.logger.Warn("password rehash write failed", "err", err)
+	}
 }
 
 func (s *Server) currentSession(w http.ResponseWriter, r *http.Request) error {
@@ -246,7 +270,7 @@ func (s *Server) mintAccessToken(w http.ResponseWriter, r *http.Request) error {
 		s.window(), time.Now(),
 	)
 	if !limited.Allowed {
-		return s.rateLimited(w, limited.ResetAt)
+		return s.rateLimited(limited.ResetAt)
 	}
 	minted, err := access.MintAccessToken(r.Context(), s.db, s.settings, s.keys,
 		s.issuer(), session, audience, scopes, ttl, time.Now())
@@ -341,40 +365,50 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	ip := clientIP(r)
-	byIP := s.hit("change-password-ip:"+ip, s.settings.Get("change_password_rate_limit_per_ip"), s.window(), now)
-	if !byIP.Allowed {
-		return s.rateLimited(w, byIP.ResetAt)
-	}
 	request, err := decodeObject[changePasswordRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
 	}
-	current := request.CurrentPassword.Value()
-	if !request.CurrentPassword.Valid() || current == "" {
-		return apierr.New(400, "currentPassword_required")
+	current, err := validate.Password(request.CurrentPassword, "currentPassword", 0)
+	if err != nil {
+		return err
+	}
+	release, err := s.acquirePasswordSlot(r.Context())
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	ip := clientIP(r)
+	window := s.window()
+	byIP := s.hit("change-password-ip:"+ip, s.settings.Get("change_password_rate_limit_per_ip"), window, now)
+	if !byIP.Allowed {
+		release()
+		return s.rateLimited(byIP.ResetAt)
 	}
 	if !password.Verify(current, session.User.PasswordHash) {
-		byID := s.hit("change-password-id:"+session.User.Sub, s.settings.Get("change_password_rate_limit_per_identifier"), s.window(), now)
+		release()
+		byID := s.hit("change-password-id:"+session.User.Sub, s.settings.Get("change_password_rate_limit_per_identifier"), window, now)
 		if !byID.Allowed {
-			return s.rateLimited(w, byID.ResetAt)
+			return s.rateLimited(byID.ResetAt)
 		}
 		access.Audit(r.Context(), s.db, &session.User.Sub, "password.change_failed", map[string]any{"reason": "invalid_current_password"}, &ip)
 		return apierr.New(401, "invalid_credentials")
 	}
-	s.limiter.Reset("change-password-id:" + session.User.Sub)
 	next, err := validate.Password(request.NewPassword, "newPassword", s.settings.Get("password_min_length"))
 	if err != nil {
+		release()
 		return err
 	}
 	newHash, err := password.Hash(next)
 	if err != nil {
+		release()
 		return err
 	}
+	release()
 	if err := s.db.SetPasswordAndRevoke(r.Context(), session.User.Sub, newHash, now.Unix()); err != nil {
 		return err
 	}
+	s.limiter.Reset("change-password-id:" + session.User.Sub)
 	access.Audit(r.Context(), s.db, &session.User.Sub, "password.changed", nil, &ip)
 
 	updated, err := s.db.GetUserBySub(r.Context(), session.User.Sub)
@@ -401,11 +435,6 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) passwordResetConfirm(w http.ResponseWriter, r *http.Request) error {
-	now := time.Now()
-	byIP := s.hit("token-confirm-ip:"+clientIP(r), s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
-	if !byIP.Allowed {
-		return s.rateLimited(w, byIP.ResetAt)
-	}
 	request, err := decodeObject[passwordResetConfirmRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
 		return err
@@ -418,14 +447,28 @@ func (s *Server) passwordResetConfirm(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
+	release, err := s.acquirePasswordSlot(r.Context())
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	ip := clientIP(r)
+	byIP := s.hit("token-confirm-ip:"+ip, s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
+	if !byIP.Allowed {
+		release()
+		return s.rateLimited(byIP.ResetAt)
+	}
 	jti, user, err := access.ResolveAccountToken(r.Context(), s.db, raw, "password_reset", now)
 	if err != nil {
+		release()
 		return err
 	}
 	newHash, err := password.Hash(newPassword)
 	if err != nil {
+		release()
 		return err
 	}
+	release()
 	consumed, err := s.db.SetPasswordWithResetToken(r.Context(), user.Sub, jti, newHash, now.Unix())
 	if err != nil {
 		return err
@@ -433,7 +476,6 @@ func (s *Server) passwordResetConfirm(w http.ResponseWriter, r *http.Request) er
 	if !consumed {
 		return apierr.New(401, "invalid_token")
 	}
-	ip := clientIP(r)
 	access.Audit(r.Context(), s.db, &user.Sub, "password.reset_completed", nil, &ip)
 	s.writeJSON(w, 200, successResponse{Success: true})
 	return nil
@@ -501,11 +543,11 @@ func (s *Server) enforceAccountMutationLimit(w http.ResponseWriter, r *http.Requ
 	window := s.window()
 	byIP := s.hit("account-mutation-ip:"+clientIP(r), s.settings.Get("account_mutation_rate_limit_per_ip"), window, now)
 	if !byIP.Allowed {
-		return s.rateLimited(w, byIP.ResetAt)
+		return s.rateLimited(byIP.ResetAt)
 	}
 	byID := s.hit("account-mutation-id:"+sub, s.settings.Get("account_mutation_rate_limit_per_identifier"), window, now)
 	if !byID.Allowed {
-		return s.rateLimited(w, byID.ResetAt)
+		return s.rateLimited(byID.ResetAt)
 	}
 	return nil
 }

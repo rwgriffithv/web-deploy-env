@@ -66,11 +66,17 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	existing, err := s.db.GetUserByUsername(r.Context(), username)
+	release, err := s.acquirePasswordSlot(r.Context())
 	if err != nil {
 		return err
 	}
+	existing, err := s.db.GetUserByUsername(r.Context(), username)
+	if err != nil {
+		release()
+		return err
+	}
 	if existing != nil {
+		release()
 		if existing.DeletedAt == nil {
 			return apierr.New(409, "username_taken")
 		}
@@ -78,8 +84,10 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
 	}
 	hash, err := password.Hash(rawPassword)
 	if err != nil {
+		release()
 		return err
 	}
+	release()
 	user, err := s.db.InsertUser(r.Context(), store.NewUser{
 		Sub:          token.NewUUID(),
 		Username:     username,
@@ -422,19 +430,30 @@ func (s *Server) adminResetPassword(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	if request.Password.Valid() && request.Password.Value() != "" && len(request.Password.Value()) <= 1024 &&
-		password.Verify(request.Password.Value(), user.PasswordHash) {
+	submitted, err := validate.Password(request.Password, "password", 0)
+	if err != nil {
+		return err
+	}
+	release, err := s.acquirePasswordSlot(r.Context())
+	if err != nil {
+		return err
+	}
+	if password.Verify(submitted, user.PasswordHash) {
+		release()
 		s.writeJSON(w, 200, successChangedResponse{Success: true, Changed: false})
 		return nil
 	}
 	raw, err := validate.Password(request.Password, "password", s.settings.Get("password_min_length"))
 	if err != nil {
+		release()
 		return err
 	}
 	hash, err := password.Hash(raw)
 	if err != nil {
+		release()
 		return err
 	}
+	release()
 	if err := s.db.SetPasswordAndRevoke(r.Context(), user.Sub, hash, time.Now().Unix()); err != nil {
 		return err
 	}
@@ -457,7 +476,7 @@ func (s *Server) passwordResetRequest(w http.ResponseWriter, r *http.Request) er
 	limited := s.hit("password-reset-request:"+strings.ToLower(identifier),
 		s.settings.Get("login_rate_limit_per_identifier"), s.window(), now)
 	if !limited.Allowed {
-		return s.rateLimited(w, limited.ResetAt)
+		return s.rateLimited(limited.ResetAt)
 	}
 	user, err := s.db.GetUserByUsername(r.Context(), identifier)
 	if err != nil {
@@ -597,7 +616,7 @@ func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) err
 	ip := clientIP(r)
 	limited := s.hit("token-confirm-ip:"+ip, s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
 	if !limited.Allowed {
-		return s.rateLimited(w, limited.ResetAt)
+		return s.rateLimited(limited.ResetAt)
 	}
 	request, err := decodeObject[confirmAccountTokenRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {

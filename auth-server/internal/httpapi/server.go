@@ -24,6 +24,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/keys"
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/password"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/token"
@@ -53,16 +54,17 @@ func (c *counters) snapshot() authCounterSnapshot {
 }
 
 type Server struct {
-	cfg      config.Config
-	db       *store.Store
-	settings *settings.Store
-	keys     *keys.Manager
-	limiter  *ratelimit.Limiter
-	mux      *http.ServeMux
-	logger   *slog.Logger
-	metrics  counters
-	gcMu     sync.Mutex
-	started  time.Time
+	cfg          config.Config
+	db           *store.Store
+	settings     *settings.Store
+	keys         *keys.Manager
+	passwordGate *password.Gate
+	limiter      *ratelimit.Limiter
+	mux          *http.ServeMux
+	logger       *slog.Logger
+	metrics      counters
+	gcMu         sync.Mutex
+	started      time.Time
 }
 
 func New(cfg config.Config) (*Server, error) {
@@ -81,14 +83,15 @@ func New(cfg config.Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		cfg:      cfg,
-		db:       db,
-		settings: policy,
-		keys:     manager,
-		limiter:  ratelimit.New(),
-		mux:      http.NewServeMux(),
-		logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		started:  time.Now(),
+		cfg:          cfg,
+		db:           db,
+		settings:     policy,
+		keys:         manager,
+		passwordGate: newPasswordGate(policy),
+		limiter:      ratelimit.New(),
+		mux:          http.NewServeMux(),
+		logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		started:      time.Now(),
 	}
 	s.routes()
 	return s, nil
@@ -248,6 +251,9 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		if apiErr.Status == 429 {
 			s.metrics.rateLimited.Add(1)
 		}
+		if apiErr.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfter))
+		}
 		s.writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Message})
 		return
 	}
@@ -259,13 +265,9 @@ func (s *Server) hit(key string, limit int, window time.Duration, now time.Time)
 	return s.limiter.Hit(key, limit, window, s.settings.Get("rate_limit_max_entries"), now)
 }
 
-func (s *Server) rateLimited(w http.ResponseWriter, resetAt time.Time) error {
+func (s *Server) rateLimited(resetAt time.Time) error {
 	retryAfter := int(math.Ceil(time.Until(resetAt).Seconds()))
-	if retryAfter < 1 {
-		retryAfter = 1
-	}
-	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-	return apierr.New(429, "rate_limited")
+	return apierr.NewRetryAfter(429, "rate_limited", retryAfter)
 }
 
 // clientIP resolves the caller's address: the app-tier assertion first, then

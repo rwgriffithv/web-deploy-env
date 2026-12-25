@@ -9,15 +9,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/settings"
 )
 
 func TestRateLimitedRoundsRetryAfterUp(t *testing.T) {
 	server := &Server{}
 	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/auth/api/v1/sessions", nil)
 	resetAt := time.Now().Add(5*time.Second + 500*time.Millisecond)
-	if err := server.rateLimited(recorder, resetAt); err == nil {
-		t.Fatal("expected a rate-limit error")
+	server.writeError(recorder, request, server.rateLimited(resetAt))
+	if recorder.Code != 429 {
+		t.Fatalf("status = %d, want 429", recorder.Code)
+	}
+	if got := recorder.Body.String(); got != `{"error":"rate_limited"}` {
+		t.Fatalf("body = %q", got)
+	}
+	if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
 	got := recorder.Header().Get("Retry-After")
 	value, err := strconv.Atoi(got)
@@ -26,6 +35,22 @@ func TestRateLimitedRoundsRetryAfterUp(t *testing.T) {
 	}
 	if value != 6 {
 		t.Fatalf("Retry-After = %d, want 6 (ceil with a 500ms margin)", value)
+	}
+	if server.metrics.rateLimited.Load() != 1 {
+		t.Fatalf("rateLimited counter = %d, want 1", server.metrics.rateLimited.Load())
+	}
+}
+
+func TestWriteErrorOmitsRetryAfterForNonCapacityErrors(t *testing.T) {
+	server := &Server{}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/auth/api/v1/sessions", nil)
+	server.writeError(recorder, request, apierr.New(400, "password_required"))
+	if recorder.Code != 400 || recorder.Body.String() != `{"error":"password_required"}` {
+		t.Fatalf("response = %d %q", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After = %q, want empty", got)
 	}
 }
 

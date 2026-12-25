@@ -282,7 +282,7 @@ func (s *Server) mintCapability(w http.ResponseWriter, r *http.Request) error {
 	limited := s.hit("capability-mint:"+clientID+":"+purposeName,
 		limit, s.window(), time.Now())
 	if !limited.Allowed {
-		return s.rateLimited(w, limited.ResetAt)
+		return s.rateLimited(limited.ResetAt)
 	}
 	minted, err := capability.Mint(capability.MintInput{
 		Purpose: purpose, ClientID: clientID, Subject: subject,
@@ -339,7 +339,7 @@ func (s *Server) introspectCapability(w http.ResponseWriter, r *http.Request) er
 	limited := s.hit("capability-introspect:"+client.ClientID,
 		s.settings.Get("capability_introspect_rate_limit_per_client"), s.window(), time.Now())
 	if !limited.Allowed {
-		return s.rateLimited(w, limited.ResetAt)
+		return s.rateLimited(limited.ResetAt)
 	}
 	request, err := decodeObject[introspectRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
@@ -413,7 +413,7 @@ func (s *Server) introspectAccessToken(w http.ResponseWriter, r *http.Request) e
 	limited := s.hit("access-introspect:"+client.ClientID,
 		s.settings.Get("access_introspect_rate_limit_per_client"), s.window(), time.Now())
 	if !limited.Allowed {
-		return s.rateLimited(w, limited.ResetAt)
+		return s.rateLimited(limited.ResetAt)
 	}
 	request, err := decodeObject[introspectRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
