@@ -58,6 +58,9 @@ func (s *Server) emergencyRotateKey(w http.ResponseWriter, r *http.Request) erro
 	access.Audit(r.Context(), s.db, nil, "key.emergency_rotated", map[string]any{
 		"kid": entry.KID, "retiredKeys": retired, "sessionsRevoked": revoked,
 	}, nil)
+	if err := s.keys.CleanupRetiredKeyFiles(); err != nil {
+		s.logger.Warn("emergency key file cleanup failed", "err", err)
+	}
 	s.writeJSON(w, 200, keyRotateResponse{
 		Key: keyWire(entry), RetiredKeys: retired, SessionsRevoked: revoked,
 	})
