@@ -5,8 +5,9 @@ package apierr
 import "fmt"
 
 type Error struct {
-	Status  int
-	Message string
+	Status     int
+	Message    string
+	RetryAfter int
 }
 
 func (e *Error) Error() string {
@@ -15,6 +16,13 @@ func (e *Error) Error() string {
 
 func New(status int, message string) *Error {
 	return &Error{Status: status, Message: message}
+}
+
+func NewRetryAfter(status int, message string, retryAfter int) *Error {
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
+	return &Error{Status: status, Message: message, RetryAfter: retryAfter}
 }
 
 func Required(field string) *Error {

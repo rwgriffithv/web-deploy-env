@@ -49,6 +49,10 @@ func TestSeedsFirstBootOnly(t *testing.T) {
 	if first.Get("password_min_length") != 8 {
 		t.Fatal("absent seed must fall back to the default")
 	}
+	if first.Get("password_concurrency") != 2 || first.Get("password_queue") != 8 {
+		t.Fatalf("password work defaults = %d/%d, want 2/8",
+			first.Get("password_concurrency"), first.Get("password_queue"))
+	}
 	if first.Get("session_idle_ttl_seconds") != 1800 {
 		t.Fatal("absent seed must fall back to the default")
 	}
@@ -182,5 +186,101 @@ func TestCrossFieldValidation(t *testing.T) {
 	}
 	if policy.Get("session_idle_ttl_seconds") != 1800 {
 		t.Fatal("a rejected patch must not change stored values")
+	}
+}
+
+func TestPasswordWorkSettings(t *testing.T) {
+	_, policy := makeStore(t)
+	if policy.Get("password_concurrency") != 2 || policy.Get("password_queue") != 8 {
+		t.Fatal("unexpected password work defaults")
+	}
+	foundConcurrency := false
+	foundQueue := false
+	for _, def := range policy.Definitions() {
+		switch def.Key {
+		case "password_concurrency":
+			foundConcurrency = true
+			if def.Default != 2 || def.Min != 1 || def.Max != 16 || def.Unit != "slots" {
+				t.Fatalf("password_concurrency definition = %+v", def)
+			}
+		case "password_queue":
+			foundQueue = true
+			if def.Default != 8 || def.Min != 0 || def.Max != 128 || def.Unit != "waiters" {
+				t.Fatalf("password_queue definition = %+v", def)
+			}
+		}
+	}
+	if !foundConcurrency || !foundQueue {
+		t.Fatal("password work definitions missing")
+	}
+
+	updated, err := policy.Update(context.Background(), Patch{
+		"password_concurrency": raw("16"),
+		"password_queue":       raw("0"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated["password_concurrency"] != 16 || updated["password_queue"] != 0 {
+		t.Fatalf("boundary update = %v", updated)
+	}
+	for _, patch := range []Patch{
+		{"password_concurrency": raw("0")},
+		{"password_concurrency": raw("17")},
+		{"password_queue": raw("-1")},
+		{"password_queue": raw("129")},
+	} {
+		if _, err := policy.Update(context.Background(), patch); err == nil {
+			t.Fatalf("expected rejection for %v", patch)
+		}
+	}
+	if policy.Get("password_concurrency") != 16 || policy.Get("password_queue") != 0 {
+		t.Fatal("rejected password work patches must not change values")
+	}
+}
+
+func TestAllReturnsAtomicSettingsSnapshot(t *testing.T) {
+	_, policy := makeStore(t)
+	done := make(chan struct{})
+	errs := make(chan string, 1)
+	go func() {
+		for i := 0; i < 500; i++ {
+			patch := Patch{
+				"password_concurrency": raw("2"),
+				"password_queue":       raw("8"),
+			}
+			if i%2 == 1 {
+				patch = Patch{
+					"password_concurrency": raw("3"),
+					"password_queue":       raw("4"),
+				}
+			}
+			if _, err := policy.Update(context.Background(), patch); err != nil {
+				select {
+				case errs <- err.Error():
+				default:
+				}
+				close(done)
+				return
+			}
+		}
+		close(done)
+	}()
+	for {
+		select {
+		case <-done:
+			select {
+			case err := <-errs:
+				t.Fatal(err)
+			default:
+			}
+			return
+		default:
+		}
+		all := policy.All()
+		concurrency, queue := all["password_concurrency"], all["password_queue"]
+		if !((concurrency == 2 && queue == 8) || (concurrency == 3 && queue == 4)) {
+			t.Fatalf("All() returned a mixed snapshot: concurrency=%d queue=%d", concurrency, queue)
+		}
 	}
 }

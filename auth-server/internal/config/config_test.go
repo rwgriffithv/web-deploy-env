@@ -56,6 +56,8 @@ func TestWhitespaceValues(t *testing.T) {
 		"LOG_LEVEL":                   " DEBUG ",
 		"AUTH_ACCESS_TTL_SECONDS":     " 3600 ",
 		"AUTH_RATE_LIMIT_MAX_ENTRIES": " 250 ",
+		"AUTH_PASSWORD_CONCURRENCY":   " 4 ",
+		"AUTH_PASSWORD_QUEUE":         " 0 ",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +70,12 @@ func TestWhitespaceValues(t *testing.T) {
 	}
 	if got := cfg.SettingsSeeds["rate_limit_max_entries"]; got != "250" {
 		t.Fatalf("rate-limit capacity seed = %q, want %q", got, "250")
+	}
+	if got := cfg.SettingsSeeds["password_concurrency"]; got != "4" {
+		t.Fatalf("password concurrency seed = %q, want %q", got, "4")
+	}
+	if got := cfg.SettingsSeeds["password_queue"]; got != "0" {
+		t.Fatalf("password queue seed = %q, want %q", got, "0")
 	}
 }
 

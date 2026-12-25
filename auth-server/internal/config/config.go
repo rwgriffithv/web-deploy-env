@@ -124,6 +124,8 @@ func Load(getenv Getenv) (Config, error) {
 			"access_introspect_rate_limit_per_client":     trimmedEnv(getenv, "AUTH_ACCESS_INTROSPECT_RATE_LIMIT_PER_CLIENT"),
 			"access_token_mint_rate_limit_per_session":    trimmedEnv(getenv, "AUTH_ACCESS_TOKEN_MINT_RATE_LIMIT_PER_SESSION"),
 			"password_min_length":                         trimmedEnv(getenv, "AUTH_PASSWORD_MIN_LENGTH"),
+			"password_concurrency":                        trimmedEnv(getenv, "AUTH_PASSWORD_CONCURRENCY"),
+			"password_queue":                              trimmedEnv(getenv, "AUTH_PASSWORD_QUEUE"),
 			"login_rate_limit_per_ip":                     trimmedEnv(getenv, "AUTH_LOGIN_RATE_LIMIT_PER_IP"),
 			"login_rate_limit_per_identifier":             trimmedEnv(getenv, "AUTH_LOGIN_RATE_LIMIT_PER_IDENTIFIER"),
 			"token_confirm_rate_limit_per_ip":             trimmedEnv(getenv, "AUTH_TOKEN_CONFIRM_RATE_LIMIT_PER_IP"),

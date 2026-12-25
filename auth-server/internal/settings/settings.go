@@ -39,6 +39,8 @@ var definitions = []Definition{
 	{Key: "access_introspect_rate_limit_per_client", Label: "Access introspection requests per client", Default: 600, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "access_token_mint_rate_limit_per_session", Label: "Access-token mints per session", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "password_min_length", Label: "Minimum password length", Default: 8, Min: 1, Max: 128},
+	{Key: "password_concurrency", Label: "Password work concurrency", Default: 2, Min: 1, Max: 16, Unit: "slots"},
+	{Key: "password_queue", Label: "Password work queue", Default: 8, Min: 0, Max: 128, Unit: "waiters"},
 	{Key: "login_rate_limit_per_ip", Label: "Login attempts per IP", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "login_rate_limit_per_identifier", Label: "Failed logins per username", Default: 10, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "token_confirm_rate_limit_per_ip", Label: "Token confirm attempts per IP", Default: 30, Min: 1, Max: 100000, Unit: "req/window"},
