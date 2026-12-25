@@ -15,9 +15,11 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
@@ -63,6 +65,8 @@ type Server struct {
 	profiles *profiles.Service
 	logger   *slog.Logger
 	mux      *http.ServeMux
+	limiter  *ratelimit.Limiter
+	now      func() time.Time
 
 	verifier *authcap.Verifier
 	engine   *recognizer.Engine
@@ -102,6 +106,8 @@ func New(deps Deps) (*Server, error) {
 		profiles:   deps.Profiles,
 		logger:     logger,
 		mux:        http.NewServeMux(),
+		limiter:    ratelimit.New(),
+		now:        time.Now,
 		verifier:   deps.Verifier,
 		engine:     deps.Engine,
 		manager:    deps.Manager,
@@ -150,7 +156,21 @@ func (s *Server) untrackConn(conn *websocket.Conn) {
 
 // Handler returns the fully wrapped HTTP handler.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if class := edgeRouteClass(r.URL.Path); class != "" {
+			if !s.admitEdgeRequest(w, r, class) {
+				return
+			}
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // route registers one path and dispatches by method. A known path with an

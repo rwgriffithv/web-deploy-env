@@ -78,5 +78,11 @@ var definitions = []Definition{
 	{Key: "mode_switches_per_minute", Label: "Mode switches per session per minute", Type: KindInt, Default: 30, Min: 1, Max: 600},
 	{Key: "tts_speed", Label: "TTS speaking speed", Type: KindFloat, Default: 1.0, Min: 0.5, Max: 2.0},
 	{Key: "tts_max_chars", Label: "Maximum TTS characters per request", Type: KindInt, Default: 1000, Min: 1, Max: 4000},
-	{Key: "tts_requests_per_minute", Label: "TTS requests per JTI per minute", Type: KindInt, Default: 30, Min: 1, Max: 600},
+	{Key: "tts_max_requests", Label: "Live ceiling on TTS requests per capability", Type: KindInt, Default: 100, Min: 1, Max: 1000},
+	{Key: "tts_requests_per_minute_per_subject", Label: "TTS requests per subject per minute", Type: KindInt, Default: 30, Min: 1, Max: 600},
+	{Key: "rate_limit_assets_per_ip", Label: "Client asset requests per IP", Type: KindInt, Default: 240, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_recognition_per_ip", Label: "Recognition requests per IP", Type: KindInt, Default: 30, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_synthesis_per_ip", Label: "Synthesis requests per IP", Type: KindInt, Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_window_seconds", Label: "Per-IP rate-limit window", Type: KindInt, Default: 60, Min: 1, Max: 3600, Unit: "seconds"},
+	{Key: "rate_limit_max_entries", Label: "Rate-limit tracked entries per map", Type: KindInt, Default: 10000, Min: 100, Max: 1000000},
 }

@@ -200,31 +200,52 @@ func TestInvalidValues(t *testing.T) {
 
 func TestSettingsSeeds(t *testing.T) {
 	cfg, err := Load(env(map[string]string{
-		"PUBLIC_ORIGIN":                           "https://example.test",
-		"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS":      " 900 ",
-		"SPEECH_INTERRUPT_CONFIRM_SILENCE_MS":     "250",
-		"SPEECH_INTERRUPT_CONFIRM_BUDGET_PER_10S": "5",
-		"SPEECH_INTERRUPT_RING_BUFFER_MS":         "3000",
-		"SPEECH_MAX_SESSIONS":                     "8",
-		"SPEECH_TTS_SPEED":                        "1.25",
-		"SPEECH_TTS_MAX_CHARS":                    "1200",
+		"PUBLIC_ORIGIN":                              "https://example.test",
+		"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS":         " 900 ",
+		"SPEECH_INTERRUPT_CONFIRM_SILENCE_MS":        "250",
+		"SPEECH_INTERRUPT_CONFIRM_BUDGET_PER_10S":    "5",
+		"SPEECH_INTERRUPT_RING_BUFFER_MS":            "3000",
+		"SPEECH_MAX_SESSIONS":                        "8",
+		"SPEECH_TTS_SPEED":                           "1.25",
+		"SPEECH_TTS_MAX_CHARS":                       "1200",
+		"SPEECH_TTS_MAX_REQUESTS":                    "80",
+		"SPEECH_TTS_REQUESTS_PER_MINUTE_PER_SUBJECT": "20",
+		"SPEECH_RATE_LIMIT_ASSETS_PER_IP":            "200",
+		"SPEECH_RATE_LIMIT_RECOGNITION_PER_IP":       "25",
+		"SPEECH_RATE_LIMIT_SYNTHESIS_PER_IP":         "50",
+		"SPEECH_RATE_LIMIT_WINDOW_SECONDS":           "90",
+		"SPEECH_RATE_LIMIT_MAX_ENTRIES":              "500",
+		"SPEECH_TTS_REQUESTS_PER_MINUTE":             "999",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"interrupt_confirm_window_ms":      "900",
-		"interrupt_confirm_silence_ms":     "250",
-		"interrupt_confirm_budget_per_10s": "5",
-		"interrupt_ring_buffer_ms":         "3000",
-		"max_sessions":                     "8",
-		"tts_speed":                        "1.25",
-		"tts_max_chars":                    "1200",
+		"interrupt_confirm_window_ms":         "900",
+		"interrupt_confirm_silence_ms":        "250",
+		"interrupt_confirm_budget_per_10s":    "5",
+		"interrupt_ring_buffer_ms":            "3000",
+		"max_sessions":                        "8",
+		"tts_speed":                           "1.25",
+		"tts_max_chars":                       "1200",
+		"tts_max_requests":                    "80",
+		"tts_requests_per_minute_per_subject": "20",
+		"rate_limit_assets_per_ip":            "200",
+		"rate_limit_recognition_per_ip":       "25",
+		"rate_limit_synthesis_per_ip":         "50",
+		"rate_limit_window_seconds":           "90",
+		"rate_limit_max_entries":              "500",
 	}
 	for key, value := range want {
 		if got := cfg.SettingsSeeds[key]; got != value {
 			t.Fatalf("seed %s = %q, want %q", key, got, value)
 		}
+	}
+	if _, ok := cfg.SettingsSeeds["tts_requests_per_minute"]; ok {
+		t.Fatal("retired tts_requests_per_minute seed is still mapped")
+	}
+	if len(cfg.SettingsSeeds) != 22 {
+		t.Fatalf("settings seeds = %d, want 22", len(cfg.SettingsSeeds))
 	}
 }
 

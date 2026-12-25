@@ -55,20 +55,47 @@ func TestSeedsEveryDefinition(t *testing.T) {
 	if got, want := len(policy.All()), len(definitions); got != want {
 		t.Fatalf("settings = %d, definitions = %d", got, want)
 	}
+	if len(definitions) != 22 {
+		t.Fatalf("definitions = %d, want 22", len(definitions))
+	}
 	if policy.Int("interrupt_confirm_window_ms") != 800 || policy.Int("max_sessions") != 4 {
 		t.Fatalf("defaults = %v", policy.All())
+	}
+	for key, want := range map[string]int{
+		"tts_max_requests":                    100,
+		"tts_requests_per_minute_per_subject": 30,
+		"rate_limit_assets_per_ip":            240,
+		"rate_limit_recognition_per_ip":       30,
+		"rate_limit_synthesis_per_ip":         60,
+		"rate_limit_window_seconds":           60,
+		"rate_limit_max_entries":              10000,
+	} {
+		if got := policy.Int(key); got != want {
+			t.Fatalf("%s default = %d, want %d", key, got, want)
+		}
 	}
 }
 
 func TestSeedsFromEnv(t *testing.T) {
 	policy := newSettings(t, openDB(t), map[string]string{
-		"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS": "1200",
-		"SPEECH_MAX_SESSIONS":                "8",
-		"SPEECH_MAX_SESSIONS_PER_SUBJECT":    "3",
-		"SPEECH_TTS_SPEED":                   "1.25",
+		"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS":         "1200",
+		"SPEECH_MAX_SESSIONS":                        "8",
+		"SPEECH_MAX_SESSIONS_PER_SUBJECT":            "3",
+		"SPEECH_TTS_SPEED":                           "1.25",
+		"SPEECH_TTS_MAX_REQUESTS":                    "80",
+		"SPEECH_TTS_REQUESTS_PER_MINUTE_PER_SUBJECT": "20",
+		"SPEECH_RATE_LIMIT_ASSETS_PER_IP":            "200",
+		"SPEECH_RATE_LIMIT_RECOGNITION_PER_IP":       "25",
+		"SPEECH_RATE_LIMIT_SYNTHESIS_PER_IP":         "50",
+		"SPEECH_RATE_LIMIT_WINDOW_SECONDS":           "90",
+		"SPEECH_RATE_LIMIT_MAX_ENTRIES":              "500",
 	})
 	if policy.Int("interrupt_confirm_window_ms") != 1200 || policy.Int("max_sessions") != 8 ||
-		policy.Int("max_sessions_per_subject") != 3 || policy.Float("tts_speed") != 1.25 {
+		policy.Int("max_sessions_per_subject") != 3 || policy.Float("tts_speed") != 1.25 ||
+		policy.Int("tts_max_requests") != 80 || policy.Int("tts_requests_per_minute_per_subject") != 20 ||
+		policy.Int("rate_limit_assets_per_ip") != 200 || policy.Int("rate_limit_recognition_per_ip") != 25 ||
+		policy.Int("rate_limit_synthesis_per_ip") != 50 || policy.Int("rate_limit_window_seconds") != 90 ||
+		policy.Int("rate_limit_max_entries") != 500 {
 		t.Fatalf("seeded = %v", policy.All())
 	}
 }
@@ -82,6 +109,24 @@ func TestOnlyFirstBootSeeds(t *testing.T) {
 	second := newSettings(t, db, map[string]string{"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS": "900"})
 	if second.Int("interrupt_confirm_window_ms") != 1200 {
 		t.Fatalf("second boot overwrote the seed: %v", second.All())
+	}
+}
+
+func TestStaleTTSSettingRowIsIgnored(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	newSettings(t, db, nil)
+	// Old databases may retain the retired row; it stays inert and is never
+	// read as a current definition or treated as an error.
+	if err := db.SetSetting(ctx, "tts_requests_per_minute", "7"); err != nil {
+		t.Fatal(err)
+	}
+	policy := newSettings(t, db, nil)
+	if _, ok := policy.All()["tts_requests_per_minute"]; ok {
+		t.Fatal("stale tts_requests_per_minute exposed in effective settings")
+	}
+	if policy.Int("tts_requests_per_minute_per_subject") != 30 {
+		t.Fatalf("current subject rate = %d", policy.Int("tts_requests_per_minute_per_subject"))
 	}
 }
 

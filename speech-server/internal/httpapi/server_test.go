@@ -400,15 +400,19 @@ func TestNotFoundAndMethodNotAllowed(t *testing.T) {
 	}
 
 	// Recognition and synthesis are wired but unavailable without their
-	// runtime dependencies.
+	// runtime dependencies; unavailable responses carry no retry hint.
 	if recorder := api.do(t, http.MethodGet, "/speech/recognition", "", ""); recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("/speech/recognition = %d", recorder.Code)
+	} else if got := recorder.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("recognition_unavailable Retry-After = %q, want absent", got)
 	}
 	if recorder := api.do(t, http.MethodGet, "/speech/synthesis", "", ""); recorder.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /speech/synthesis = %d", recorder.Code)
 	}
 	if recorder := api.do(t, http.MethodPost, "/speech/synthesis", "", `{"text":"hello"}`); recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("POST /speech/synthesis = %d", recorder.Code)
+	} else if got := recorder.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("synthesis_unavailable Retry-After = %q, want absent", got)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -342,13 +343,16 @@ func TestSynthesisRequestBudget(t *testing.T) {
 	if body := decode[map[string]string](t, recorder); body["error"] != "tts_request_limit" {
 		t.Fatalf("body = %v", body)
 	}
+	if got := recorder.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("terminal tts_request_limit Retry-After = %q, want absent", got)
+	}
 }
 
 func TestSynthesisRateLimit(t *testing.T) {
 	harness := authcaptest.New(t)
 	synth := &fakeSynthesizer{audioFrames: 1}
 	api := newSynthesisAPI(t, harness, synth, config.Config{
-		SettingsSeeds: map[string]string{"tts_requests_per_minute": "1"},
+		SettingsSeeds: map[string]string{"tts_requests_per_minute_per_subject": "1"},
 	})
 	token := ttsToken(harness, 100, 10)
 	if recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`); recorder.Code != http.StatusOK {
@@ -361,6 +365,153 @@ func TestSynthesisRateLimit(t *testing.T) {
 	if body := decode[map[string]string](t, recorder); body["error"] != "rate_limited" {
 		t.Fatalf("body = %v", body)
 	}
+	retry := parseRetryAfter(t, recorder)
+	if retry < 1 || retry > 60 {
+		t.Fatalf("Retry-After = %d, want whole seconds in 1..60", retry)
+	}
+	if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := recorder.Header().Get(header); got != "" {
+			t.Fatalf("legacy header %s = %q, want absent", header, got)
+		}
+	}
+}
+
+func parseRetryAfter(t *testing.T, recorder *httptest.ResponseRecorder) int {
+	t.Helper()
+	raw := recorder.Header().Get("Retry-After")
+	if raw == "" {
+		t.Fatal("missing Retry-After")
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 {
+		t.Fatalf("Retry-After = %q, want positive whole seconds", raw)
+	}
+	return value
+}
+
+func TestSynthesisSubjectRateSharedAcrossJTI(t *testing.T) {
+	harness := authcaptest.New(t)
+	synth := &fakeSynthesizer{audioFrames: 1}
+	api := newSynthesisAPI(t, harness, synth, config.Config{
+		SettingsSeeds: map[string]string{
+			"tts_requests_per_minute_per_subject": "1",
+			"tts_max_requests":                    "100",
+		},
+	})
+	first := ttsToken(harness, 100, 10)
+	second := ttsToken(harness, 100, 10)
+	if recorder := doSynthesis(t, api, first, "", `{"text":"hello"}`); recorder.Code != http.StatusOK {
+		t.Fatalf("first status = %d: %s", recorder.Code, recorder.Body)
+	}
+	recorder := doSynthesis(t, api, second, "", `{"text":"hello"}`)
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("second JTI status = %d: %s", recorder.Code, recorder.Body)
+	}
+	if body := decode[map[string]string](t, recorder); body["error"] != "rate_limited" {
+		t.Fatalf("body = %v", body)
+	}
+	if got := parseRetryAfter(t, recorder); got < 1 || got > 60 {
+		t.Fatalf("Retry-After = %d, want whole seconds in 1..60", got)
+	}
+}
+
+func TestSynthesisLiveMaxRequestsClampAndRestore(t *testing.T) {
+	harness := authcaptest.New(t)
+	synth := &fakeSynthesizer{audioFrames: 1}
+	api := newSynthesisAPI(t, harness, synth, config.Config{
+		SettingsSeeds: map[string]string{
+			"tts_max_requests":                    "5",
+			"tts_requests_per_minute_per_subject": "10",
+		},
+	})
+	token := ttsToken(harness, 100, 10)
+	for i := 0; i < 3; i++ {
+		if recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`); recorder.Code != http.StatusOK {
+			t.Fatalf("initial request %d status = %d: %s", i, recorder.Code, recorder.Body)
+		}
+	}
+	if recorder := api.do(t, http.MethodPatch, "/speech/api/v1/settings", testToken,
+		`{"tts_max_requests":2}`); recorder.Code != http.StatusOK {
+		t.Fatalf("lower patch = %d: %s", recorder.Code, recorder.Body)
+	}
+	recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`)
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("lowered ceiling status = %d: %s", recorder.Code, recorder.Body)
+	}
+	if body := decode[map[string]string](t, recorder); body["error"] != "tts_request_limit" {
+		t.Fatalf("lowered ceiling body = %v", body)
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("lowered ceiling Retry-After = %q, want absent", got)
+	}
+	if recorder := api.do(t, http.MethodPatch, "/speech/api/v1/settings", testToken,
+		`{"tts_max_requests":5}`); recorder.Code != http.StatusOK {
+		t.Fatalf("restore patch = %d: %s", recorder.Code, recorder.Body)
+	}
+	for i := 0; i < 2; i++ {
+		if recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`); recorder.Code != http.StatusOK {
+			t.Fatalf("restored request %d status = %d: %s", i, recorder.Code, recorder.Body)
+		}
+	}
+	recorder = doSynthesis(t, api, token, "", `{"text":"hello"}`)
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("restored ceiling status = %d: %s", recorder.Code, recorder.Body)
+	}
+	if body := decode[map[string]string](t, recorder); body["error"] != "tts_request_limit" {
+		t.Fatalf("restored ceiling body = %v", body)
+	}
+}
+
+func TestSynthesisClaimClampedByLiveCeiling(t *testing.T) {
+	harness := authcaptest.New(t)
+	synth := &fakeSynthesizer{audioFrames: 1}
+	api := newSynthesisAPI(t, harness, synth, config.Config{
+		SettingsSeeds: map[string]string{
+			"tts_max_requests":                    "2",
+			"tts_requests_per_minute_per_subject": "10",
+		},
+	})
+	token := ttsToken(harness, 100, 10)
+	for i := 0; i < 2; i++ {
+		if recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`); recorder.Code != http.StatusOK {
+			t.Fatalf("request %d status = %d: %s", i, recorder.Code, recorder.Body)
+		}
+	}
+	recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`)
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("clamped status = %d: %s", recorder.Code, recorder.Body)
+	}
+	if body := decode[map[string]string](t, recorder); body["error"] != "tts_request_limit" {
+		t.Fatalf("clamped body = %v", body)
+	}
+}
+
+func TestSynthesisRejectedRequestsConsumeNoTTSLimits(t *testing.T) {
+	harness := authcaptest.New(t)
+	synth := &fakeSynthesizer{audioFrames: 1}
+	api := newSynthesisAPI(t, harness, synth, config.Config{
+		PublicOrigin: "https://app.test",
+		SettingsSeeds: map[string]string{
+			"tts_max_requests":                    "1",
+			"tts_requests_per_minute_per_subject": "1",
+		},
+	})
+	token := ttsToken(harness, 100, 10)
+	if recorder := doSynthesis(t, api, token, "https://evil.test", `{"text":"hello"}`); recorder.Code != http.StatusForbidden {
+		t.Fatalf("bad origin status = %d: %s", recorder.Code, recorder.Body)
+	}
+	if recorder := doSynthesis(t, api, "", "", `{"text":"hello"}`); recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d: %s", recorder.Code, recorder.Body)
+	}
+	if recorder := doSynthesis(t, api, token, "", `{"text":""}`); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("invalid body status = %d: %s", recorder.Code, recorder.Body)
+	}
+	if recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`); recorder.Code != http.StatusOK {
+		t.Fatalf("valid request after rejections status = %d: %s", recorder.Code, recorder.Body)
+	}
 }
 
 func TestSynthesisBusyWhenQueueFull(t *testing.T) {
@@ -370,7 +521,13 @@ func TestSynthesisBusyWhenQueueFull(t *testing.T) {
 		started:     make(chan struct{}, 1),
 		release:     make(chan struct{}),
 	}
-	api := newSynthesisAPI(t, harness, synth, config.Config{TTSQueueDepth: 0})
+	api := newSynthesisAPI(t, harness, synth, config.Config{
+		TTSQueueDepth: 0,
+		SettingsSeeds: map[string]string{
+			"tts_max_requests":                    "2",
+			"tts_requests_per_minute_per_subject": "10",
+		},
+	})
 	token := ttsToken(harness, 100, 10)
 	server := httptest.NewServer(api.server.Handler())
 	defer server.Close()
@@ -402,6 +559,9 @@ func TestSynthesisBusyWhenQueueFull(t *testing.T) {
 	if body := decode[map[string]string](t, second); body["error"] != "tts_busy" {
 		t.Fatalf("body = %v", body)
 	}
+	if got := second.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("tts_busy Retry-After = %q, want 1", got)
+	}
 	close(synth.release)
 	select {
 	case status := <-firstDone:
@@ -410,6 +570,17 @@ func TestSynthesisBusyWhenQueueFull(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("first synthesis did not finish")
+	}
+	// The busy rejection must not have consumed the remaining request budget.
+	if recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`); recorder.Code != http.StatusOK {
+		t.Fatalf("post-busy status = %d: %s", recorder.Code, recorder.Body)
+	}
+	recorder := doSynthesis(t, api, token, "", `{"text":"hello"}`)
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("budget exhaustion status = %d: %s", recorder.Code, recorder.Body)
+	}
+	if body := decode[map[string]string](t, recorder); body["error"] != "tts_request_limit" {
+		t.Fatalf("budget exhaustion body = %v", body)
 	}
 }
 
@@ -565,6 +736,9 @@ func TestSynthesisNilEngineIsUnavailable(t *testing.T) {
 	}
 	if body := decode[map[string]string](t, recorder); body["error"] != "synthesis_unavailable" {
 		t.Fatalf("body = %v", body)
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("synthesis_unavailable Retry-After = %q, want absent", got)
 	}
 }
 

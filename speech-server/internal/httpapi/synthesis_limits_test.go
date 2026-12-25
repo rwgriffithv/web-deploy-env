@@ -78,70 +78,171 @@ func TestSynthesisGateCanceledWaiterDoesNotLeak(t *testing.T) {
 }
 
 func TestSynthesisGateChargeLimits(t *testing.T) {
-	now := time.Now()
+	now := time.Unix(10_000, 0)
 	expires := now.Add(time.Hour)
 	t.Run("request budget", func(t *testing.T) {
 		gate := newSynthesisGate(2)
-		if code := gate.charge("jti-a", "user:a", 2, 10, expires, now); code != "" {
+		if code, _ := gate.charge("jti-a", "user:a", 2, 10, expires, now, 100); code != "" {
 			t.Fatalf("first charge = %q", code)
 		}
-		if code := gate.charge("jti-a", "user:a", 2, 10, expires, now); code != "" {
+		if code, _ := gate.charge("jti-a", "user:a", 2, 10, expires, now, 100); code != "" {
 			t.Fatalf("second charge = %q", code)
 		}
-		if code := gate.charge("jti-a", "user:a", 2, 10, expires, now); code != "tts_request_limit" {
-			t.Fatalf("over-budget charge = %q", code)
+		code, reset := gate.charge("jti-a", "user:a", 2, 10, expires, now, 100)
+		if code != "tts_request_limit" || !reset.IsZero() {
+			t.Fatalf("over-budget charge = %q reset=%v", code, reset)
 		}
 	})
 	t.Run("rate limit is shared per subject", func(t *testing.T) {
 		gate := newSynthesisGate(2)
-		if code := gate.charge("jti-a", "user:a", 100, 2, expires, now); code != "" {
+		if code, _ := gate.charge("jti-a", "user:a", 100, 2, expires, now, 100); code != "" {
 			t.Fatalf("first charge = %q", code)
 		}
-		if code := gate.charge("jti-b", "user:a", 100, 2, expires, now); code != "" {
+		if code, _ := gate.charge("jti-b", "user:a", 100, 2, expires, now, 100); code != "" {
 			t.Fatalf("second subject charge = %q", code)
 		}
-		// A different JTI for the same subject is still over the subject rate.
-		if code := gate.charge("jti-c", "user:a", 100, 2, expires, now); code != "rate_limited" {
-			t.Fatalf("subject rate charge = %q", code)
+		code, reset := gate.charge("jti-c", "user:a", 100, 2, expires, now, 100)
+		if code != "rate_limited" || !reset.Equal(now.Add(synthesisRateWindow)) {
+			t.Fatalf("subject rate charge = %q reset=%v", code, reset)
+		}
+		if _, ok := gate.budgets["jti-c"]; ok {
+			t.Fatal("rate rejection created a JTI budget")
+		}
+		if code, _ := gate.charge("jti-c", "user:b", 100, 2, expires, now, 100); code != "" {
+			t.Fatalf("other subject charge = %q", code)
 		}
 	})
-	t.Run("rejection does not consume budget", func(t *testing.T) {
+	t.Run("rate rejection consumes no budget", func(t *testing.T) {
 		gate := newSynthesisGate(2)
-		if code := gate.charge("jti-a", "user:a", 100, 1, expires, now); code != "" {
+		if code, _ := gate.charge("jti-a", "user:a", 100, 1, expires, now, 100); code != "" {
 			t.Fatalf("first charge = %q", code)
 		}
-		// Over the rate limit; the request budget must not grow.
-		if code := gate.charge("jti-a", "user:a", 100, 1, expires, now); code != "rate_limited" {
+		if code, _ := gate.charge("jti-a", "user:a", 100, 1, expires, now, 100); code != "rate_limited" {
 			t.Fatalf("rate charge = %q", code)
 		}
-		if code := gate.charge("jti-a", "user:b", 2, 100, expires, now); code != "" {
-			t.Fatalf("next window charge = %q", code)
+		if got := gate.budgets["jti-a"].count; got != 1 {
+			t.Fatalf("budget count after rate rejection = %d, want 1", got)
 		}
-		// jti-a has two charged requests, so the cap is now reached even
-		// though the first charge was outside the current subject's window.
-		if code := gate.charge("jti-a", "user:b", 2, 100, expires, now); code != "tts_request_limit" {
-			t.Fatalf("budget after rate rejection = %q", code)
+		if code, _ := gate.charge("jti-a", "user:b", 2, 100, expires, now, 100); code != "" {
+			t.Fatalf("next subject charge = %q", code)
+		}
+		if code, _ := gate.charge("jti-a", "user:b", 2, 100, expires, now, 100); code != "tts_request_limit" {
+			t.Fatalf("budget after two admitted requests = %q", code)
+		}
+	})
+	t.Run("budget rejection consumes no subject rate", func(t *testing.T) {
+		gate := newSynthesisGate(2)
+		if code, _ := gate.charge("jti-a", "user:a", 1, 2, expires, now, 100); code != "" {
+			t.Fatalf("first charge = %q", code)
+		}
+		if code, _ := gate.charge("jti-a", "user:a", 1, 2, expires, now, 100); code != "tts_request_limit" {
+			t.Fatalf("budget rejection = %q", code)
+		}
+		if got := gate.subjectRates["user:a"].count; got != 1 {
+			t.Fatalf("subject count after budget rejection = %d, want 1", got)
+		}
+		if code, _ := gate.charge("jti-b", "user:a", 100, 2, expires, now, 100); code != "" {
+			t.Fatalf("second subject charge = %q", code)
+		}
+		if code, _ := gate.charge("jti-c", "user:a", 100, 2, expires, now, 100); code != "rate_limited" {
+			t.Fatalf("third subject charge = %q", code)
 		}
 	})
 	t.Run("rate window resets", func(t *testing.T) {
 		gate := newSynthesisGate(2)
-		if code := gate.charge("jti-a", "user:a", 100, 1, expires, now); code != "" {
+		if code, _ := gate.charge("jti-a", "user:a", 100, 1, expires, now, 100); code != "" {
 			t.Fatalf("first charge = %q", code)
 		}
-		later := now.Add(synthesisRateWindow)
-		if code := gate.charge("jti-a", "user:a", 100, 1, expires, later); code != "" {
+		later := now.Add(59 * time.Second)
+		code, reset := gate.charge("jti-a", "user:a", 100, 1, expires, later, 100)
+		if code != "rate_limited" || !reset.Equal(now.Add(synthesisRateWindow)) {
+			t.Fatalf("near-window rejection = %q reset=%v", code, reset)
+		}
+		boundary := now.Add(synthesisRateWindow)
+		if code, _ := gate.charge("jti-a", "user:a", 100, 1, expires, boundary, 100); code != "" {
 			t.Fatalf("charge after window = %q", code)
+		}
+		code, reset = gate.charge("jti-a", "user:a", 100, 1, expires, boundary.Add(10*time.Second), 100)
+		if code != "rate_limited" || !reset.Equal(boundary.Add(synthesisRateWindow)) {
+			t.Fatalf("new window rejection = %q reset=%v", code, reset)
 		}
 	})
 	t.Run("expired budget resets", func(t *testing.T) {
 		gate := newSynthesisGate(2)
 		shortExpiry := now.Add(time.Minute)
-		if code := gate.charge("jti-a", "user:a", 1, 100, shortExpiry, now); code != "" {
+		if code, _ := gate.charge("jti-a", "user:a", 1, 100, shortExpiry, now, 100); code != "" {
 			t.Fatalf("first charge = %q", code)
 		}
 		later := shortExpiry.Add(time.Second)
-		if code := gate.charge("jti-a", "user:a", 1, 100, later.Add(time.Hour), later); code != "" {
+		if code, _ := gate.charge("jti-a", "user:a", 1, 100, later.Add(time.Hour), later, 100); code != "" {
 			t.Fatalf("charge after expiry = %q", code)
+		}
+	})
+}
+
+func TestSynthesisGateBoundsAndEviction(t *testing.T) {
+	now := time.Unix(20_000, 0)
+	expires := now.Add(time.Hour)
+	t.Run("per-map live cap preserves current caller", func(t *testing.T) {
+		gate := newSynthesisGate(2)
+		for i := 0; i < 5; i++ {
+			jti := "jti-" + string(rune('a'+i))
+			subject := "user:" + string(rune('a'+i))
+			if code, _ := gate.charge(jti, subject, 100, 100, expires, now, 2); code != "" {
+				t.Fatalf("charge %d = %q", i, code)
+			}
+			if len(gate.budgets) > 2 || len(gate.subjectRates) > 2 {
+				t.Fatalf("maps exceed cap: budgets=%d subjects=%d", len(gate.budgets), len(gate.subjectRates))
+			}
+			if _, ok := gate.budgets[jti]; !ok {
+				t.Fatalf("current JTI %q evicted", jti)
+			}
+			if _, ok := gate.subjectRates[subject]; !ok {
+				t.Fatalf("current subject %q evicted", subject)
+			}
+		}
+	})
+	t.Run("live lowering evicts down to new cap", func(t *testing.T) {
+		gate := newSynthesisGate(2)
+		for i := 0; i < 3; i++ {
+			if code, _ := gate.charge("old-jti-"+string(rune('a'+i)), "user:old-"+string(rune('a'+i)),
+				100, 100, expires, now, 10); code != "" {
+				t.Fatalf("seed charge %d = %q", i, code)
+			}
+		}
+		if len(gate.budgets) != 3 || len(gate.subjectRates) != 3 {
+			t.Fatalf("seed maps = %d/%d", len(gate.budgets), len(gate.subjectRates))
+		}
+		if code, _ := gate.charge("jti-new", "user:new", 100, 100, expires, now, 2); code != "" {
+			t.Fatalf("new charge = %q", code)
+		}
+		if len(gate.budgets) > 2 || len(gate.subjectRates) > 2 {
+			t.Fatalf("lowered cap not enforced: %d/%d", len(gate.budgets), len(gate.subjectRates))
+		}
+		if _, ok := gate.budgets["jti-new"]; !ok {
+			t.Fatal("current JTI evicted after lowering")
+		}
+		if _, ok := gate.subjectRates["user:new"]; !ok {
+			t.Fatal("current subject evicted after lowering")
+		}
+	})
+	t.Run("expired entries are swept", func(t *testing.T) {
+		gate := newSynthesisGate(2)
+		if code, _ := gate.charge("jti-old", "user:old", 100, 100, now.Add(time.Minute), now, 10); code != "" {
+			t.Fatalf("old charge = %q", code)
+		}
+		later := now.Add(2 * time.Minute)
+		if code, _ := gate.charge("jti-new", "user:new", 100, 100, later.Add(time.Hour), later, 10); code != "" {
+			t.Fatalf("new charge = %q", code)
+		}
+		if len(gate.budgets) != 1 || len(gate.subjectRates) != 1 {
+			t.Fatalf("expired entries retained: %d/%d", len(gate.budgets), len(gate.subjectRates))
+		}
+		if _, ok := gate.budgets["jti-old"]; ok {
+			t.Fatal("expired JTI budget retained")
+		}
+		if _, ok := gate.subjectRates["user:old"]; ok {
+			t.Fatal("expired subject window retained")
 		}
 	})
 }

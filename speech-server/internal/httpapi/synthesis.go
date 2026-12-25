@@ -96,18 +96,27 @@ func (s *Server) synthesize(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.synthesisGate.release()
 
-	now := time.Now()
-	if grant.ExpiresAt > 0 && !now.Before(time.Unix(grant.ExpiresAt, 0)) {
-		s.writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "unauthorized"})
-		return
+	now := s.nowTime()
+	expiresAt := time.Time{}
+	if grant.ExpiresAt > 0 {
+		expiresAt = time.Unix(grant.ExpiresAt, 0)
+		if !now.Before(expiresAt) {
+			s.writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "unauthorized"})
+			return
+		}
 	}
-	rateLimit := s.settings.Int("tts_requests_per_minute")
-	switch code := s.synthesisGate.charge(
-		grant.JTI, grant.Subject, grant.MaxRequests, rateLimit,
-		time.Unix(grant.ExpiresAt, 0), now,
-	); code {
+	effectiveMax := grant.MaxRequests
+	if live := s.settings.Int("tts_max_requests"); live < effectiveMax {
+		effectiveMax = live
+	}
+	code, resetAt := s.synthesisGate.charge(
+		grant.JTI, grant.Subject, effectiveMax,
+		s.settings.Int("tts_requests_per_minute_per_subject"),
+		expiresAt, now, s.settings.Int("rate_limit_max_entries"),
+	)
+	switch code {
 	case "rate_limited":
-		w.Header().Set("Retry-After", "60")
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(now, resetAt)))
 		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: code})
 		return
 	case "tts_request_limit":
