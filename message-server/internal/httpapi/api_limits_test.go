@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestRateLimitsPerPrincipalGlobalAndHeaders(t *testing.T) {
+func TestRateLimitsPerPrincipalGlobalAndRetryAfter(t *testing.T) {
 	// Per-principal send bucket.
 	e := newEnvWith(t, map[string]string{
 		"MESSAGE_RATE_LIMIT_SEND":        "1",
@@ -17,8 +17,13 @@ func TestRateLimitsPerPrincipalGlobalAndHeaders(t *testing.T) {
 			p["sourceApp"] = "app-a"
 		}))
 	wantError(t, response, payload, 429, "rate_limited")
-	if response.Header.Get("RateLimit-Limit") != "1" || response.Header.Get("Retry-After") == "" {
-		t.Fatalf("send rate headers = %v", response.Header)
+	if response.Header.Get("Retry-After") == "" {
+		t.Fatalf("send rate refusal missing Retry-After: %v", response.Header)
+	}
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := response.Header.Get(header); got != "" {
+			t.Fatalf("send rate refusal returned legacy %s: %q", header, got)
+		}
 	}
 	// Another principal has its own per-principal bucket.
 	e.serviceSend(t, "app-b", []string{"bob"}, "limit-send-key-3")
@@ -42,10 +47,20 @@ func TestRateLimitsPerPrincipalGlobalAndHeaders(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("first read = %d %s", response.StatusCode, payload)
 	}
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := response.Header.Get(header); got != "" {
+			t.Fatalf("successful read returned legacy %s: %q", header, got)
+		}
+	}
 	response, payload = r.capability(t, http.MethodGet, "/message/api/v1/inbox", aliceRead, nil)
 	wantError(t, response, payload, 429, "rate_limited")
 	if response.Header.Get("Retry-After") == "" {
 		t.Fatalf("read refusal missing Retry-After: %v", response.Header)
+	}
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := response.Header.Get(header); got != "" {
+			t.Fatalf("read refusal returned legacy %s: %q", header, got)
+		}
 	}
 	response, payload = r.capability(t, http.MethodGet, "/message/api/v1/inbox", r.signRead("bob", "inbox"), nil)
 	if response.StatusCode != http.StatusOK {
@@ -106,4 +121,48 @@ func TestRateLimitsPerPrincipalGlobalAndHeaders(t *testing.T) {
 	}
 	response, payload = s.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
 	wantError(t, response, payload, 429, "rate_limited")
+}
+
+func TestFanoutAdmissionErrorSplit(t *testing.T) {
+	// Per-principal pending-job cap is a terminal caller quota.
+	perPrincipal := newEnvWith(t, map[string]string{
+		"MESSAGE_FANOUT_MAX_PENDING_JOBS_PER_PRINCIPAL": "1",
+		"MESSAGE_FANOUT_MAX_PENDING_DELIVERIES":         "1000",
+	})
+	group := perPrincipal.createGroup(t, perPrincipal.signGroupManage("alice", "owned", 10),
+		groupPayload("perprincipal", "room", "Per principal", "plaintext", "members", "members", 10, func(p map[string]any) {
+			p["initialMembers"] = []string{"bob"}
+		}))["group"].(map[string]any)
+	aliceSend := perPrincipal.signSend("alice", 10)
+	perPrincipal.sendGroup(t, aliceSend, group["id"].(string), envelopeFields("fanout-principal-key-1"))
+	response, payload := perPrincipal.capability(t, http.MethodPost,
+		"/message/api/v1/groups/"+group["id"].(string)+"/messages", aliceSend,
+		envelopeFields("fanout-principal-key-2"))
+	wantError(t, response, payload, 429, "fanout_backlog_full")
+	if response.Header.Get("Retry-After") != "" {
+		t.Fatalf("terminal per-principal backlog returned Retry-After: %v", response.Header)
+	}
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := response.Header.Get(header); got != "" {
+			t.Fatalf("fanout refusal returned legacy %s: %q", header, got)
+		}
+	}
+
+	// Shared pending-delivery capacity is a retryable service condition without
+	// a misleading bounded delay.
+	shared := newEnvWith(t, map[string]string{
+		"MESSAGE_FANOUT_MAX_PENDING_JOBS_PER_PRINCIPAL": "10",
+		"MESSAGE_FANOUT_MAX_PENDING_DELIVERIES":         "1",
+	})
+	sharedGroup := shared.createGroup(t, shared.signGroupManage("alice", "owned", 10),
+		groupPayload("shared", "room", "Shared", "plaintext", "members", "members", 10, func(p map[string]any) {
+			p["initialMembers"] = []string{"bob", "carol"}
+		}))["group"].(map[string]any)
+	response, payload = shared.capability(t, http.MethodPost,
+		"/message/api/v1/groups/"+sharedGroup["id"].(string)+"/messages", shared.signSend("alice", 10),
+		envelopeFields("fanout-shared-key-1"))
+	wantError(t, response, payload, 503, "fanout_capacity_exhausted")
+	if response.Header.Get("Retry-After") != "" {
+		t.Fatalf("unbounded shared capacity returned Retry-After: %v", response.Header)
+	}
 }

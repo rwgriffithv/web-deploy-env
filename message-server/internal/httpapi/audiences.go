@@ -72,7 +72,7 @@ func (s *Server) audiences(w http.ResponseWriter, r *http.Request) error {
 	if clientKey != nil && !visibleString(*clientKey, 128) {
 		return apierr.New(400, "invalid_request")
 	}
-	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
+	if err := s.acquireGroupSend(grant.Principal); err != nil {
 		return err
 	}
 	audience, created, err := s.db.CreateOrGetAudience(r.Context(), store.CreateAudienceInput{
@@ -110,7 +110,7 @@ func (s *Server) audienceItem(w http.ResponseWriter, r *http.Request) error {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		if err := s.acquire(w, "read", grant.Principal); err != nil {
+		if err := s.acquire("read", grant.Principal); err != nil {
 			return err
 		}
 		audience, err := s.db.GetAudience(r.Context(), grant.SourceApp, grant.AuthSub, id)
@@ -123,7 +123,7 @@ func (s *Server) audienceItem(w http.ResponseWriter, r *http.Request) error {
 		if err := requireEmptyBody(w, r); err != nil {
 			return err
 		}
-		if err := s.acquireGroupSend(w, grant.Principal); err != nil {
+		if err := s.acquireGroupSend(grant.Principal); err != nil {
 			return err
 		}
 		if err := s.db.DeleteAudience(r.Context(), grant.SourceApp, grant.AuthSub, id); err != nil {
@@ -177,7 +177,7 @@ func (s *Server) audienceEntries(w http.ResponseWriter, r *http.Request) error {
 		}
 		seen[entry] = true
 	}
-	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
+	if err := s.acquireGroupSend(grant.Principal); err != nil {
 		return err
 	}
 	result, err := s.db.AddAudienceEntries(r.Context(), store.AudienceEntriesInput{
@@ -213,7 +213,7 @@ func (s *Server) audienceSeal(w http.ResponseWriter, r *http.Request) error {
 	if err := requireEmptyBody(w, r); err != nil {
 		return err
 	}
-	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
+	if err := s.acquireGroupSend(grant.Principal); err != nil {
 		return err
 	}
 	audience, err := s.db.SealAudience(r.Context(), store.AudienceSealInput{
@@ -270,7 +270,7 @@ func (s *Server) audienceMessages(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
+	if err := s.acquireGroupSend(grant.Principal); err != nil {
 		return err
 	}
 	result, err := s.db.SendAudienceMessage(r.Context(), store.AudienceMessageInput{

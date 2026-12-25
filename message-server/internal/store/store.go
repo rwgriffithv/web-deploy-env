@@ -296,6 +296,7 @@ var (
 	ErrThreadParticipantLimit  = errors.New("thread_participant_limit")
 	ErrFanoutNotRetryable      = errors.New("fanout_not_retryable")
 	ErrFanoutBacklogFull       = errors.New("fanout_backlog_full")
+	ErrFanoutCapacityExhausted = errors.New("fanout_capacity_exhausted")
 	ErrInvalidCursor           = errors.New("invalid_cursor")
 	ErrAudienceLimit           = errors.New("audience_limit")
 )

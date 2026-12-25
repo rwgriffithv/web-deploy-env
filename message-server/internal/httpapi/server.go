@@ -17,13 +17,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/email"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/metrics"
-	"github.com/rwgriffithv/web-deploy-env/message-server/internal/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/token"
@@ -194,11 +194,6 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		if retry < 1 {
 			retry = 1
 		}
-		// A resend cooldown is independent of the per-route fixed window;
-		// drop the bucket headers already set by acquire.
-		w.Header().Del("RateLimit-Limit")
-		w.Header().Del("RateLimit-Remaining")
-		w.Header().Del("RateLimit-Reset")
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "rate_limited"})
 		return
@@ -284,6 +279,9 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, store.ErrFanoutBacklogFull):
 		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "fanout_backlog_full"})
 		return
+	case errors.Is(err, store.ErrFanoutCapacityExhausted):
+		s.writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "fanout_capacity_exhausted"})
+		return
 	case errors.Is(err, store.ErrAudienceLimit):
 		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "audience_limit"})
 		return
@@ -309,21 +307,14 @@ func secondsUntil(at, now time.Time) int {
 	return int(math.Ceil(seconds))
 }
 
-func setRateHeaders(header http.Header, result ratelimit.Result, now time.Time) {
-	header.Set("RateLimit-Limit", strconv.Itoa(result.Limit))
-	header.Set("RateLimit-Remaining", strconv.Itoa(result.Remaining))
-	header.Set("RateLimit-Reset", strconv.Itoa(secondsUntil(result.ResetAt, now)))
-}
-
-func (s *Server) hitBucketed(w http.ResponseWriter, key string, limit int, now time.Time) (ratelimit.Result, bool) {
+func (s *Server) hitBucketed(key string, limit int, now time.Time) (ratelimit.Result, bool) {
 	window := time.Duration(s.settings.Get("rate_limit_window_seconds")) * time.Second
 	maxEntries := s.settings.Get("rate_limit_max_entries")
 	result := s.limiter.Hit(key, limit, window, maxEntries, now)
 	return result, result.Allowed
 }
 
-func (s *Server) rateLimited(w http.ResponseWriter, result ratelimit.Result, now time.Time) error {
-	setRateHeaders(w.Header(), result, now)
+func (s *Server) rateLimited(result ratelimit.Result, now time.Time) error {
 	retry := secondsUntil(result.ResetAt, now)
 	if retry < 1 {
 		retry = 1
@@ -332,51 +323,47 @@ func (s *Server) rateLimited(w http.ResponseWriter, result ratelimit.Result, now
 }
 
 // acquire applies one class bucket keyed by verified principal.
-func (s *Server) acquire(w http.ResponseWriter, class, principal string) error {
+func (s *Server) acquire(class, principal string) error {
 	now := s.nowTime()
 	limit := s.settings.Get("rate_limit_" + class)
-	result, allowed := s.hitBucketed(w, class+":"+principal, limit, now)
+	result, allowed := s.hitBucketed(class+":"+principal, limit, now)
 	if !allowed {
-		return s.rateLimited(w, result, now)
+		return s.rateLimited(result, now)
 	}
-	setRateHeaders(w.Header(), result, now)
 	return nil
 }
 
 // acquireSend applies the per-principal send bucket and the shared global send
-// bucket. Successful responses advertise the per-principal bucket; a refusal
-// advertises whichever bucket refused.
-func (s *Server) acquireSend(w http.ResponseWriter, principal string) error {
+// bucket.
+func (s *Server) acquireSend(principal string) error {
 	now := s.nowTime()
 	limit := s.settings.Get("rate_limit_send")
-	result, allowed := s.hitBucketed(w, "send:"+principal, limit, now)
+	result, allowed := s.hitBucketed("send:"+principal, limit, now)
 	if !allowed {
-		return s.rateLimited(w, result, now)
+		return s.rateLimited(result, now)
 	}
 	globalLimit := s.settings.Get("rate_limit_send_global")
-	globalResult, globalAllowed := s.hitBucketed(w, "send_global", globalLimit, now)
+	globalResult, globalAllowed := s.hitBucketed("send_global", globalLimit, now)
 	if !globalAllowed {
-		return s.rateLimited(w, globalResult, now)
+		return s.rateLimited(globalResult, now)
 	}
-	setRateHeaders(w.Header(), result, now)
 	return nil
 }
 
 // acquireGroupSend isolates groups/threads from direct sends with their own
 // per-principal and shared global buckets.
-func (s *Server) acquireGroupSend(w http.ResponseWriter, principal string) error {
+func (s *Server) acquireGroupSend(principal string) error {
 	now := s.nowTime()
 	limit := s.settings.Get("rate_limit_group_send")
-	result, allowed := s.hitBucketed(w, "group_send:"+principal, limit, now)
+	result, allowed := s.hitBucketed("group_send:"+principal, limit, now)
 	if !allowed {
-		return s.rateLimited(w, result, now)
+		return s.rateLimited(result, now)
 	}
 	globalLimit := s.settings.Get("rate_limit_group_send_global")
-	globalResult, globalAllowed := s.hitBucketed(w, "group_send_global", globalLimit, now)
+	globalResult, globalAllowed := s.hitBucketed("group_send_global", globalLimit, now)
 	if !globalAllowed {
-		return s.rateLimited(w, globalResult, now)
+		return s.rateLimited(globalResult, now)
 	}
-	setRateHeaders(w.Header(), result, now)
 	return nil
 }
 

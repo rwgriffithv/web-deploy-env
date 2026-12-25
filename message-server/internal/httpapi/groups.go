@@ -62,7 +62,7 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.acquire(w, "read", grant.Principal); err != nil {
+	if err := s.acquire("read", grant.Principal); err != nil {
 		return err
 	}
 	limit, err := parseGroupLimit(values.Get("limit"), 50, 50)
@@ -156,7 +156,7 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
+	if err := s.acquire("group_manage", grant.Principal); err != nil {
 		return err
 	}
 	result, err := s.db.CreateGroup(r.Context(), store.CreateGroupInput{
@@ -227,7 +227,7 @@ func (s *Server) createDirectGroup(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
-	if err := s.acquireSend(w, grant.Principal); err != nil {
+	if err := s.acquireSend(grant.Principal); err != nil {
 		return err
 	}
 	result, err := s.db.CreateDirectGroup(r.Context(), store.DirectGroupInput{
@@ -271,7 +271,7 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 		if _, err := queryValues(r); err != nil {
 			return err
 		}
-		if err := s.acquire(w, "read", grant.Principal); err != nil {
+		if err := s.acquire("read", grant.Principal); err != nil {
 			return err
 		}
 		group, err := s.db.GetGroup(r.Context(), grant.SourceApp, id, grant.AuthSub, grant.GroupScope)
@@ -314,7 +314,7 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 			}
 			memberLimit = &value
 		}
-		if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
+		if err := s.acquire("group_manage", grant.Principal); err != nil {
 			return err
 		}
 		group, err := s.db.PatchGroup(r.Context(), store.PatchGroupInput{
@@ -345,7 +345,7 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 		if err := requireEmptyBody(w, r); err != nil {
 			return err
 		}
-		if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
+		if err := s.acquire("group_manage", grant.Principal); err != nil {
 			return err
 		}
 		group, err := s.db.DeleteGroup(r.Context(), store.DeleteGroupInput{
@@ -383,7 +383,7 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		if err := s.acquire(w, "read", grant.Principal); err != nil {
+		if err := s.acquire("read", grant.Principal); err != nil {
 			return err
 		}
 		limit, err := parseGroupLimit(values.Get("limit"), 50, 200)
@@ -458,7 +458,7 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 				seen[authSub] = true
 			}
 		}
-		if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
+		if err := s.acquire("group_manage", grant.Principal); err != nil {
 			return err
 		}
 		result, err := s.db.BatchMembers(r.Context(), store.MembershipBatchInput{
@@ -522,7 +522,7 @@ func (s *Server) groupMemberItem(w http.ResponseWriter, r *http.Request) error {
 	if role != store.GroupRoleOwner && role != store.GroupRoleMember {
 		return apierr.New(400, "invalid_request")
 	}
-	if err := s.acquire(w, "group_manage", grant.Principal); err != nil {
+	if err := s.acquire("group_manage", grant.Principal); err != nil {
 		return err
 	}
 	member, err := s.db.UpdateMemberRole(r.Context(), store.UpdateMemberRoleInput{
@@ -568,7 +568,7 @@ func (s *Server) listGroupMessages(w http.ResponseWriter, r *http.Request, id st
 	if err != nil {
 		return err
 	}
-	if err := s.acquire(w, "read", grant.Principal); err != nil {
+	if err := s.acquire("read", grant.Principal); err != nil {
 		return err
 	}
 	limit, err := parseGroupLimit(values.Get("limit"), 20, 50)

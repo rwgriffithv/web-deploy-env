@@ -352,7 +352,7 @@ func checkFanoutAdmission(ctx context.Context, tx *sql.Tx, principal string, tar
 			return err
 		}
 		if remaining+int64(target) > int64(limits.FanoutMaxPendingDeliveries) {
-			return ErrFanoutBacklogFull
+			return ErrFanoutCapacityExhausted
 		}
 	}
 	return nil

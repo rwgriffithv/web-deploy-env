@@ -25,8 +25,10 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 	if health["status"] != "ok" {
 		t.Fatalf("health = %s", payload)
 	}
-	if response.Header.Get("RateLimit-Limit") != "" {
-		t.Fatalf("healthz was rate limited: %q", response.Header.Get("RateLimit-Limit"))
+	for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+		if got := response.Header.Get(header); got != "" {
+			t.Fatalf("healthz returned legacy %s: %q", header, got)
+		}
 	}
 
 	response, payload = e.anonymous(t, http.MethodGet, "/message/api/v1/capability-contract", nil)

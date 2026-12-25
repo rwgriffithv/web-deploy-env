@@ -92,7 +92,7 @@ func (s *Server) sendGroupMessage(w http.ResponseWriter, r *http.Request, id str
 	if err != nil {
 		return err
 	}
-	if err := s.acquireGroupSend(w, grant.Principal); err != nil {
+	if err := s.acquireGroupSend(grant.Principal); err != nil {
 		return err
 	}
 	result, err := s.db.SendGroupMessage(r.Context(), store.GroupMessageInput{

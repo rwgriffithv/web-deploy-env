@@ -178,7 +178,7 @@ func (s *Server) sendServiceMessage(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	principal := "service:" + sourceApp
-	if err := s.acquireSend(w, principal); err != nil {
+	if err := s.acquireSend(principal); err != nil {
 		return err
 	}
 	result, err := s.db.SendMessage(r.Context(), store.SendInput{

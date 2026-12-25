@@ -113,7 +113,7 @@ func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if err := s.acquire(w, "read", grant.Principal); err != nil {
+	if err := s.acquire("read", grant.Principal); err != nil {
 		return err
 	}
 	rows, next, err := s.db.ListInbox(r.Context(), grant.AuthSub, state, limit, seqCursor)
@@ -162,7 +162,7 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 		if _, err := queryValues(r); err != nil {
 			return err
 		}
-		if err := s.acquire(w, "read", grant.Principal); err != nil {
+		if err := s.acquire("read", grant.Principal); err != nil {
 			return err
 		}
 		row, err := s.db.GetInboxDelivery(r.Context(), grant.AuthSub, id)
@@ -196,7 +196,7 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 			target != store.DeliveryStateArchived {
 			return apierr.New(400, "invalid_request")
 		}
-		if err := s.acquire(w, "read", grant.Principal); err != nil {
+		if err := s.acquire("read", grant.Principal); err != nil {
 			return err
 		}
 		delivery, err := s.db.UpdateInboxState(r.Context(), grant.AuthSub, id, target, s.nowUnix())
@@ -212,7 +212,7 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 		if err := requireEmptyBody(w, r); err != nil {
 			return err
 		}
-		if err := s.acquire(w, "read", grant.Principal); err != nil {
+		if err := s.acquire("read", grant.Principal); err != nil {
 			return err
 		}
 		if err := s.db.SoftDeleteDelivery(r.Context(), grant.AuthSub, id, s.nowUnix()); err != nil {
@@ -253,7 +253,7 @@ func (s *Server) outboxList(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if err := s.acquire(w, "read", grant.Principal); err != nil {
+	if err := s.acquire("read", grant.Principal); err != nil {
 		return err
 	}
 	messages, next, err := s.db.ListOutbox(r.Context(), grant.SourceApp, grant.Principal, limit, createdCursor)
@@ -312,7 +312,7 @@ func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if err := s.acquire(w, "read", grant.Principal); err != nil {
+	if err := s.acquire("read", grant.Principal); err != nil {
 		return err
 	}
 	detail, err := s.db.GetOutboxDetail(r.Context(), grant.SourceApp, grant.Principal, store.OutboxDetailQuery{
@@ -389,7 +389,7 @@ func (s *Server) senderRetryFanout(w http.ResponseWriter, r *http.Request) error
 	if err := requireEmptyBody(w, r); err != nil {
 		return err
 	}
-	if err := s.acquireSend(w, grant.Principal); err != nil {
+	if err := s.acquireSend(grant.Principal); err != nil {
 		return err
 	}
 	job, err := s.db.RetrySenderFailedFanout(r.Context(), grant.SourceApp, grant.Principal,
@@ -494,7 +494,7 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if r.Method == http.MethodGet {
-		if err := s.acquire(w, "read", grant.Principal); err != nil {
+		if err := s.acquire("read", grant.Principal); err != nil {
 			return err
 		}
 		address, err := s.db.GetAddress(r.Context(), grant.AuthSub)
@@ -510,7 +510,7 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 		s.writeJSON(w, http.StatusOK, response)
 		return nil
 	}
-	if err := s.acquire(w, "address", grant.Principal); err != nil {
+	if err := s.acquire("address", grant.Principal); err != nil {
 		return err
 	}
 	if r.Method == http.MethodDelete {
@@ -600,7 +600,7 @@ func (s *Server) confirmAddress(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || tokenValue == "" || len(tokenValue) > 1024 {
 		return apierr.New(400, "invalid_request")
 	}
-	if err := s.acquire(w, "address", grant.Principal); err != nil {
+	if err := s.acquire("address", grant.Principal); err != nil {
 		return err
 	}
 	sum := sha256.Sum256([]byte(tokenValue))
@@ -637,7 +637,7 @@ func (s *Server) preferences(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if r.Method == http.MethodGet {
-		if err := s.acquire(w, "read", grant.Principal); err != nil {
+		if err := s.acquire("read", grant.Principal); err != nil {
 			return err
 		}
 		prefs, err := s.db.GetNotificationPreferences(r.Context(), grant.AuthSub)
@@ -679,7 +679,7 @@ func (s *Server) preferences(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.acquire(w, "address", grant.Principal); err != nil {
+	if err := s.acquire("address", grant.Principal); err != nil {
 		return err
 	}
 	stored, err := s.db.PutNotificationPreferences(r.Context(), grant.AuthSub, store.NotificationPreferences{
@@ -754,7 +754,7 @@ func (s *Server) adminSettings(w http.ResponseWriter, r *http.Request) error {
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
-	if err := s.acquire(w, "settings_write", servicePrincipal); err != nil {
+	if err := s.acquire("settings_write", servicePrincipal); err != nil {
 		return err
 	}
 	patch, err := decodeObjectMap(w, r)
@@ -807,7 +807,7 @@ func (s *Server) adminGC(w http.ResponseWriter, r *http.Request) error {
 	if err := requireEmptyBody(w, r); err != nil {
 		return err
 	}
-	if err := s.acquire(w, "gc", servicePrincipal); err != nil {
+	if err := s.acquire("gc", servicePrincipal); err != nil {
 		return err
 	}
 	result, err := s.RunGC(r.Context())
