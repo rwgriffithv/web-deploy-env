@@ -148,7 +148,7 @@ func TestRoundTripsAndRandomNonces(t *testing.T) {
 	}
 }
 
-func TestTamperLegacyAndMalformedCursorsRejected(t *testing.T) {
+func TestTamperAndMalformedCursorsRejected(t *testing.T) {
 	c := testCodec(t, testSecretA)
 	valid, err := c.SealInbox(7)
 	if err != nil {
@@ -160,8 +160,8 @@ func TestTamperLegacyAndMalformedCursorsRejected(t *testing.T) {
 	} else {
 		tampered[len(tampered)/2] = 'A'
 	}
-	legacy := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x"}`))
-	legacySeq := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","seq":7}`))
+	unsealedList := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","createdAt":1,"id":"x"}`))
+	unsealedSeq := base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"route":"inbox","seq":7}`))
 	bad := []string{
 		"",
 		"not-base64!",
@@ -169,8 +169,8 @@ func TestTamperLegacyAndMalformedCursorsRejected(t *testing.T) {
 		string(tampered),
 		valid + "=",
 		strings.Repeat("A", MaxLength+1),
-		legacy,
-		legacySeq,
+		unsealedList,
+		unsealedSeq,
 	}
 	for _, raw := range bad {
 		if _, err := c.OpenInbox(raw); !errors.Is(err, ErrInvalid) {

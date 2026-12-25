@@ -604,14 +604,14 @@ func TestGroupMembershipSnapshotAndMemberDeliveryFilter(t *testing.T) {
 	}
 	// Unknown fields and missing protection/envelope fields.
 	for _, body := range [][]byte{
-		mustJSON(map[string]any{"idempotencyKey": "legacy-key-1", "kind": "x", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
-		mustJSON(map[string]any{"idempotencyKey": "legacy-key-2", "subject": "x", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
-		mustJSON(map[string]any{"idempotencyKey": "legacy-key-3", "body": "x", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
-		mustJSON(map[string]any{"idempotencyKey": "legacy-key-4", "forwardToEmail": false, "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
-		mustJSON(map[string]any{"idempotencyKey": "legacy-key-5", "notifyByEmail": true, "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
-		mustJSON(map[string]any{"idempotencyKey": "legacy-key-6", "threadLabel": "general", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
-		mustJSON(map[string]any{"idempotencyKey": "legacy-key-7", "contentEnvelope": testEnvelope}),
-		mustJSON(map[string]any{"idempotencyKey": "legacy-key-8", "contentProtection": "plaintext"}),
+		mustJSON(map[string]any{"idempotencyKey": "unknown-key-1", "kind": "x", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
+		mustJSON(map[string]any{"idempotencyKey": "unknown-key-2", "subject": "x", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
+		mustJSON(map[string]any{"idempotencyKey": "unknown-key-3", "body": "x", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
+		mustJSON(map[string]any{"idempotencyKey": "unknown-key-4", "forwardToEmail": false, "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
+		mustJSON(map[string]any{"idempotencyKey": "unknown-key-5", "notifyByEmail": true, "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
+		mustJSON(map[string]any{"idempotencyKey": "unknown-key-6", "threadLabel": "general", "contentProtection": "plaintext", "contentEnvelope": testEnvelope}),
+		mustJSON(map[string]any{"idempotencyKey": "unknown-key-7", "contentEnvelope": testEnvelope}),
+		mustJSON(map[string]any{"idempotencyKey": "unknown-key-8", "contentProtection": "plaintext"}),
 	} {
 		response, payload = e.capability(t, http.MethodPost,
 			"/message/api/v1/groups/"+groupID+"/messages", aliceSend, body)

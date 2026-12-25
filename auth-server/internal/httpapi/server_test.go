@@ -189,7 +189,7 @@ func TestHealthAndManagementAuth(t *testing.T) {
 		t.Fatalf("management with token = %d", status)
 	}
 	if status, _ := env.do(t, "GET", "/auth/api/v1/users", nil, serviceHeaders()); status != 404 {
-		t.Fatalf("legacy management path = %d", status)
+		t.Fatalf("removed management path = %d", status)
 	}
 }
 

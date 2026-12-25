@@ -184,9 +184,9 @@ func TestServiceSendValidationReplayConflictAndBounds(t *testing.T) {
 		func(p map[string]any) { p["contentEnvelope"] = testEnvelope + "=" },
 		func(p map[string]any) { p["contentEnvelope"] = testEnvelope + "\n" },
 		func(p map[string]any) { p["contentEnvelope"] = "AB" }, // non-zero trailing bits
-		func(p map[string]any) { p["kind"] = "legacy" },
-		func(p map[string]any) { p["subject"] = "legacy" },
-		func(p map[string]any) { p["body"] = "legacy" },
+		func(p map[string]any) { p["kind"] = "unexpected" },
+		func(p map[string]any) { p["subject"] = "unexpected" },
+		func(p map[string]any) { p["body"] = "unexpected" },
 		func(p map[string]any) { p["data"] = map[string]any{} },
 		func(p map[string]any) { p["actionUrl"] = "https://example.test" },
 		func(p map[string]any) { p["sourceRef"] = "ref" },
