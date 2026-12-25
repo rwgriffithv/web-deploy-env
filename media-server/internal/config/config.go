@@ -67,6 +67,16 @@ func stringEnv(getenv func(string) string, name, fallback string) string {
 	return fallback
 }
 
+func logLevelEnv(getenv func(string) string) (string, error) {
+	level := strings.ToLower(stringEnv(getenv, "LOG_LEVEL", "info"))
+	switch level {
+	case "debug", "info", "warn", "error":
+		return level, nil
+	default:
+		return "", fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, error")
+	}
+}
+
 func intEnv(getenv func(string) string, name string, fallback int) (int, error) {
 	raw := strings.TrimSpace(getenv(name))
 	if raw == "" {
@@ -235,6 +245,10 @@ func Load(getenv func(string) string) (Config, error) {
 			}
 		}
 	}
+	logLevel, err := logLevelEnv(getenv)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		Host:                     stringEnv(getenv, "MEDIA_HOST", "0.0.0.0"),
 		Port:                     port,
@@ -253,7 +267,7 @@ func Load(getenv func(string) string) (Config, error) {
 		PosterSeek:               time.Duration(posterSeekMS) * time.Millisecond,
 		AllowedMime:              allowed,
 		StripMetadata:            boolEnv(getenv, "MEDIA_STRIP_METADATA", true),
-		LogLevel:                 stringEnv(getenv, "LOG_LEVEL", "info"),
+		LogLevel:                 logLevel,
 		SettingsSeeds: map[string]string{
 			"rate_limit_public":              trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PUBLIC"),
 			"rate_limit_private":             trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PRIVATE"),

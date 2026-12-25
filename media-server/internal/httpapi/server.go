@@ -373,7 +373,7 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "payload_too_large"})
 		return
 	}
-	s.logger.Error("request failed", "err", err, "method", r.Method, "url", r.URL.Path)
+	s.logger.Error("request failed", "err", err, "method", r.Method, "path", r.URL.Path)
 	s.writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
 }
 

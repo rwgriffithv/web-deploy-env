@@ -50,6 +50,16 @@ func stringEnv(getenv func(string) string, name, fallback string) string {
 	return fallback
 }
 
+func logLevelEnv(getenv func(string) string) (string, error) {
+	level := strings.ToLower(stringEnv(getenv, "LOG_LEVEL", "info"))
+	switch level {
+	case "debug", "info", "warn", "error":
+		return level, nil
+	default:
+		return "", fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, error")
+	}
+}
+
 func intRangeEnv(getenv func(string) string, name string, fallback, minValue, maxValue int) (int, error) {
 	raw := strings.TrimSpace(getenv(name))
 	if raw == "" {
@@ -255,6 +265,10 @@ func Load(getenv func(string) string) (Config, error) {
 	if len(cursorKey) < 32 {
 		return Config{}, fmt.Errorf("MESSAGE_CURSOR_KEY must be at least 32 bytes")
 	}
+	logLevel, err := logLevelEnv(getenv)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		Host:                 stringEnv(getenv, "MESSAGE_HOST", "0.0.0.0"),
 		Port:                 port,
@@ -267,7 +281,7 @@ func Load(getenv func(string) string) (Config, error) {
 		AuthJWKSURL:          authJWKSURL,
 		AuthClockSkewSeconds: clockSkew,
 		SMTP:                 smtp,
-		LogLevel:             stringEnv(getenv, "LOG_LEVEL", "info"),
+		LogLevel:             logLevel,
 		SettingsSeeds: map[string]string{
 			"rate_limit_send":                       trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_SEND"),
 			"rate_limit_send_global":                trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_SEND_GLOBAL"),

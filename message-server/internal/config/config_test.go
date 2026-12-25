@@ -142,7 +142,7 @@ func TestLoadCustomEnv(t *testing.T) {
 		"AUTH_SERVICE_URL":                   "http://auth:8082/",
 		"AUTH_JWKS_URL":                      "https://auth.example/auth/api/v1/jwks.json",
 		"MESSAGE_AUTH_CLOCK_SKEW_SECONDS":    "30",
-		"LOG_LEVEL":                          "debug",
+		"LOG_LEVEL":                          " DEBUG ",
 		"MESSAGE_RATE_LIMIT_SEND":            " 42 ",
 		"MESSAGE_EMAIL_BACKOFF_BASE_SECONDS": " 15 ",
 		"MESSAGE_DELIVERY_MAX_AGE_DAYS":      "7",
@@ -174,6 +174,18 @@ func TestLoadCustomEnv(t *testing.T) {
 		cfg.SettingsSeeds["delivery_max_age_days"] != "7" ||
 		cfg.SettingsSeeds["gc_interval_hours"] != "0" {
 		t.Fatalf("seeds = %+v", cfg.SettingsSeeds)
+	}
+}
+
+func TestLoadRejectsInvalidLogLevel(t *testing.T) {
+	_, err := loadEnv(map[string]string{
+		"PUBLIC_ORIGIN":      "https://app.example",
+		"MESSAGE_API_TOKEN":  "test-token",
+		"MESSAGE_CURSOR_KEY": testCursorKey,
+		"LOG_LEVEL":          "verbose",
+	})
+	if err == nil || !strings.Contains(err.Error(), "LOG_LEVEL") {
+		t.Fatalf("invalid log level error = %v", err)
 	}
 }
 

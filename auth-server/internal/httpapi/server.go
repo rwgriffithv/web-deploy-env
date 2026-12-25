@@ -250,7 +250,7 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		s.writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Message})
 		return
 	}
-	s.logger.Error("request failed", "err", err, "method", r.Method, "url", r.URL.Path)
+	s.logger.Error("request failed", "err", err, "method", r.Method, "path", r.URL.Path)
 	s.writeJSON(w, 500, errorResponse{Error: "internal_error"})
 }
 

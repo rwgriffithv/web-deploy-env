@@ -148,7 +148,7 @@ func (w *FanoutWorker) batchSize() int {
 func (w *FanoutWorker) reclaim(ctx context.Context) {
 	now := w.now().Unix()
 	if n, err := w.db.ReclaimExpiredFanoutJobs(ctx, now, w.maxAttempts()); err != nil {
-		w.logger.Warn("fanout lease reclaim failed", "error", "db_error")
+		w.logger.Warn("fanout lease reclaim failed", "code", "db_error")
 	} else if n > 0 {
 		w.logger.Info("fanout leases reclaimed", "count", n)
 	}
@@ -180,7 +180,7 @@ func (w *FanoutWorker) tick(ctx context.Context) {
 		}
 		processed, err := w.ProcessNext(ctx)
 		if err != nil {
-			w.logger.Warn("fanout worker tick failed", "error", "db_error")
+			w.logger.Warn("fanout worker tick failed", "code", "db_error")
 			return
 		}
 		if !processed {
@@ -236,7 +236,7 @@ func (w *FanoutWorker) ProcessNext(ctx context.Context) (bool, error) {
 				"group_id", job.GroupID,
 				"attempt", attempts,
 				"state", state,
-				"error", "db_error",
+				"code", "db_error",
 			)
 			return true, nil
 		}
@@ -264,7 +264,7 @@ func (w *FanoutWorker) ProcessNext(ctx context.Context) (bool, error) {
 					"group_id", job.GroupID,
 					"attempt", attempts,
 					"state", state,
-					"error", "db_error",
+					"code", "db_error",
 				)
 				return true, nil
 			}
@@ -304,7 +304,7 @@ func (w *FanoutWorker) release(ctx context.Context, messageID, token string) {
 	}
 	if err := w.db.ReleaseFanoutJob(releaseCtx, messageID, token, nextAt, now); err != nil &&
 		!errors.Is(err, store.ErrClaimLost) {
-		w.logger.Warn("fanout release failed", "message_id", messageID, "error", "db_error")
+		w.logger.Warn("fanout release failed", "message_id", messageID, "code", "db_error")
 	}
 }
 

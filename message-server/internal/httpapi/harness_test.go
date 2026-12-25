@@ -49,7 +49,7 @@ func newEnvWith(t *testing.T, overrides map[string]string) *env {
 		"MESSAGE_SMTP_PORT":  "587",
 		"MESSAGE_SMTP_FROM":  "noreply@example.com",
 		"MESSAGE_SMTP_TLS":   "starttls",
-		"LOG_LEVEL":          "silent",
+		"LOG_LEVEL":          "error",
 	}
 	for key, value := range overrides {
 		if value == "<unset>" {

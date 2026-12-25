@@ -7,17 +7,14 @@
 package httpapi
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"sort"
 	"sync"
-	"time"
 
 	"github.com/coder/websocket"
 
@@ -153,9 +150,7 @@ func (s *Server) untrackConn(conn *websocket.Conn) {
 
 // Handler returns the fully wrapped HTTP handler.
 func (s *Server) Handler() http.Handler {
-	return s.withLogging(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.mux.ServeHTTP(w, r)
-	}))
+	return s.mux
 }
 
 // route registers one path and dispatches by method. A known path with an
@@ -219,7 +214,7 @@ func (s *Server) routes() {
 func (s *Server) mgmt(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := requireAPIToken(r, s.cfg.APIToken); err != nil {
-			s.writeError(w, err)
+			s.writeError(w, r, err)
 			return
 		}
 		handler(w, r)
@@ -232,7 +227,7 @@ func (s *Server) notFound(w http.ResponseWriter, _ *http.Request) {
 
 // writeError maps a handler error to the JSON error contract. Errors never
 // echo request bodies, profiles, or tokens.
-func (s *Server) writeError(w http.ResponseWriter, err error) {
+func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var apiErr *apiError
 	if errors.As(err, &apiErr) {
 		s.writeJSON(w, apiErr.Status, errorResponse{Error: apiErr.Code})
@@ -243,7 +238,7 @@ func (s *Server) writeError(w http.ResponseWriter, err error) {
 		s.writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "payload_too_large"})
 		return
 	}
-	s.logger.Error("request failed", "error", "internal_error")
+	s.logger.Error("request failed", "err", err, "method", r.Method, "path", r.URL.Path)
 	s.writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
 }
 
@@ -256,68 +251,11 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		s.logger.Error("encode response failed", "error", "encode_failed", "status", status)
+		s.logger.Error("encode response failed", "err", err, "status", status)
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"error":"internal_error"}`))
 		return
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write(encoded)
-}
-
-// statusWriter records the response status for request logging.
-type statusWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusWriter) WriteHeader(status int) {
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *statusWriter) Write(body []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	return w.ResponseWriter.Write(body)
-}
-
-// Unwrap, Flush, and Hijack keep streaming and protocol upgrades working
-// through the logging wrapper (the recognition WebSocket in the next
-// increment needs Hijack).
-func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-func (w *statusWriter) Flush() {
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
-}
-
-func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	hijacker, ok := w.ResponseWriter.(http.Hijacker)
-	if !ok {
-		return nil, nil, errors.New("response writer does not support hijacking")
-	}
-	return hijacker.Hijack()
-}
-
-// withLogging records method, path, status, and duration only. Bodies,
-// profiles, tokens, audio, and transcripts are never logged.
-func (s *Server) withLogging(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started := time.Now()
-		recorder := &statusWriter{ResponseWriter: w}
-		next.ServeHTTP(recorder, r)
-		status := recorder.status
-		if status == 0 {
-			status = http.StatusOK
-		}
-		s.logger.Info("request",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"status", status,
-			"duration_ms", time.Since(started).Milliseconds(),
-		)
-	})
 }

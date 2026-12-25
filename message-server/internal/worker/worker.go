@@ -158,7 +158,7 @@ func (w *Worker) Shutdown(ctx context.Context) error {
 func (w *Worker) reclaim(ctx context.Context) {
 	now := w.now().Unix()
 	if n, err := w.db.ReclaimExpiredEmailJobs(ctx, now); err != nil {
-		w.logger.Warn("email lease reclaim failed", "error", "db_error")
+		w.logger.Warn("email lease reclaim failed", "code", "db_error")
 	} else if n > 0 {
 		w.logger.Info("email leases reclaimed", "count", n)
 	}
@@ -195,7 +195,7 @@ func (w *Worker) process(ctx context.Context) {
 		}
 		claimed, err := w.ProcessNext(ctx)
 		if err != nil {
-			w.logger.Warn("email worker tick failed", "error", "db_error")
+			w.logger.Warn("email worker tick failed", "code", "db_error")
 			return
 		}
 		if !claimed {

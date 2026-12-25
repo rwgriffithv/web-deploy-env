@@ -57,17 +57,17 @@ func (s *Server) recognition(w http.ResponseWriter, r *http.Request) {
 	}
 	tokens, err := streamTokens(r)
 	if err != nil {
-		s.writeError(w, err)
+		s.writeError(w, r, err)
 		return
 	}
 	grants, err := s.verifyStreamCapabilities(r.Context(), tokens)
 	if err != nil {
-		s.writeError(w, err)
+		s.writeError(w, r, err)
 		return
 	}
 	sessionID, err := newRecognitionID()
 	if err != nil {
-		s.writeError(w, err)
+		s.writeError(w, r, err)
 		return
 	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{

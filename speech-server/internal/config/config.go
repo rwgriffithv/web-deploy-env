@@ -65,10 +65,6 @@ type ProfileSeed struct {
 
 var audiencePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 
-var logLevels = map[string]struct{}{
-	"debug": {}, "info": {}, "warn": {}, "error": {},
-}
-
 func stringEnv(env Env, name, fallback string) string {
 	if raw, ok := env(name); ok {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
@@ -76,6 +72,16 @@ func stringEnv(env Env, name, fallback string) string {
 		}
 	}
 	return fallback
+}
+
+func logLevelEnv(env Env) (string, error) {
+	level := strings.ToLower(stringEnv(env, "LOG_LEVEL", "info"))
+	switch level {
+	case "debug", "info", "warn", "error":
+		return level, nil
+	default:
+		return "", fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, error")
+	}
 }
 
 func intEnv(env Env, name string, fallback int) (int, error) {
@@ -247,9 +253,9 @@ func Load(env Env) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	logLevel := strings.ToLower(stringEnv(env, "SPEECH_LOG_LEVEL", "info"))
-	if _, ok := logLevels[logLevel]; !ok {
-		return Config{}, fmt.Errorf("SPEECH_LOG_LEVEL must be one of debug, info, warn, error")
+	logLevel, err := logLevelEnv(env)
+	if err != nil {
+		return Config{}, err
 	}
 
 	// The documented default profile is used only when the variable is

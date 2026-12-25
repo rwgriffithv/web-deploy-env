@@ -47,7 +47,7 @@ func newEnvWith(t *testing.T, overrides map[string]string) *env {
 		"MEDIA_RATE_LIMIT_API":    "1000",
 		// Keep uploads independent of the optional native image pipeline.
 		"MEDIA_STRIP_METADATA": "false",
-		"LOG_LEVEL":            "silent",
+		"LOG_LEVEL":            "error",
 	}
 	for key, value := range overrides {
 		values[key] = value

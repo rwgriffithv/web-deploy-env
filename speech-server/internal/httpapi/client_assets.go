@@ -43,7 +43,7 @@ func (s *Server) clientAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := clientassets.ReadFile(name)
 	if err != nil {
-		s.logger.Error("client asset read failed", "asset", name)
+		s.logger.Error("client asset read failed", "asset", name, "err", err)
 		s.writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
 		return
 	}

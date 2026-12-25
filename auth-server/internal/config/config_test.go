@@ -59,7 +59,7 @@ func TestWhitespaceValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != 9091 || cfg.Host != "127.0.0.1" || cfg.LogLevel != "DEBUG" {
+	if cfg.Port != 9091 || cfg.Host != "127.0.0.1" || cfg.LogLevel != "debug" {
 		t.Fatalf("unexpected values: %+v", cfg)
 	}
 	if got := cfg.SettingsSeeds["access_ttl_seconds"]; got != "3600" {
@@ -69,6 +69,12 @@ func TestWhitespaceValues(t *testing.T) {
 
 func TestInvalidPort(t *testing.T) {
 	if _, err := Load(getenv(map[string]string{"AUTH_PORT": "not-a-port"})); err == nil {
+		t.Fatal("expected an error")
+	}
+}
+
+func TestInvalidLogLevel(t *testing.T) {
+	if _, err := Load(getenv(map[string]string{"LOG_LEVEL": "verbose"})); err == nil {
 		t.Fatal("expected an error")
 	}
 }

@@ -181,7 +181,7 @@ func TestInvalidValues(t *testing.T) {
 		"asr-rule2-negative":    {"SPEECH_ASR_ENDPOINT_RULE2_MS": "-1"},
 		"asr-rule3-negative":    {"SPEECH_ASR_ENDPOINT_RULE3_S": "-1"},
 		"model-threads-zero":    {"SPEECH_MODEL_THREADS": "0"},
-		"log-level-invalid":     {"SPEECH_LOG_LEVEL": "verbose"},
+		"log-level-invalid":     {"LOG_LEVEL": "verbose"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			merged := map[string]string{}
@@ -276,7 +276,7 @@ func TestExplicitValues(t *testing.T) {
 		"SPEECH_TTS_THREADS":         "2",
 		"SPEECH_TTS_MAX_CONCURRENCY": "1",
 		"SPEECH_TTS_QUEUE_DEPTH":     "0",
-		"SPEECH_LOG_LEVEL":           "DEBUG",
+		"LOG_LEVEL":                  "DEBUG",
 	}))
 	if err != nil {
 		t.Fatal(err)

@@ -514,7 +514,7 @@ func (s *Server) StartMaintenance(ctx context.Context) {
 			now := s.nowTime()
 			if interval > 0 && (lastRun.IsZero() || now.Sub(lastRun) >= interval) {
 				if _, err := s.RunGC(loopCtx); err != nil && !errors.Is(err, context.Canceled) {
-					s.logger.Warn("periodic gc failed", "error", "gc_error")
+					s.logger.Warn("periodic gc failed", "code", "gc_error")
 				}
 				lastRun = now
 			}

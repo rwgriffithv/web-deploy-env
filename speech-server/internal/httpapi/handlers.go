@@ -31,7 +31,7 @@ func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) {
 	patch, err := decodeStrict[settings.Patch](w, r)
 	if err != nil {
-		s.writeError(w, err)
+		s.writeError(w, r, err)
 		return
 	}
 	updated, err := s.settings.Update(r.Context(), patch)
@@ -58,7 +58,7 @@ func (s *Server) getProfile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) putProfile(w http.ResponseWriter, r *http.Request) {
 	input, err := decodeStrict[profiles.Input](w, r)
 	if err != nil {
-		s.writeError(w, err)
+		s.writeError(w, r, err)
 		return
 	}
 	profile, err := s.profiles.Put(r.Context(), r.PathValue("id"), input)
@@ -67,7 +67,7 @@ func (s *Server) putProfile(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, phrases.ErrInvalidProfile):
 			s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_phrase_profile"})
 		default:
-			s.writeError(w, err)
+			s.writeError(w, r, err)
 		}
 		return
 	}
@@ -77,7 +77,7 @@ func (s *Server) putProfile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteProfile(w http.ResponseWriter, r *http.Request) {
 	deleted, err := s.profiles.Delete(r.Context(), r.PathValue("id"))
 	if err != nil {
-		s.writeError(w, err)
+		s.writeError(w, r, err)
 		return
 	}
 	if !deleted {

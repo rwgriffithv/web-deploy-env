@@ -37,6 +37,16 @@ func stringEnv(getenv Getenv, name, fallback string) string {
 	return fallback
 }
 
+func logLevelEnv(getenv Getenv) (string, error) {
+	level := strings.ToLower(stringEnv(getenv, "LOG_LEVEL", "info"))
+	switch level {
+	case "debug", "info", "warn", "error":
+		return level, nil
+	default:
+		return "", fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, error")
+	}
+}
+
 func trimmedEnv(getenv func(string) string, name string) string {
 	return strings.TrimSpace(getenv(name))
 }
@@ -87,6 +97,10 @@ func Load(getenv Getenv) (Config, error) {
 	if err := validateIssuer(issuer); err != nil {
 		return Config{}, err
 	}
+	logLevel, err := logLevelEnv(getenv)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		Host:     stringEnv(getenv, "AUTH_HOST", "0.0.0.0"),
 		Port:     port,
@@ -95,7 +109,7 @@ func Load(getenv Getenv) (Config, error) {
 		KeyDir:   keyDir,
 		APIToken: strings.TrimSpace(getenv("AUTH_API_TOKEN")),
 		Issuer:   issuer,
-		LogLevel: stringEnv(getenv, "LOG_LEVEL", "info"),
+		LogLevel: logLevel,
 		SettingsSeeds: map[string]string{
 			"session_idle_ttl_seconds":                    trimmedEnv(getenv, "AUTH_SESSION_IDLE_TTL_SECONDS"),
 			"session_absolute_ttl_seconds":                trimmedEnv(getenv, "AUTH_SESSION_ABSOLUTE_TTL_SECONDS"),

@@ -84,7 +84,7 @@ func TestExplicitValues(t *testing.T) {
 		"MEDIA_TUS_DIR":        "/data/tus",
 		"MEDIA_HOST":           "127.0.0.1",
 		"MEDIA_PORT":           "9091",
-		"LOG_LEVEL":            "debug",
+		"LOG_LEVEL":            " DEBUG ",
 		"MEDIA_VARIANTS":       "small:100,large:1000",
 		"MEDIA_POSTER_WIDTH":   "960",
 		"MEDIA_POSTER_SEEK_MS": "500",
@@ -125,6 +125,7 @@ func TestInvalidValues(t *testing.T) {
 		"jwks-with-credentials": {"AUTH_JWKS_URL": "http://user:pass@auth:8082/jwks.json"},
 		"skew-negative":         {"MEDIA_AUTH_CLOCK_SKEW_SECONDS": "-1"},
 		"skew-too-large":        {"MEDIA_AUTH_CLOCK_SKEW_SECONDS": "301"},
+		"log-level-invalid":     {"LOG_LEVEL": "verbose"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Load(getenv(values)); err == nil {
