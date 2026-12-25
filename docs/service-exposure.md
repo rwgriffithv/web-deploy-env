@@ -8,8 +8,9 @@ their exact route tables and protocol details; this document owns the reason
 the boundary exists.
 
 Client-IP trust is a separate topic owned by [`client-ip.md`](client-ip.md).
-Image and environment lineage is owned by
-[`deployment-strategy.md`](deployment-strategy.md).
+Protection layers, the shared limiter, process-state limits, and the service
+matrix are owned by [`service-protection.md`](service-protection.md). Image and
+environment lineage is owned by [`deployment-strategy.md`](deployment-strategy.md).
 
 ## Why this exists
 
@@ -124,7 +125,9 @@ service-side token check, origin policy, and abuse limits.
 - Streaming routes get explicit edge flushing, compression exclusion,
   body-size limits, and timeouts; no accidental buffering.
 - Every edge-public route has rate, size, duration, and concurrency limits
-  appropriate to its cost.
+  appropriate to its cost; protection follows
+  [`service-protection.md`](service-protection.md) and the shared protection
+  rule.
 - A new edge-public route requires an exposure review recorded in the service
   doc, with the class, credential, limits, failure mode, and test evidence.
 
@@ -146,7 +149,9 @@ Before adding or changing an edge-public route:
 
 - [ ] Classify it with one of the classes above.
 - [ ] Name the caller and the credential; confirm the service validates it.
-- [ ] Add rate, size, duration, and concurrency limits.
+- [ ] Add rate, size, duration, and concurrency limits as described in
+      [Service Protection](service-protection.md); document any new route class
+      and its stable error contract in the service doc.
 - [ ] Define the origin/CORS/CSP behavior; prefer same-origin.
 - [ ] Define caching: immutable public, `no-store` private, none for management.
 - [ ] Define the failure mode when auth or the service is unavailable.
@@ -158,6 +163,8 @@ Before adding or changing an edge-public route:
 
 ## Related documents
 
+- [`service-protection.md`](service-protection.md) — protection layers, shared
+  limiter, process-state limits, and the service protection matrix.
 - [`client-ip.md`](client-ip.md) — header trust and client-IP resolution.
 - [`deployment-strategy.md`](deployment-strategy.md) — image, env, and network
   lineage.

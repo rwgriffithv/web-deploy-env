@@ -116,6 +116,7 @@ The commands below work after `./deploy.sh` has written `DEPLOYMENT_NAME` to `.e
 ## Security Notes
 
 - Client-IP trust is documented in [client-ip.md](client-ip.md): `CF-Connecting-IP` is the only trusted edge header (validated, private peer only); `X-Forwarded-For` is never trusted.
+- Optional Cloudflare cache, rate-limit, and WAF rules are supplementary edge controls, never authoritative application protection; see [Service Protection](service-protection.md).
 - **Do not expose internal health endpoints publicly.** `/healthz` is served only on Caddy localhost for container healthchecks and is blocked on the public domain site block.
 - Keep any public health endpoint minimal (status only). Do not expose debug/config/version details.
 - Do not publish extra origins/ports; Cloudflare Tunnel should route only to `http://caddy:80`. The compose template publishes no host ports.
@@ -154,7 +155,13 @@ Expected: `Cache-Control: public, no-cache` and an `ETag`.
 
 ## Optional Edge Rules for Media Traffic
 
-These are dashboard settings (they cannot live in the repo). The media service already sets cache headers and enforces per-IP/per-route limits, so treat these as optional edge tuning; [media-server.md](media-server.md) is the authoritative description of the service's caching and rate limiting.
+These are dashboard settings (they cannot live in the repo). Optional edge
+controls supplement but are never authoritative for application limits or
+capacity: services enforce their own protection as described in
+[Service Protection](service-protection.md). The media service already sets
+cache headers and enforces its route-class protection, so treat these as
+optional edge tuning; [media-server.md](media-server.md) owns the service's
+published caching, limits, and refusals.
 
 ### Cache Rule (optional)
 
@@ -174,7 +181,7 @@ scoped to the public media namespace.
 ### Rate Limiting Rule (optional)
 
 - The Free plan includes one rule. If you use it, target `/media/private/*`.
-- The media server already enforces configurable per-IP limits per route class, so this only adds shedding at the edge, before traffic reaches the tunnel. See [media-server.md](media-server.md#abuse-resistance-and-limits).
+- The media server already enforces configurable per-IP limits per route class, so this only adds optional shedding at the edge, before traffic reaches the tunnel; it never replaces the service's own limits. See [Service Protection](service-protection.md) and [media-server.md](media-server.md#abuse-resistance-and-limits).
 
 ### WAF (recommended)
 

@@ -120,32 +120,18 @@ Runtime image/video/audio configuration:
 - `MEDIA_MAX_PIXELS` bounds image decode size; `MEDIA_STRIP_METADATA` controls sanitize re-encoding; `MEDIA_ALLOWED_MIME` overrides the built-in MIME allowlist but can never allow `image/svg+xml` or `image/gif`.
 - `MEDIA_POSTER_WIDTH` and `MEDIA_POSTER_SEEK_MS` configure video poster extraction. Poster quality is not configurable: image sanitize, lazy variants, and posters share one fixed code-owned quality preset table (AVIF 55, poster AVIF 60, WebP 80, JPEG 82). The `poster` variant name stays reserved from `MEDIA_VARIANTS`.
 
-New or changed first-boot settings seeds:
+The setting keys, labels, defaults, ranges, and units are owned by
+[`media-server/internal/settings/settings.go`](../media-server/internal/settings/settings.go),
+environment seed names and mapping by
+[`media-server/internal/config/config.go`](../media-server/internal/config/config.go),
+and first-boot seed examples by
+[`templates/.env.media.example`](../templates/.env.media.example). The
+definitions cover transform/transcode concurrency and queue admission, video
+and audio ingest caps, tus expiration, upload session and byte pacing for the
+capability and internal service profiles, and terminal upload-session
+retention.
 
-| Env seed | Setting | Default | Range | Unit | Meaning |
-|---|---|---|---|---|---|
-| `MEDIA_TRANSFORM_CONCURRENCY` | `transform_concurrency` | 2 | 1–32 | slots | Shared image/poster/ingest validation transforms |
-| `MEDIA_TRANSFORM_QUEUE` | `transform_queue` | 32 | 0–1024 | waiters | Queue for the shared transform gate |
-| `MEDIA_VIDEO_TRANSCODE_CONCURRENCY` | `video_transcode_concurrency` | 1 | 1–8 | workers | Async video output workers |
-| `MEDIA_VIDEO_TRANSCODE_QUEUE` | `video_transcode_queue` | 8 | 2–256 | output rows | Max pending+running video outputs (each video plans 2) |
-| `MEDIA_AUDIO_TRANSCODE_CONCURRENCY` | `audio_transcode_concurrency` | 1 | 1–8 | workers | Async audio output workers |
-| `MEDIA_AUDIO_TRANSCODE_QUEUE` | `audio_transcode_queue` | 16 | 2–512 | output rows | Max pending+running audio outputs (each audio plans 2) |
-| `MEDIA_VIDEO_MAX_DURATION_SECONDS` | `video_max_duration_seconds` | 120 | 1–3600 | seconds | Input video duration cap |
-| `MEDIA_VIDEO_MAX_LONG_EDGE` | `video_max_long_edge` | 3840 | 320–7680 | pixels | Max input video display long edge (post-rotation) |
-| `MEDIA_VIDEO_MAX_SHORT_EDGE` | `video_max_short_edge` | 2160 | 240–4320 | pixels | Max input video display short edge (post-rotation) |
-| `MEDIA_AUDIO_MAX_DURATION_SECONDS` | `audio_max_duration_seconds` | 600 | 1–3600 | seconds | Input audio duration cap |
-| `MEDIA_TUS_EXPIRATION_HOURS` | `tus_expiration_hours` | 1 | 1–720 | hours | Upload-session lifetime from creation |
-| `MEDIA_UPLOAD_SESSIONS_PER_SUBJECT` | `upload_sessions_per_subject` | 3 | 1–64 | sessions | Active capability uploads per `grant.Subject` |
-| `MEDIA_UPLOAD_SESSIONS_TOTAL` | `upload_sessions_total` | 128 | 1–100000 | sessions | Active upload sessions across all principals |
-| `MEDIA_UPLOAD_STREAM_CONCURRENCY` | `upload_stream_concurrency` | 8 | 1–256 | streams | Concurrent byte-transfer bodies |
-| `MEDIA_UPLOAD_RATE_MB_PER_MIN` | `upload_rate_mb_per_min` | 120 | 1–10240 | MB/min | Sustained capability byte rate per subject |
-| `MEDIA_UPLOAD_RATE_BURST_MB` | `upload_rate_burst_mb` | 32 | 1–10240 | MB | Capability burst allowance |
-| `MEDIA_UPLOAD_SERVICE_SESSIONS` | `upload_service_sessions` | 4 | 1–64 | sessions | Active internal service uploads |
-| `MEDIA_UPLOAD_SERVICE_RATE_MB_PER_MIN` | `upload_service_rate_mb_per_min` | 240 | 1–10240 | MB/min | Sustained internal service byte rate |
-| `MEDIA_UPLOAD_SERVICE_RATE_BURST_MB` | `upload_service_rate_burst_mb` | 64 | 1–10240 | MB | Internal service burst allowance |
-| `MEDIA_UPLOAD_SESSION_RETENTION_HOURS` | `upload_session_retention_hours` | 168 | 1–8760 | hours | Terminal session/binding retention |
-
-The settings API reports each setting's effective default/range and unit, and seeds remain documented in `.env.media.example`. Upload limits use two fixed, code-owned profiles: capability subjects (keyed by the verified `grant.Subject`) and the fixed internal principal `service:management`. There is no configurable principal-pattern matching or per-principal override; service-profile values never alter capability limits, and buckets are independent.
+The settings API reports each setting's effective default/range and unit. Upload limits use two fixed, code-owned profiles: capability subjects (keyed by the verified `grant.Subject`) and the fixed internal principal `service:management`. There is no configurable principal-pattern matching or per-principal override; service-profile values never alter capability limits, and buckets are independent.
 
 `MEDIA_MAX_UPLOAD_MB` appears in two files with two scopes:
 
@@ -283,7 +269,7 @@ Upload metadata (`Upload-Metadata`): `filename`, required `visibility`, and opti
 - `visibility` must be present and must equal the claim; `kind`, when claimed, must be present and match. A mismatch returns `403 upload_claim_mismatch` before ingest. The claimed kind is also enforced against the resolved sniffed/probed kind during ingest (`415 unsupported_media_kind`).
 - The capability is verified on every create/PATCH/HEAD/DELETE request. Its `jti` is claimed by the first upload it creates and bound to that upload; reuse returns `403 upload_grant_reused`, and a different/absent binding on an existing upload returns `403 upload_grant_mismatch`.
 - A capability must cover the whole upload session. Resuming after expiry requires a fresh upload, not a silently extended token. An active session at or past `tus_expiration_hours` (measured from `created_at`), or a session already marked `expired`, returns `410 upload_expired`; terminal `completed`/`failed`/`aborted` rows return `404 not_found`.
-- Admission enforces three durable caps before the tus resource is created: `upload_sessions_per_subject` per capability `grant.Subject` (`429 too_many_active_uploads`, bounded `Retry-After`), `upload_sessions_total` (`503 upload_capacity_exhausted`), and storage quota including other active reservations (`507 storage_quota_exceeded`). The internal route uses the fixed `service:management` profile (`upload_service_sessions`; `429` with `Retry-After: 1`). Expired-by-time rows stop counting immediately even while a deferred transition or in-flight request keeps their state `active`.
+- Admission enforces three durable caps before the tus resource is created: `upload_sessions_per_subject` per capability `grant.Subject` (`429 too_many_active_uploads`, bounded `Retry-After`), `upload_sessions_total` (`503 upload_capacity_exhausted`, bounded `Retry-After`), and storage quota including other active reservations (`507 storage_quota_exceeded`). The internal route uses the fixed `service:management` profile (`upload_service_sessions`; `429` with `Retry-After: 1`). Expired-by-time rows stop counting immediately even while a deferred transition or in-flight request keeps their state `active`.
 - Byte transfers share `upload_stream_concurrency` nonblocking slots; a full slot returns `503 upload_capacity_exhausted` with `Retry-After: 1` before any session row is inserted for creation-with-upload. Body reads are capped at 32 KiB and paced by a per-profile FIFO token bucket (`upload_rate_mb_per_min`/`upload_rate_burst_mb` for capability subjects, service values for internal uploads) with read-deadline refresh. HEAD, DELETE, and metadata-only POSTs take no stream slot and no tokens. The slot is released at body EOF/error before synchronous ingest.
 - Only `creation`, `creation-with-upload`, and `termination` are advertised. Any POST carrying `Upload-Concat` is rejected as `400 concatenation_unsupported`; concatenation and deferred length are not registered.
 - tusd uses a completion-safe in-memory locker: a competing same-upload request can interrupt an in-progress PATCH (`400 ERR_UPLOAD_INTERRUPTED`, resumable from the reported offset), but `requestRelease` is suppressed once the finish/ingest hook starts, so completion cannot be canceled mid-ingest. Lock acquisition waits up to 60 s (`500 ERR_LOCK_TIMEOUT` after that).
@@ -299,7 +285,7 @@ Accepted input formats are images (JPEG, PNG, WebP, AVIF), video containers (MP4
 |---|---|
 | `415` | `unsupported_media_type`, `unsupported_media_kind`, `invalid_image`, `unsupported_image` |
 | `422` | `image_too_large`, `video_too_long`, `video_too_large`, `video_hdr_unsupported`, `video_decode_failed`, `audio_too_long`, `audio_decode_failed` |
-| `503` | `image_pipeline_unavailable`, `video_pipeline_unavailable`, `audio_pipeline_unavailable`, `transform_queue_full`, `video_transcode_queue_full`, `audio_transcode_queue_full` |
+| `503` | `image_pipeline_unavailable`, `video_pipeline_unavailable`, `audio_pipeline_unavailable`, `transform_queue_full`, `video_transcode_queue_full`, `audio_transcode_queue_full` (the three queue-full codes include minimum `Retry-After: 1`) |
 | `507` | `storage_quota_exceeded` |
 
 ### Manifests (management API, service token)
@@ -553,6 +539,52 @@ Browser delivery notes:
 | Uploads | Short-lived single-upload capabilities bound to one tus upload; declared length required |
 
 Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the app therefore share the app container's bucket, which is why the per-user capability-request limit in the app remains the meaningful per-user control (see Recommended integration).
+
+### Protection route classes and response contract
+
+Media uses the shared limiter from
+[Service Protection](service-protection.md#shared-limiter) with class-prefixed
+client keys:
+
+| Class | Routes |
+|---|---|
+| `public` | `/media/public/*` reads |
+| `private` | `/media/private/*` capability-gated reads |
+| `upload` | `/media/uploads*` tus routes |
+| `api` | Management/read routes and other `/media/api/*` calls |
+| `settings_write` | Settings requests other than GET/HEAD |
+| `gc` | Management maintenance GC |
+| Exempt | `/healthz` |
+
+The live setting definitions are owned by
+[`media-server/internal/settings/settings.go`](../media-server/internal/settings/settings.go),
+env seed names by
+[`media-server/internal/config/config.go`](../media-server/internal/config/config.go),
+and first-boot seed examples by
+[`templates/.env.media.example`](../templates/.env.media.example).
+Per-IP buckets are flood backstops; per-subject upload session/byte/concurrency
+profiles remain the meaningful per-user controls.
+
+Every JSON response, including errors and 429/503 protection refusals,
+defaults to `Cache-Control: no-store`; byte and streaming responses keep their
+documented cache headers. Success and refusal responses never emit legacy
+`RateLimit-*` quota headers. Refusals use the stable JSON error envelope:
+
+- `429 rate_limited` carries `Cache-Control: no-store` and a computed
+  whole-second ceiling `Retry-After` with a minimum of `1`.
+- Per-subject upload session caps return `429 too_many_active_uploads`
+  (capability subjects carry a bounded integer `Retry-After`; the internal
+  service profile returns `Retry-After: 1`). Global upload-session capacity
+  returns `503 upload_capacity_exhausted` with a bounded integer `Retry-After`;
+  stream-slot refusals return `503 upload_capacity_exhausted` with the
+  documented minimum backoff `Retry-After: 1`.
+- Shared transform/transcode queue-full responses (`503 transform_queue_full`,
+  `video_transcode_queue_full`, and `audio_transcode_queue_full`) carry
+  `Retry-After: 1` as a documented minimum backoff for a bounded queue, not a
+  drain-time estimate.
+- Queues whose capacity is exhausted return `503`; storage quota returns
+  `507 storage_quota_exceeded`. Permanent pipeline/unavailable and dependency
+  unavailability responses do not carry `Retry-After`.
 
 Tune against a load test representative of your deployment (recommended for
 parent projects) and watch `GET /media/api/v1/stats`. The toolkit does not ship

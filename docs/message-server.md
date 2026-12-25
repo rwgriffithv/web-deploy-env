@@ -15,6 +15,10 @@ Compose attaches `message` to a dedicated non-internal `egress` network with no
 published ports so its SMTP worker can reach outbound SMTP; no other service
 joins that network.
 
+Protection layers and the shared limiter are described in
+[Service Protection](service-protection.md). Message enforces its own limits
+from process state and live settings.
+
 The service is **encryption-agnostic**: it holds no content key, never parses
 or renders the inner payload, and stores only a canonical bounded envelope and
 route metadata. E2EE, app-managed (app key), and plaintext protection are
@@ -156,6 +160,32 @@ Runbook for a fresh or reset deployment:
    `message_notifications`, and `message_group_manage` for this contract, with
    `message_group_manage` accepting only `scope: "owned"`. Old names and
    `all` claims are rejected.
+
+### Protection route classes and error contract
+
+Message is backend-only and never reads client-IP headers or the socket
+address. Rate-limit keys use the verified principal (`user:<auth_sub>` or
+`service:<source_app>`), verified service identity, or fixed shared-capacity
+keys, as described in [client-ip.md](client-ip.md). Concrete setting keys,
+defaults, ranges, and seed names are owned by
+[`message-server/internal/settings/settings.go`](../message-server/internal/settings/settings.go),
+[`message-server/internal/config/config.go`](../message-server/internal/config/config.go),
+and [`templates/.env.message.example`](../templates/.env.message.example).
+
+Fixed-window buckets use the shared limiter with the live tracked-entry bound
+on every hit. Every response is `Cache-Control: no-store`; success and refusal
+responses emit no legacy `RateLimit-*` headers.
+
+| Outcome | Status and code | Retry behavior |
+|---|---|---|
+| Per-principal send/read/address/group/thread/audience buckets, shared global send buckets, cooldown, and service-token settings/GC buckets | `429 {"error":"rate_limited"}` | `Retry-After` is the computed ceiling reset delay (minimum `1`); cooldown uses its remaining delay |
+| Per-principal pending fan-out job cap | `429 {"error":"fanout_backlog_full"}` | Terminal caller quota; no `Retry-After` |
+| Shared pending fan-out delivery capacity | `503 {"error":"fanout_capacity_exhausted"}` | Shared capacity with unbounded worker drain time; no `Retry-After` |
+| Per-principal audience quota | `429 {"error":"audience_limit"}` | Terminal caller quota; no `Retry-After` |
+
+Validation/auth/permission errors keep their documented codes and do not
+consume unrelated quota state. A resend cooldown is independent of the
+per-route bucket and never relies on mutating already-set quota headers.
 
 ## API routes
 
@@ -389,10 +419,13 @@ only by changing the key, which invalidates all outstanding cursors as
   attempts/backoff/retry, and release/expire leases on shutdown. Verification
   resend cooldown is enforced with `429 rate_limited` plus `Retry-After`.
 - Fan-out jobs snapshot the audience at send and insert deliveries in bounded
-  batches, honoring `fanout_max_pending_deliveries`,
-  `fanout_max_pending_jobs_per_principal`, and `max_sync_recipients`. Async
-  fan-out failures remain durable through failure retention and are visible
-  read-only to admins/senders as described above.
+  batches, honoring the pending-delivery and per-principal pending-job
+  admission settings plus `max_sync_recipients`. Admission distinguishes
+  per-principal pending-job saturation (`429 fanout_backlog_full`, terminal
+  quota) from shared pending-delivery saturation (`503
+  fanout_capacity_exhausted`, shared capacity); neither response carries
+  `Retry-After`. Async fan-out failures remain durable through failure
+  retention and are visible read-only to admins/senders as described above.
 - GC (`POST /admin/maintenance/gc` and the periodic loop, disabled when
   `gc_interval_hours=0`) purges soft-deleted deliveries after
   `soft_delete_retention_days`, optionally delivery rows older than
@@ -420,15 +453,18 @@ GC.
 
 Runtime configuration is stored in SQLite (`settings`), seeded on first boot
 from `.env.message` only when the row is absent; the database is authoritative
-afterward. There are **36** definitions (replace keys through
-`PATCH /admin/settings`); defaults:
+afterward. There are **36** definitions; replace keys through
+`PATCH /admin/settings` or read the current effective shapes with
+`GET /admin/settings`.
 
-| Group | Keys (default) |
-|---|---|
-| Rate limits | `rate_limit_send=30`, `rate_limit_send_global=300`, `rate_limit_read=120`, `rate_limit_address=10`, `rate_limit_gc=2`, `rate_limit_settings_write=10`, `rate_limit_group_manage=60`, `rate_limit_group_send=30`, `rate_limit_group_send_global=300`, `rate_limit_window_seconds=60`, `rate_limit_max_entries=10000` |
-| Retention/GC | `soft_delete_retention_days=90`, `delivery_max_age_days=0` (disabled), `idempotency_tombstone_days=30`, `email_job_retention_days=30`, `gc_interval_hours=24` (0 disables loop), `group_membership_retention_days=90`, `audience_retention_days=90`, `fanout_failed_retention_days=7` |
-| Email | `verification_resend_cooldown_seconds=60`, `email_max_attempts=5`, `email_backoff_base_seconds=30`, `email_backoff_max_seconds=3600`, `email_global_per_minute=60`, `email_per_recipient_per_hour=20` |
-| Groups/audiences | `max_group_members=100000`, `max_group_recipients=100000`, `max_group_batch_recipients=1000`, `max_sync_recipients=1000`, `fanout_batch_size=1000`, `fanout_max_attempts=5`, `fanout_retry_base_seconds=30`, `fanout_retry_max_seconds=3600`, `fanout_max_pending_deliveries=1000000`, `fanout_max_pending_jobs_per_principal=10`, `max_open_audiences_per_principal=4` |
+The authoritative table of setting keys, labels, defaults, ranges, and units
+is [`message-server/internal/settings/settings.go`](../message-server/internal/settings/settings.go).
+Environment seed names and mapping are owned by
+[`message-server/internal/config/config.go`](../message-server/internal/config/config.go),
+and first-boot seed examples by
+[`templates/.env.message.example`](../templates/.env.message.example). The
+groups cover fixed-window rate limits and tracked-entry capacity, retention/GC,
+email delivery, and group/audience/fan-out admission.
 
 Settings require the service token (`MESSAGE_API_TOKEN`), are validated as
 integers against each definition's min/max (`invalid_setting` for

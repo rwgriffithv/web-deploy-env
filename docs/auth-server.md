@@ -693,6 +693,35 @@ The service is backend-only, so it accepts the app tier's `X-Client-IP`
 assertion from a private peer; a shell/container peer that is not private is
 not trusted.
 
+### Protection route classes and error contract
+
+Fixed-window buckets use the shared limiter described in
+[Service Protection](service-protection.md#shared-limiter), with the tracked
+entry bound read live from auth's settings store on every hit. Concrete
+setting keys, defaults, and ranges are owned by
+[`auth-server/internal/settings/settings.go`](../auth-server/internal/settings/settings.go),
+env seed names by
+[`auth-server/internal/config/config.go`](../auth-server/internal/config/config.go),
+and first-boot examples by [`templates/.env.auth.example`](../templates/.env.auth.example).
+
+| Route class | Key scope | Clearing behavior |
+|---|---|---|
+| Login (`POST /sessions`) | Per resolved client IP for every attempt, plus per normalized identifier for failed attempts | Successful login resets the identifier failure bucket |
+| Password change (`POST /change-password`) | Per resolved client IP plus per authenticated account for failed current-password checks | Successful change resets the account failure bucket |
+| Password-reset request | Per normalized identifier | Single-use recovery tokens remain the authoritative control |
+| Token confirmation | Per resolved client IP | Single-use tokens remain the authoritative control |
+| Account management mutations | Per resolved client IP plus per target account | Admin management calls remain service-token authenticated |
+| Access-token minting | Per session | — |
+| Capability minting and introspection | Per service client (and purpose for minting) | — |
+
+Every caller-scoped refusal is `429 {"error":"rate_limited"}` with
+`Cache-Control: no-store`, an integer `Retry-After` computed by rounding the
+reset delay up with a minimum of one second, and no legacy `RateLimit-*`
+headers. Missing or malformed credentials and unknown identifiers keep their
+generic error contract; the rate-limit response never reveals whether an
+account exists. Successful login and password-change resets clear only the
+failed-attempt bucket, not the per-IP flood bucket.
+
 ## Security model
 
 - **No anonymous account creation.** Accounts exist only through the

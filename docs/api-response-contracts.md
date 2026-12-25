@@ -299,6 +299,23 @@ remains a reference implementation for a read-only consumer: it validates the
 stats envelope and applies a finite timeout. Add a field to the Go struct and
 this record first, then extend the corresponding client type and guard.
 
+## Protection responses
+
+Protection refusals use the same `errorResponse` (`{"error":"..."}`) envelope as
+other API errors. Cross-service HTTP status, `Retry-After`, no-store, and
+legacy quota-header absence semantics are owned by
+[Resource Protection Standards](../../agent-dev-env/rules/resource-protection-standards.md);
+deployment layering and the shared limiter are owned by
+[Service Protection](service-protection.md); each service doc owns its published
+route classes, stable codes, and special cases.
+
+Published retention/cache rules and protection error contracts are owned by
+the service docs:
+[Auth server](auth-server.md#protection-route-classes-and-error-contract),
+[Media server](media-server.md#protection-route-classes-and-response-contract),
+[Speech server](speech-server.md#protection-route-classes), and
+[Message server](message-server.md#protection-route-classes-and-error-contract).
+
 ## Compliance
 
 Each service's `internal/httpapi/responses_test.go` (auth, media, and message)

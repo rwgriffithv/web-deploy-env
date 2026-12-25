@@ -2,7 +2,8 @@
 
 `go-authkit` is the shared Go backend library for services that integrate with
 [`auth-server`](auth-server.md). It owns the JWT, JWKS, capability, and purpose
-contract primitives so every backend verifies credentials the same way.
+contract primitives so every backend verifies credentials the same way, plus
+the process-local fixed-window rate limiter shared by deployment services.
 
 It is a general library, not an internal helper of `auth-server`: `auth-server`,
 `media-server`, `speech-server`, `message-server`, and any other Go backend in
@@ -95,6 +96,7 @@ GOWORK=off go test ./...
 | [`capability`](../go-authkit/capability/) | Capability claim schema and claim validation. |
 | [`contract`](../go-authkit/contract/) | Versioned purpose contracts published by resource services. |
 | [`client`](../go-authkit/client/) | Bounded auth HTTP client for config discovery and capability introspection. |
+| [`ratelimit`](../go-authkit/ratelimit/) | Process-local bounded fixed-window bucket mechanics for service rate limits. |
 
 Treat the exported identifiers as the supported surface. Unexported internals
 may change with the repository's Go services.
@@ -216,6 +218,31 @@ Responses are capped at 1 MiB. Callers should still apply their own timeout and
 error policy. The service token is a deployment secret and must stay
 server-side. Endpoint details are owned by
 [Sessions and self-service API](auth-server.md#sessions-and-self-service-api).
+
+### `ratelimit`
+
+`ratelimit` owns the mechanical fixed-window bucket behavior shared by the
+deployment services. Callers own key composition, policy, live settings reads,
+and response mapping; see [Service Protection](service-protection.md#shared-limiter).
+
+- `New()` returns an empty limiter. Its sweep clock starts on the first `Hit`
+  call, and all time is supplied by the caller.
+- `Hit(key, limit, window, maxEntries, now)` records one attempt and returns
+  `Result{Allowed, ResetAt}`. The result intentionally exposes no limit,
+  remaining count, or reset headers for callers to leak.
+- `Reset(key)` drops a bucket, for example after a successful login clears a
+  failed-attempt window.
+
+Inputs are normalized defensively: a non-positive limit becomes `1`, a
+non-positive window becomes one second, and a non-positive max-entries bound
+becomes `1`. Expired entries are swept at most once per minute on hits.
+Inserting a new key at capacity removes expired entries first, then evicts
+other entries until below the bound; it never evicts the caller's current key.
+
+The limiter is process-local and resets on restart. It is not a distributed
+limiter and makes no cross-replica guarantees. Auth, media, and message use it
+for rate buckets; speech uses it for edge per-IP buckets while keeping its
+synthesis domain gate in `speech-server`. It has no third-party dependencies.
 
 ## Design boundaries
 

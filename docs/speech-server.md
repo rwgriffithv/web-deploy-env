@@ -43,6 +43,43 @@ single-deployment service, not a multi-tenant public API.
 Caddy forwards `/speech/*` to `speech:${SPEECH_PORT:-8083}` with streaming
 flushing and gzip disabled. No host port is published.
 
+### Protection route classes
+
+Speech uses the shared limiter described in
+[Service Protection](service-protection.md#shared-limiter) for class-prefixed
+per-IP flood buckets on the three edge route families:
+
+| Class | Routes |
+|---|---|
+| `assets` | `/speech/client/v1/*` |
+| `recognition` | `/speech/recognition` |
+| `synthesis` | `/speech/synthesis` |
+| Exempt | `/speech/healthz` and backend-only `/speech/api/*` |
+
+Buckets include the route class and resolved client IP so one class does not
+consume another. Every HTTP admission attempt consumes its class bucket before
+handler work, including requests later refused by origin, capability, or body
+checks. Over-limit requests receive `429 {"error":"rate_limited"}` with
+`Cache-Control: no-store`, a computed whole-second ceiling `Retry-After` with a
+minimum of one second, and no legacy quota headers. Limits, window, and tracked
+entry bound are live settings owned by
+[`speech-server/internal/settings/definitions.go`](../speech-server/internal/settings/definitions.go),
+env seed names by
+[`speech-server/internal/config/config.go`](../speech-server/internal/config/config.go),
+and first-boot examples by
+[`templates/.env.speech.example`](../templates/.env.speech.example).
+
+Recognition is a WebSocket upgrade route. An over-limit `GET
+/speech/recognition` is rejected with the HTTP 429 JSON response before
+upgrade; after a successful upgrade the per-IP bucket no longer applies and
+the existing origin, capability, session, and mode-switch limits govern. No
+new post-upgrade rate-limit protocol message exists.
+
+Client IP resolution follows [client-ip.md](client-ip.md): the socket peer wins
+unless it is private, loopback, or link-local unicast, in which case a validated
+`CF-Connecting-IP` is used. `X-Client-IP`, `X-Forwarded-For`, and values from a
+public peer are never trusted (`speech-server/internal/httpapi/client_ip.go`).
+
 ## Capability contract
 
 Auth owns identities and signing keys; this service verifies auth-issued
@@ -82,16 +119,18 @@ not concurrently: the server atomically claims every presented JTI and returns
 timeout, or duration expiry; reconnect-after-close is allowed until expiry. A
 restart clears the in-memory registry.
 
-The handshake fails before the upgrade with a JSON error: a missing `speech.v1`
-or bearer entry is `400 invalid_subprotocol`; an invalid, expired, duplicated,
-or wrong-purpose capability is `401 invalid_capability` (or
-`400 invalid_capability` for duplicate purposes/JTIs or grants that do not
-share one subject, client, and auth session); unreachable auth is
-`503 auth_unavailable`; a mismatched origin is `403 forbidden_origin`; and a
-server without its recognition dependencies is `503 recognition_unavailable`.
-Unsupported methods return `405 method_not_allowed`. `Origin`, when present,
-must exactly equal `PUBLIC_ORIGIN`; an absent header is accepted for
-non-browser scripted clients (browsers always send one).
+The handshake fails before the upgrade with a JSON error: an over-limit
+pre-upgrade request is `429 rate_limited` (checked before origin and capability
+validation); a missing `speech.v1` or bearer entry is `400
+invalid_subprotocol`; an invalid, expired, duplicated, or wrong-purpose
+capability is `401 invalid_capability` (or `400 invalid_capability` for
+duplicate purposes/JTIs or grants that do not share one subject, client, and
+auth session); unreachable auth is `503 auth_unavailable`; a mismatched origin
+is `403 forbidden_origin`; and a server without its recognition dependencies is
+`503 recognition_unavailable`. Unavailable and permanent errors carry no
+`Retry-After`. Unsupported methods return `405 method_not_allowed`. `Origin`,
+when present, must exactly equal `PUBLIC_ORIGIN`; an absent header is accepted
+for non-browser scripted clients (browsers always send one).
 
 The session cap is
 `min(presented max_session_seconds, token expiries, settings.max_session_seconds)`.
@@ -418,17 +457,32 @@ line, because `bootstrap.sh` never rewrites an existing env file.
 
 - Request text is UTF-8, trimmed, and rejected if empty, over the effective
   character limit, or contains NUL/control characters. The per-request limit is
-  `min(claim.max_chars, settings.tts_max_chars)`; both default to 1000 and the
-  absolute ceiling is 4000 characters.
-- The request body defaults to a 32 KiB cap
-  (`SPEECH_TTS_MAX_BODY_BYTES`, 1 KiB–1 MiB). A `speech_tts` capability also
-  carries `max_requests` (1–1000); an in-memory per-JTI counter enforces it and
-  resets on restart. Per-JTI and per-subject request rates default to 30/minute.
+  `min(claim.max_chars, settings.tts_max_chars)`; the absolute ceiling is 4000
+  characters.
+- The request body is capped by `SPEECH_TTS_MAX_BODY_BYTES`. A `speech_tts`
+  capability also carries a `max_requests` lease budget. The server clamps the
+  effective per-JTI budget on every request to
+  `min(claim.max_requests, live settings.tts_max_requests)`; lowering the live
+  ceiling clamps an existing token's remaining budget on its next request, and
+  raising it allows up to the new ceiling subject to prior admitted use.
+  Budgets are in-memory and reset on restart.
+- Per-subject aggregate TTS request rate is a fixed-window limit from the live
+  `tts_requests_per_minute_per_subject` setting, independent of JTI. There is no
+  separate per-JTI rate window; the per-JTI lease budget and per-subject rate
+  cover distinct concerns.
+- The synthesis gate checks the per-subject window and per-JTI budget under one
+  mutex and increments both only when both pass; any rejection consumes
+  neither. The gate runs only after origin, authentication, body validation,
+  and synthesis capacity admission, so IP/origin/auth/body/busy rejections
+  consume neither the subject rate nor the JTI budget. The subject-rate and
+  JTI-budget maps are independently bounded by the live
+  `rate_limit_max_entries` setting, with expired cleanup and eviction that never
+  drops the current caller's entry.
 - Synthesis concurrency is one (`SPEECH_TTS_MAX_CONCURRENCY=1`) with a bounded
-  wait queue (`SPEECH_TTS_QUEUE_DEPTH`, default 2, range 0–16); a request that
-  finds the queue full returns `tts_busy`. The generation timeout is 120
-  seconds after admission, and a stalled client is aborted by a 30-second
-  write-idle timeout.
+  wait queue (`SPEECH_TTS_QUEUE_DEPTH`); a request that finds the queue full
+  returns `503 {"error":"tts_busy"}` with `Retry-After: 1`. The generation
+  timeout is 120 seconds after admission, and a stalled client is aborted by a
+  30-second write-idle timeout.
 - The response streams framed Opus (20 ms, 48 kHz mono, 24 kbps, complexity 5,
   voice signal). Opus is the only synthesis transport; there is no PCM16
   fallback. Each frame has a one-byte type, a three-byte big-endian length, and
@@ -439,8 +493,27 @@ line, because `bootstrap.sh` never rewrites an existing env file.
   code and never echo the text.
 - Pre-header synthesis errors use `invalid_text`, `too_large`, `unauthorized`,
   `forbidden`, `tts_busy`, `tts_request_limit`, and `rate_limited` (plus
-  `auth_unavailable` when the verifier is down). A failure after the headers is
-  a `0x03` frame with `synthesis_failed`; a client abort is not an error.
+  `auth_unavailable` when the verifier is down, and `synthesis_unavailable`
+  when the engine is absent). `429 rate_limited` includes the computed
+  whole-second reset delay rounded up with a minimum of one second (for either
+  an edge per-IP bucket or the per-subject window); `429 tts_request_limit` is
+  terminal for that JTI and carries no `Retry-After`; `503 tts_busy` carries
+  `Retry-After: 1`; permanent/unavailable errors carry no `Retry-After`. A
+  failure after the headers is a `0x03` frame with `synthesis_failed`; a client
+  abort is not an error.
+- The values above are live runtime settings whose keys, defaults, and ranges
+  are owned by
+  [`speech-server/internal/settings/definitions.go`](../speech-server/internal/settings/definitions.go),
+  env seed names by
+  [`speech-server/internal/config/config.go`](../speech-server/internal/config/config.go),
+  and first-boot examples by
+  [`templates/.env.speech.example`](../templates/.env.speech.example).
+  The one-time seed gate is unchanged: an existing database ignores new env
+  seeds and uses new definitions' defaults in memory until the operator PATCHes
+  values; fresh databases receive env seeds. The retired
+  `tts_requests_per_minute` row remains inert and ignored, never migrated or
+  read as an error; operators may remove that stale row manually outside the
+  app lifecycle.
 
 ## Release gates
 
@@ -506,11 +579,14 @@ log contains only the profile ID and reason.
 
 Global and per-subject session limits, session duration, frame size, queued
 audio, idle timeout, mode-switch rate, interrupt confirmation timing/budget,
-and TTS limits are typed settings with first-boot env seeds. The defaults are
-documented in `.env.speech.example`. The event channel is bounded; a full queue
-closes with `queue_overflow` rather than growing without limit. One reader
-parses frames and pushes ordered events; one decoder consumes them, so mode
-changes and audio stay ordered.
+synthesis gates, and edge per-IP limits are typed settings with first-boot env
+seeds. The value tables are owned by
+[`speech-server/internal/settings/definitions.go`](../speech-server/internal/settings/definitions.go)
+and first-boot examples by
+[`templates/.env.speech.example`](../templates/.env.speech.example). The event
+channel is bounded; a full queue closes with `queue_overflow` rather than
+growing without limit. One reader parses frames and pushes ordered events; one
+decoder consumes them, so mode changes and audio stay ordered.
 
 The Compose template applies the G2-accepted complete-service resource profile
 (`mem_limit: 2g`, `cpus: 2.0`); retune only with fresh host-smoke evidence.
@@ -690,7 +766,7 @@ the deployment root, then record the output with the release evidence.
 | 3 | Mint `speech_tts` through the app seed and call `POST /speech/synthesis` with a short sentence | `200`, `application/vnd.speech.opus-frames`, `Cache-Control: no-store`, 20 ms frames, terminal `0x02`, first audio <= 3 s, audible playback. |
 | 4 | 1000- and 4000-character requests | Generation completes within 120 s; full playback matches the decoded duration; the last frame is not truncated; the operator listens to the 1000-character case. |
 | 5 | Cancel mid-stream, then retry | The server stops generation, no text appears in logs, no partial file exists, and the retry succeeds. |
-| 6 | Three concurrent requests, then a fourth; exceed the per-minute rate | First admitted, second and third queued, fourth `tts_busy`; the rate limit returns `rate_limited`; no overlapping synthesis. |
+| 6 | Three concurrent requests, then a fourth; exceed the per-subject rate | First admitted, second and third queued, fourth `tts_busy` with `Retry-After: 1`; the subject rate returns `429 rate_limited` with computed `Retry-After`; no overlapping synthesis. |
 | 7 | Four separate recognition sessions plus a 1000-character TTS request | All sessions stay open with no close error codes; CPU <= 2.0 cores; memory <= 2 GiB; TTS and recognition remain responsive. |
 | 8 | Stream through Caddy and Cloudflare | First audio is not buffered until completion; compression is off for `/speech/*`; `no-store` survives the edge. |
 | 9 | No persistence | `data/speech` contains only the config DB plus WAL/SHM; no audio, transcript, or TTS text in the volume or logs. |
@@ -719,14 +795,18 @@ has only one active mode/ASR stream at a time.
   The service prevents concurrent JTI use but does not revoke already-minted
   capabilities on logout; short TTLs, TLS, origin checks, and per-JTI limits
   bound exposure.
-- `CF-Connecting-IP` is not used for identity. Client-supplied identity headers
-  are never trusted.
+- `CF-Connecting-IP` is used only for edge per-IP flood buckets, resolved as
+  documented in [client-ip.md](client-ip.md). It is never used for identity;
+  capability/session claims remain the authorization authority. Client-supplied
+  identity headers are never trusted.
 - No audio, transcript, detected phrase, confirmation text, or TTS input text is
   written to disk or logs.
 
 ## Related documents
 
 - [Deployment README](../README.md) — service topology, env ownership, backup.
+- [Service Protection](service-protection.md) — shared protection layers,
+  limiter, process-state reset, and operator checks.
 - [Service Exposure Model](service-exposure.md) — edge-public,
   capability-gated, and backend-only classes and rationale.
 - [Deploy script](deploy-script.md) — seed and health stages.

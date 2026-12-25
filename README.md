@@ -80,7 +80,11 @@ Caddy publishes **no host ports**: the Cloudflare Tunnel is the sole ingress. Fo
 
 Which routes are edge-public, capability-gated, or backend-only — and why — is
 documented once in [Service Exposure Model](docs/service-exposure.md). The
-service docs link to it instead of restating the taxonomy.
+service docs link to it instead of restating the taxonomy. Protection layers,
+the shared limiter, process-state reset assumptions, and the service
+protection matrix are documented once in
+[Service Protection](docs/service-protection.md); service docs own their
+published route classes and error contracts.
 
 ### Multiple Deployments on One Host
 
@@ -236,7 +240,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
 | **Templates** | Standardized `Caddyfile`, `docker-compose.yml`, `Dockerfile.ts` (app), `Dockerfile.go-service` (Go services), and `.dockerignore`. |
 | **Media service** | Shared media file server (`media-server/`): content-addressed storage, image/video/audio derivatives with durable workers and manifest API, tus uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
-| **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. |
+| **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, a bounded auth API client, and the process-local fixed-window rate limiter for services consuming `auth-server`. |
 | **Speech service** | Shared speech server (`speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
 | **Message service** | Shared message server (`message-server/`): backend-only opaque-envelope inbox/outbox, durable groups/flat threads, send-time explicit audiences, fan-out worker, recipient notification preferences, metadata-only notification email over optional verified SMTP, durable email job queue, sealed cursor pagination, and capability/service-token API (four purposes: `message_box`, `message_send`, `message_notifications`, `message_group_manage`). |
 | **Deployment** | Multi-stage build and container orchestration logic. |
@@ -486,7 +490,7 @@ Infrastructure images (`caddy`, `cloudflare/cloudflared`) are pinned to specific
 - `speech-server/` changes ↔ `docs/speech-server.md` and the speech env vars in `templates/.env.speech.example` / `templates/.env.example`
 - `message-server/` changes ↔ `docs/message-server.md` and the message env vars in `templates/.env.message.example` / `templates/.env.example`
 - `auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `templates/.env.auth.example` / `templates/.env.example`
-- New/changed runtime behavior ↔ `docs/` runbooks and the parent app's maintenance notes
+- New/changed runtime behavior or protection behavior ↔ `docs/` runbooks, [`docs/service-protection.md`](docs/service-protection.md), and the parent app's maintenance notes
 
 Run `shellcheck` on `scripts/` (CI enforces this) and `./deploy.sh` on a host before committing template changes.
 
@@ -516,6 +520,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 
 * **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across app, media, speech, message, auth, and Caddy).
 * **`docs/service-exposure.md`**: The deployment's service-exposure model (single source of truth for public, capability-gated, and backend-only APIs, their credentials, per-service rationale, and the review checklist).
+* **`docs/service-protection.md`**: The deployment's service-protection architecture (layer responsibilities, shared limiter, process-state reset assumptions, per-service protection matrix, and operator verification checklist).
 * **`docs/service-logging.md`**: Deployment wiring and concrete event names for the shared backend logging standards (service env files, remote-dev forwarding, retention, and HTTP/domain events).
 * **`docs/client-assets.md`**: Which services ship browser JavaScript, the per-service decision, and the test for adding another.
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
