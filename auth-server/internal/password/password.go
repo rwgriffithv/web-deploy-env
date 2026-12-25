@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"golang.org/x/crypto/argon2"
@@ -69,19 +70,36 @@ type params struct {
 	parallelism uint8
 }
 
+var strictRawStdBase64 = base64.RawStdEncoding.Strict()
+
 func parse(stored string) (params, []byte, []byte, bool) {
 	parts := strings.Split(stored, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
 		return params{}, nil, nil, false
 	}
-	var version int
-	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
+	if parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
 		return params{}, nil, nil, false
 	}
-	var info params
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &info.memory, &info.iterations, &info.parallelism); err != nil {
+	fields := strings.Split(parts[3], ",")
+	if len(fields) != 3 ||
+		!strings.HasPrefix(fields[0], "m=") ||
+		!strings.HasPrefix(fields[1], "t=") ||
+		!strings.HasPrefix(fields[2], "p=") {
 		return params{}, nil, nil, false
 	}
+	mem, ok := parseCanonicalUint(fields[0][len("m="):], 32)
+	if !ok {
+		return params{}, nil, nil, false
+	}
+	iter, ok := parseCanonicalUint(fields[1][len("t="):], 32)
+	if !ok {
+		return params{}, nil, nil, false
+	}
+	parallel, ok := parseCanonicalUint(fields[2][len("p="):], 8)
+	if !ok {
+		return params{}, nil, nil, false
+	}
+	info := params{memory: uint32(mem), iterations: uint32(iter), parallelism: uint8(parallel)}
 	// Bound stored parameters so a corrupt row cannot turn verification into a
 	// memory or CPU denial of service.
 	if info.memory < 8*1024 || info.memory > 64*1024 ||
@@ -89,13 +107,37 @@ func parse(stored string) (params, []byte, []byte, bool) {
 		info.parallelism < 1 || info.parallelism > 16 {
 		return params{}, nil, nil, false
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil || len(salt) < 8 || len(salt) > 64 {
+	salt, ok := parseCanonicalBase64(parts[4], 8, 64)
+	if !ok {
 		return params{}, nil, nil, false
 	}
-	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil || len(expected) < 16 || len(expected) > 64 {
+	expected, ok := parseCanonicalBase64(parts[5], 16, 64)
+	if !ok {
 		return params{}, nil, nil, false
 	}
 	return info, salt, expected, true
+}
+
+func parseCanonicalUint(raw string, bitSize int) (uint64, bool) {
+	if raw == "" || (len(raw) > 1 && raw[0] == '0') {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	value, err := strconv.ParseUint(raw, 10, bitSize)
+	return value, err == nil
+}
+
+func parseCanonicalBase64(raw string, minLength, maxLength int) ([]byte, bool) {
+	decoded, err := strictRawStdBase64.DecodeString(raw)
+	if err != nil || len(decoded) < minLength || len(decoded) > maxLength {
+		return nil, false
+	}
+	if base64.RawStdEncoding.EncodeToString(decoded) != raw {
+		return nil, false
+	}
+	return decoded, true
 }
