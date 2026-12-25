@@ -264,13 +264,13 @@ invalid_notification_path`. Absent is stored as SQL NULL.
   the first reply; the root keeps `thread_id NULL`. `threads.label` is optional
   on that first reply only. Later replies are flat via the thread route; an
   optional `replyToMessageId` must reference a message in the same flat thread
-  and source app. Rootless create, recipient-array create, inline `threadLabel`,
-  nested thread objects/routes, and adding participants to a group-bound thread
-  are rejected. Thread protection derives from owning group → root message →
-  earliest surviving reply; all surviving messages must agree, otherwise
-  unknown/rejected. Later flat replies may carry an optional bounded recipient
-  subset (active members for group-bound threads; standalone participants
-  otherwise); recipient arrays are rejected on `POST /threads`. Group-less root
+  and source app. Rootless create, recipient-array create, inline thread labels
+  on group sends, nested thread objects/routes, and adding participants to a
+  group-bound thread are rejected. Thread protection derives from owning group
+  → root message → earliest surviving reply; all surviving messages must agree,
+  otherwise unknown/rejected. Later flat replies may carry an optional bounded
+  recipient subset (active members for group-bound threads; standalone
+  participants otherwise); recipient arrays are rejected on `POST /threads`. Group-less root
   threads accept only explicit `managed`/`plaintext` matching the root. The
   root id survives root purge and is retained in thread metadata; replies
   remain readable via derived protection. `GET /threads/{id}/participants`

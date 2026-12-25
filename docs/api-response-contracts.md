@@ -207,7 +207,7 @@ Outbox detail pagination/summaries:
   `thread_participants`, `{route, authSub}`, encrypted so no readable
   `auth_sub` reaches a browser link), and created-at keyset list cursors
   (`outbox`, `groups`, `admin_fanout`, `{route, createdAt, id}`); there is no
-  envelope version/key id or old-cursor compatibility. Rotating
+  envelope version or key-id header. Rotating
   `MESSAGE_CURSOR_KEY` invalidates all outstanding cursors while leaving
   service-token clients working; rotating `MESSAGE_API_TOKEN` rejects service
   clients while existing cursors remain valid.
