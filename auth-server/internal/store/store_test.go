@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -37,6 +39,55 @@ func TestOpenCreatesPrivateParentDirectory(t *testing.T) {
 	}
 	if perm := info.Mode().Perm(); perm&0o007 != 0 {
 		t.Fatalf("db parent directory mode = %#o, has world bits", perm)
+	}
+}
+
+func TestDatabaseFilesHaveNoWorldBitsWithUmask007(t *testing.T) {
+	if os.Getenv("AUTH_UMASK_HELPER") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDatabaseFilesHaveNoWorldBitsWithUmask007$")
+		cmd.Env = append(os.Environ(), "AUTH_UMASK_HELPER=1")
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("umask helper failed: %v\n%s", err, output)
+		}
+		return
+	}
+	syscall.Umask(0o007)
+	dir := filepath.Join(t.TempDir(), "db")
+	s, err := Open(filepath.Join(dir, "auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.SetSetting(context.Background(), "umask_mode_check", "1", 1_000); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o770 {
+		t.Fatalf("database directory mode = %o, want 0770", perm)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o007 != 0 {
+			t.Fatalf("sqlite file %s mode = %o has world bits", entry.Name(), info.Mode().Perm())
+		}
+		seen[entry.Name()] = true
+	}
+	for _, name := range []string{"auth.db", "auth.db-wal", "auth.db-shm"} {
+		if !seen[name] {
+			t.Fatalf("missing sqlite file %s in %v", name, entries)
+		}
 	}
 }
 
