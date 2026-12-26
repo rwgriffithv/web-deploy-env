@@ -23,7 +23,6 @@ import (
 	authkitcontract "github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
 	"github.com/rwgriffithv/web-deploy-env/go-authkit/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/recognizer"
@@ -56,8 +55,7 @@ type Deps struct {
 
 	// Contract is the one exposed capability contract computed after engine
 	// loading. The contract endpoint serves this value, and the verifier is
-	// constructed with the identical value. A zero value is derived once for
-	// direct test construction.
+	// constructed with the identical value. It is required.
 	Contract authkitcontract.Contract
 
 	// TTS is the loaded synthesis engine. It is nil in management-only tests
@@ -108,11 +106,7 @@ func New(deps Deps) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
-	exposed := deps.Contract
-	if exposed.Version == 0 && exposed.Audience == "" && len(exposed.Purposes) == 0 {
-		exposed = authcontract.ExposedContract(deps.TTS != nil)
-	}
-	if err := exposed.Validate(); err != nil {
+	if err := deps.Contract.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid capability contract: %w", err)
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
@@ -125,7 +119,7 @@ func New(deps Deps) (*Server, error) {
 		mux:        http.NewServeMux(),
 		limiter:    ratelimit.New(),
 		now:        time.Now,
-		contract:   exposed,
+		contract:   deps.Contract,
 		verifier:   deps.Verifier,
 		engine:     deps.Engine,
 		manager:    deps.Manager,
