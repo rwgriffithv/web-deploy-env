@@ -61,6 +61,8 @@ var definitions = []Definition{
 	{Key: "rate_limit_group_manage", Label: "Group management writes per principal", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "rate_limit_group_send", Label: "Group/thread sends per principal", Default: 30, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "rate_limit_group_send_global", Label: "Group/thread sends globally", Default: 300, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "rate_limit_moderation_write", Label: "Moderation admin writes per service token", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
+	{Key: "moderation_history_retention_days", Label: "Moderation history retention", Default: 365, Min: 1, Max: 3650, Unit: "days"},
 }
 
 func definition(key string) (Definition, bool) {

@@ -118,6 +118,24 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 		groupGrant.SessionID == "" {
 		t.Fatalf("group manage grant = %+v", groupGrant)
 	}
+
+	for _, action := range []string{"status", "acknowledge"} {
+		moderationToken := harness.Sign(authcontract.PurposeModeration, map[string]any{"action": action}, func(c *authkitjwt.Claims) {
+			c.Subject = "user:alice"
+			c.ClientID = "app-client"
+		})
+		moderationGrant, err := harness.Verifier.VerifyModeration(ctx, moderationToken)
+		if err != nil {
+			t.Fatalf("moderation action %s: %v", action, err)
+		}
+		if moderationGrant.AuthSub != "alice" || moderationGrant.Principal != "user:alice" ||
+			moderationGrant.Action != action || moderationGrant.SourceApp != "app-client" ||
+			moderationGrant.Purpose != authcontract.PurposeModeration || moderationGrant.SessionID == "" ||
+			moderationGrant.JTI == "" || moderationGrant.IssuedAt == 0 ||
+			moderationGrant.ExpiresAt <= moderationGrant.IssuedAt {
+			t.Fatalf("moderation grant = %+v", moderationGrant)
+		}
+	}
 }
 
 func TestCapabilityHeader(t *testing.T) {
@@ -198,6 +216,11 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 	} else {
 		wantAPIError(t, err, 401, "invalid_capability")
 	}
+	if _, err := harness.Verifier.VerifyModeration(ctx, readToken); err == nil {
+		t.Fatal("read token accepted as moderation")
+	} else {
+		wantAPIError(t, err, 401, "invalid_capability")
+	}
 
 	badClaimCases := []struct {
 		name    string
@@ -239,6 +262,18 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 		}},
 		{"address wrong action", authcontract.PurposeNotifications, map[string]any{"action": "read"}, func(ctx context.Context, token string) error {
 			_, err := harness.Verifier.VerifyAddress(ctx, token)
+			return err
+		}},
+		{"moderation missing action", authcontract.PurposeModeration, map[string]any{}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyModeration(ctx, token)
+			return err
+		}},
+		{"moderation wrong action", authcontract.PurposeModeration, map[string]any{"action": "manage"}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyModeration(ctx, token)
+			return err
+		}},
+		{"moderation extra claim", authcontract.PurposeModeration, map[string]any{"action": "status", "admin": true}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyModeration(ctx, token)
 			return err
 		}},
 		{"read bad group scope", authcontract.PurposeBox, map[string]any{"box": "none", "group_scope": "global"}, func(ctx context.Context, token string) error {

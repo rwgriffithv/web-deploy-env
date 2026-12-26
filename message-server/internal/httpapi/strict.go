@@ -10,6 +10,8 @@ import (
 	"strconv"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/moderation"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
 
 // readFields reads a strict JSON object, rejects duplicate keys, and returns
@@ -19,6 +21,12 @@ func readFields(w http.ResponseWriter, r *http.Request) (map[string]json.RawMess
 	if err != nil {
 		return nil, err
 	}
+	return parseStrictFields(body)
+}
+
+// parseStrictFields parses one JSON object from already-read bounded bytes,
+// rejecting duplicate keys and trailing data.
+func parseStrictFields(body []byte) (map[string]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, apierr.New(400, "invalid_json_body")
@@ -106,6 +114,27 @@ func optionalStringField(fields map[string]json.RawMessage, key string) (*string
 	return &value, nil
 }
 
+// parseCapabilityModerationText enforces the send-route moderationText
+// contract: plaintext/managed require a bounded UTF-8 string; e2ee forbids the
+// field entirely. The value is never persisted or logged.
+func parseCapabilityModerationText(fields map[string]json.RawMessage, protection string) (string, error) {
+	raw, present := fields["moderationText"]
+	if protection == store.ContentProtectionE2EE {
+		if present {
+			return "", apierr.New(400, "invalid_request")
+		}
+		return "", nil
+	}
+	if !present {
+		return "", apierr.New(400, "invalid_request")
+	}
+	value, err := parseFieldString(raw)
+	if err != nil || !moderation.ValidateText(value) {
+		return "", apierr.New(400, "invalid_request")
+	}
+	return value, nil
+}
+
 func requiredBoolField(fields map[string]json.RawMessage, key string) (bool, error) {
 	raw, present := fields[key]
 	if !present || isJSONNull(raw) {
@@ -120,20 +149,31 @@ func requiredBoolField(fields map[string]json.RawMessage, key string) (bool, err
 
 func requiredIntField(fields map[string]json.RawMessage, key string) (int, error) {
 	raw, present := fields[key]
-	if !present || isJSONNull(raw) {
+	if !present {
 		return 0, apierr.New(400, "invalid_request")
 	}
-	var number json.Number
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&number); err != nil {
-		return 0, apierr.New(400, "invalid_request")
-	}
-	value, err := number.Int64()
+	value, err := parseStrictInt64(raw)
 	if err != nil || value < -2147483648 || value > 2147483647 {
 		return 0, apierr.New(400, "invalid_request")
 	}
 	return int(value), nil
+}
+
+// parseStrictInt64 accepts only an unquoted JSON integer token. json.Number
+// decoding alone would also accept a quoted numeric string.
+func parseStrictInt64(raw json.RawMessage) (int64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || isJSONNull(trimmed) ||
+		(trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
+		return 0, apierr.New(400, "invalid_request")
+	}
+	var number json.Number
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	if err := decoder.Decode(&number); err != nil {
+		return 0, apierr.New(400, "invalid_request")
+	}
+	return number.Int64()
 }
 
 func stringArrayField(raw json.RawMessage) ([]string, error) {

@@ -36,6 +36,7 @@ type GroupMessageInput struct {
 	IdempotencyKey  string
 	RequestHash     string
 	GroupID         string
+	ModerationText  string
 	Content         ConversationContent
 	Limits          ConversationLimits
 }
@@ -49,6 +50,7 @@ type CreateThreadInput struct {
 	RootMessageID    string
 	Label            *string
 	ReplyToMessageID *string
+	ModerationText   string
 	Content          ConversationContent
 	Limits           ConversationLimits
 }
@@ -62,6 +64,7 @@ type ThreadMessageInput struct {
 	ThreadID         string
 	ReplyToMessageID *string
 	Recipients       *[]string
+	ModerationText   string
 	Content          ConversationContent
 	Limits           ConversationLimits
 }
@@ -477,6 +480,10 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 	if group.PostPolicy == GroupPostPolicyOwners && *role != GroupRoleOwner {
 		return nil, ErrGroupPostForbidden
 	}
+	verdict, err := s.evaluateModeration(messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName))
+	if err != nil {
+		return nil, err
+	}
 	plan, err := prepareGroupFanout(ctx, tx, group, input.SenderAuthSub, input.SenderPrincipal, input.Limits)
 	if err != nil {
 		return nil, err
@@ -494,6 +501,9 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 		return nil, err
 	}
 	if err := finalizeGroupFanout(ctx, tx, plan, messageID, now); err != nil {
+		return nil, err
+	}
+	if err := insertWarningForVerdictTx(ctx, tx, input.SenderAuthSub, verdict, &messageID, now); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -624,6 +634,14 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 	if existingThread != nil {
 		return nil, ErrThreadExists
 	}
+	segments := messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName)
+	if input.Label != nil {
+		segments = append(segments, *input.Label)
+	}
+	verdict, err := s.evaluateModeration(segments)
+	if err != nil {
+		return nil, err
+	}
 
 	threadID := NewID()
 	thread := &Thread{
@@ -746,6 +764,9 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 			return nil, err
 		}
 	}
+	if err := insertWarningForVerdictTx(ctx, tx, input.SenderAuthSub, verdict, &messageID, now); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -856,6 +877,10 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 			return nil, err
 		}
 	}
+	verdict, err := s.evaluateModeration(messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName))
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		plan           *groupFanoutPlan
@@ -964,6 +989,9 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 		if err := insertSyncDeliveries(ctx, tx, &message, deliveries, input.Limits, now); err != nil {
 			return nil, err
 		}
+	}
+	if err := insertWarningForVerdictTx(ctx, tx, input.SenderAuthSub, verdict, &messageID, now); err != nil {
+		return nil, err
 	}
 	thread.UpdatedAt = now
 	thread.ContentProtection = cloneStringPtr(protection)

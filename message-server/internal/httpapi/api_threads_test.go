@@ -61,6 +61,7 @@ func TestGroupThreadsRootMessageModelFlatRepliesAndAdminRead(t *testing.T) {
 		withFields(map[string]any{
 			"rootMessageId": rootID, "idempotencyKey": "thread-mismatch-key",
 			"contentProtection": "managed", "contentEnvelope": testEnvelope,
+			"moderationText": "",
 		}))
 	wantError(t, response, payload, 409, "content_protection_mismatch")
 	// Non-member cannot create a thread in the group.
@@ -69,6 +70,7 @@ func TestGroupThreadsRootMessageModelFlatRepliesAndAdminRead(t *testing.T) {
 		withFields(map[string]any{
 			"rootMessageId": rootID, "idempotencyKey": "thread-outsider-key",
 			"contentProtection": "plaintext", "contentEnvelope": testEnvelope,
+			"moderationText": "",
 		}))
 	wantError(t, response, payload, 404, "not_found")
 	// GET thread does not exist yet; POST /threads/{id} not allowed.
@@ -82,6 +84,7 @@ func TestGroupThreadsRootMessageModelFlatRepliesAndAdminRead(t *testing.T) {
 		"rootMessageId": rootID, "label": "direct", "senderDisplayName": "  Alice  ",
 		"idempotencyKey": "thread-create-key-1", "contentProtection": "plaintext",
 		"contentEnvelope": testEnvelope, "notificationPath": "/messages/conversations/" + groupID,
+		"moderationText": "",
 	})
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/threads", aliceSend, createBody)
 	if response.StatusCode != http.StatusCreated {
@@ -124,7 +127,7 @@ func TestGroupThreadsRootMessageModelFlatRepliesAndAdminRead(t *testing.T) {
 		withFields(map[string]any{
 			"rootMessageId": rootID, "replyToMessageId": rootID,
 			"idempotencyKey": "thread-create-key-1", "contentProtection": "plaintext",
-			"contentEnvelope": testEnvelope,
+			"contentEnvelope": testEnvelope, "moderationText": "",
 		}))
 	wantError(t, response, payload, 409, "idempotency_conflict")
 	// A second thread on the same root is rejected.
@@ -132,6 +135,7 @@ func TestGroupThreadsRootMessageModelFlatRepliesAndAdminRead(t *testing.T) {
 		withFields(map[string]any{
 			"rootMessageId": rootID, "idempotencyKey": "thread-second-key-1",
 			"contentProtection": "plaintext", "contentEnvelope": testEnvelope,
+			"moderationText": "",
 		}))
 	wantError(t, response, payload, 409, "thread_exists")
 	// Root stays top-level (threadId null) and carries thread summary metadata.
@@ -343,6 +347,7 @@ func TestStandaloneThreadSingleParticipantZeroDeliveries(t *testing.T) {
 		withFields(map[string]any{
 			"rootMessageId": rootID, "idempotencyKey": "single-thread-create-key",
 			"contentProtection": "plaintext", "contentEnvelope": testEnvelope,
+			"moderationText": "",
 		}))
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("single-participant thread create = %d %s", response.StatusCode, payload)
@@ -408,6 +413,7 @@ func TestStandaloneThreadsRootPurgeDerivationAndParticipants(t *testing.T) {
 		withFields(map[string]any{
 			"rootMessageId": rootID, "idempotencyKey": "standalone-managed-key",
 			"contentProtection": "managed", "contentEnvelope": testEnvelope,
+			"moderationText": "",
 		}))
 	wantError(t, response, payload, 409, "content_protection_mismatch")
 	// Third party who has no delivery cannot create a thread on the root.
@@ -416,6 +422,7 @@ func TestStandaloneThreadsRootPurgeDerivationAndParticipants(t *testing.T) {
 		withFields(map[string]any{
 			"rootMessageId": rootID, "idempotencyKey": "standalone-charlie-key",
 			"contentProtection": "plaintext", "contentEnvelope": testEnvelope,
+			"moderationText": "",
 		}))
 	wantError(t, response, payload, 404, "not_found")
 
@@ -423,6 +430,7 @@ func TestStandaloneThreadsRootPurgeDerivationAndParticipants(t *testing.T) {
 		withFields(map[string]any{
 			"rootMessageId": rootID, "label": "questions", "idempotencyKey": "standalone-create-key",
 			"contentProtection": "plaintext", "contentEnvelope": testEnvelope,
+			"moderationText": "",
 		}))
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("standalone thread create = %d %s", response.StatusCode, payload)
@@ -488,7 +496,7 @@ func TestStandaloneThreadsRootPurgeDerivationAndParticipants(t *testing.T) {
 		withFields(map[string]any{
 			"idempotencyKey": "standalone-reply-key", "contentProtection": "plaintext",
 			"contentEnvelope": testEnvelope, "replyToMessageId": firstReplyID,
-			"recipients": []string{"alice"},
+			"recipients": []string{"alice"}, "moderationText": "",
 		}))
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("standalone reply = %d %s", response.StatusCode, payload)
@@ -554,6 +562,7 @@ func TestStandaloneThreadsRootPurgeDerivationAndParticipants(t *testing.T) {
 		withFields(map[string]any{
 			"idempotencyKey": "standalone-after-purge-key", "contentProtection": "plaintext",
 			"contentEnvelope": testEnvelope, "replyToMessageId": firstReplyID,
+			"moderationText": "",
 		}))
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("reply after root purge = %d %s", response.StatusCode, payload)

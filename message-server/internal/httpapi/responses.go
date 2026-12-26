@@ -226,3 +226,98 @@ type fanoutRetryResponse struct {
 	Success bool           `json:"success"`
 	Job     fanoutAdminJob `json:"job"`
 }
+
+type moderationActiveBanResponse struct {
+	BannedUntil int64   `json:"bannedUntil"`
+	Reason      *string `json:"reason,omitempty"`
+}
+
+type moderationUserWarningResponse struct {
+	ID        string `json:"id"`
+	Reason    string `json:"reason"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+type moderationStatusResponse struct {
+	ActiveBan *moderationActiveBanResponse    `json:"activeBan"`
+	Warnings  []moderationUserWarningResponse `json:"warnings"`
+}
+
+type lexiconTermResponse struct {
+	Term   string `json:"term"`
+	Action string `json:"action"`
+}
+
+type lexiconResponse struct {
+	Revision  int                   `json:"revision"`
+	UpdatedAt int64                 `json:"updatedAt"`
+	Terms     []lexiconTermResponse `json:"terms"`
+}
+
+type moderationAdminBanResponse struct {
+	BannedUntil int64   `json:"bannedUntil"`
+	Reason      *string `json:"reason,omitempty"`
+	IssuedBy    string  `json:"issuedBy"`
+	IssuedAt    int64   `json:"issuedAt"`
+	UpdatedAt   int64   `json:"updatedAt"`
+}
+
+type moderationAdminWarningResponse struct {
+	ID             string  `json:"id"`
+	Reason         string  `json:"reason"`
+	Source         string  `json:"source"`
+	MatchedTerm    *string `json:"matchedTerm,omitempty"`
+	MessageID      *string `json:"messageId,omitempty"`
+	IssuedBy       string  `json:"issuedBy"`
+	CreatedAt      int64   `json:"createdAt"`
+	AcknowledgedAt *int64  `json:"acknowledgedAt,omitempty"`
+	RevokedAt      *int64  `json:"revokedAt,omitempty"`
+	RevokedBy      *string `json:"revokedBy,omitempty"`
+}
+
+type moderationWarningSummaryResponse struct {
+	Active       int `json:"active"`
+	Acknowledged int `json:"acknowledged"`
+	Revoked      int `json:"revoked"`
+	Total        int `json:"total"`
+}
+
+type moderationUserDetailResponse struct {
+	AuthSub        string                           `json:"authSub"`
+	ActiveBan      *moderationAdminBanResponse      `json:"activeBan"`
+	WarningSummary moderationWarningSummaryResponse `json:"warningSummary"`
+	Warnings       []moderationAdminWarningResponse `json:"warnings"`
+}
+
+type moderationUserSummaryResponse struct {
+	AuthSub                string                      `json:"authSub"`
+	ActiveBan              *moderationAdminBanResponse `json:"activeBan"`
+	UnacknowledgedWarnings int                         `json:"unacknowledgedWarnings"`
+	TotalWarnings          int                         `json:"totalWarnings"`
+}
+
+type moderationSummariesResponse struct {
+	Users []moderationUserSummaryResponse `json:"users"`
+}
+
+type moderationWarningEnvelope struct {
+	Warning moderationAdminWarningResponse `json:"warning"`
+}
+
+type moderationBanEnvelope struct {
+	Ban moderationAdminBanResponse `json:"ban"`
+}
+
+type moderationEventResponse struct {
+	Seq       int64   `json:"seq"`
+	Kind      string  `json:"kind"`
+	AuthSub   *string `json:"authSub,omitempty"`
+	Actor     string  `json:"actor"`
+	Detail    *string `json:"detail,omitempty"`
+	CreatedAt int64   `json:"createdAt"`
+}
+
+type moderationEventsResponse struct {
+	Events     []moderationEventResponse `json:"events"`
+	NextCursor *string                   `json:"nextCursor,omitempty"`
+}

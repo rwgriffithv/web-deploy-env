@@ -42,11 +42,11 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 	}
 	contract := decodeJSON(t, payload)
 	wantKeys(t, "contract", contract, "version", "audience", "purposes")
-	if contract["version"] != float64(2) || contract["audience"] != "message" {
+	if contract["version"] != float64(3) || contract["audience"] != "message" {
 		t.Fatalf("contract header = %s", payload)
 	}
 	purposes, ok := contract["purposes"].([]any)
-	if !ok || len(purposes) != 4 {
+	if !ok || len(purposes) != 5 {
 		t.Fatalf("purposes = %v", contract["purposes"])
 	}
 	names := map[string]bool{}
@@ -63,7 +63,7 @@ func TestHealthContractServiceTokenAndNotFound(t *testing.T) {
 			t.Fatalf("requireIntrospection = %v", purpose["requireIntrospection"])
 		}
 	}
-	for _, name := range []string{"message_box", "message_send", "message_notifications", "message_group_manage"} {
+	for _, name := range []string{"message_box", "message_send", "message_notifications", "message_group_manage", "message_moderation"} {
 		if !names[name] {
 			t.Fatalf("missing purpose %s in %v", name, names)
 		}
@@ -630,7 +630,10 @@ func TestDirectGroupFreshCreateRolesAndBounds(t *testing.T) {
 	wantError(t, response, payload, 409, "content_protection_mismatch")
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/groups/"+multiID+"/messages", aliceSend,
-		envelopeFields("direct-first-message-key", func(p map[string]any) { p["contentProtection"] = "e2ee" }))
+		envelopeFields("direct-first-message-key", func(p map[string]any) {
+			p["contentProtection"] = "e2ee"
+			delete(p, "moderationText")
+		}))
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("direct message = %d %s", response.StatusCode, payload)
 	}

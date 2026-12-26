@@ -6,9 +6,9 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcontract"
 )
 
-func TestMessageContractIsFourPurposes(t *testing.T) {
+func TestMessageContractIsFivePurposes(t *testing.T) {
 	value := authcontract.Contract()
-	if value.Version != 2 || value.Audience != "message" || len(value.Purposes) != 4 {
+	if value.Version != 3 || value.Audience != "message" || len(value.Purposes) != 5 {
 		t.Fatalf("unexpected contract %+v", value)
 	}
 	if err := value.Validate(); err != nil {
@@ -23,6 +23,7 @@ func TestMessageContractIsFourPurposes(t *testing.T) {
 		authcontract.PurposeSend,
 		authcontract.PurposeNotifications,
 		authcontract.PurposeGroupManage,
+		authcontract.PurposeModeration,
 	} {
 		if !names[name] {
 			t.Fatalf("missing purpose %q in %+v", name, value)

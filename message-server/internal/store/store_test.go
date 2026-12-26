@@ -181,14 +181,15 @@ func TestSchemaIsCurrentShape(t *testing.T) {
 		}
 		seen[name] = ddl
 	}
-	if len(seen) != 14 {
-		t.Fatalf("table count = %d, want 14: %v", len(seen), seen)
+	if len(seen) != 19 {
+		t.Fatalf("table count = %d, want 19: %v", len(seen), seen)
 	}
 	for _, table := range []string{
 		"audience_entries", "audiences", "deliveries", "email_addresses",
 		"email_jobs", "email_preferences", "fanout_jobs", "group_memberships",
 		"groups", "idempotency_tombstones", "messages", "settings",
-		"thread_members", "threads",
+		"thread_members", "threads", "moderation_lexicon", "moderation_terms",
+		"moderation_warnings", "moderation_bans", "moderation_events",
 	} {
 		ddl, ok := seen[table]
 		if !ok {

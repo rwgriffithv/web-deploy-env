@@ -105,6 +105,9 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
@@ -196,6 +199,9 @@ func (s *Server) createDirectGroup(w http.ResponseWriter, r *http.Request) error
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
@@ -283,6 +289,9 @@ func (s *Server) groupItem(w http.ResponseWriter, r *http.Request) error {
 	case http.MethodPatch:
 		grant, err := s.groupManageGrant(r)
 		if err != nil {
+			return err
+		}
+		if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
 			return err
 		}
 		if _, err := queryValues(r); err != nil {
@@ -421,6 +430,9 @@ func (s *Server) groupMembers(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+			return err
+		}
 		if _, err := queryValues(r); err != nil {
 			return err
 		}
@@ -503,6 +515,9 @@ func (s *Server) groupMemberItem(w http.ResponseWriter, r *http.Request) error {
 	}
 	grant, err := s.groupManageGrant(r)
 	if err != nil {
+		return err
+	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
 		return err
 	}
 	if _, err := queryValues(r); err != nil {

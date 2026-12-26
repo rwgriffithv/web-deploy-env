@@ -58,6 +58,9 @@ func (s *Server) audiences(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	fields, err := readFields(w, r)
 	if err != nil {
 		return err
@@ -151,6 +154,9 @@ func (s *Server) audienceEntries(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	fields, err := readFields(w, r)
 	if err != nil {
 		return err
@@ -210,6 +216,9 @@ func (s *Server) audienceSeal(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	if err := requireEmptyBody(w, r); err != nil {
 		return err
 	}
@@ -245,12 +254,15 @@ func (s *Server) audienceMessages(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	fields, err := readFields(w, r)
 	if err != nil {
 		return err
 	}
 	if err := rejectUnknownFields(fields, "idempotencyKey", "contentProtection",
-		"contentEnvelope", "notificationPath", "senderDisplayName"); err != nil {
+		"contentEnvelope", "notificationPath", "senderDisplayName", "moderationText"); err != nil {
 		return err
 	}
 	content, key, err := parseEnvelopeContent(fields, true)
@@ -259,6 +271,10 @@ func (s *Server) audienceMessages(w http.ResponseWriter, r *http.Request) error 
 	}
 	if content.ContentProtection != store.ContentProtectionPlaintext {
 		return store.ErrContentProtectionUnsupported
+	}
+	moderationText, err := parseCapabilityModerationText(fields, content.ContentProtection)
+	if err != nil {
+		return err
 	}
 	hash, err := computeMessageHash(store.MessageSendHashPayload{
 		SourceApp:         grant.SourceApp,
@@ -280,6 +296,7 @@ func (s *Server) audienceMessages(w http.ResponseWriter, r *http.Request) error 
 		IdempotencyKey:  key,
 		RequestHash:     hash,
 		AudienceID:      id,
+		ModerationText:  moderationText,
 		Content:         content,
 		Limits:          s.conversationLimits(grant),
 	})

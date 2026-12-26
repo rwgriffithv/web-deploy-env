@@ -10,13 +10,14 @@ const gcBatchSize = 100
 
 // GcPolicy is the retention window subset passed from the settings store.
 type GcPolicy struct {
-	SoftDeleteRetentionDays      int
-	DeliveryMaxAgeDays           int
-	TombstoneDays                int
-	EmailJobRetentionDays        int
-	GroupMembershipRetentionDays int
-	AudienceRetentionDays        int
-	FanoutFailedRetentionDays    int
+	SoftDeleteRetentionDays        int
+	DeliveryMaxAgeDays             int
+	TombstoneDays                  int
+	EmailJobRetentionDays          int
+	GroupMembershipRetentionDays   int
+	AudienceRetentionDays          int
+	FanoutFailedRetentionDays      int
+	ModerationHistoryRetentionDays int
 }
 
 // GcResult reports what one retention pass removed or cleared.
@@ -28,6 +29,8 @@ type GcResult struct {
 	TombstonesCreated         int `json:"tombstonesCreated"`
 	TombstonesPurged          int `json:"tombstonesPurged"`
 	VerificationHashesCleared int `json:"verificationHashesCleared"`
+	ModerationWarningsPurged  int `json:"moderationWarningsPurged"`
+	ModerationEventsPurged    int `json:"moderationEventsPurged"`
 }
 
 // RunGC applies the retention rules in short, idempotent transactions.
@@ -162,6 +165,40 @@ func (s *Store) RunGC(ctx context.Context, policy GcPolicy, now int64) (GcResult
 		return result, err
 	}
 	result.VerificationHashesCleared = int(cleared)
+	if policy.ModerationHistoryRetentionDays > 0 {
+		cutoff := now - int64(policy.ModerationHistoryRetentionDays)*86400
+		for {
+			deleted, err := execCount(ctx, s.db,
+				`DELETE FROM moderation_warnings WHERE id IN (
+					SELECT id FROM moderation_warnings
+					WHERE (acknowledged_at IS NOT NULL OR revoked_at IS NOT NULL)
+					  AND created_at <= ?
+					ORDER BY created_at, id LIMIT ?
+				)`, cutoff, gcBatchSize)
+			if err != nil {
+				return result, err
+			}
+			result.ModerationWarningsPurged += int(deleted)
+			if deleted == 0 {
+				break
+			}
+		}
+		for {
+			deleted, err := execCount(ctx, s.db,
+				`DELETE FROM moderation_events WHERE seq IN (
+					SELECT seq FROM moderation_events
+					WHERE created_at <= ?
+					ORDER BY created_at, seq LIMIT ?
+				)`, cutoff, gcBatchSize)
+			if err != nil {
+				return result, err
+			}
+			result.ModerationEventsPurged += int(deleted)
+			if deleted == 0 {
+				break
+			}
+		}
+	}
 	return result, nil
 }
 

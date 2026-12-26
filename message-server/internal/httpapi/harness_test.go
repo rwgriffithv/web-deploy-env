@@ -240,6 +240,7 @@ func envelopeFields(key string, mutators ...func(map[string]any)) []byte {
 		"idempotencyKey":    key,
 		"contentProtection": "plaintext",
 		"contentEnvelope":   testEnvelope,
+		"moderationText":    "",
 	}, mutators...)
 }
 

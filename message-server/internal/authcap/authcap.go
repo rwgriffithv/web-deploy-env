@@ -54,12 +54,18 @@ type GroupManageVerifier interface {
 	VerifyGroupManage(ctx context.Context, token string) (*GroupManageGrant, error)
 }
 
+// ModerationVerifier verifies message_moderation capabilities.
+type ModerationVerifier interface {
+	VerifyModeration(ctx context.Context, token string) (*ModerationGrant, error)
+}
+
 // ServiceVerifier is the full verifier port consumed by the HTTP handlers.
 type ServiceVerifier interface {
 	ReadVerifier
 	SendVerifier
 	AddressVerifier
 	GroupManageVerifier
+	ModerationVerifier
 }
 
 // ReadGrant is a verified message_box capability.
@@ -128,6 +134,21 @@ type GroupManageGrant struct {
 	SessionID  string
 	IssuedAt   int64
 	ExpiresAt  int64
+}
+
+// ModerationGrant is a verified message_moderation capability.
+type ModerationGrant struct {
+	Purpose   string
+	AuthSub   string
+	Action    string
+	Principal string
+	SourceApp string
+	JTI       string
+	Subject   string
+	ClientID  string
+	SessionID string
+	IssuedAt  int64
+	ExpiresAt int64
 }
 
 // Options configures the verifier. Config.Load validates URL syntax; New
@@ -309,6 +330,35 @@ func (v *Verifier) VerifyGroupManage(ctx context.Context, token string) (*GroupM
 		SessionID:  claims.SessionID,
 		IssuedAt:   claims.IssuedAt,
 		ExpiresAt:  claims.ExpiresAt,
+	}, nil
+}
+
+// VerifyModeration verifies a message_moderation capability.
+func (v *Verifier) VerifyModeration(ctx context.Context, token string) (*ModerationGrant, error) {
+	claims, err := v.verifier.Verify(ctx, token, authcontract.PurposeModeration)
+	if err != nil {
+		return nil, mapVerifyError(err)
+	}
+	authSub, err := userAuthSub(claims)
+	if err != nil {
+		return nil, err
+	}
+	action, ok := claims.Claims["action"].(string)
+	if !ok || (action != "status" && action != "acknowledge") {
+		return nil, ErrInvalid
+	}
+	return &ModerationGrant{
+		Purpose:   claims.Purpose,
+		AuthSub:   authSub,
+		Action:    action,
+		Principal: "user:" + authSub,
+		SourceApp: claims.ClientID,
+		JTI:       claims.JTI,
+		Subject:   claims.Subject,
+		ClientID:  claims.ClientID,
+		SessionID: claims.SessionID,
+		IssuedAt:  claims.IssuedAt,
+		ExpiresAt: claims.ExpiresAt,
 	}, nil
 }
 

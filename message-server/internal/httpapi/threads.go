@@ -66,6 +66,9 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
@@ -75,7 +78,7 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 	}
 	if err := rejectUnknownFields(fields, "rootMessageId", "label", "replyToMessageId",
 		"idempotencyKey", "contentProtection", "contentEnvelope",
-		"notificationPath", "senderDisplayName"); err != nil {
+		"notificationPath", "senderDisplayName", "moderationText"); err != nil {
 		return err
 	}
 	rootMessageID, err := requiredStringField(fields, "rootMessageId")
@@ -91,6 +94,10 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	content, key, err := parseEnvelopeContent(fields, true)
+	if err != nil {
+		return err
+	}
+	moderationText, err := parseCapabilityModerationText(fields, content.ContentProtection)
 	if err != nil {
 		return err
 	}
@@ -117,6 +124,7 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 		RootMessageID:    rootMessageID,
 		Label:            label,
 		ReplyToMessageID: replyToMessageID,
+		ModerationText:   moderationText,
 		Content:          content,
 		Limits:           s.conversationLimits(grant),
 	})
@@ -224,13 +232,16 @@ func (s *Server) sendThreadMessage(w http.ResponseWriter, r *http.Request, id st
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	fields, err := readFields(w, r)
 	if err != nil {
 		return err
 	}
 	if err := rejectUnknownFields(fields, "replyToMessageId", "recipients",
 		"idempotencyKey", "contentProtection", "contentEnvelope",
-		"notificationPath", "senderDisplayName"); err != nil {
+		"notificationPath", "senderDisplayName", "moderationText"); err != nil {
 		return err
 	}
 	replyToMessageID, err := validateOptionalReplyTarget(fields)
@@ -243,6 +254,10 @@ func (s *Server) sendThreadMessage(w http.ResponseWriter, r *http.Request, id st
 		return err
 	}
 	content, key, err := parseEnvelopeContent(fields, true)
+	if err != nil {
+		return err
+	}
+	moderationText, err := parseCapabilityModerationText(fields, content.ContentProtection)
 	if err != nil {
 		return err
 	}
@@ -273,6 +288,7 @@ func (s *Server) sendThreadMessage(w http.ResponseWriter, r *http.Request, id st
 		ThreadID:         id,
 		ReplyToMessageID: replyToMessageID,
 		Recipients:       recipients,
+		ModerationText:   moderationText,
 		Content:          content,
 		Limits:           s.conversationLimits(grant),
 	})

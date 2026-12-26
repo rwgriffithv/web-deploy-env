@@ -34,15 +34,16 @@ const (
 // Route bindings. Outbox lists use distinct routes so a cursor minted for one
 // list can never be replayed against the other.
 const (
-	RouteInbox              = "inbox"
-	RouteOutbox             = "outbox"
-	RouteOutboxDeliveries   = "outbox_deliveries"
-	RouteGroups             = "groups"
-	RouteGroupMembers       = "group_members"
-	RouteGroupMessages      = "group_messages"
-	RouteThreadMessages     = "thread_messages"
-	RouteThreadParticipants = "thread_participants"
-	RouteAdminFanout        = "admin_fanout"
+	RouteInbox                 = "inbox"
+	RouteOutbox                = "outbox"
+	RouteOutboxDeliveries      = "outbox_deliveries"
+	RouteGroups                = "groups"
+	RouteGroupMembers          = "group_members"
+	RouteGroupMessages         = "group_messages"
+	RouteThreadMessages        = "thread_messages"
+	RouteThreadParticipants    = "thread_participants"
+	RouteAdminFanout           = "admin_fanout"
+	RouteAdminModerationEvents = "admin_moderation_events"
 )
 
 // ErrInvalid reports any malformed, tampered, expired, or route-mismatched
@@ -56,8 +57,9 @@ var (
 		RouteAdminFanout: true,
 	}
 	seqRoutes = map[string]bool{
-		RouteGroupMessages:  true,
-		RouteThreadMessages: true,
+		RouteGroupMessages:         true,
+		RouteThreadMessages:        true,
+		RouteAdminModerationEvents: true,
 	}
 	authSubRoutes = map[string]bool{
 		RouteGroupMembers:       true,

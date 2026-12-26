@@ -67,6 +67,9 @@ func (s *Server) sendGroupMessage(w http.ResponseWriter, r *http.Request, id str
 	if err != nil {
 		return err
 	}
+	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
@@ -75,10 +78,14 @@ func (s *Server) sendGroupMessage(w http.ResponseWriter, r *http.Request, id str
 		return err
 	}
 	if err := rejectUnknownFields(fields, "idempotencyKey", "contentProtection",
-		"contentEnvelope", "notificationPath", "senderDisplayName"); err != nil {
+		"contentEnvelope", "notificationPath", "senderDisplayName", "moderationText"); err != nil {
 		return err
 	}
 	content, key, err := parseEnvelopeContent(fields, true)
+	if err != nil {
+		return err
+	}
+	moderationText, err := parseCapabilityModerationText(fields, content.ContentProtection)
 	if err != nil {
 		return err
 	}
@@ -102,6 +109,7 @@ func (s *Server) sendGroupMessage(w http.ResponseWriter, r *http.Request, id str
 		IdempotencyKey:  key,
 		RequestHash:     hash,
 		GroupID:         id,
+		ModerationText:  moderationText,
 		Content:         content,
 		Limits:          s.conversationLimits(grant),
 	})

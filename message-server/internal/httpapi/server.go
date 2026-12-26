@@ -131,12 +131,22 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(api+"/addresses/confirm", s.wrap(s.confirmAddress))
 	s.mux.HandleFunc(api+"/preferences", s.wrap(s.preferences))
 	s.mux.HandleFunc(api+"/service/messages", s.wrap(s.sendServiceMessage))
+	s.mux.HandleFunc(api+"/moderation/status", s.wrap(s.moderationStatus))
+	s.mux.HandleFunc(api+"/moderation/warnings/{id}/acknowledge", s.wrap(s.moderationAcknowledgeWarning))
 	s.mux.HandleFunc(api+"/direct-groups", s.wrap(s.createDirectGroup))
 	s.mux.HandleFunc(api+"/admin/stats", s.wrap(s.adminStats))
 	s.mux.HandleFunc(api+"/admin/settings", s.wrap(s.adminSettings))
 	s.mux.HandleFunc(api+"/admin/email/{job_id}/retry", s.wrap(s.adminRetryEmail))
 	s.mux.HandleFunc(api+"/admin/fanout", s.wrap(s.adminFanoutList))
 	s.mux.HandleFunc(api+"/admin/maintenance/gc", s.wrap(s.adminGC))
+	s.mux.HandleFunc(api+"/admin/moderation/lexicon", s.wrap(s.adminModerationLexicon))
+	s.mux.HandleFunc(api+"/admin/moderation/events", s.wrap(s.adminModerationEvents))
+	s.mux.HandleFunc(api+"/admin/moderation/users/summaries", s.wrap(s.adminModerationSummaries))
+	s.mux.HandleFunc(api+"/admin/moderation/users/{auth_sub}", s.wrap(s.adminModerationUser))
+	s.mux.HandleFunc(api+"/admin/moderation/users/{auth_sub}/warnings", s.wrap(s.adminModerationCreateWarning))
+	s.mux.HandleFunc(api+"/admin/moderation/users/{auth_sub}/warnings/{warning_id}/revoke", s.wrap(s.adminModerationRevokeWarning))
+	s.mux.HandleFunc(api+"/admin/moderation/users/{auth_sub}/ban", s.wrap(s.adminModerationBan))
+	s.mux.HandleFunc(api+"/admin/moderation/users/{auth_sub}/unban", s.wrap(s.adminModerationUnban))
 	s.mux.HandleFunc(api+"/groups", s.wrap(s.groups))
 	s.mux.HandleFunc(api+"/groups/{id}", s.wrap(s.groupItem))
 	s.mux.HandleFunc(api+"/groups/{id}/members", s.wrap(s.groupMembers))
@@ -284,6 +294,30 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		return
 	case errors.Is(err, store.ErrAudienceLimit):
 		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "audience_limit"})
+		return
+	case errors.Is(err, store.ErrContentBlocked):
+		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "content_blocked"})
+		return
+	case errors.Is(err, store.ErrMessagingBanned):
+		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "messaging_banned"})
+		return
+	case errors.Is(err, store.ErrInvalidLexicon):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_lexicon"})
+		return
+	case errors.Is(err, store.ErrLexiconConflict):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "lexicon_conflict"})
+		return
+	case errors.Is(err, store.ErrInvalidReason):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_reason"})
+		return
+	case errors.Is(err, store.ErrInvalidDuration):
+		s.writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid_duration"})
+		return
+	case errors.Is(err, store.ErrWarningNotActive):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "warning_not_active"})
+		return
+	case errors.Is(err, store.ErrUserNotBanned):
+		s.writeJSON(w, http.StatusConflict, errorResponse{Error: "user_not_banned"})
 		return
 	}
 	s.logger.Error("request failed", "err", err, "method", r.Method, "path", r.URL.Path)
@@ -463,13 +497,14 @@ func (s *Server) decodeFanoutCursor(raw string) (*store.FanoutJobCursor, error) 
 // the admin route and the periodic maintenance loop.
 func (s *Server) RunGC(ctx context.Context) (store.GcResult, error) {
 	policy := store.GcPolicy{
-		SoftDeleteRetentionDays:      s.settings.Get("soft_delete_retention_days"),
-		DeliveryMaxAgeDays:           s.settings.Get("delivery_max_age_days"),
-		TombstoneDays:                s.settings.Get("idempotency_tombstone_days"),
-		EmailJobRetentionDays:        s.settings.Get("email_job_retention_days"),
-		GroupMembershipRetentionDays: s.settings.Get("group_membership_retention_days"),
-		AudienceRetentionDays:        s.settings.Get("audience_retention_days"),
-		FanoutFailedRetentionDays:    s.settings.Get("fanout_failed_retention_days"),
+		SoftDeleteRetentionDays:        s.settings.Get("soft_delete_retention_days"),
+		DeliveryMaxAgeDays:             s.settings.Get("delivery_max_age_days"),
+		TombstoneDays:                  s.settings.Get("idempotency_tombstone_days"),
+		EmailJobRetentionDays:          s.settings.Get("email_job_retention_days"),
+		GroupMembershipRetentionDays:   s.settings.Get("group_membership_retention_days"),
+		AudienceRetentionDays:          s.settings.Get("audience_retention_days"),
+		FanoutFailedRetentionDays:      s.settings.Get("fanout_failed_retention_days"),
+		ModerationHistoryRetentionDays: s.settings.Get("moderation_history_retention_days"),
 	}
 	return s.db.RunGC(ctx, policy, s.nowUnix())
 }

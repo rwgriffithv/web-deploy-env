@@ -49,8 +49,8 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 	if values["rate_limit_send"] != float64(30) || values["delivery_max_age_days"] != float64(0) {
 		t.Fatalf("default settings = %v", values)
 	}
-	if len(list["definitions"].([]any)) != 36 {
-		t.Fatalf("definitions = %d, want 36", len(list["definitions"].([]any)))
+	if len(list["definitions"].([]any)) != 38 {
+		t.Fatalf("definitions = %d, want 38", len(list["definitions"].([]any)))
 	}
 	for _, key := range []string{"key", "label", "default", "min", "max"} {
 		if _, ok := list["definitions"].([]any)[0].(map[string]any)[key]; !ok {
@@ -212,7 +212,8 @@ func TestAdminGCRetentionTombstoneAndMaxAge(t *testing.T) {
 	result := decodeJSON(t, payload)["result"].(map[string]any)
 	wantKeys(t, "gcResult", result,
 		"deliveriesPurged", "messagesPurged", "emailJobsPurged", "audiencesPurged",
-		"tombstonesCreated", "tombstonesPurged", "verificationHashesCleared")
+		"tombstonesCreated", "tombstonesPurged", "verificationHashesCleared",
+		"moderationWarningsPurged", "moderationEventsPurged")
 	if result["deliveriesPurged"] != float64(0) {
 		t.Fatalf("disabled max age purged: %s", payload)
 	}

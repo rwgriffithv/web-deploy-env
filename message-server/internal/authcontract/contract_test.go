@@ -9,9 +9,9 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcontract"
 )
 
-func TestContractV2FourPurposesAndSchemas(t *testing.T) {
+func TestContractV3FivePurposesAndSchemas(t *testing.T) {
 	value := authcontract.Contract()
-	if value.Version != 2 || value.Audience != "message" {
+	if value.Version != 3 || value.Audience != "message" {
 		t.Fatalf("contract = %+v", value)
 	}
 	want := []struct {
@@ -22,6 +22,7 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 		{authcontract.PurposeSend, 900, 3600, 600},
 		{authcontract.PurposeNotifications, 600, 3600, 600},
 		{authcontract.PurposeGroupManage, 900, 3600, 600},
+		{authcontract.PurposeModeration, 600, 3600, 600},
 	}
 	if len(value.Purposes) != len(want) {
 		t.Fatalf("purposes = %d, want %d", len(value.Purposes), len(want))
@@ -88,6 +89,17 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 					t.Fatalf("group manage claims %v accepted", claims)
 				}
 			}
+		case authcontract.PurposeModeration:
+			for _, action := range []string{"status", "acknowledge"} {
+				if err := authkitcap.ValidateClaims(schema, map[string]any{"action": action}); err != nil {
+					t.Fatalf("moderation action %s: %v", action, err)
+				}
+			}
+			for _, claims := range []map[string]any{{}, {"action": "manage"}, {"action": "status", "extra": true}} {
+				if err := authkitcap.ValidateClaims(schema, claims); err == nil {
+					t.Fatalf("moderation claims %v accepted", claims)
+				}
+			}
 		}
 	}
 	// Returned contract copies can be mutated without changing package state.
@@ -98,12 +110,15 @@ func TestContractV2FourPurposesAndSchemas(t *testing.T) {
 	if _, ok := authcontract.Purpose("message_group_manage"); !ok {
 		t.Fatal("purpose lookup failed")
 	}
+	if _, ok := authcontract.Purpose("message_moderation"); !ok {
+		t.Fatal("moderation purpose lookup failed")
+	}
 	if authcontract.IsPurpose("message_unknown") {
 		t.Fatal("unknown purpose reported valid")
 	}
 	var decoded map[string]any
 	raw, _ := json.Marshal(authcontract.Contract())
-	if err := json.Unmarshal(raw, &decoded); err != nil || decoded["version"] != float64(2) {
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded["version"] != float64(3) {
 		t.Fatalf("contract JSON = %s, %v", raw, err)
 	}
 }

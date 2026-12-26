@@ -319,6 +319,8 @@ func Load(getenv func(string) string) (Config, error) {
 			"rate_limit_group_manage":               trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_GROUP_MANAGE"),
 			"rate_limit_group_send":                 trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_GROUP_SEND"),
 			"rate_limit_group_send_global":          trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_GROUP_SEND_GLOBAL"),
+			"rate_limit_moderation_write":           trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_MODERATION_WRITE"),
+			"moderation_history_retention_days":     trimmedEnv(getenv, "MESSAGE_MODERATION_HISTORY_RETENTION_DAYS"),
 		},
 	}, nil
 }

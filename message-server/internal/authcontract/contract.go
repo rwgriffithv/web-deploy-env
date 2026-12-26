@@ -11,7 +11,7 @@ import (
 
 const (
 	// Version is the wire version of the message capability contract.
-	Version = 2
+	Version = 3
 	// Audience is the JWT audience for every message capability.
 	Audience = "message"
 
@@ -19,6 +19,7 @@ const (
 	PurposeSend          = "message_send"
 	PurposeNotifications = "message_notifications"
 	PurposeGroupManage   = "message_group_manage"
+	PurposeModeration    = "message_moderation"
 
 	// MaxRecipients is the absolute schema bound for the unified send budget.
 	MaxRecipients = 1_000_000
@@ -54,6 +55,13 @@ const (
 		"properties": {
 			"scope": {"type": "string", "enum": ["owned"]},
 			"max_members": {"type": "integer", "minimum": 1, "maximum": 1000000}
+		}
+	}`
+
+	moderationSchema = `{
+		"required": ["action"],
+		"properties": {
+			"action": {"type": "string", "enum": ["status", "acknowledge"]}
 		}
 	}`
 )
@@ -99,6 +107,17 @@ var purposes = []contract.Purpose{
 		DefaultTTLSeconds:    900,
 		MaxTTLSeconds:        3600,
 		ClaimSchema:          json.RawMessage(groupManageSchema),
+		Revocable:            false,
+		RequireIntrospection: false,
+		MaxMintsPerMinute:    600,
+	},
+	{
+		Name:                 PurposeModeration,
+		Description:          "Read the subject's own moderation status and acknowledge the subject's own warnings.",
+		Audience:             Audience,
+		DefaultTTLSeconds:    600,
+		MaxTTLSeconds:        3600,
+		ClaimSchema:          json.RawMessage(moderationSchema),
 		Revocable:            false,
 		RequireIntrospection: false,
 		MaxMintsPerMinute:    600,

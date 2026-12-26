@@ -74,6 +74,8 @@ func TestDefaultsSeedsAndPersistence(t *testing.T) {
 		"rate_limit_group_manage":               60,
 		"rate_limit_group_send":                 30,
 		"rate_limit_group_send_global":          300,
+		"rate_limit_moderation_write":           60,
+		"moderation_history_retention_days":     365,
 	}
 	all := policy.All()
 	if len(all) != len(wantDefaults) {
