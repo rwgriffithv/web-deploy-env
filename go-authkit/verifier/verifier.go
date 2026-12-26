@@ -253,7 +253,7 @@ func (v *Verifier) issuer(ctx context.Context) (string, error) {
 	config, err := v.client.GetConfig(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			v.issuerRetryAt = now.Add(v.issuerRetryDelay)
+			v.issuerRetryAt = v.now().Add(v.issuerRetryDelay)
 		}
 		return "", ErrUnavailable
 	}

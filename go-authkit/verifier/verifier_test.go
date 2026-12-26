@@ -780,3 +780,87 @@ func TestVerifyIssuerCacheAndRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifyIssuerSlowFailureAnchorsRetryAtCompletion(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var clockMu sync.Mutex
+	currentTime := now
+	nowFunc := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentTime
+	}
+	setTime := func(value time.Time) {
+		clockMu.Lock()
+		currentTime = value
+		clockMu.Unlock()
+	}
+	pair := newKeyPair(t)
+	jwksRaw := jwksDocument(t, pair)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var configCalls atomic.Int64
+	var configFail atomic.Bool
+	configFail.Store(true)
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/config":
+			if configCalls.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			if configFail.Load() {
+				http.Error(w, "down", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer": server.URL, "jwksUrl": server.URL + "/jwks.json",
+			})
+		case "/jwks.json":
+			w.Header().Set("Cache-Control", "max-age=300")
+			_, _ = w.Write(jwksRaw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	v, err := verifier.New(verifier.Options{
+		Contract:         mediaContract(),
+		Audience:         "media",
+		AuthServiceURL:   server.URL,
+		JWKSURL:          server.URL + "/jwks.json",
+		HTTPClient:       server.Client(),
+		Now:              nowFunc,
+		IssuerRetryDelay: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := sign(t, pair, pair.kid, baseClaims(server.URL, "media", "media_read", now), "")
+	first := make(chan error, 1)
+	go func() {
+		_, err := v.Verify(context.Background(), token, "media_read")
+		first <- err
+	}()
+	<-started
+	setTime(now.Add(6 * time.Second))
+	close(release)
+	if err := <-first; err != verifier.ErrUnavailable {
+		t.Fatalf("first Verify err = %v, want ErrUnavailable", err)
+	}
+	if _, err := v.Verify(context.Background(), token, "media_read"); err != verifier.ErrUnavailable {
+		t.Fatalf("cooldown Verify err = %v, want ErrUnavailable", err)
+	}
+	if configCalls.Load() != 1 {
+		t.Fatalf("config fetches during cooldown = %d, want 1", configCalls.Load())
+	}
+	configFail.Store(false)
+	setTime(now.Add(11 * time.Second))
+	if _, err := v.Verify(context.Background(), token, "media_read"); err != nil {
+		t.Fatalf("after cooldown Verify: %v", err)
+	}
+	if configCalls.Load() != 2 {
+		t.Fatalf("config fetches after cooldown = %d, want 2", configCalls.Load())
+	}
+}
