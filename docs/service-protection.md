@@ -1,8 +1,9 @@
 # Service Protection
 
 This document owns the deployment's protection architecture: layer
-responsibilities, process-state assumptions, the shared limiter location, the
-per-service matrix, and the operator verification checklist.
+responsibilities, process-state assumptions, shared limiter and capability
+verification references, container resource-cap policy, per-service matrix, and
+operator verification checklist.
 
 Cross-service HTTP status/header semantics are owned by
 [Resource Protection Standards](../../agent-dev-env/rules/resource-protection-standards.md).
@@ -46,6 +47,46 @@ atomically combines subject rate, per-JTI lease budget, token expiry, and
 synthesis admission. The shared limiter owns bucket mechanics only; callers own
 key composition, policy, and live settings reads.
 
+## Shared capability verification
+
+Capability-gated services delegate issuer discovery, JWKS cache refresh and
+failure cooldown, purpose/identity/claim-schema validation, optional
+per-purpose introspection, and invalid-versus-unavailable classification to
+[`go-authkit/verifier`](../go-authkit/verifier/verifier.go). HTTP `Authorization`
+credentials use [`go-authkit/httpauth`](../go-authkit/httpauth/httpauth.go), and
+principal encoding follows [`go-authkit/capability`](../go-authkit/capability/identity.go).
+Services retain only their purpose allowlists, grant extraction, principal-kind
+policy, and route error envelopes. Verification fails closed: auth/JWKS/
+introspection outages map to the service's unavailable class with no
+`Retry-After`, and expired keys are never served. API, error-class, and test
+contracts live in [go-authkit.md](go-authkit.md); service docs own route
+envelopes.
+
+## Container resource caps
+
+Every long-running service in
+[`templates/docker-compose.yml`](../templates/docker-compose.yml) sets both
+`mem_limit` and `cpus` through the standard optional interpolation form
+`${<SERVICE>_MEM_LIMIT:-<default>}` and `${<SERVICE>_CPUS:-<default>}`: app,
+auth, media, message, speech, caddy, and tunnel. The one-shot `seed` job is
+excluded. Exact expressions and defaults live in the Compose template and are
+documented as optional commented keys in
+[`templates/.env.example`](../templates/.env.example); this runbook does not
+copy a second value table.
+
+Empty or unset keys use the template default; per-host tuning belongs in `.env`
+(or a shell override for one command). Compose owns value-syntax validation, so
+invalid values fail configuration/startup. The cap keys are never placed in a
+service runtime env file or forwarded into a container. Defaults derive from
+each service's default-concurrency envelope; raising a live concurrency,
+transform, upload, or password-work setting beyond that envelope (for example
+auth password slots, media transform/stream concurrency, or speech TTS
+concurrency/queue) requires reviewing and raising the matching `.env` cap.
+Enforcement is the container runtime's (OOM kill/throttling), so host
+verification must record effective runtime limits for both template defaults
+and an overridden `.env`, plus a default-concurrency load smoke; in-process
+tests do not prove container caps.
+
 ## Service matrix
 
 | Service | Exposure and protection | Published behavior and value owners |
@@ -87,5 +128,9 @@ key composition, policy, and live settings reads.
 - For edge routes, verify the service's own protection behavior separately
   from optional Cloudflare rules. Host checks cover real tunnel, edge, load,
   and resource-profile behavior that unit tests cannot prove locally.
+- For container caps, confirm `docker inspect` reports the expected effective
+  `mem_limit`/`cpus` for template defaults and for an overridden `.env` value
+  on every long-running service, then run the documented default-concurrency
+  host load smoke and review OOM/throttling evidence before tuning.
 - After changing settings definitions or seeds, keep the settings definitions,
   config env mapping, `.env.*.example` template, and service docs consistent.

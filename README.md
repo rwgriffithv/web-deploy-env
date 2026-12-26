@@ -91,11 +91,13 @@ published route classes and error contracts.
 Each project directory is one deployment. `deploy.sh` derives a
 deployment-scoped name and writes it to `.env`, so the Compose project, networks,
 containers, and images do not collide with another deployment on the same host.
-See [Deployment identity](docs/deployment-identity.md) for the derivation, the
-short hash, the design assumptions, and the direct-Compose-command contract. For
-the step-by-step procedure (second checkout, env copy, registry prefix, second
-tunnel, isolation checks), see
-[Multiple deployments on one host](docs/host-multi-deployment.md).
+Each deployment is a separate trust domain; within one deployment, auth clients
+and service-local scoping are not a security boundary between mutually
+untrusted applications. See [Deployment identity](docs/deployment-identity.md#trust-domain)
+for the derivation, the short hash, the trust-domain consequence, the design
+assumptions, and the direct-Compose-command contract. For the step-by-step
+procedure (second checkout, env copy, registry prefix, second tunnel, isolation
+checks), see [Multiple deployments on one host](docs/host-multi-deployment.md).
 
 ### Container Hardening
 
@@ -108,6 +110,10 @@ Every service in the compose template runs with:
 Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data/app}` (app), `${HOST_MEDIA_DATA_DIR:-./data/media}` (media service), `${HOST_AUTH_DATA_DIR:-./data/auth}` (auth service), `${HOST_SPEECH_DATA_DIR:-./data/speech}` (speech service), and `${HOST_MESSAGE_DATA_DIR:-./data/message}` (message service), owned by UID/GID 1000, with directories created mode `0770` and files `0660`. The auth signing key directory is the exception: it is `0700` with `0600` key files, because the service fails closed otherwise. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run. **Each service mounts only its own directory** (`/app/data/app`, `/app/data/media`, `/app/data/auth`, `/app/data/speech`, `/app/data/message` respectively) — there is no shared data volume: the app cannot see media/auth/speech/message files, and no service container can see the app's or another service's data. Services reach each other over the backend network only.
 
 Keep the five host data directories distinct. Each service expects its own directory; pointing two services at the same path (or at the `./data` root) is unsupported and can corrupt or overwrite another service's data. The data-directory validator refuses a project-local path outside a `./data/<service>` subdirectory, but it cannot detect collisions between separate absolute paths — keep those separate too.
+
+Runtime-created paths keep the same no-world-bit policy without migration logic: each Go service sets process umask `007` before database/storage/worker initialization, owned directories are created `0770` and owned files `0660` (service SQLite/WAL/SHM, tus upload, and variant outputs inherit the restrictive umask), and the app sets `process.umask(0o007)` before creating/opening its SQLite database. Auth signing keys remain `0700`/`0600`. The documented `0770`/`0660` policy trusts host GID 1000 group access; use container exec or sudo with other host UIDs rather than broadening modes. `bootstrap.sh` and `restore.sh` remain the owners for provisioning and re-applying `0770`/`0660` to existing host paths; application code performs no permission rewrite or migration.
+
+Every long-running service also has container memory/CPU caps through the standard optional Compose interpolation keys `<SERVICE>_MEM_LIMIT` and `<SERVICE>_CPUS` (`app`, `auth`, `media`, `message`, `speech`, `caddy`, and `tunnel`; the one-shot `seed` job is excluded). The template owns expressions and defaults, and [`templates/.env.example`](templates/.env.example) documents the optional keys; tune per host in `.env`. Raising a service's live concurrency, transform, upload, or password-work settings requires reviewing its cap; see [Service Protection](docs/service-protection.md#container-resource-caps).
 
 ### Data Initialization (Three Tiers)
 
@@ -535,12 +541,12 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 
 * **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across app, media, speech, message, auth, and Caddy).
 * **`docs/service-exposure.md`**: The deployment's service-exposure model (single source of truth for public, capability-gated, and backend-only APIs, their credentials, per-service rationale, and the review checklist).
-* **`docs/service-protection.md`**: The deployment's service-protection architecture (layer responsibilities, shared limiter, process-state reset assumptions, per-service protection matrix, and operator verification checklist).
+* **`docs/service-protection.md`**: The deployment's service-protection architecture (layer responsibilities, shared limiter and capability-verification references, container resource-cap standard, process-state reset assumptions, per-service protection matrix, and operator verification checklist).
 * **`docs/service-logging.md`**: Deployment wiring and concrete event names for the shared backend logging standards (service env files, remote-dev forwarding, retention, and HTTP/domain events).
 * **`docs/client-assets.md`**: Which services ship browser JavaScript, the per-service decision, and the test for adding another.
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
 * **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes, library layering, Compose identity, env initialization, and copy-vs-symlink.
-* **`docs/deployment-identity.md`**: Deployment name derivation, `.env` persistence, namespacing, assumptions, and direct Compose commands.
+* **`docs/deployment-identity.md`**: Deployment name derivation, one-deployment/one-trust-domain boundary, `.env` persistence, namespacing, assumptions, and direct Compose commands.
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.
 * **`docs/media-server.md`**: Media service API (including manifests), storage/schema layout, derivative processing, uploads, and private-media access.

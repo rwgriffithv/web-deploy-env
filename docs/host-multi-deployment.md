@@ -3,10 +3,13 @@
 Run more than one deployment on the same host without sharing Compose projects,
 networks, containers, deployment-scoped images, data, or tunnels.
 
-All steps run on the host machine, not inside a devcontainer. Each deployment is a
-separate directory with its own `DOMAIN`, `TUNNEL_TOKEN`, `data/`, and
-`backups/`; see [Deployment identity](deployment-identity.md) for the naming,
-isolation, and direct-Compose contract.
+Each deployment is a separate trust domain; service-local scoping inside one
+deployment is not a security boundary between mutually untrusted apps (see
+[Deployment identity](deployment-identity.md#trust-domain)). All steps run on
+the host machine, not inside a devcontainer. Each deployment is a separate
+directory with its own `DOMAIN`, `TUNNEL_TOKEN`, `data/`, and `backups/`; see
+[Deployment identity](deployment-identity.md) for the naming, isolation, and
+direct-Compose contract.
 
 ## Quick Start
 
@@ -207,6 +210,12 @@ Expected:
 - Seven containers per deployment, each labelled with its own deployment name.
 - Six networks total (three per deployment: `_frontend`, `_backend`, `_egress`).
 - Distinct `DEPLOYMENT_NAME` values.
+
+- **Two deployments are separate trust domains:** verify the distinct
+  `DEPLOYMENT_NAME` values, project/network sets, and tunnel tokens above. Data
+  isolation inside one deployment (for example `source_app` or media
+  namespaces) is not a security boundary between co-hosted apps; only separate
+  deployments provide that.
 
 Verify the registry prefix. Substitute your own prefix for `testreg`, or
 `local` if you skipped step 4:

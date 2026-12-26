@@ -47,6 +47,88 @@ expected_services="$(printf '%s\n' app auth caddy media message seed speech tunn
 [[ "$actual_services" == "$expected_services" ]] ||
     fail_test "unexpected Compose services: expected '${expected_services//$'\n'/ }', got '${actual_services//$'\n'/ }'"
 
+# A4-C container resource-cap standard: every long-running service block sets
+# both mem_limit and cpus through the service-prefixed optional interpolation
+# expressions; the one-shot seed job is excluded.
+service_block() {
+    local service="$1"
+    awk -v header="  ${service}:" '
+        $0 == header { inside = 1; next }
+        inside && /^  [a-zA-Z0-9_-]+:$/ { exit }
+        inside { print }
+    ' "$compose"
+}
+
+assert_service_caps() {
+    local service="$1" prefix="$2" mem="$3" cpu="$4" block
+    block="$(service_block "$service")"
+    [[ -n "$block" ]] || fail_test "Compose service block not found: ${service}"
+    [[ "$(grep -Ec '^[[:space:]]+mem_limit:' <<<"$block")" == "1" ]] ||
+        fail_test "${service} must set exactly one mem_limit"
+    [[ "$(grep -Ec '^[[:space:]]+cpus:' <<<"$block")" == "1" ]] ||
+        fail_test "${service} must set exactly one cpus"
+    grep -Fqx -- "    mem_limit: \"\${${prefix}_MEM_LIMIT:-${mem}}\"" <<<"$block" ||
+        fail_test "${service} mem_limit must be \"\${${prefix}_MEM_LIMIT:-${mem}}\""
+    grep -Fqx -- "    cpus: \"\${${prefix}_CPUS:-${cpu}}\"" <<<"$block" ||
+        fail_test "${service} cpus must be \"\${${prefix}_CPUS:-${cpu}}\""
+    [[ "$(grep -Fc -- "${prefix}_MEM_LIMIT" "$compose")" == "1" ]] ||
+        fail_test "${prefix}_MEM_LIMIT must appear only in the ${service} mem_limit expression"
+    [[ "$(grep -Fc -- "${prefix}_CPUS" "$compose")" == "1" ]] ||
+        fail_test "${prefix}_CPUS must appear only in the ${service} cpus expression"
+}
+
+assert_service_caps app APP 768m 1.0
+assert_service_caps auth AUTH 512m 1.0
+assert_service_caps media MEDIA 2g 2.0
+assert_service_caps message MESSAGE 512m 1.0
+assert_service_caps speech SPEECH 2g 2.0
+assert_service_caps caddy CADDY 256m 0.5
+assert_service_caps tunnel TUNNEL 256m 0.5
+
+seed_block="$(service_block seed)"
+if grep -Eq '^[[:space:]]+(mem_limit|cpus):' <<<"$seed_block"; then
+    fail_test "seed is a one-shot job and must not set container resource caps"
+fi
+
+capped_services="$(
+    while IFS= read -r service; do
+        [[ -n "$service" ]] || continue
+        block="$(service_block "$service")"
+        if grep -Eq '^[[:space:]]+(mem_limit|cpus):' <<<"$block"; then
+            printf '%s\n' "$service"
+        fi
+    done <<<"$actual_services" | sort
+)"
+expected_capped="$(printf '%s\n' app auth caddy media message speech tunnel | sort)"
+[[ "$capped_services" == "$expected_capped" ]] ||
+    fail_test "resource caps must be set for exactly the long-running services; got '${capped_services//$'\n'/ }'"
+
+# The optional cap keys are documented commented with the same defaults in
+# .env.example and nowhere in service runtime env templates.
+env_example="${ROOT}/templates/.env.example"
+while read -r prefix mem cpu; do
+    assert_grep "^# ${prefix}_MEM_LIMIT=${mem}$" "$env_example" "templates/.env.example (${prefix}_MEM_LIMIT)"
+    assert_grep "^# ${prefix}_CPUS=${cpu}$" "$env_example" "templates/.env.example (${prefix}_CPUS)"
+    if grep -Eq "^[[:space:]]*(export[[:space:]]+)?${prefix}_(MEM_LIMIT|CPUS)=" "$env_example"; then
+        fail_test "templates/.env.example must document ${prefix} cap keys as optional comments"
+    fi
+done <<'CAPS'
+APP 768m 1.0
+AUTH 512m 1.0
+MEDIA 2g 2.0
+MESSAGE 512m 1.0
+SPEECH 2g 2.0
+CADDY 256m 0.5
+TUNNEL 256m 0.5
+CAPS
+for example in "$ROOT"/templates/.env.*.example; do
+    [[ -f "$example" ]] || continue
+    [[ "$(basename "$example")" == ".env.example" ]] && continue
+    if grep -Eq '(APP|AUTH|MEDIA|MESSAGE|SPEECH|CADDY|TUNNEL)_(MEM_LIMIT|CPUS)=' "$example"; then
+        fail_test "$(basename "$example") must not document or assign Compose cap interpolation keys"
+    fi
+done
+
 # Message service wiring in Compose: build, own volume, own env file, backend
 # network plus message-only SMTP egress, auth dependency, healthcheck, and
 # explicit token forwarding; PUBLIC_ORIGIN is forwarded for verification-link

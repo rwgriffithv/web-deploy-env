@@ -5,6 +5,21 @@ writes it to `.env`, and uses it to namespace the Compose project, networks,
 containers, and built images so a host can run several deployments without
 collisions.
 
+## Trust domain
+
+One deployment is one trust domain. It is not a security boundary between
+mutually untrusted applications: a deployment's auth service supports its
+configured clients and minter set, and co-hosted services scope data and
+operations to verified clients, users, or content protection within that same
+domain. Media namespaces/references, message `source_app` scoping and
+`auth_sub`-keyed notification data, and speech's single-tenant endpoints are
+workload scoping inside the deployment, not tenant isolation.
+
+Run separate deployments (separate project directory, `DOMAIN`/tunnel, auth
+data, service data, and backups) when applications must not trust each other.
+The namespacing and isolation below apply to those separate deployments; see
+[Multiple deployments on one host](host-multi-deployment.md).
+
 ## Derivation
 
 ```text

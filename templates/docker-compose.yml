@@ -45,6 +45,8 @@ services:
       - APP_PROD_BASE_IMAGE=${APP_PROD_BASE_IMAGE:-web-deploy-ts-base:latest}
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-app:latest"
     restart: unless-stopped
+    mem_limit: "${APP_MEM_LIMIT:-768m}"
+    cpus: "${APP_CPUS:-1.0}"
     logging: *default-logging
     labels:
       <<: *deployment-labels
@@ -166,6 +168,8 @@ services:
         - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-media:latest"
     restart: unless-stopped
+    mem_limit: "${MEDIA_MEM_LIMIT:-2g}"
+    cpus: "${MEDIA_CPUS:-2.0}"
     logging: *default-logging
     labels:
       <<: *deployment-labels
@@ -216,6 +220,8 @@ services:
         - SERVICE_DIR=message-server
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-message:latest"
     restart: unless-stopped
+    mem_limit: "${MESSAGE_MEM_LIMIT:-512m}"
+    cpus: "${MESSAGE_CPUS:-1.0}"
     # HTTP drain (10 s) + worker wait (40 s) + maintenance stop (5 s).
     stop_grace_period: 60s
     logging: *default-logging
@@ -272,6 +278,8 @@ services:
         - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-speech:latest"
     restart: unless-stopped
+    mem_limit: "${SPEECH_MEM_LIMIT:-2g}"
+    cpus: "${SPEECH_CPUS:-2.0}"
     logging: *default-logging
     labels:
       <<: *deployment-labels
@@ -309,10 +317,6 @@ services:
       retries: 3
       # Native model load/warm-up is slower than the Go-only services.
       start_period: 90s
-    # G2-accepted complete-service profile; retune only with host-smoke
-    # evidence.
-    mem_limit: 2g
-    cpus: 2.0
 
   # The Auth Server (identity only; apps own roles/permissions)
   auth:
@@ -324,6 +328,8 @@ services:
         - SERVICE_DIR=auth-server
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-auth:latest"
     restart: unless-stopped
+    mem_limit: "${AUTH_MEM_LIMIT:-512m}"
+    cpus: "${AUTH_CPUS:-1.0}"
     logging: *default-logging
     labels:
       <<: *deployment-labels
@@ -360,6 +366,8 @@ services:
   caddy:
     image: caddy:2.11.9-alpine
     restart: unless-stopped
+    mem_limit: "${CADDY_MEM_LIMIT:-256m}"
+    cpus: "${CADDY_CPUS:-0.5}"
     logging: *default-logging
     labels:
       <<: *deployment-labels
@@ -411,6 +419,8 @@ services:
   tunnel:
     image: cloudflare/cloudflared:2026.12.0
     restart: unless-stopped
+    mem_limit: "${TUNNEL_MEM_LIMIT:-256m}"
+    cpus: "${TUNNEL_CPUS:-0.5}"
     logging: *default-logging
     labels:
       <<: *deployment-labels
