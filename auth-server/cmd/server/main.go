@@ -41,6 +41,7 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck(cfg.Port))
 	}
+	syscall.Umask(0o007)
 	if cfg.APIToken == "" {
 		fmt.Fprintln(os.Stderr, "auth-server: AUTH_API_TOKEN is not set; management API is disabled")
 	}

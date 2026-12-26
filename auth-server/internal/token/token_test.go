@@ -29,12 +29,3 @@ func TestUUIDFormat(t *testing.T) {
 		t.Fatal("NewUUID must produce an RFC 4122 v4 UUID")
 	}
 }
-
-func TestSafeEqual(t *testing.T) {
-	if !SafeEqual("abc", "abc") {
-		t.Fatal("equal strings")
-	}
-	if SafeEqual("abc", "abd") || SafeEqual("abc", "abcd") || SafeEqual("", "abc") {
-		t.Fatal("different strings")
-	}
-}

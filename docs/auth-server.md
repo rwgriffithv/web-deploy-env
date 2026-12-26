@@ -109,6 +109,11 @@ auth/
 
 - `db/auth.db` uses WAL. All timestamps are integer Unix seconds; the HTTP
   boundary maps identity/audit/account-token timestamps to ISO-8601.
+- Service startup sets process umask `007` before opening storage. The database
+  parent directory is created `0770`, and owned database/WAL/SHM files follow
+  the `0660` no-world-bit policy in the [repository README](../README.md);
+  existing host files are normalized by `bootstrap.sh`/restore, not by app
+  migration.
 - The key directory is mode `0700`; private key files and metadata are `0600`.
   Startup validates the canonical metadata/thumbprint/file matrix described in
   [Key management](#key-management) and fails closed rather than generating a
@@ -183,6 +188,20 @@ There is no `AUTH_SIGNING_SECRET` and no refresh setting.
   never trusted. See [client-ip.md](client-ip.md).
 - Management credentials have no user identity. Audit events describe the actor
   in metadata (`self`, `admin`, `system`), never by pretending it is a `sub`.
+- All `Authorization` headers use the shared
+  [`go-authkit/httpauth`](go-authkit.md#httpauth) parser: one field value,
+  case-insensitive scheme, ASCII SP/HTAB OWS trimming, and one non-empty
+  visible-ASCII credential. Duplicate or malformed headers are refused;
+  secrets are compared with the shared constant-time comparison. Management,
+  service-introspection, and capability-mint routes return `401 unauthorized`;
+  session routes return `401 invalid_session`; logout treats a non-matching or
+  malformed credential like an absent one.
+- Capability principals follow the shared
+  [`go-authkit/capability`](go-authkit.md#capability) identity rules: minting
+  constructs `user:<sub>` (with session id) or `client:<clientId>` (without
+  session id) through the shared constructors, and capability introspection
+  rejects pair mismatches or invisible/overlong identity claims as
+  `{"active": false}`. Shared service verifiers enforce the same invariant.
 
 ## Sessions and self-service API
 
@@ -446,8 +465,10 @@ JOSE header: `alg="EdDSA"`, `kid`, `typ="cap+jwt"`.
 - `sub` is `user:<sub>` for session-initiated capabilities and
   `client:<clientId>` for service-initiated capabilities. Callers cannot
   override it.
-- `sid` is present only for session-initiated capabilities. Introspection
-  checks that the session is still live.
+- `sid` is present only for session-initiated capabilities. The `user:`/`sid`
+  and `client:`/empty-`sid` pairing and visible `client_id`/`jti` bounds are
+  enforced by auth introspection and every shared service verifier. Introspection
+  also checks that the session is still live.
 - Custom claims live under `claims`. Reserved names cannot be overridden, and
   unknown claims are rejected.
 
@@ -493,11 +514,13 @@ Authorization: Bearer <verifier service client secret>
 ```
 
 The verifier client must have `can_introspect`. The service validates the
-signature/issuer/audience/use/time window, the session when `sid` is present,
-the revocation denylist, and that the token's purpose still exists and is
-enabled. When `purpose` is supplied, the token's purpose must match; omit it
-only when any purpose for that audience is acceptable. Invalid tokens return
-`{"active": false}`. Active responses include the claims payload.
+signature/issuer/audience/use/time window, principal identity pairing and
+visible bounds, the session when `sid` is present, the revocation denylist,
+and that the token's purpose still exists and is enabled. When `purpose` is
+supplied, the token's purpose must match; omit it only when any purpose for
+that audience is acceptable. Invalid tokens return `{"active": false}`. Active
+responses include the claims payload. Service-side local verification uses the
+shared [`go-authkit/verifier`](go-authkit.md#verifier) contract.
 
 Revocation: short TTL is the primary control. Revoked `jti` values are stored
 for every verified capability and checked on introspection; a row for a

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -21,6 +22,22 @@ func openTest(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	return s
+}
+
+func TestOpenCreatesPrivateParentDirectory(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "nested", "db", "auth.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	info, err := os.Stat(filepath.Dir(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm&0o007 != 0 {
+		t.Fatalf("db parent directory mode = %#o, has world bits", perm)
+	}
 }
 
 func seedUser(t *testing.T, s *Store, username string) *UserRecord {

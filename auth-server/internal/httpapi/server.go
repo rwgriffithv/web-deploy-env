@@ -28,6 +28,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/token"
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/httpauth"
 	"github.com/rwgriffithv/web-deploy-env/go-authkit/ratelimit"
 )
 
@@ -183,8 +184,8 @@ func (s *Server) requireAPIToken(r *http.Request) error {
 	if s.cfg.APIToken == "" {
 		return apierr.New(503, "api_token_not_configured")
 	}
-	header := access.BearerToken(r.Header.Get("Authorization"))
-	if header == "" || !token.SafeEqual(header, s.cfg.APIToken) {
+	raw, result := httpauth.ParseAuthorization(r.Header, "Bearer")
+	if result != httpauth.OK || !httpauth.EqualSecret(raw, s.cfg.APIToken) {
 		return apierr.New(401, "unauthorized")
 	}
 	return nil
@@ -193,8 +194,8 @@ func (s *Server) requireAPIToken(r *http.Request) error {
 // requireServiceClient authenticates a service client secret. The introspect
 // flag additionally requires the read-only verifier role.
 func (s *Server) requireServiceClient(r *http.Request, introspect bool) (*store.Client, error) {
-	raw := access.BearerToken(r.Header.Get("Authorization"))
-	if raw == "" {
+	raw, result := httpauth.ParseAuthorization(r.Header, "Bearer")
+	if result != httpauth.OK {
 		return nil, apierr.New(401, "unauthorized")
 	}
 	client, err := s.db.ResolveClientSecret(r.Context(), token.HashOpaque(raw), time.Now().Unix())
@@ -211,9 +212,13 @@ func (s *Server) requireServiceClient(r *http.Request, introspect bool) (*store.
 }
 
 func (s *Server) requireSession(r *http.Request) (*access.Session, error) {
+	raw, result := httpauth.ParseAuthorization(r.Header, "Bearer")
+	if result != httpauth.OK {
+		raw = ""
+	}
 	session, err := access.ResolveSession(
 		r.Context(), s.db, s.settings,
-		access.BearerToken(r.Header.Get("Authorization")), time.Now(),
+		raw, time.Now(),
 	)
 	if errors.Is(err, access.ErrInvalidSession) {
 		return nil, apierr.New(401, "invalid_session")

@@ -4,7 +4,6 @@
 package token
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,14 +13,6 @@ import (
 
 func encode(value []byte) string {
 	return base64.RawURLEncoding.EncodeToString(value)
-}
-
-// SafeEqual compares two strings in constant time, refusing length mismatches.
-func SafeEqual(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	return hmac.Equal([]byte(a), []byte(b))
 }
 
 // NewUUID returns a random RFC 4122 v4 UUID.

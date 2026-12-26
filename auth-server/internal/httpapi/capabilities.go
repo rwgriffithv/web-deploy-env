@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/token"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/validate"
+	authkitcap "github.com/rwgriffithv/web-deploy-env/go-authkit/capability"
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/httpauth"
 )
 
 func (s *Server) listPurposes(w http.ResponseWriter, r *http.Request) error {
@@ -306,8 +309,8 @@ func (s *Server) mintCapability(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) capabilityPrincipal(r *http.Request, purpose string) (clientID, subject, sessionID string, service bool, err error) {
-	raw := access.BearerToken(r.Header.Get("Authorization"))
-	if raw == "" {
+	raw, result := httpauth.ParseAuthorization(r.Header, "Bearer")
+	if result != httpauth.OK {
 		return "", "", "", false, apierr.New(401, "unauthorized")
 	}
 	now := time.Now()
@@ -316,7 +319,11 @@ func (s *Server) capabilityPrincipal(r *http.Request, purpose string) (clientID,
 		return "", "", "", false, lookupErr
 	}
 	if client != nil && client.Kind == "service" {
-		return client.ClientID, "client:" + client.ClientID, "", true, nil
+		subject, err := authkitcap.ClientSubject(client.ClientID)
+		if err != nil {
+			return "", "", "", false, fmt.Errorf("construct client principal: %w", err)
+		}
+		return client.ClientID, subject, "", true, nil
 	}
 	session, sessionErr := access.ResolveSession(r.Context(), s.db, s.settings, raw, now)
 	if errors.Is(sessionErr, access.ErrInvalidSession) {
@@ -328,7 +335,11 @@ func (s *Server) capabilityPrincipal(r *http.Request, purpose string) (clientID,
 	if session.Client.Kind != "first_party" {
 		return "", "", "", false, apierr.New(401, "invalid_session")
 	}
-	return session.Client.ClientID, "user:" + session.User.Sub, session.Record.ID, false, nil
+	subject, err = authkitcap.UserSubject(session.User.Sub)
+	if err != nil {
+		return "", "", "", false, fmt.Errorf("construct user principal: %w", err)
+	}
+	return session.Client.ClientID, subject, session.Record.ID, false, nil
 }
 
 func (s *Server) introspectCapability(w http.ResponseWriter, r *http.Request) error {
@@ -366,6 +377,11 @@ func (s *Server) introspectCapability(w http.ResponseWriter, r *http.Request) er
 	claims, err := capability.Verify(s.keys, raw, s.issuer(), audience, purpose,
 		now, int64(s.settings.Get("clock_skew_seconds")))
 	if err != nil {
+		s.writeJSON(w, 200, capabilityIntrospectResponse{Active: false})
+		return nil
+	}
+	if _, err := authkitcap.ValidatePrincipal(claims.Subject, claims.SessionID); err != nil ||
+		!authkitcap.ValidVisible(claims.ClientID) || !authkitcap.ValidVisible(claims.JTI) {
 		s.writeJSON(w, 200, capabilityIntrospectResponse{Active: false})
 		return nil
 	}

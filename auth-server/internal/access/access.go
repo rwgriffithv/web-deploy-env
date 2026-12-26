@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -302,14 +301,4 @@ func ResolveAccountToken(
 		return "", nil, apierr.New(401, "invalid_token")
 	}
 	return row.Jti, user, nil
-}
-
-var bearerPattern = regexp.MustCompile(`(?i)^Bearer\s+(.+)$`)
-
-func BearerToken(header string) string {
-	match := bearerPattern.FindStringSubmatch(header)
-	if match == nil {
-		return ""
-	}
-	return match[1]
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/password"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/auth-server/internal/validate"
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/httpauth"
 )
 
 var dummyPasswordHash = func() string {
@@ -160,8 +161,8 @@ func (s *Server) currentSession(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) error {
-	raw := access.BearerToken(r.Header.Get("Authorization"))
-	if raw != "" {
+	raw, result := httpauth.ParseAuthorization(r.Header, "Bearer")
+	if result == httpauth.OK {
 		session, err := access.ResolveSession(r.Context(), s.db, s.settings, raw, time.Now())
 		if err != nil && !errors.Is(err, access.ErrInvalidSession) {
 			return err
