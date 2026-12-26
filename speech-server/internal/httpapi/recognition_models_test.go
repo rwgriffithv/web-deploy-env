@@ -100,6 +100,7 @@ func newModelEnv(t *testing.T) *modelEnv {
 		Store:    db,
 		Settings: policy,
 		Profiles: profileService,
+		Contract: authcontract.ReleaseContract(),
 		Verifier: harness.Verifier,
 		Engine:   engine,
 		Manager:  manager,

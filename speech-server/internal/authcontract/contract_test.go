@@ -44,6 +44,25 @@ func TestPurposeExposure(t *testing.T) {
 	}
 }
 
+func TestExposedContractSelection(t *testing.T) {
+	release := ExposedContract(true)
+	if release.Version != Version || release.Audience != Audience || len(release.Purposes) != 4 {
+		t.Fatalf("release exposed contract = %+v", release)
+	}
+	if release.Purposes[3].Name != PurposeTTS {
+		t.Fatalf("release exposed purposes = %+v", release.Purposes)
+	}
+	recognition := ExposedContract(false)
+	if recognition.Version != Version || recognition.Audience != Audience || len(recognition.Purposes) != 3 {
+		t.Fatalf("recognition exposed contract = %+v", recognition)
+	}
+	for _, purpose := range recognition.Purposes {
+		if purpose.Name == PurposeTTS {
+			t.Fatal("recognition exposed contract contains speech_tts")
+		}
+	}
+}
+
 func TestPurposeDefinitions(t *testing.T) {
 	for _, name := range ReleasePurposes() {
 		purpose, ok := Purpose(name)

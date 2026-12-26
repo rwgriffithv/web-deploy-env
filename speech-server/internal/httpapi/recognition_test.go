@@ -63,6 +63,7 @@ func newRecognitionTestServer(t *testing.T, withRecognitionDeps bool) *recogniti
 		Store:    db,
 		Settings: policy,
 		Profiles: profileService,
+		Contract: authcontract.ReleaseContract(),
 	}
 	if withRecognitionDeps {
 		manager, err := session.NewManager(policy)

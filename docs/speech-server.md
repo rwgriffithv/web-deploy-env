@@ -83,8 +83,14 @@ public peer are never trusted (`speech-server/internal/httpapi/client_ip.go`).
 ## Capability contract
 
 Auth owns identities and signing keys; this service verifies auth-issued
-capabilities through JWKS. The contract is code-owned and registered in auth by
-the parent app's one-shot seed.
+capabilities through the shared [`go-authkit/verifier`](go-authkit.md)
+pipeline. Speech owns only its purpose allowlists, grant extraction, and route
+error mappings. The contract is code-owned
+([`speech-server/internal/authcontract`](../speech-server/internal/authcontract/contract.go)),
+versioned `1` with audience `speech`, and registered in auth by the parent
+app's one-shot seed. Startup computes one exposed contract value after TTS
+engine loading and passes that same value to the verifier and HTTP server; the
+verifier audience is the explicit `SPEECH_AUTH_AUDIENCE` setting.
 
 | Purpose | Use | Claims |
 |---|---|---|
@@ -95,9 +101,11 @@ the parent app's one-shot seed.
 
 All purposes use audience `speech`, a default TTL of 600 seconds, a maximum TTL
 of 3600 seconds, `revocable: false`, `requireIntrospection: false`, and a
-120-mints-per-minute bound. A build without the TTS engine exposes only
-`speech_stt`, `speech_interrupt`, and `speech_phrases`; the release image
-exposes all four.
+120-mints-per-minute bound. A recognition-only process without the TTS engine
+exposes and verifies only `speech_stt`, `speech_interrupt`, and
+`speech_phrases`; its verifier rejects `speech_tts` at verification rather than
+merely disabling the synthesis route. The release image exposes all four and
+retains the fatal TTS model-load failure (no degraded runtime mode).
 
 Recognition capabilities are session-minted: they must carry a non-empty `sid`
 and a `user:` subject. Service-minted capabilities (empty `sid`, `client:`
@@ -424,7 +432,12 @@ matching, replacement, action mapping, or command grammar is provided.
 ## Management API
 
 All management endpoints require `Authorization: Bearer $SPEECH_API_TOKEN`
-(constant-time compare). If the token is unset, they return 503.
+(constant-time compare). If the token is unset, they return 503. Management
+and synthesis HTTP bearer credentials use shared `go-authkit/httpauth` parsing:
+one `Authorization` field value, ASCII SP/HTAB OWS, case-insensitive `Bearer`
+scheme, and a visible-ASCII credential; malformed or missing credentials map
+to each route's existing `401 unauthorized` response. WebSocket `bearer.<jwt>`
+subprotocol parsing remains speech-owned. See [go-authkit.md](go-authkit.md).
 
 | Method | Path |
 |---|---|
@@ -554,6 +567,11 @@ The database at `SPEECH_DB_PATH` stores settings and phrase profiles only. It
 contains no audio, transcripts, TTS input text, sessions, or users. Speech
 counters are in memory and reset on restart. `SPEECH_DB_PATH` must be inside
 `SPEECH_DATA_DIR`; the data directory is writable only for the config volume.
+Service startup sets process umask `007` before opening storage; the database
+parent directory is created `0770`, and SQLite `speech.db`/`-wal`/`-shm` files
+inherit the umask with no world bits. Host data directories and files are
+provisioned `0770`/`0660` by `bootstrap.sh` and restore; see the
+[repository README](../README.md) for the runtime permission policy.
 
 Models are baked into the image at build time from pinned URLs and SHA-256
 values in `models.lock`. The image fetches ASR and TTS; the running service
@@ -588,8 +606,11 @@ channel is bounded; a full queue closes with `queue_overflow` rather than
 growing without limit. One reader parses frames and pushes ordered events; one
 decoder consumes them, so mode changes and audio stay ordered.
 
-The Compose template applies the G2-accepted complete-service resource profile
-(`mem_limit: 2g`, `cpus: 2.0`); retune only with fresh host-smoke evidence.
+The Compose template owns speech's resource-cap expressions and defaults, and
+`templates/.env.example` documents the optional `SPEECH_MEM_LIMIT`/`SPEECH_CPUS`
+interpolation keys for per-host tuning; see
+[Service Protection](service-protection.md) and retune only with fresh
+host-smoke evidence.
 
 ## Host smoke (G1)
 
@@ -722,9 +743,10 @@ for _ in $(seq 1 6); do
 done
 ```
 
-The accepted profile is 2 GB memory and 2 CPU for the complete service; record
-the peak and compare it with G1. The smoke client's `bytesOut`/`bytesIn` supply
-the per-session bandwidth baseline.
+The accepted profile is the deployment's effective speech `mem_limit`/`cpus`
+cap from the Compose template (or its `.env` override); record the peak and
+compare it with G1. The smoke client's `bytesOut`/`bytesIn` supply the
+per-session bandwidth baseline.
 
 The speech data directory must contain only the config database and its SQLite
 sidecars, and logs must contain no transcript, phrase, confirmation
@@ -767,7 +789,7 @@ the deployment root, then record the output with the release evidence.
 | 4 | 1000- and 4000-character requests | Generation completes within 120 s; full playback matches the decoded duration; the last frame is not truncated; the operator listens to the 1000-character case. |
 | 5 | Cancel mid-stream, then retry | The server stops generation, no text appears in logs, no partial file exists, and the retry succeeds. |
 | 6 | Three concurrent requests, then a fourth; exceed the per-subject rate | First admitted, second and third queued, fourth `tts_busy` with `Retry-After: 1`; the subject rate returns `429 rate_limited` with computed `Retry-After`; no overlapping synthesis. |
-| 7 | Four separate recognition sessions plus a 1000-character TTS request | All sessions stay open with no close error codes; CPU <= 2.0 cores; memory <= 2 GiB; TTS and recognition remain responsive. |
+| 7 | Four separate recognition sessions plus a 1000-character TTS request | All sessions stay open with no close error codes; CPU and memory stay within the effective speech `cpus`/`mem_limit` caps; TTS and recognition remain responsive. |
 | 8 | Stream through Caddy and Cloudflare | First audio is not buffered until completion; compression is off for `/speech/*`; `no-store` survives the edge. |
 | 9 | No persistence | `data/speech` contains only the config DB plus WAL/SHM; no audio, transcript, or TTS text in the volume or logs. |
 | 10 | Backup/restore and redeploy | The config DB integrity check passes; contracts remain compatible; TTS health and a post-restore synthesis succeed. |
@@ -795,6 +817,11 @@ has only one active mode/ASR stream at a time.
   The service prevents concurrent JTI use but does not revoke already-minted
   capabilities on logout; short TTLs, TLS, origin checks, and per-JTI limits
   bound exposure.
+- **Trust boundary:** one deployment is one trust domain. Speech remains a
+  generic single-deployment service with no public multi-tenant API and no
+  per-user store; that single-tenant boundary is the deployment boundary, not
+  isolation between mutually untrusted apps co-hosted in one deployment. Use
+  separate deployments for that; see [Deployment Identity](deployment-identity.md).
 - `CF-Connecting-IP` is used only for edge per-IP flood buckets, resolved as
   documented in [client-ip.md](client-ip.md). It is never used for identity;
   capability/session claims remain the authorization authority. Client-supplied

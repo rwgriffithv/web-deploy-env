@@ -1,31 +1,20 @@
-// Package authcap is speech's capability verifier. It adapts the shared
-// authkit JWT/JWKS/capability primitives to the speech service: issuer
-// discovery, local verification, and typed recognition/synthesis grants. It
-// never signs tokens and never stores private keys.
+// Package authcap is speech's capability verifier wrapper. It delegates the
+// shared verification pipeline to go-authkit/verifier and retains only speech's
+// purpose allowlists, grant extraction, and error envelopes. It never signs
+// tokens and never stores private keys.
 package authcap
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
-	"sync"
 	"time"
 
-	authkitcap "github.com/rwgriffithv/web-deploy-env/go-authkit/capability"
-	authkitclient "github.com/rwgriffithv/web-deploy-env/go-authkit/client"
-	authkitjwks "github.com/rwgriffithv/web-deploy-env/go-authkit/jwks"
+	authkitcontract "github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
+	authkitverifier "github.com/rwgriffithv/web-deploy-env/go-authkit/verifier"
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
-)
-
-const (
-	maxTokenBytes     = 8192
-	issuerRetryDelay  = 5 * time.Second
-	maxIdentityLength = 128
 )
 
 var (
@@ -38,27 +27,51 @@ var (
 	ErrUnavailable = errors.New("auth unavailable")
 )
 
-// Options configures the verifier. URLs are validated by config.Load; New
-// validates the required values again so direct construction stays safe.
+// Options configures the verifier. Config.Load validates URL syntax; New
+// delegates required-value, contract, schema, skew, and identity validation to
+// the shared verifier. Contract and Audience are explicit so the accepted
+// purposes and audience match this process's exposed deployment contract.
 type Options struct {
+	Contract       authkitcontract.Contract
 	AuthServiceURL string
 	JWKSURL        string
 	Audience       string
 	ClockSkew      time.Duration
 	HTTPClient     *http.Client
+	Now            func() time.Time
 }
 
 // Verifier verifies capability JWTs for the speech service.
 type Verifier struct {
-	client   *authkitclient.Client
-	keys     *authkitjwks.Cache
-	audience string
-	skew     int64
-	schemas  map[string]*authkitcap.Schema
+	verifier *authkitverifier.Verifier
+}
 
-	issuerMu      sync.Mutex
-	issuerValue   string
-	issuerRetryAt time.Time
+// New builds a verifier. It performs no network I/O; issuer discovery and key
+// loading happen lazily on the first capability request.
+func New(options Options) (*Verifier, error) {
+	inner, err := authkitverifier.New(authkitverifier.Options{
+		Contract:       options.Contract,
+		Audience:       options.Audience,
+		AuthServiceURL: options.AuthServiceURL,
+		JWKSURL:        options.JWKSURL,
+		ClockSkew:      options.ClockSkew,
+		HTTPClient:     options.HTTPClient,
+		Now:            options.Now,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Verifier{verifier: inner}, nil
+}
+
+func mapVerifyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, authkitverifier.ErrUnavailable) {
+		return ErrUnavailable
+	}
+	return ErrInvalid
 }
 
 // StreamGrant is a verified recognition capability (speech_stt,
@@ -95,194 +108,34 @@ type SynthesisGrant struct {
 // SessionMinted reports whether the grant came from a signed-in session.
 func (g *SynthesisGrant) SessionMinted() bool { return g.SessionID != "" }
 
-// New builds a verifier. It performs no network I/O; issuer discovery and key
-// loading happen lazily on the first capability request.
-func New(options Options) (*Verifier, error) {
-	if options.AuthServiceURL == "" {
-		return nil, errors.New("auth service URL is required")
-	}
-	if options.JWKSURL == "" {
-		return nil, errors.New("auth JWKS URL is required")
-	}
-	if options.Audience == "" {
-		return nil, errors.New("auth audience is required")
-	}
-	if options.ClockSkew < 0 {
-		return nil, errors.New("clock skew must not be negative")
-	}
-	httpClient := options.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
-	}
-	contract := authcontract.ReleaseContract()
-	if err := contract.Validate(); err != nil {
-		return nil, err
-	}
-	schemas := make(map[string]*authkitcap.Schema, len(contract.Purposes))
-	for _, purpose := range contract.Purposes {
-		schema, err := authkitcap.ParseSchema(string(purpose.ClaimSchema))
-		if err != nil {
-			return nil, err
-		}
-		schemas[purpose.Name] = schema
-	}
-	authClient := authkitclient.New(options.AuthServiceURL, "")
-	authClient.HTTP = httpClient
-	return &Verifier{
-		client:   authClient,
-		keys:     authkitjwks.NewCache(options.JWKSURL, authkitjwks.WithHTTPClient(httpClient)),
-		audience: options.Audience,
-		skew:     int64(options.ClockSkew / time.Second),
-		schemas:  schemas,
-	}, nil
-}
-
-// VerifyStream verifies a recognition capability. The unverified purpose field
-// only selects the expected purpose; the signature and every claim are still
-// verified against it.
+// VerifyStream verifies a recognition capability against the configured
+// contract and speech's stream purpose allowlist.
 func (v *Verifier) VerifyStream(ctx context.Context, token string) (*StreamGrant, error) {
-	purpose, err := peekPurpose(token)
-	if err != nil || !authcontract.IsStreamPurpose(purpose) {
+	claims, err := v.verifier.Verify(ctx, token,
+		authcontract.PurposeSTT,
+		authcontract.PurposeInterrupt,
+		authcontract.PurposePhrases,
+	)
+	if err != nil {
+		return nil, mapVerifyError(err)
+	}
+	if claims == nil || !authcontract.IsStreamPurpose(claims.Purpose) {
 		return nil, ErrInvalid
 	}
-	claims, err := v.verify(ctx, purpose, token)
-	if err != nil {
-		return nil, err
-	}
-	return streamGrant(claims, purpose)
+	return streamGrant(claims, claims.Purpose)
 }
 
-// VerifySynthesis verifies a speech_tts capability.
+// VerifySynthesis verifies a speech_tts capability against the configured
+// contract.
 func (v *Verifier) VerifySynthesis(ctx context.Context, token string) (*SynthesisGrant, error) {
-	purpose, err := peekPurpose(token)
-	if err != nil || !authcontract.IsSynthesisPurpose(purpose) {
-		return nil, ErrInvalid
-	}
-	claims, err := v.verify(ctx, purpose, token)
+	claims, err := v.verifier.Verify(ctx, token, authcontract.PurposeTTS)
 	if err != nil {
-		return nil, err
+		return nil, mapVerifyError(err)
+	}
+	if claims == nil || claims.Purpose != authcontract.PurposeTTS {
+		return nil, ErrInvalid
 	}
 	return synthesisGrant(claims)
-}
-
-func (v *Verifier) verify(ctx context.Context, purpose, token string) (*authkitjwt.Claims, error) {
-	schema, ok := v.schemas[purpose]
-	if !ok {
-		return nil, ErrInvalid
-	}
-	issuer, err := v.issuer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	claims, err := v.verifyLocal(ctx, issuer, purpose, token)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateIdentity(claims); err != nil {
-		return nil, ErrInvalid
-	}
-	if err := authkitcap.ValidateClaims(schema, claims.Claims); err != nil {
-		return nil, ErrInvalid
-	}
-	return claims, nil
-}
-
-func (v *Verifier) verifyLocal(ctx context.Context, issuer, purpose, token string) (*authkitjwt.Claims, error) {
-	if err := v.keys.Ensure(ctx); err != nil {
-		return nil, ErrUnavailable
-	}
-	options := authkitjwt.VerifyOptions{
-		Issuer:   issuer,
-		Audience: v.audience,
-		Purpose:  purpose,
-		TokenUse: "capability",
-		Typ:      "cap+jwt",
-		Leeway:   v.skew,
-		Now:      time.Now(),
-	}
-	claims, err := authkitjwt.Verify(v.keys, token, options)
-	if errors.Is(err, authkitjwt.ErrUnknownKID) {
-		if refreshErr := v.keys.Refresh(ctx, true); refreshErr != nil {
-			if errors.Is(refreshErr, authkitjwks.ErrRefreshCooldown) {
-				return nil, ErrInvalid
-			}
-			return nil, ErrUnavailable
-		}
-		claims, err = authkitjwt.Verify(v.keys, token, options)
-	}
-	if err != nil {
-		return nil, ErrInvalid
-	}
-	return claims, nil
-}
-
-func (v *Verifier) issuer(ctx context.Context) (string, error) {
-	v.issuerMu.Lock()
-	defer v.issuerMu.Unlock()
-	if v.issuerValue != "" {
-		return v.issuerValue, nil
-	}
-	now := time.Now()
-	if now.Before(v.issuerRetryAt) {
-		return "", ErrUnavailable
-	}
-	config, err := v.client.GetConfig(ctx)
-	if err != nil {
-		v.issuerRetryAt = now.Add(issuerRetryDelay)
-		return "", ErrUnavailable
-	}
-	v.issuerValue = config.Issuer
-	return v.issuerValue, nil
-}
-
-// validateIdentity enforces the shared identity rules and the mint-principal
-// invariant: a session-minted capability has a non-empty sid and a user:
-// subject, while a service-minted capability has an empty sid and a client:
-// subject. v1 endpoints reject service-minted capabilities by requiring a
-// non-empty sid.
-func validateIdentity(claims *authkitjwt.Claims) error {
-	if claims == nil || len(claims.Subject) > maxIdentityLength ||
-		(!strings.HasPrefix(claims.Subject, "user:") && !strings.HasPrefix(claims.Subject, "client:")) {
-		return ErrInvalid
-	}
-	if claims.ClientID == "" || len(claims.ClientID) > maxIdentityLength ||
-		claims.JTI == "" || len(claims.JTI) > maxIdentityLength ||
-		len(claims.SessionID) > maxIdentityLength {
-		return ErrInvalid
-	}
-	if len(claims.Subject) <= len("user:") && strings.HasPrefix(claims.Subject, "user:") {
-		return ErrInvalid
-	}
-	if len(claims.Subject) <= len("client:") && strings.HasPrefix(claims.Subject, "client:") {
-		return ErrInvalid
-	}
-	session := claims.SessionID != ""
-	user := strings.HasPrefix(claims.Subject, "user:")
-	if session != user {
-		return ErrInvalid
-	}
-	return nil
-}
-
-func peekPurpose(token string) (string, error) {
-	if len(token) == 0 || len(token) > maxTokenBytes {
-		return "", ErrInvalid
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", ErrInvalid
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return "", ErrInvalid
-	}
-	var envelope struct {
-		Purpose string `json:"purpose"`
-	}
-	if err := json.Unmarshal(payload, &envelope); err != nil || envelope.Purpose == "" {
-		return "", ErrInvalid
-	}
-	return envelope.Purpose, nil
 }
 
 func intClaim(claims map[string]any, name string) (int, bool) {

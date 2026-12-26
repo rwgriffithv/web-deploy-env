@@ -132,6 +132,17 @@ func RecognitionContract() contract.Contract {
 	return build(RecognitionPurposes())
 }
 
+// ExposedContract selects the one contract a process exposes from its loaded
+// capabilities: the release contract when the TTS engine is available and the
+// recognition-only contract otherwise. Startup computes it once and passes the
+// same value to the verifier and HTTP server.
+func ExposedContract(ttsAvailable bool) contract.Contract {
+	if ttsAvailable {
+		return ReleaseContract()
+	}
+	return RecognitionContract()
+}
+
 // Purpose returns one purpose definition by name.
 func Purpose(name string) (contract.Purpose, bool) {
 	purpose, ok := purposes[name]

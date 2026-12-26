@@ -60,8 +60,8 @@ func (s *Server) synthesize(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusForbidden, errorResponse{Error: "forbidden"})
 		return
 	}
-	token := bearerToken(r.Header.Get("Authorization"))
-	if token == "" {
+	token, ok := bearerCredential(r)
+	if !ok {
 		s.writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "unauthorized"})
 		return
 	}

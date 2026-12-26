@@ -1,12 +1,10 @@
 package httpapi
 
 import (
-	"crypto/hmac"
 	"net/http"
-	"regexp"
-)
 
-var bearerPattern = regexp.MustCompile(`^Bearer\s+(.+)$`)
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/httpauth"
+)
 
 // apiError is an HTTP-shaped error rendered as {"error": code}.
 type apiError struct {
@@ -20,22 +18,15 @@ func newAPIError(status int, code string) *apiError {
 	return &apiError{Status: status, Code: code}
 }
 
-// bearerToken extracts the credential from an Authorization header.
-func bearerToken(header string) string {
-	match := bearerPattern.FindStringSubmatch(header)
-	if match == nil {
-		return ""
+// bearerCredential extracts the credential from a single Authorization header
+// with the shared httpauth semantics. Malformed or absent bearers are both
+// authentication failures for the speech HTTP routes.
+func bearerCredential(r *http.Request) (string, bool) {
+	token, result := httpauth.ParseAuthorization(r.Header, "Bearer")
+	if result != httpauth.OK {
+		return "", false
 	}
-	return match[1]
-}
-
-// safeEqual compares credentials without an early exit on content. Length is
-// checked first, matching the media service.
-func safeEqual(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	return hmac.Equal([]byte(a), []byte(b))
+	return token, true
 }
 
 // requireAPIToken authenticates the management API. An unconfigured token
@@ -44,7 +35,8 @@ func requireAPIToken(r *http.Request, configured string) error {
 	if configured == "" {
 		return newAPIError(http.StatusServiceUnavailable, "api_token_not_configured")
 	}
-	if !safeEqual(bearerToken(r.Header.Get("Authorization")), configured) {
+	token, ok := bearerCredential(r)
+	if !ok || !httpauth.EqualSecret(token, configured) {
 		return newAPIError(http.StatusUnauthorized, "unauthorized")
 	}
 	return nil

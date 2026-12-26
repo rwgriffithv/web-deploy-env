@@ -4,18 +4,13 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/settings"
 )
 
 func (s *Server) capabilityContract(w http.ResponseWriter, _ *http.Request) {
-	contract := authcontract.RecognitionContract()
-	if s.tts != nil {
-		contract = authcontract.ReleaseContract()
-	}
-	s.writeJSON(w, http.StatusOK, contract)
+	s.writeJSON(w, http.StatusOK, s.contract)
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) {

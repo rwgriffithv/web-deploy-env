@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,8 +20,10 @@ import (
 
 	"github.com/coder/websocket"
 
+	authkitcontract "github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
 	"github.com/rwgriffithv/web-deploy-env/go-authkit/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/recognizer"
@@ -51,9 +54,15 @@ type Deps struct {
 	Manager  *session.Manager
 	Registry *authcap.Registry
 
+	// Contract is the one exposed capability contract computed after engine
+	// loading. The contract endpoint serves this value, and the verifier is
+	// constructed with the identical value. A zero value is derived once for
+	// direct test construction.
+	Contract authkitcontract.Contract
+
 	// TTS is the loaded synthesis engine. It is nil in management-only tests
-	// and in builds that omit the engine; when present the capability
-	// contract exposes speech_tts and POST /speech/synthesis is available.
+	// and in builds that omit the engine; otherwise POST /speech/synthesis is
+	// available.
 	TTS Synthesizer
 }
 
@@ -67,6 +76,7 @@ type Server struct {
 	mux      *http.ServeMux
 	limiter  *ratelimit.Limiter
 	now      func() time.Time
+	contract authkitcontract.Contract
 
 	verifier *authcap.Verifier
 	engine   *recognizer.Engine
@@ -98,6 +108,13 @@ func New(deps Deps) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
+	exposed := deps.Contract
+	if exposed.Version == 0 && exposed.Audience == "" && len(exposed.Purposes) == 0 {
+		exposed = authcontract.ExposedContract(deps.TTS != nil)
+	}
+	if err := exposed.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid capability contract: %w", err)
+	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:        deps.Config,
@@ -108,6 +125,7 @@ func New(deps Deps) (*Server, error) {
 		mux:        http.NewServeMux(),
 		limiter:    ratelimit.New(),
 		now:        time.Now,
+		contract:   exposed,
 		verifier:   deps.Verifier,
 		engine:     deps.Engine,
 		manager:    deps.Manager,

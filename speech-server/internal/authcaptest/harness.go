@@ -17,6 +17,7 @@ import (
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 )
 
 // Audience is the capability audience the harness verifier expects.
@@ -83,6 +84,7 @@ func New(t testing.TB) *Harness {
 	}))
 	issuer = server.URL
 	verifier, err := authcap.New(authcap.Options{
+		Contract:       authcontract.ReleaseContract(),
 		AuthServiceURL: server.URL,
 		JWKSURL:        server.URL + "/auth/api/v1/jwks.json",
 		Audience:       Audience,

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/httpapi"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/models"
@@ -69,6 +70,8 @@ func main() {
 // SIGINT/SIGTERM. A stored enabled profile that no longer validates fails
 // startup with its ID and a stable reason; a model load failure is fatal.
 func run(cfg config.Config, logger *slog.Logger) error {
+	syscall.Umask(0o007)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -119,14 +122,6 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		return err
 	}
 	registry := authcap.NewRegistry()
-	verifier, err := authcap.New(authcap.Options{
-		AuthServiceURL: cfg.AuthServiceURL,
-		JWKSURL:        cfg.AuthJWKSURL,
-		Audience:       cfg.AuthAudience,
-	})
-	if err != nil {
-		return fmt.Errorf("build capability verifier: %w", err)
-	}
 
 	ttsEngine, err := tts.New(tts.Config{
 		ModelDir:         cfg.TTSModelDir,
@@ -139,12 +134,27 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	}
 	defer ttsEngine.Close()
 
+	// One exposed contract value is computed after TTS loading and passed to
+	// both the verifier and the HTTP server. A failed TTS load above remains
+	// fatal; there is no degraded runtime mode.
+	exposed := authcontract.ExposedContract(ttsEngine != nil)
+	verifier, err := authcap.New(authcap.Options{
+		Contract:       exposed,
+		AuthServiceURL: cfg.AuthServiceURL,
+		JWKSURL:        cfg.AuthJWKSURL,
+		Audience:       cfg.AuthAudience,
+	})
+	if err != nil {
+		return fmt.Errorf("build capability verifier: %w", err)
+	}
+
 	api, err := httpapi.New(httpapi.Deps{
 		Config:   cfg,
 		Store:    db,
 		Settings: policy,
 		Profiles: profileService,
 		Logger:   logger,
+		Contract: exposed,
 		Verifier: verifier,
 		Engine:   engine,
 		Manager:  manager,

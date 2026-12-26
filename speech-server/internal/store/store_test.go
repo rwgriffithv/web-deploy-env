@@ -2,10 +2,78 @@ package store
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestDatabaseDirectoryModeHasNoWorldBits(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "nested", "db")
+	db, err := Open(filepath.Join(dir, "speech.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm&0o007 != 0 {
+		t.Fatalf("database directory mode = %o has world bits", perm)
+	}
+}
+
+func TestDatabaseFilesHaveNoWorldBitsWithUmask007(t *testing.T) {
+	if os.Getenv("SPEECH_UMASK_HELPER") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDatabaseFilesHaveNoWorldBitsWithUmask007$")
+		cmd.Env = append(os.Environ(), "SPEECH_UMASK_HELPER=1")
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("umask helper failed: %v\n%s", err, output)
+		}
+		return
+	}
+	syscall.Umask(0o007)
+	dir := filepath.Join(t.TempDir(), "db")
+	db, err := Open(filepath.Join(dir, "speech.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.SetSetting(context.Background(), "umask_mode_check", "1"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o770 {
+		t.Fatalf("database directory mode = %o, want 0770", perm)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o007 != 0 {
+			t.Fatalf("sqlite file %s mode = %o has world bits", entry.Name(), info.Mode().Perm())
+		}
+		seen[entry.Name()] = true
+	}
+	for _, name := range []string{"speech.db", "speech.db-wal", "speech.db-shm"} {
+		if !seen[name] {
+			t.Fatalf("missing sqlite file %s in %v", name, entries)
+		}
+	}
+}
 
 func openTest(t *testing.T) *Store {
 	t.Helper()

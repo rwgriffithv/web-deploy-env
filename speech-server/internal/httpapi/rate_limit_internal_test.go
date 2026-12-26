@@ -59,6 +59,7 @@ func newInternalServer(
 		Store:    db,
 		Settings: policy,
 		Profiles: profileService,
+		Contract: authcontract.ExposedContract(synth != nil),
 		TTS:      synth,
 		Verifier: verifier,
 	})

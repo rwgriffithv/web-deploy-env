@@ -234,6 +234,7 @@ func TestVerifyRejectsBadClaims(t *testing.T) {
 
 func TestVerifyAuthUnavailable(t *testing.T) {
 	verifier, err := authcap.New(authcap.Options{
+		Contract:       authcontract.ReleaseContract(),
 		AuthServiceURL: "http://127.0.0.1:1",
 		JWKSURL:        "http://127.0.0.1:1/jwks.json",
 		Audience:       authcaptest.Audience,
@@ -245,5 +246,77 @@ func TestVerifyAuthUnavailable(t *testing.T) {
 	token := "e30." + payload + ".c2ln"
 	if _, err := verifier.VerifyStream(context.Background(), token); err != authcap.ErrUnavailable {
 		t.Fatalf("err = %v, want unavailable", err)
+	}
+}
+
+func TestRecognitionContractVerifierRejectsSynthesis(t *testing.T) {
+	h := authcaptest.New(t)
+	ctx := context.Background()
+	verifier, err := authcap.New(authcap.Options{
+		Contract:       authcontract.RecognitionContract(),
+		AuthServiceURL: h.Server.URL,
+		JWKSURL:        h.Server.URL + "/auth/api/v1/jwks.json",
+		Audience:       authcontract.Audience,
+		HTTPClient:     h.Server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		purpose string
+		claims  map[string]any
+	}{
+		{authcontract.PurposeSTT, map[string]any{"max_session_seconds": float64(600)}},
+		{authcontract.PurposeInterrupt, map[string]any{"phrase_profile": "interrupt", "max_session_seconds": float64(600)}},
+		{authcontract.PurposePhrases, map[string]any{"phrase_profile": "commands", "max_session_seconds": float64(600)}},
+	} {
+		token := h.Sign(tc.purpose, tc.claims, nil)
+		if _, err := verifier.VerifyStream(ctx, token); err != nil {
+			t.Fatalf("recognition purpose %s rejected: %v", tc.purpose, err)
+		}
+	}
+	tts := h.Sign(authcontract.PurposeTTS, map[string]any{"max_chars": float64(100), "max_requests": float64(1)}, nil)
+	if _, err := verifier.VerifySynthesis(ctx, tts); err != authcap.ErrInvalid {
+		t.Fatalf("recognition-only verifier accepted speech_tts: %v", err)
+	}
+	if _, err := verifier.VerifyStream(ctx, tts); err != authcap.ErrInvalid {
+		t.Fatalf("recognition-only verifier accepted speech_tts as stream: %v", err)
+	}
+}
+
+func TestVerifierUsesExplicitAudience(t *testing.T) {
+	h := authcaptest.New(t)
+	ctx := context.Background()
+	verifier, err := authcap.New(authcap.Options{
+		Contract:       authcontract.ReleaseContract(),
+		AuthServiceURL: h.Server.URL,
+		JWKSURL:        h.Server.URL + "/auth/api/v1/jwks.json",
+		Audience:       "speech-custom",
+		HTTPClient:     h.Server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := map[string]any{"max_session_seconds": float64(600)}
+	custom := h.Sign(authcontract.PurposeSTT, claims, func(c *authkitjwt.Claims) {
+		c.Audience = "speech-custom"
+	})
+	if _, err := verifier.VerifyStream(ctx, custom); err != nil {
+		t.Fatalf("custom-audience token rejected: %v", err)
+	}
+	defaultAudience := h.Sign(authcontract.PurposeSTT, claims, nil)
+	if _, err := verifier.VerifyStream(ctx, defaultAudience); err != authcap.ErrInvalid {
+		t.Fatalf("wrong-audience token error = %v, want invalid", err)
+	}
+}
+
+func TestNewRequiresExposedContract(t *testing.T) {
+	if _, err := authcap.New(authcap.Options{
+		AuthServiceURL: "http://127.0.0.1:1",
+		JWKSURL:        "http://127.0.0.1:1/jwks.json",
+		Audience:       authcontract.Audience,
+	}); err == nil {
+		t.Fatal("verifier constructed without a contract")
 	}
 }

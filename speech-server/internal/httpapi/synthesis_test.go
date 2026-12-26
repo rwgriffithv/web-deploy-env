@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	authkitcontract "github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
+
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/audio"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcaptest"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
@@ -79,7 +81,7 @@ func newSynthesisAPI(
 	t *testing.T, harness *authcaptest.Harness, synth httpapi.Synthesizer, cfg config.Config,
 ) *testAPI {
 	t.Helper()
-	return newSynthesisAPIWithLogger(t, harness, synth, cfg, nil)
+	return newSynthesisAPIWithLogger(t, harness, synth, cfg, nil, nil)
 }
 
 func newSynthesisAPIWithLogger(
@@ -88,6 +90,7 @@ func newSynthesisAPIWithLogger(
 	synth httpapi.Synthesizer,
 	cfg config.Config,
 	logger *slog.Logger,
+	contract *authkitcontract.Contract,
 ) *testAPI {
 	t.Helper()
 	if cfg.APIToken == "" {
@@ -105,7 +108,11 @@ func newSynthesisAPIWithLogger(
 	if cfg.TTSWriteIdleTimeout == 0 {
 		cfg.TTSWriteIdleTimeout = time.Second
 	}
-	return newTestAPIWithLogger(t, cfg, synth, harness.Verifier, logger)
+	if contract == nil {
+		release := authcontract.ReleaseContract()
+		contract = &release
+	}
+	return newTestAPIWithContract(t, cfg, synth, harness.Verifier, contract, logger)
 }
 
 func ttsToken(harness *authcaptest.Harness, maxChars, maxRequests int) string {
@@ -688,7 +695,7 @@ func TestSynthesisLogsContainNoText(t *testing.T) {
 	synth := &fakeSynthesizer{audioFrames: 1}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	api := newSynthesisAPIWithLogger(t, harness, synth, config.Config{}, logger)
+	api := newSynthesisAPIWithLogger(t, harness, synth, config.Config{}, logger, nil)
 	const secret = "A secret sentence."
 	recorder := doSynthesis(t, api, ttsToken(harness, 100, 1), "",
 		`{"text":"`+secret+`"}`)

@@ -12,7 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	authkitcontract "github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
+
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcap"
+	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/httpapi"
 	"github.com/rwgriffithv/web-deploy-env/speech-server/internal/profiles"
@@ -63,6 +66,18 @@ func newTestAPIWithLogger(
 	logger *slog.Logger,
 ) *testAPI {
 	t.Helper()
+	return newTestAPIWithContract(t, cfg, synth, verifier, nil, logger)
+}
+
+func newTestAPIWithContract(
+	t *testing.T,
+	cfg config.Config,
+	synth httpapi.Synthesizer,
+	verifier *authcap.Verifier,
+	contract *authkitcontract.Contract,
+	logger *slog.Logger,
+) *testAPI {
+	t.Helper()
 	ctx := context.Background()
 	db, err := store.Open(filepath.Join(t.TempDir(), "db", "speech.db"))
 	if err != nil {
@@ -83,12 +98,17 @@ func newTestAPIWithLogger(
 	if err := profileService.Load(ctx); err != nil {
 		t.Fatal(err)
 	}
+	exposed := authcontract.ExposedContract(synth != nil)
+	if contract != nil {
+		exposed = *contract
+	}
 	server, err := httpapi.New(httpapi.Deps{
 		Config:   cfg,
 		Store:    db,
 		Settings: policy,
 		Profiles: profileService,
 		Logger:   logger,
+		Contract: exposed,
 		Verifier: verifier,
 		TTS:      synth,
 	})
