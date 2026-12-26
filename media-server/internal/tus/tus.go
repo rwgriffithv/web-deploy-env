@@ -71,7 +71,7 @@ func New(
 	if guard == nil {
 		return nil, errors.New("upload guard is required")
 	}
-	if err := os.MkdirAll(cfg.TusDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.TusDir, 0o770); err != nil {
 		return nil, fmt.Errorf("create tus directory: %w", err)
 	}
 	service := &Service{
@@ -164,7 +164,7 @@ func (s *Service) maxUploadBytes() int64 {
 	return int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
 }
 
-func (s *Service) uploadGrant(ctx context.Context, header string) (*authcap.UploadGrant, error) {
+func (s *Service) uploadGrant(ctx context.Context, header http.Header) (*authcap.UploadGrant, error) {
 	raw, err := authcap.UploadCapabilityFromHeader(header)
 	if err != nil {
 		return nil, err
@@ -287,7 +287,7 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request, tusHandler http.
 		defer releaseRequest()
 	}
 
-	grant, err := s.uploadGrant(r.Context(), r.Header.Get("Authorization"))
+	grant, err := s.uploadGrant(r.Context(), r.Header)
 	if err != nil {
 		s.writeError(w, err)
 		return
@@ -444,7 +444,7 @@ func (s *Service) onUploadCreate(
 		uploadID = state.uploadID
 	}
 	if grant == nil {
-		verified, err := s.uploadGrant(hook.Context, hook.HTTPRequest.Header.Get("Authorization"))
+		verified, err := s.uploadGrant(hook.Context, hook.HTTPRequest.Header)
 		if err != nil {
 			return tusdhandler.HTTPResponse{}, tusdhandler.FileInfoChanges{}, toTusError(err)
 		}
@@ -514,7 +514,7 @@ func (s *Service) onUploadFinish(
 		grant = state.grant
 	}
 	if grant == nil {
-		verified, err := s.uploadGrant(hook.Context, hook.HTTPRequest.Header.Get("Authorization"))
+		verified, err := s.uploadGrant(hook.Context, hook.HTTPRequest.Header)
 		if err != nil {
 			s.discardUpload(hook, infoPath)
 			s.failUpload(hook.Context, uploadID)

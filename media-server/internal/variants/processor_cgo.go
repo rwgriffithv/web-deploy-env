@@ -142,7 +142,7 @@ func (vipsProcessor) Sanitize(inputPath, outputPath, mime string, maxPixels int)
 	if err != nil {
 		return SanitizeResult{}, fmt.Errorf("sanitize image: %w", err)
 	}
-	if err := os.WriteFile(outputPath, bytes, 0o644); err != nil {
+	if err := os.WriteFile(outputPath, bytes, 0o660); err != nil {
 		return SanitizeResult{}, err
 	}
 	return SanitizeResult{
@@ -207,7 +207,7 @@ func generateImage(sourcePath, outputPath string, width int, format Format, maxP
 		if err != nil {
 			return GenerateResult{}, fmt.Errorf("encode variant: %w", err)
 		}
-		if err := os.WriteFile(outputPath, bytes, 0o644); err != nil {
+		if err := os.WriteFile(outputPath, bytes, 0o660); err != nil {
 			return GenerateResult{}, err
 		}
 	}

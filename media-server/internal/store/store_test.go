@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -12,6 +13,22 @@ import (
 const testHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 const testAsset = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const secondAsset = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+func TestDatabaseDirectoryModeHasNoWorldBits(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sqlite")
+	db, err := Open(filepath.Join(dir, "media.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o007 != 0 {
+		t.Fatalf("database directory mode = %o has world bits", info.Mode().Perm())
+	}
+}
 
 func TestStoreHonorsCanceledContext(t *testing.T) {
 	db := openTestStore(t)

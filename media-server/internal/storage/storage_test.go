@@ -181,6 +181,82 @@ func TestRemoveFileAndSyncPrunesHashDirectories(t *testing.T) {
 	}
 }
 
+func TestOwnedPathModesHaveNoWorldBits(t *testing.T) {
+	storage := newStorage(t)
+	for _, dir := range []string{
+		filepath.Join(storage.BaseDir(), "originals"),
+		filepath.Join(storage.BaseDir(), "derivatives"),
+		storage.TmpDir(),
+	} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o007 != 0 {
+			t.Fatalf("%s mode = %o has world bits", dir, info.Mode().Perm())
+		}
+	}
+
+	temp := storage.CreateTempPath(".bin")
+	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o660)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte("bytes")); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	destination, err := storage.OriginalPath(sampleHash, "bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.PutFromTemp(temp, destination); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o007 != 0 {
+		t.Fatalf("original mode = %o has world bits", info.Mode().Perm())
+	}
+	for _, dir := range []string{
+		filepath.Dir(destination),
+		filepath.Dir(filepath.Dir(destination)),
+	} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o007 != 0 {
+			t.Fatalf("shard directory %s mode = %o has world bits", dir, info.Mode().Perm())
+		}
+	}
+
+	source := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(source, []byte("copy"), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	copyDir := filepath.Join(t.TempDir(), "nested")
+	if err := os.MkdirAll(copyDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	copyDestination := filepath.Join(copyDir, "copy")
+	if err := storage.copyAcrossDevices(source, copyDestination); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(copyDestination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o007 != 0 {
+		t.Fatalf("copied file mode = %o has world bits", info.Mode().Perm())
+	}
+}
+
 func TestHashLocksAreReentrantPerShard(t *testing.T) {
 	locks := NewHashLocks()
 	unlock := locks.Lock(sampleHash)

@@ -138,14 +138,3 @@ func IsReadPurpose(name string) bool {
 		return false
 	}
 }
-
-// RequiresIntrospection reports whether any purpose needs the auth
-// introspection credential.
-func RequiresIntrospection() bool {
-	for i := range purposes {
-		if purposes[i].RequireIntrospection {
-			return true
-		}
-	}
-	return false
-}

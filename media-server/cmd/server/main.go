@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcap"
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcontract"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/httpapi"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/variants"
@@ -55,14 +54,11 @@ func run() int {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		return healthcheck(cfg.Port)
 	}
+	syscall.Umask(0o007)
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel(cfg.LogLevel)}))
 	if cfg.APIToken == "" {
 		fmt.Fprintln(os.Stderr, "media-server: MEDIA_API_TOKEN is not set; management API is disabled")
-	}
-	if authcontract.RequiresIntrospection() && cfg.AuthVerifierClientSecret == "" {
-		fmt.Fprintln(os.Stderr, "media-server: AUTH_VERIFIER_CLIENT_SECRET is required when a capability purpose uses introspection")
-		return 1
 	}
 
 	variants.Startup()

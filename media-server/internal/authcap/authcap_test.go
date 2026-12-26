@@ -113,6 +113,67 @@ func TestVerifyRejectsWrongPurposeAndClaims(t *testing.T) {
 	}
 }
 
+func TestVerifyPairedIdentities(t *testing.T) {
+	h := authcaptest.New(t)
+	ctx := context.Background()
+	assetClaims := map[string]any{"asset_id": strings.Repeat("a", 64)}
+	uploadClaims := map[string]any{"max_bytes": float64(1048576), "visibility": "public"}
+
+	asClient := func(c *authkitjwt.Claims) {
+		c.Subject = "client:test-app"
+		c.SessionID = ""
+	}
+	clientUpload := h.Sign("media_upload", uploadClaims, asClient)
+	grant, err := h.Verifier.VerifyUpload(ctx, clientUpload)
+	if err != nil || grant.Subject != "client:test-app" || grant.SessionID != "" {
+		t.Fatalf("client upload grant = %+v, err = %v", grant, err)
+	}
+
+	asUser := func(c *authkitjwt.Claims) {
+		c.Subject = "user:alice"
+		c.SessionID = "session-1"
+	}
+	userRead := h.Sign("media_read_asset", assetClaims, asUser)
+	read, err := h.Verifier.VerifyRead(ctx, userRead)
+	if err != nil || read.Subject != "user:alice" || read.SessionID != "session-1" {
+		t.Fatalf("user read grant = %+v, err = %v", read, err)
+	}
+
+	mismatches := []struct {
+		name      string
+		claims    map[string]any
+		upload    bool
+		configure func(*authkitjwt.Claims)
+	}{
+		{name: "user missing session", claims: assetClaims, configure: func(c *authkitjwt.Claims) {
+			c.Subject = "user:alice"
+			c.SessionID = ""
+		}},
+		{name: "client with session", claims: uploadClaims, upload: true, configure: func(c *authkitjwt.Claims) {
+			c.Subject = "client:test-app"
+			c.SessionID = "session-1"
+		}},
+		{name: "unknown prefix", claims: assetClaims, configure: func(c *authkitjwt.Claims) {
+			c.Subject = "service:test"
+		}},
+	}
+	for _, tc := range mismatches {
+		t.Run(tc.name, func(t *testing.T) {
+			token := h.Sign("media_read_asset", tc.claims, tc.configure)
+			if tc.upload {
+				token = h.Sign("media_upload", tc.claims, tc.configure)
+				if _, err := h.Verifier.VerifyUpload(ctx, token); err != authcap.ErrInvalid {
+					t.Fatalf("err = %v, want invalid", err)
+				}
+				return
+			}
+			if _, err := h.Verifier.VerifyRead(ctx, token); err != authcap.ErrInvalid {
+				t.Fatalf("err = %v, want invalid", err)
+			}
+		})
+	}
+}
+
 func TestVerifyRejectsJOSEAndTimingFailures(t *testing.T) {
 	h := authcaptest.New(t)
 	ctx := context.Background()
@@ -145,6 +206,9 @@ func TestVerifyRejectsJOSEAndTimingFailures(t *testing.T) {
 		"missing subject": h.Sign("media_read_asset", claims, func(c *authkitjwt.Claims) {
 			c.Subject = ""
 		}),
+		"missing session": h.Sign("media_read_asset", claims, func(c *authkitjwt.Claims) {
+			c.SessionID = ""
+		}),
 		"missing client": h.Sign("media_read_asset", claims, func(c *authkitjwt.Claims) {
 			c.ClientID = ""
 		}),
@@ -162,7 +226,7 @@ func TestVerifyRejectsJOSEAndTimingFailures(t *testing.T) {
 
 	// An access token is not a capability even with a valid signature.
 	access := h.SignWithHeader(authkitjwt.Header{Typ: "at+jwt"}, authkitjwt.Claims{
-		Subject: "user:test", Audience: "media", ClientID: "test-client",
+		Subject: "user:test", SessionID: "test-session", Audience: "media", ClientID: "test-client",
 		TokenUse: "access",
 	})
 	if _, err := h.Verifier.VerifyRead(ctx, access); err != authcap.ErrInvalid {

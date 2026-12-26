@@ -50,7 +50,7 @@ func (s *FileStorage) TmpDir() string  { return s.tmpDir }
 
 func (s *FileStorage) Init() error {
 	for _, dir := range []string{s.originalsDir, s.derivativesDir, s.tmpDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o770); err != nil {
 			return err
 		}
 	}
@@ -116,7 +116,7 @@ func (s *FileStorage) PutFromTemp(tempPath, destPath string) error {
 	if err := syncFile(tempPath); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o770); err != nil {
 		return err
 	}
 	if err := os.Rename(tempPath, destPath); err != nil {
@@ -146,7 +146,7 @@ func (s *FileStorage) copyAcrossDevices(source, destination string) error {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o660)
 	if err != nil {
 		return err
 	}

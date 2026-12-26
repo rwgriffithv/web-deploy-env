@@ -1,33 +1,23 @@
-// Package authcap is media's capability verifier. It adapts the shared
-// authkit JWT/JWKS/capability primitives to the media service: issuer
-// discovery, local or introspection verification, and typed read/upload
-// grants. It never signs tokens and never stores private keys.
+// Package authcap is media's capability verifier wrapper. It delegates the
+// shared verification pipeline to go-authkit/verifier and retains only media's
+// grant extraction, purpose allowlists, and error envelopes. It never signs
+// tokens and never stores private keys.
 package authcap
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
-	"strings"
-	"sync"
 	"time"
 
-	authkitcap "github.com/rwgriffithv/web-deploy-env/go-authkit/capability"
-	authkitclient "github.com/rwgriffithv/web-deploy-env/go-authkit/client"
-	authkitjwks "github.com/rwgriffithv/web-deploy-env/go-authkit/jwks"
+	authkitcontract "github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/httpauth"
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
+	authkitverifier "github.com/rwgriffithv/web-deploy-env/go-authkit/verifier"
 
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/authcontract"
-)
-
-const (
-	maxTokenBytes     = 8192
-	issuerRetryDelay  = 5 * time.Second
-	maxIdentityLength = 128
 )
 
 var (
@@ -110,240 +100,76 @@ func (*UploadGrant) grant() {}
 // media setting by the endpoint.
 func (g *UploadGrant) LifetimeSeconds() int64 { return g.ExpiresAt - g.IssuedAt }
 
-// Options configures the verifier. Auth URLs are validated by config.Load;
-// New validates them again so direct construction stays safe.
+// Options configures the verifier. Config.Load validates URL syntax; New
+// delegates required-value, contract, schema, skew, and introspection-secret
+// validation to the shared verifier.
 type Options struct {
 	AuthServiceURL      string
 	JWKSURL             string
 	ClockSkew           time.Duration
 	IntrospectionSecret string
 	HTTPClient          *http.Client
+	Now                 func() time.Time
 }
 
 // Verifier verifies capability JWTs for the media service.
 type Verifier struct {
-	client   *authkitclient.Client
-	keys     *authkitjwks.Cache
-	skew     int64
-	schemas  map[string]*authkitcap.Schema
-	introMap map[string]bool
-
-	issuerMu      sync.Mutex
-	issuerValue   string
-	issuerRetryAt time.Time
+	verifier *authkitverifier.Verifier
 }
 
 // New builds a verifier. It performs no network I/O; issuer and JWKS discovery
 // happen lazily on the first capability request.
 func New(options Options) (*Verifier, error) {
-	if options.AuthServiceURL == "" {
-		return nil, errors.New("auth service URL is required")
-	}
-	if options.JWKSURL == "" {
-		return nil, errors.New("auth JWKS URL is required")
-	}
-	if options.ClockSkew < 0 {
-		return nil, errors.New("clock skew must not be negative")
-	}
-	httpClient := options.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
-	}
-	contract := authcontract.Contract()
-	if err := contract.Validate(); err != nil {
-		return nil, err
-	}
-	schemas := make(map[string]*authkitcap.Schema, len(contract.Purposes))
-	intro := make(map[string]bool, len(contract.Purposes))
-	for _, purpose := range contract.Purposes {
-		schema, err := authkitcap.ParseSchema(string(purpose.ClaimSchema))
-		if err != nil {
-			return nil, err
-		}
-		schemas[purpose.Name] = schema
-		intro[purpose.Name] = purpose.RequireIntrospection
-	}
-	authClient := authkitclient.New(options.AuthServiceURL, options.IntrospectionSecret)
-	authClient.HTTP = httpClient
-	return &Verifier{
-		client:   authClient,
-		keys:     authkitjwks.NewCache(options.JWKSURL, authkitjwks.WithHTTPClient(httpClient)),
-		skew:     int64(options.ClockSkew / time.Second),
-		schemas:  schemas,
-		introMap: intro,
-	}, nil
+	return newVerifier(options, authcontract.Contract(), authcontract.Audience)
 }
 
-// VerifyRead verifies any read purpose. The unverified purpose field only
-// selects the expected purpose; the signature and every claim are still
-// verified against it.
-func (v *Verifier) VerifyRead(ctx context.Context, token string) (*ReadGrant, error) {
-	purpose, err := peekPurpose(token)
-	if err != nil || !authcontract.IsReadPurpose(purpose) {
-		return nil, ErrInvalid
-	}
-	claims, err := v.verify(ctx, purpose, token)
+func newVerifier(options Options, contract authkitcontract.Contract, audience string) (*Verifier, error) {
+	inner, err := authkitverifier.New(authkitverifier.Options{
+		Contract:            contract,
+		Audience:            audience,
+		AuthServiceURL:      options.AuthServiceURL,
+		JWKSURL:             options.JWKSURL,
+		ClockSkew:           options.ClockSkew,
+		HTTPClient:          options.HTTPClient,
+		IntrospectionSecret: options.IntrospectionSecret,
+		Now:                 options.Now,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return readGrant(claims, purpose)
+	return &Verifier{verifier: inner}, nil
+}
+
+func mapVerifyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, authkitverifier.ErrUnavailable) {
+		return ErrUnavailable
+	}
+	return ErrInvalid
+}
+
+// VerifyRead verifies any read purpose and returns its typed grant.
+func (v *Verifier) VerifyRead(ctx context.Context, token string) (*ReadGrant, error) {
+	claims, err := v.verifier.Verify(ctx, token,
+		authcontract.PurposeReadAsset,
+		authcontract.PurposeReadReference,
+		authcontract.PurposeReadNamespace,
+	)
+	if err != nil {
+		return nil, mapVerifyError(err)
+	}
+	return readGrant(claims, claims.Purpose)
 }
 
 // VerifyUpload verifies a media_upload capability.
 func (v *Verifier) VerifyUpload(ctx context.Context, token string) (*UploadGrant, error) {
-	claims, err := v.verify(ctx, authcontract.PurposeUpload, token)
+	claims, err := v.verifier.Verify(ctx, token, authcontract.PurposeUpload)
 	if err != nil {
-		return nil, err
+		return nil, mapVerifyError(err)
 	}
 	return uploadGrant(claims)
-}
-
-func (v *Verifier) verify(ctx context.Context, purpose, token string) (*authkitjwt.Claims, error) {
-	schema, ok := v.schemas[purpose]
-	if !ok {
-		return nil, ErrInvalid
-	}
-	issuer, err := v.issuer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var claims *authkitjwt.Claims
-	if v.introMap[purpose] {
-		claims, err = v.introspect(ctx, purpose, token)
-	} else {
-		claims, err = v.verifyLocal(ctx, issuer, purpose, token)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := validateIdentity(claims); err != nil {
-		return nil, ErrInvalid
-	}
-	if err := authkitcap.ValidateClaims(schema, claims.Claims); err != nil {
-		return nil, ErrInvalid
-	}
-	return claims, nil
-}
-
-func (v *Verifier) verifyLocal(ctx context.Context, issuer, purpose, token string) (*authkitjwt.Claims, error) {
-	if err := v.keys.Ensure(ctx); err != nil {
-		return nil, ErrUnavailable
-	}
-	options := authkitjwt.VerifyOptions{
-		Issuer:   issuer,
-		Audience: authcontract.Audience,
-		Purpose:  purpose,
-		TokenUse: "capability",
-		Typ:      "cap+jwt",
-		Leeway:   v.skew,
-		Now:      time.Now(),
-	}
-	claims, err := authkitjwt.Verify(v.keys, token, options)
-	if errors.Is(err, authkitjwt.ErrUnknownKID) {
-		if refreshErr := v.keys.Refresh(ctx, true); refreshErr != nil {
-			if errors.Is(refreshErr, authkitjwks.ErrRefreshCooldown) {
-				return nil, ErrInvalid
-			}
-			return nil, ErrUnavailable
-		}
-		claims, err = authkitjwt.Verify(v.keys, token, options)
-	}
-	if err != nil {
-		return nil, ErrInvalid
-	}
-	return claims, nil
-}
-
-func (v *Verifier) introspect(ctx context.Context, purpose, token string) (*authkitjwt.Claims, error) {
-	result, err := v.client.IntrospectCapability(ctx, token, authcontract.Audience, purpose)
-	if err != nil {
-		// Any auth failure other than an explicit inactive result is an
-		// availability/configuration problem, not proof the token is bad.
-		return nil, ErrUnavailable
-	}
-	if !result.Active {
-		return nil, ErrInvalid
-	}
-	now := time.Now().Unix()
-	if result.Purpose != purpose || result.Audience != authcontract.Audience ||
-		result.ExpiresAt <= 0 || result.IssuedAt <= 0 ||
-		result.ExpiresAt <= result.IssuedAt ||
-		result.ExpiresAt <= now-v.skew || result.IssuedAt > now+v.skew {
-		return nil, ErrInvalid
-	}
-	return &authkitjwt.Claims{
-		Issuer:    "",
-		Subject:   result.Sub,
-		Audience:  result.Audience,
-		ClientID:  result.ClientID,
-		SessionID: result.SessionID,
-		Purpose:   result.Purpose,
-		TokenUse:  "capability",
-		JTI:       result.JTI,
-		IssuedAt:  result.IssuedAt,
-		NotBefore: result.IssuedAt,
-		ExpiresAt: result.ExpiresAt,
-		Claims:    result.Claims,
-	}, nil
-}
-
-func (v *Verifier) issuer(ctx context.Context) (string, error) {
-	v.issuerMu.Lock()
-	defer v.issuerMu.Unlock()
-	if v.issuerValue != "" {
-		return v.issuerValue, nil
-	}
-	now := time.Now()
-	if now.Before(v.issuerRetryAt) {
-		return "", ErrUnavailable
-	}
-	config, err := v.client.GetConfig(ctx)
-	if err != nil {
-		v.issuerRetryAt = now.Add(issuerRetryDelay)
-		return "", ErrUnavailable
-	}
-	v.issuerValue = config.Issuer
-	return v.issuerValue, nil
-}
-
-func validateIdentity(claims *authkitjwt.Claims) error {
-	if claims == nil || len(claims.Subject) > maxIdentityLength ||
-		(!strings.HasPrefix(claims.Subject, "user:") && !strings.HasPrefix(claims.Subject, "client:")) {
-		return ErrInvalid
-	}
-	if claims.ClientID == "" || len(claims.ClientID) > maxIdentityLength ||
-		claims.JTI == "" || len(claims.JTI) > maxIdentityLength ||
-		len(claims.SessionID) > maxIdentityLength {
-		return ErrInvalid
-	}
-	if len(claims.Subject) <= len("user:") && strings.HasPrefix(claims.Subject, "user:") {
-		return ErrInvalid
-	}
-	if len(claims.Subject) <= len("client:") && strings.HasPrefix(claims.Subject, "client:") {
-		return ErrInvalid
-	}
-	return nil
-}
-
-func peekPurpose(token string) (string, error) {
-	if len(token) == 0 || len(token) > maxTokenBytes {
-		return "", ErrInvalid
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", ErrInvalid
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return "", ErrInvalid
-	}
-	var envelope struct {
-		Purpose string `json:"purpose"`
-	}
-	if err := json.Unmarshal(payload, &envelope); err != nil || envelope.Purpose == "" {
-		return "", ErrInvalid
-	}
-	return envelope.Purpose, nil
 }
 
 // CapabilityFromQuery returns the single cap query parameter. Missing,
@@ -360,13 +186,14 @@ func CapabilityFromQuery(r *http.Request) (string, error) {
 }
 
 // UploadCapabilityFromHeader returns the JWT from "Authorization: Upload
-// <jwt>". The scheme stays stable for tus clients; the value is now a JWT.
-func UploadCapabilityFromHeader(header string) (string, error) {
-	fields := strings.Fields(header)
-	if len(fields) != 2 || fields[0] != "Upload" || fields[1] == "" {
+// <jwt>" using the shared HTTP credential parser. The scheme stays stable for
+// tus clients; the value is a JWT capability.
+func UploadCapabilityFromHeader(header http.Header) (string, error) {
+	raw, result := httpauth.ParseAuthorization(header, "Upload")
+	if result != httpauth.OK {
 		return "", ErrRequired
 	}
-	return fields[1], nil
+	return raw, nil
 }
 
 func readGrant(claims *authkitjwt.Claims, purpose string) (*ReadGrant, error) {

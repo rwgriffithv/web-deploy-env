@@ -101,6 +101,7 @@ func (h *Harness) Sign(purpose string, claims map[string]any, configure func(*au
 	value := authkitjwt.Claims{
 		Issuer:    h.Issuer,
 		Subject:   "user:test",
+		SessionID: "test-session",
 		Audience:  "media",
 		ClientID:  "test-client",
 		Purpose:   purpose,
@@ -165,6 +166,7 @@ func (h *Harness) signWith(purpose string, claims map[string]any, kid string, pr
 	value := authkitjwt.Claims{
 		Issuer:    h.Issuer,
 		Subject:   "user:test",
+		SessionID: "test-session",
 		Audience:  "media",
 		ClientID:  "test-client",
 		Purpose:   purpose,

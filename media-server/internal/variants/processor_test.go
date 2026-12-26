@@ -73,6 +73,37 @@ func TestDimensions(t *testing.T) {
 	}
 }
 
+func TestTransformOutputModesHaveNoWorldBits(t *testing.T) {
+	if !Available() {
+		t.Skip("native image pipeline is unavailable")
+	}
+	processor := NewProcessor()
+	dir := t.TempDir()
+	path := writePNG(t, 16, 16)
+	clean := filepath.Join(dir, "sanitized.png")
+	if _, err := processor.Sanitize(path, clean, "image/png", 1_000_000); err != nil {
+		t.Fatalf("sanitize: %v", err)
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o007 != 0 {
+		t.Fatalf("sanitize output mode = %o has world bits", info.Mode().Perm())
+	}
+	variant := filepath.Join(dir, "variant.webp")
+	if _, err := processor.Generate(path, variant, 8, FormatWebP, 1_000_000); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	info, err = os.Stat(variant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o007 != 0 {
+		t.Fatalf("generate output mode = %o has world bits", info.Mode().Perm())
+	}
+}
+
 func TestTransformsRequireNativePipeline(t *testing.T) {
 	if Available() {
 		t.Skip("native image pipeline is available")

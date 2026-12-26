@@ -3,38 +3,19 @@
 package token
 
 import (
-	"crypto/hmac"
 	"net/http"
-	"regexp"
 
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/httpauth"
 	"github.com/rwgriffithv/web-deploy-env/media-server/internal/apierr"
 )
-
-var bearerPattern = regexp.MustCompile(`^Bearer\s+(.+)$`)
-
-func BearerToken(header string) string {
-	match := bearerPattern.FindStringSubmatch(header)
-	if match == nil {
-		return ""
-	}
-	return match[1]
-}
-
-// SafeEqual compares two credentials without leaking their length through
-// early exit.
-func SafeEqual(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	return hmac.Equal([]byte(a), []byte(b))
-}
 
 // RequireAPIToken authenticates the shared service token for the management API.
 func RequireAPIToken(r *http.Request, configured string) error {
 	if configured == "" {
 		return ErrAPITokenNotConfigured
 	}
-	if !SafeEqual(BearerToken(r.Header.Get("Authorization")), configured) {
+	raw, result := httpauth.ParseAuthorization(r.Header, "Bearer")
+	if result != httpauth.OK || !httpauth.EqualSecret(raw, configured) {
 		return ErrUnauthorized
 	}
 	return nil

@@ -49,21 +49,34 @@ func intQuery(raw string, fallback, min, maxValue int) int {
 	return int(floored)
 }
 
-func parseAllowedKinds(value string) []store.MediaKind {
-	if strings.TrimSpace(value) == "" {
-		return nil
+// parseAllowedKinds validates the optional X-Allowed-Kinds header. An absent
+// header means unrestricted (nil, nil). A present header must be one field
+// value containing non-empty comma-separated lowercase kind names; duplicates
+// are removed preserving first occurrence. Any malformed value is rejected.
+func parseAllowedKinds(header http.Header) ([]store.MediaKind, error) {
+	values := header.Values("X-Allowed-Kinds")
+	if len(values) == 0 {
+		return nil, nil
+	}
+	invalid := apierr.New(400, "invalid_allowed_kinds")
+	if len(values) != 1 {
+		return nil, invalid
 	}
 	kinds := []store.MediaKind{}
-	for _, entry := range strings.Split(value, ",") {
-		kind := store.MediaKind(strings.TrimSpace(entry))
-		if kind.Valid() {
-			kinds = append(kinds, kind)
+	seen := map[store.MediaKind]struct{}{}
+	for _, entry := range strings.Split(values[0], ",") {
+		token := strings.Trim(entry, " \t")
+		kind := store.MediaKind(token)
+		if token == "" || !kind.Valid() {
+			return nil, invalid
 		}
+		if _, exists := seen[kind]; exists {
+			continue
+		}
+		seen[kind] = struct{}{}
+		kinds = append(kinds, kind)
 	}
-	if len(kinds) == 0 {
-		return nil
-	}
-	return kinds
+	return kinds, nil
 }
 
 // uploadFilename decodes the UTF-8 filename from its base64url header form.
@@ -85,6 +98,10 @@ func uploadFilename(r *http.Request) (string, error) {
 }
 
 func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
+	allowedKinds, err := parseAllowedKinds(r.Header)
+	if err != nil {
+		return err
+	}
 	filename, err := uploadFilename(r)
 	if err != nil {
 		return err
@@ -136,7 +153,7 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 
 	temp := s.storage.CreateTempPath(".upload")
 	limit := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
-	file, err := os.Create(temp)
+	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o660)
 	if err != nil {
 		return err
 	}
@@ -162,7 +179,7 @@ func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
 	media, err := s.ingest.Ingest(r.Context(), temp, ingest.Options{
 		OriginalName:    filename,
 		Visibility:      visibility,
-		AllowedKinds:    parseAllowedKinds(r.Header.Get("X-Allowed-Kinds")),
+		AllowedKinds:    allowedKinds,
 		UploadSessionID: session.UploadID,
 	})
 	if err != nil {

@@ -39,7 +39,7 @@ The management API is only reachable from other containers on the `backend` netw
 
 The internal upload endpoint (`POST /media/api/v1/media`) takes the original filename in `X-Filename-B64`: the UTF-8 bytes encoded with base64url (RFC 4648 §5, no padding). This keeps non-Latin names intact because HTTP header values are byte-oriented and Fetch/undici rejects raw values above U+00FF. An absent or empty header stores `upload`. Invalid base64 returns `400 invalid_filename_encoding`. The request body is streamed as file bytes regardless of `Content-Type` (which is advisory); the service sniffs and probes the real type, so JSON and text files are ordinary documents.
 
-It also accepts an optional `X-Allowed-Kinds` header (comma-separated `image,video,audio,document`). When present, the resolved media kind is checked before anything is written to storage, so callers can reject e.g. a mislabeled document without leaving an orphan behind.
+It also accepts an optional `X-Allowed-Kinds` header. Absence (zero header field values) means unrestricted. When present, it must be exactly one comma-separated field value whose tokens are lowercase `image`, `video`, `audio`, or `document`, with only ASCII SP/HTAB around tokens; duplicates are deduplicated preserving first occurrence. An empty/whitespace/only-commas value, empty token, uppercase or unknown token, or multiple header field values returns `400 invalid_allowed_kinds`. Syntax is validated after route credential admission and before the upload ID, stream guard, body pacing, upload-session admission, temp file, or any storage work. The resolved content kind is then enforced during ingest (probe precedes the kind check for media) before final storage, so a mislabeled document is rejected without leaving an orphan behind.
 
 `X-Visibility` sets the stored asset visibility: `public` (the default when absent) or `private`. Any other value returns `400 invalid_visibility`; the endpoint does not fall back to public.
 
@@ -58,6 +58,12 @@ network. The trade-off is a deliberately public namespace and a larger edge
 surface; visibility checks, capability TTL/scope, `no-store` on private
 responses, and rate/upload limits bound it. Auth remains the only signer, and
 the app stays out of the media byte path.
+
+**Trust boundary:** one deployment is one trust domain. Media namespaces,
+references, and capability scopes are caller-chosen labels within that
+deployment; they are not a security boundary between mutually untrusted web
+apps. Run separate deployments (separate auth, data, and edge) for that. See
+[Deployment Identity](deployment-identity.md).
 
 **Browser client:** none. Playback uses native media elements and uploads use
 the official tus client; see [Browser Client Assets](client-assets.md).
@@ -79,8 +85,27 @@ Caddy
 - One process: Go (`net/http`) + libvips via govips (cgo) + one ffmpeg/ffprobe adapter (`internal/transcode`) + SQLite. No Redis; file deletion runs in an in-process background worker.
 - `internal/derivatives` is the single owner of format/MIME/codec/filename tables, deterministic derivative plans, quality presets, and manifest projection. `ingest`, `variants`, `transcode`, `jobs`, `serve`, and `httpapi` consume that package rather than keeping duplicate format tables.
 - Synchronous image sanitize, lazy image variants, poster encoding, and ingest validation share one bounded transform semaphore/queue (`transform_concurrency`/`transform_queue`). Slow video and audio transcodes run in separate durable worker classes with independent concurrency and queue caps.
-- Capability handlers verify through a narrow verifier port (`internal/authcap`) backed by `go-authkit`: local JWKS verification is the default, and a purpose can opt into introspection for immediate session/revocation checks. Local verification does not check session liveness; TTL and the live capability lifetime caps are the revocation control.
+- Capability handlers verify through a narrow verifier port (`internal/authcap`) backed by the shared `go-authkit/verifier`: media passes its service contract and explicit `media` audience, the shared verifier validates paired `user:`/`client:` identities and claims, and media maps its invalid/unavailable classes to `401 invalid_capability` / `503 auth_unavailable`. Local JWKS verification is the default and the current contract is TTL-only (`revocable:false`, `requireIntrospection:false`); a purpose can opt into introspection in the contract, and the shared verifier constructor then requires `AUTH_VERIFIER_CLIENT_SECRET`. Local verification does not check session liveness; TTL and the live capability lifetime caps are the revocation control. See [go-authkit.md](go-authkit.md).
+- Management `Bearer` and upload `Upload` credentials are parsed with shared `go-authkit/httpauth` semantics (single `Authorization` field value, ASCII SP/HTAB OWS, case-insensitive scheme, visible-ASCII opaque credential, constant-time secret comparison); service route mappings remain media-owned.
 - Runs as the `developer` user (UID 1000), like the other containers.
+
+## Runtime permissions and at-rest boundary
+
+Private media is access-controlled by scoped capabilities at the HTTP and
+storage boundaries; it is **not encrypted at rest by the media service**.
+At-rest confidentiality for private media, SQLite, and backups depends on host,
+volume, and backup encryption and OS permissions (see
+[backup-restore.md](backup-restore.md)).
+
+The service calls `syscall.Umask(0o007)` before storage, SQLite, or worker
+initialization. Service-created owned directories use `0770` and owned files
+use `0660` (`originals`/`derivatives`/`tmp`, tus directory, DB parent
+directory, upload temp, copy destination, and image transform outputs); AVIF
+temp files use the stricter `0600`. tusd upload files and SQLite database,
+`-wal`, and `-shm` files inherit the process umask, so no service-created path
+has world bits. Auth keys remain under auth's tighter `0700`/`0600` policy.
+Bootstrap and restore own re-applying mode alignment to existing host paths;
+code performs no migration or permission rewriting of pre-existing files.
 
 ## Storage layout
 
@@ -147,10 +172,10 @@ Capability verification configuration:
 - `AUTH_SERVICE_URL` is Compose-owned (default `http://auth:8082`). Media uses it to discover the issuer from `GET /config`; there is deliberately no `AUTH_ISSUER` override.
 - `AUTH_JWKS_URL` optionally overrides the internal JWKS URL. The default is `${AUTH_SERVICE_URL}/auth/api/v1/jwks.json`, not the issuer-derived `jwksUrl`.
 - `MEDIA_AUTH_CLOCK_SKEW_SECONDS` defaults to `60` (range 0–300).
-- `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. Set the same value in `.env.seed`; the deployment seed fails before registration when a purpose requires introspection and the verifier secret is absent. The current media contract verifies locally.
+- `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. Set the same value in `.env.seed`; the deployment seed fails before registration when a purpose requires introspection and the verifier secret is absent, and the shared verifier constructor fails at startup if a purpose requires introspection without the secret. The current media contract is TTL-only and verifies locally; non-empty optional secrets are still accepted for future contract flips. Shared verifier semantics are documented in [go-authkit.md](go-authkit.md).
 - The read lifetime cap is the live `private_url_ttl` setting. The upload lifetime cap is `upload_grant_max_ttl`. Terminal upload-session rows (including consumed capability `jti` bindings) are retained for `max(upload_session_retention_hours, upload_grant_max_ttl + MEDIA_AUTH_CLOCK_SKEW_SECONDS) + 1 s`; active rows are never removed by retention. Environment values seed these settings on first boot; the database wins afterwards. Lowering either TTL cap immediately invalidates already-issued tokens whose original lifetime exceeds the new cap, even before their `exp`.
 
-Media starts and serves public reads even when auth is down. Capability-protected operations fail closed with `503 auth_unavailable` until issuer/JWKS discovery succeeds; a warm JWKS cache continues to verify until it expires.
+Media starts and serves public reads even when auth is down. Capability-protected operations fail closed with `503 auth_unavailable` when issuer/JWKS discovery, a required refresh/failure cooldown, or introspection is unavailable; malformed, wrong-purpose/scope/identity, or invalid claim tokens map to `401 invalid_capability` (or existing scope/claim errors). No `Retry-After` header is added for auth unavailability. Expired keys are never served; a warm, unexpired JWKS cache continues to verify until it expires. See [go-authkit.md](go-authkit.md).
 
 ### Tool capability checks
 
@@ -233,7 +258,7 @@ GET /media/public/:mediaId/:file
 GET /media/private/:mediaId/:file?cap=<capability JWT>
 ```
 
-A private read requires a `cap+jwt` capability issued by auth for the `media` audience. The media service verifies the signature with the auth JWKS (or introspection, when the purpose requires it), checks the lifetime against the live `private_url_ttl` setting, and enforces the grant's scope:
+A private read requires a `cap+jwt` capability issued by auth for the `media` audience. The media service verifies it through the shared `go-authkit/verifier` (contract and explicit `media` audience, paired principal identity, claim schema; local JWKS by default, or introspection when the purpose requires it), checks the lifetime against the live `private_url_ttl` setting, and enforces the grant's scope:
 
 | Purpose | Claims | Scope check |
 |---|---|---|
@@ -241,14 +266,14 @@ A private read requires a `cap+jwt` capability issued by auth for the `media` au
 | `media_read_reference` | `namespace`, `key`, optional `file` | `(namespace, key)` resolves to the path asset; a moved reference fails. |
 | `media_read_namespace` | `namespace`, optional `prefix`, optional `file` | The path asset has a live reference in `namespace` whose key starts with `prefix` (exact prefix, not a SQL pattern). |
 
-- An absent, empty, or duplicated `cap` is rejected; malformed or expired tokens return `401 invalid_capability`; a valid token that does not cover the resource returns `403 capability_scope`.
+- An absent, empty, or duplicated `cap` is rejected; malformed or expired tokens return `401 invalid_capability`; a valid token that does not cover the resource returns `403 capability_scope`. Auth/issuer/JWKS/introspection unavailability and verifier failure cooldowns return `503 auth_unavailable` with no `Retry-After` header; see [go-authkit.md](go-authkit.md).
 - Visibility is not re-checked on the private route. A capability for a public asset can read it through `/media/private/*`; visibility controls anonymous access, while the capability controls named access.
 - One capability covers all descendants/files of the scoped asset/reference/namespace. No new capability purposes were added for manifests or derivatives.
 - Reads use the same file-name allowlist, ready-state checks, `Range`/`If-Range`/`If-None-Match` handling, and `no-store` semantics as public reads. Responses are `Cache-Control: private, no-store`.
 - **Capability TTL limitation (accepted):** the app mints private URLs at page render and its requested lifetime is capped at 600 s (and by the live `private_url_ttl` setting). Default duration limits (120 s video, 600 s audio) fit within one playback window; a page left open beyond the TTL needs a reload to mint fresh URLs. Browser clients do not call the media management API or mint capabilities.
 - The app mints a capability only after its own authorization check. Media never uses app roles; it enforces the purpose contract and the live resource policy.
 
-> **Design decision:** private media uses short-lived bearer capabilities rather than Caddy `forward_auth` or media-signed URLs. The app stays out of the data path, auth remains the only signer, and exposure is bounded by TTL plus scope. Local JWKS verification is the default; a purpose can opt into introspection when immediate session/revocation checks matter.
+> **Design decision:** private media uses short-lived bearer capabilities rather than Caddy `forward_auth` or media-signed URLs. The app stays out of the data path, auth remains the only signer, and exposure is bounded by TTL plus scope. Local JWKS verification is the default and all current purposes are TTL-only; the shared verifier retains per-purpose introspection support for future contract changes.
 
 > **Expected log noise:** video clients routinely open a request and cancel it once they have enough data (preload, seeking, or navigation to another page). Reverse proxies then log `aborting with incomplete response` and `connection reset by peer`, and a tunnel logs `stream … canceled by remote with error code 0` (`error code 0` is a normal cancellation). These are client-side cancellations, not media failures. A genuine range problem looks different: the request completes with `200` and the full file is transferred again — which is why responses carry a strong ETag that `If-Range` can match.
 
@@ -406,7 +431,9 @@ The contract defines `media_read_asset`, `media_read_reference`,
 `media_read_namespace`, and `media_upload`. Read purposes default to 600 s and
 cap at 3600 s; upload defaults to 900 s and caps at 3600 s. All purposes verify
 locally today; `requireIntrospection` is present so an operator can move a
-purpose to auth introspection with the verifier client secret.
+purpose to auth introspection, at which point the shared verifier constructor
+requires `AUTH_VERIFIER_CLIENT_SECRET`. All current purposes keep
+`revocable:false` (TTL-only); see [go-authkit.md](go-authkit.md).
 
 The seed registers the purposes through auth's management API, validates
 media-owned fields exactly, adds app minter IDs by union, and fails closed on
@@ -461,10 +488,16 @@ Three credential classes, each with a different holder and lifetime:
 - A **read capability** is issued by auth after the app authorizes the user. It is scoped to an asset, a reference, or a namespace/prefix, and media enforces that scope on every read.
 - An **upload capability** is issued by auth after the app authorizes an upload. It carries a byte cap, required visibility, and optional kind; media compares those claims with the tus metadata and binds its `jti` to one upload.
 
-Only auth holds signing keys. Media verifies JWTs through the auth JWKS (local
-mode) or auth capability introspection (per-purpose mode). The shared Go
-library [`web-deploy-env/go-authkit`](go-authkit.md) owns the
-JWT/JWKS/capability/contract primitives used by the Go services.
+Only auth holds signing keys. Media delegates capability verification to the
+shared [`web-deploy-env/go-authkit`](go-authkit.md) `verifier` (explicit service
+contract and `media` audience, paired principal identity, local JWKS by default
+or per-purpose introspection when the contract requires it; all current
+purposes are TTL-only). Management `Bearer` and upload `Upload` `Authorization`
+headers are parsed with shared `httpauth` semantics: one header field value,
+ASCII SP/HTAB OWS, case-insensitive scheme, visible-ASCII opaque credential,
+and constant-time secret comparison. Media maps management credential failures
+to `401 unauthorized` (or `503 api_token_not_configured` when unset) and upload
+credential failures to `401 capability_required`.
 
 ## Recommended Web App Integration
 
@@ -599,6 +632,8 @@ listed in `MEDIA_ALLOWED_MIME` (SVG can carry script; GIF is outside the
 modern image policy).
 - **ffmpeg/ffprobe work** runs through one adapter with argv arrays (no shell), a minimal subprocess environment (no service tokens or capability secrets), local-file protocol whitelist, selected stream indices, fixed thread caps, capped stderr tails, and context timeouts; timeouts/cancellation kill and wait for the child. The container already runs non-root with `cap_drop: ALL`, `no-new-privileges`, and a read-only root filesystem; transcode/poster work writes only to the media data directory.
 - **No media signing secret exists.** Media holds only public JWKS material (and an optional introspection client secret). Private keys stay in auth.
+- **Trust boundary:** one deployment is one trust domain. Media namespaces/references and capability scopes are caller-chosen labels within the deployment, not isolation between mutually untrusted web apps; use separate deployments for that. See [Deployment Identity](deployment-identity.md).
+- **At-rest boundary:** private media is access-controlled, not encrypted at rest by the service. Service-owned runtime modes (`0770` dirs/`0660` files, process umask `007`) keep world bits off newly created paths; host/volume/backup encryption is the at-rest encryption boundary. See [Runtime permissions and at-rest boundary](#runtime-permissions-and-at-rest-boundary) and [backup-restore.md](backup-restore.md).
 - Paths are derived from validated ids only; derivative file names come from the fixed allowlist; there are no user-controlled path segments.
 
 ## Cloudflare limits
