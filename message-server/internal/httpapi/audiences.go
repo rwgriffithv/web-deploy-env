@@ -51,14 +51,14 @@ func (s *Server) audiences(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodPost {
 		return apierr.New(404, "not_found")
 	}
-	if _, err := queryValues(r); err != nil {
-		return err
-	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
 		return err
 	}
 	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
+	if _, err := queryValues(r); err != nil {
 		return err
 	}
 	fields, err := readFields(w, r)
@@ -147,14 +147,14 @@ func (s *Server) audienceEntries(w http.ResponseWriter, r *http.Request) error {
 	if id == "" || !visibleString(id, 128) {
 		return apierr.New(404, "not_found")
 	}
-	if _, err := queryValues(r); err != nil {
-		return err
-	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
 		return err
 	}
 	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
+	if _, err := queryValues(r); err != nil {
 		return err
 	}
 	fields, err := readFields(w, r)
@@ -209,14 +209,14 @@ func (s *Server) audienceSeal(w http.ResponseWriter, r *http.Request) error {
 	if id == "" || !visibleString(id, 128) {
 		return apierr.New(404, "not_found")
 	}
-	if _, err := queryValues(r); err != nil {
-		return err
-	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
 		return err
 	}
 	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
+	if _, err := queryValues(r); err != nil {
 		return err
 	}
 	if err := requireEmptyBody(w, r); err != nil {
@@ -247,14 +247,14 @@ func (s *Server) audienceMessages(w http.ResponseWriter, r *http.Request) error 
 	if id == "" || !visibleString(id, 128) {
 		return apierr.New(404, "not_found")
 	}
-	if _, err := queryValues(r); err != nil {
-		return err
-	}
 	grant, err := s.sendGrant(r)
 	if err != nil {
 		return err
 	}
 	if err := s.requireNotBanned(r, grant.AuthSub); err != nil {
+		return err
+	}
+	if _, err := queryValues(r); err != nil {
 		return err
 	}
 	fields, err := readFields(w, r)

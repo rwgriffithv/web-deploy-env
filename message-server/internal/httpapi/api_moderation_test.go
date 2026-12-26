@@ -406,6 +406,15 @@ func TestModerationSelfStatusWarningsAckAndAdminHistory(t *testing.T) {
 		status["warnings"].([]any)[0].(map[string]any)["id"] != thirdID {
 		t.Fatalf("status after revoke = %s", payload)
 	}
+	response, payload = e.service(t, http.MethodPost,
+		"/message/api/v1/admin/moderation/users/summaries", []byte(`{"authSubs":["alice"]}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("summaries after warnings = %d %s", response.StatusCode, payload)
+	}
+	summaryUser := decodeJSON(t, payload)["users"].([]any)[0].(map[string]any)
+	if summaryUser["unacknowledgedWarnings"] != float64(1) || summaryUser["totalWarnings"] != float64(3) {
+		t.Fatalf("summary counts = %s", payload)
+	}
 	emptyDetail := e.moderationDetail(t, "bob")
 	if emptyDetail["activeBan"] != nil || len(emptyDetail["warnings"].([]any)) != 0 {
 		t.Fatalf("bob detail = %s", mustJSON(emptyDetail))
@@ -1191,6 +1200,23 @@ func TestModerationBanEnforcementMatrix(t *testing.T) {
 			t.Fatalf("%s: status = %d body=%s", tc.name, response.StatusCode, payload)
 		}
 	}
+	// Rejection precedes query and body parsing (after capability verification).
+	for _, tc := range []struct {
+		name  string
+		path  string
+		token string
+		body  []byte
+	}{
+		{"audience query", "/message/api/v1/audiences?x=1", aliceSend, nil},
+		{"audience malformed body", "/message/api/v1/audiences", aliceSend, []byte(`{bad`)},
+		{"thread query", "/message/api/v1/threads/" + threadID + "/messages?x=1", aliceSend, nil},
+		{"group query", "/message/api/v1/groups/" + groupID + "/messages?x=1", aliceSend, nil},
+	} {
+		response, payload = e.capability(t, http.MethodPost, tc.path, tc.token, tc.body)
+		if response.StatusCode != 403 || decodeJSON(t, payload)["error"] != "messaging_banned" {
+			t.Fatalf("%s: status = %d body=%s", tc.name, response.StatusCode, payload)
+		}
+	}
 
 	// Allowed self moderation status while banned.
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/moderation/status",
@@ -1420,5 +1446,33 @@ func TestModerationPrivacyLoggingAndAdminOnlyContext(t *testing.T) {
 	detail := e.moderationDetail(t, "alice")
 	if !strings.Contains(string(mustJSON(detail)), "secret warn term xyz") {
 		t.Fatalf("admin detail missing matched term: %s", mustJSON(detail))
+	}
+}
+
+func TestModerationAdminWriteRateLimit(t *testing.T) {
+	e := newEnvWith(t, map[string]string{
+		"MESSAGE_RATE_LIMIT_MODERATION_WRITE": "1",
+	})
+	base := "/message/api/v1/admin/moderation/users/alice"
+	response, payload := e.service(t, http.MethodPost, base+"/warnings", []byte(`{"reason":"first"}`))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("first moderation write = %d %s", response.StatusCode, payload)
+	}
+	response, payload = e.service(t, http.MethodPost, base+"/warnings", []byte(`{"reason":"second"}`))
+	wantError(t, response, payload, 429, "rate_limited")
+	if response.Header.Get("Retry-After") == "" {
+		t.Fatal("rate limited response missing Retry-After")
+	}
+	// The moderation write bucket is distinct from the settings write bucket.
+	response, payload = e.service(t, http.MethodPatch, "/message/api/v1/admin/settings",
+		[]byte(`{"rate_limit_read":"120"}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("settings write after moderation limit = %d %s", response.StatusCode, payload)
+	}
+	// A new rate-limit window allows moderation writes again.
+	e.clock = e.clock.Add(61 * time.Second)
+	response, payload = e.service(t, http.MethodPost, base+"/warnings", []byte(`{"reason":"third"}`))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("moderation write after window = %d %s", response.StatusCode, payload)
 	}
 }
