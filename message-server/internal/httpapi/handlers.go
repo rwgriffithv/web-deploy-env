@@ -367,9 +367,7 @@ func (s *Server) senderRetryFanout(w http.ResponseWriter, r *http.Request) error
 	if r.Method != http.MethodPost {
 		return apierr.New(404, "not_found")
 	}
-	authorization := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(authorization) >= 6 && strings.EqualFold(authorization[:6], "bearer") &&
-		(len(authorization) == 6 || authorization[6] == ' ') {
+	if authcap.HasBearerAuthorization(r.Header) {
 		return apierr.New(404, "not_found")
 	}
 	grant, err := s.readGrant(r)

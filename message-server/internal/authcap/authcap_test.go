@@ -154,6 +154,29 @@ func TestCapabilityHeader(t *testing.T) {
 	}
 }
 
+func TestHasBearerAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   bool
+	}{
+		{name: "absent", want: false},
+		{name: "empty", values: []string{""}, want: false},
+		{name: "bearer", values: []string{"Bearer token"}, want: true},
+		{name: "case and tab OWS", values: []string{" \tbeArEr\ttoken\t "}, want: true},
+		{name: "malformed bearer", values: []string{"Bearer token extra"}, want: true},
+		{name: "capability", values: []string{"Capability token"}, want: false},
+		{name: "duplicate bearer", values: []string{"Bearer token", "Bearer token"}, want: false},
+		{name: "duplicate mixed", values: []string{"Bearer token", "Capability token"}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := authcap.HasBearerAuthorization(authorizationHeader(tc.values...)); got != tc.want {
+				t.Fatalf("HasBearerAuthorization(%q) = %v, want %v", tc.values, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 	harness := authcaptest.New(t)
 	ctx := context.Background()

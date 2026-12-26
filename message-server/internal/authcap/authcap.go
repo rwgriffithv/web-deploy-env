@@ -326,6 +326,18 @@ func userAuthSub(claims *authkitjwt.Claims) (string, error) {
 	return strings.TrimPrefix(claims.Subject, "user:"), nil
 }
 
+// HasBearerAuthorization reports whether header carries a single Authorization
+// value in the Bearer scheme according to the shared credential parser. The
+// sender-only retry route uses it to hide itself from service-token callers.
+// Duplicate field values stay malformed for the capability parser.
+func HasBearerAuthorization(header http.Header) bool {
+	if len(header.Values("Authorization")) != 1 {
+		return false
+	}
+	_, result := httpauth.ParseAuthorization(header, "Bearer")
+	return result != httpauth.NoMatch
+}
+
 // CapabilityFromHeader returns the JWT from "Authorization: Capability <jwt>"
 // using the shared HTTP credential parser. A service-token Bearer header is
 // not a capability and never falls back.
