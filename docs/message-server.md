@@ -48,8 +48,8 @@ explicitly in `.env.message` and is not derived from `PUBLIC_ORIGIN`.
 From `message-server/` in this repository:
 
 ```bash
-go test ./...
-go build ./...
+GOWORK=off go test ./...
+GOWORK=off go build ./...
 ```
 
 Run the service only through the deployment described in the repository
@@ -570,8 +570,8 @@ Run on a host with the updated submodule and deployment files:
    `MESSAGE_CONTENT_KEY` only to the app service (use a redacted presence check,
    never print raw Compose config).
 2. Build/test Go in both `message-server` and `auth-server`: `gofmt -w`,
-   `go vet ./...`, `staticcheck ./...` (must pass clean), `go test ./...`, and
-   `go build ./...`.
+   `GOWORK=off go vet ./...`, `GOWORK=off staticcheck ./...` (must pass clean),
+   `GOWORK=off go test ./...`, and `GOWORK=off go build ./...`.
 3. Stop the deployment; wipe `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR`
    (destructive per the reset above); delete all `auth_sub`-keyed app rows or
    reset the app DB; redeploy matching images and run the seed; verify the

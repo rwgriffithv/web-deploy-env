@@ -35,6 +35,13 @@ Thumbs.db
 !.env*.example
 
 # =========================
+# Go Local Workspaces
+# =========================
+# Modules are standalone and tested with GOWORK=off; local workspaces stay untracked.
+go.work
+go.work.sum
+
+# =========================
 # Logs
 # =========================
 logs

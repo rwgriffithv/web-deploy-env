@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+env:
+  # Every Go module is tested standalone; never use a workspace in CI.
+  GOWORK: "off"
+
 jobs:
   shellcheck:
     runs-on: ubuntu-latest
@@ -74,31 +78,21 @@ jobs:
             media:
               - 'media-server/**'
               - 'go-authkit/**'
-              - 'go.work'
-              - 'go.work.sum'
               - '.github/workflows/**'
             auth:
               - 'auth-server/**'
               - 'go-authkit/**'
-              - 'go.work'
-              - 'go.work.sum'
               - '.github/workflows/**'
             speech:
               - 'speech-server/**'
               - 'go-authkit/**'
-              - 'go.work'
-              - 'go.work.sum'
               - '.github/workflows/**'
             message:
               - 'message-server/**'
               - 'go-authkit/**'
-              - 'go.work'
-              - 'go.work.sum'
               - '.github/workflows/**'
             authkit:
               - 'go-authkit/**'
-              - 'go.work'
-              - 'go.work.sum'
               - '.github/workflows/**'
 
   authkit:

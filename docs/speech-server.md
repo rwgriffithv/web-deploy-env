@@ -624,7 +624,7 @@ Build it from this repository:
 
 ```bash
 cd web-deploy-env/speech-server
-go build -o /tmp/speech-smoke ./cmd/smoke
+GOWORK=off go build -o /tmp/speech-smoke ./cmd/smoke
 ```
 
 Run the build in the devcontainer or another environment with the pinned Go
@@ -633,7 +633,7 @@ Docker-only host, build the static client with the toolkit dev base instead:
 
 ```bash
 docker run --rm \
-  -e CGO_ENABLED=0 -e GOFLAGS=-mod=readonly \
+  -e GOWORK=off -e CGO_ENABLED=0 -e GOFLAGS=-mod=readonly \
   -v "$PWD/..:/src:ro" \
   -v /tmp:/out \
   -w /src/speech-server \

@@ -495,13 +495,25 @@ deploys, and host checks are operator-run.
 | Pin class | Authoritative owner(s) | Mirrors / references | Agent audit / operator verification |
 |---|---|---|---|
 | Node/TypeScript base | `Dockerfile.ts-base` (`NODE_VERSION`) | Coupled owners: parent `.nvmrc`/`package.json`; this README's build/lifecycle references; `.github/workflows/ci.yml` verifies base runtime against `NODE_VERSION`; parent README/AGENTS and `docs/architecture/` references (see parent map) | Run `npm run check:node` and parent checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
-| Go toolchain | `go.work`; `go-authkit`, `auth-server`, `media-server`, `message-server`, `speech-server` `go.mod` files; `Dockerfile.dev-base` (`GO_VERSION`); `templates/Dockerfile.go-service` (`GO_IMAGE`) | `agent-dev-env/remote-dev/go.mod` and `agent-dev-env/remote-dev/Dockerfile` Go pins; `.github/workflows/ci.yml` `go-version` pins; `docs/deployment-strategy.md`, `docs/message-server.md`, `docs/go-authkit.md` references | Run `gofmt -l .`, `go vet`, `staticcheck`, `go test -race`, and `go build` per module (speech with its documented tags) in the devcontainer; operator rebuilds bases/images and runs host checks. |
-| Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files; workspace `go.work`/`go.work.sum` | Local `go-authkit` replace and all workspace consumers | Audit with `go list -m -u all` and `govulncheck` where available; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
+| Go toolchain | `go-authkit`, `auth-server`, `media-server`, `message-server`, `speech-server` `go.mod` files; `Dockerfile.dev-base` (`GO_VERSION`); `templates/Dockerfile.go-service` (`GO_IMAGE`) | `agent-dev-env/remote-dev/go.mod` and `agent-dev-env/remote-dev/Dockerfile` Go pins; `.github/workflows/ci.yml` `go-version` pins; `docs/deployment-strategy.md`, `docs/message-server.md`, `docs/go-authkit.md` references | Run `gofmt -l .` plus `go vet`, `staticcheck`, `go test -race`, and `go build` per module with `GOWORK=off` (speech with its documented tags) in the devcontainer; operator rebuilds bases/images and runs host checks. |
+| Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files | Local `go-authkit` replace in each service `go.mod`; no committed workspace (see below) | Audit with `GOWORK=off go list -m -u all` and `govulncheck ./...` where available per module; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
 | Runtime/base images and native system packages | `Dockerfile.go-base` (dated Debian base); `Dockerfile.ts-base`; `Dockerfile.dev-base`; `templates/Dockerfile.ts` (app image bases); `media-server/Dockerfile`; `speech-server/Dockerfile` | Parent `docs/architecture/node-runtime.md`; `docs/deployment-strategy.md`; CI `images` job checks | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract. |
 | Infrastructure/deployment images | `templates/docker-compose.yml` (`caddy`, `cloudflare/cloudflared`) | `agent-dev-env/remote-dev/docker-compose.yml`; README service table; `agent-dev-env/remote-dev/README.md` command example and docs references (`scripts/tests/docker_test.sh` fixture is test data, not an owner) | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. Update the README tables and references with the tag change. |
 | CI tools and actions | `.github/workflows/ci.yml` action tags, `staticcheck` install pins, and shellcheck action | Staticcheck must match `agent-dev-env/.devcontainer/base/Dockerfile` (the devcontainer is the source of truth) | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
 | External data artifacts (speech models) | `speech-server/models.lock`; `speech-server/models/NOTICE-*` | `docs/speech-server.md`; Compose speech resource profile | **Report-only** in the dependency workflow: investigate and report candidates only; never edit here. An actual update requires a separate `design-change` with quality, checksum, license/NOTICE, resource-profile, and host voice evaluation. |
 | Unpinned system packages | Runtime/base Dockerfiles (for example media/speech apt packages) and Debian bases | CI `images` job | Report as base-image refresh items only; do not add version pins. Verify via operator/CI image builds and host deploy smoke. |
+
+#### Go modules and workspaces
+
+`go-authkit` and each service (`auth-server`, `media-server`,
+`message-server`, `speech-server`) are standalone Go modules with their own
+`go.mod`/`go.sum`; each service resolves `go-authkit` through its local
+`replace` directive. No `go.work` or `go.work.sum` is committed (local
+workspace files are gitignored), so a developer workspace cannot hide missing
+module requirements. Per the
+[Go modules workspace guidance](https://go.dev/ref/mod#workspaces), CI, images,
+and documented module checks set `GOWORK=off` and run from the owning module
+directory.
 
 **Template change checklist** — whenever `templates/` changes, keep these in sync:
 

@@ -335,8 +335,8 @@ exercise the real handlers and store. When changing a response:
    fields the UI does not render yet; endpoints with no client remain
    unguarded.
 3. Update the unit and HTTP contract tests together.
-4. Run `gofmt -l .`, `go vet ./...`, `staticcheck ./...`, and
-   `go test -race ./...` from the service module.
+4. Run `gofmt -l .`, `GOWORK=off go vet ./...`, `GOWORK=off staticcheck ./...`,
+   and `GOWORK=off go test -race ./...` from the service module.
 
 The contract is the JSON, not the Go type names. Key sets, omission behavior,
 number representation, and status codes are the review surface.

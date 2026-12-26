@@ -646,12 +646,12 @@ modern image policy).
 
 ```bash
 cd media-server
-go run ./cmd/server   # or: go build -o server ./cmd/server && ./server
+GOWORK=off go run ./cmd/server   # or: GOWORK=off go build -o server ./cmd/server && ./server
 gofmt -l .
-go vet ./...
-go test -race ./...
+GOWORK=off go vet ./...
+GOWORK=off go test -race ./...
 ```
 
-The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library plus the libheif AV1 encoder plugin (`libheif-plugin-aomenc`) at runtime for AVIF output. Video and audio need `ffmpeg` and `ffprobe` on `PATH` (Debian 13 ffmpeg 7.1.6 provides the required encoders/muxers/filters); the media runtime image installs them, and the shared development base includes them so local `go test -race ./...` runs the real transcode integration tests. When tools are absent, affected ingest/transforms return typed `503 *_pipeline_unavailable` errors and the corresponding worker class stays disabled.
+The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library plus the libheif AV1 encoder plugin (`libheif-plugin-aomenc`) at runtime for AVIF output. Video and audio need `ffmpeg` and `ffprobe` on `PATH` (Debian 13 ffmpeg 7.1.6 provides the required encoders/muxers/filters); the media runtime image installs them, and the shared development base includes them so local `GOWORK=off go test -race ./...` runs the real transcode integration tests. When tools are absent, affected ingest/transforms return typed `503 *_pipeline_unavailable` errors and the corresponding worker class stays disabled.
 
 Before tuning limits, parent projects should run a load test that matches their expected concurrency and file sizes. This repository does not ship a load-test script; the service's counters and `GET /media/api/v1/stats` are the observability inputs.
