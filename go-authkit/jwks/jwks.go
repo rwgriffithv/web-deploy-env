@@ -167,8 +167,9 @@ func WithMaxAge(maxAge time.Duration) Option {
 	}
 }
 
-// WithCooldown sets the minimum interval between forced refreshes.
-// Non-positive values are ignored.
+// WithCooldown sets the fixed cooldown used both for forced refreshes after a
+// successful fetch and for retries after a failed fetch. Non-positive values
+// are ignored.
 func WithCooldown(cooldown time.Duration) Option {
 	return func(cache *Cache) {
 		if cooldown > 0 {
@@ -177,19 +178,31 @@ func WithCooldown(cooldown time.Duration) Option {
 	}
 }
 
+// WithClock replaces the clock used for cache lifetime, cooldown, and fetched
+// timestamp checks. It is primarily intended for deterministic tests.
+func WithClock(now func() time.Time) Option {
+	return func(cache *Cache) {
+		if now != nil {
+			cache.now = now
+		}
+	}
+}
+
 type Cache struct {
 	url    string
 	client *http.Client
 
-	refreshMu sync.Mutex
-	mu        sync.RWMutex
-	keys      *Set
-	etag      string
-	fetchedAt time.Time
-	expiresAt time.Time
-	lastTry   time.Time
-	maxAge    time.Duration
-	cooldown  time.Duration
+	refreshMu   sync.Mutex
+	mu          sync.RWMutex
+	keys        *Set
+	etag        string
+	fetchedAt   time.Time
+	expiresAt   time.Time
+	lastAttempt time.Time
+	lastFailure time.Time
+	maxAge      time.Duration
+	cooldown    time.Duration
+	now         func() time.Time
 }
 
 // NewCache returns a cache for the JWKS document at url.
@@ -199,6 +212,7 @@ func NewCache(url string, opts ...Option) *Cache {
 		client:   &http.Client{Timeout: defaultFetchTimeout},
 		maxAge:   defaultMaxAge,
 		cooldown: defaultCooldown,
+		now:      time.Now,
 	}
 	for _, option := range opts {
 		option(cache)
@@ -206,40 +220,51 @@ func NewCache(url string, opts ...Option) *Cache {
 	return cache
 }
 
-// Ensure loads the key set when it is empty or past its cache lifetime.
-func (cache *Cache) Ensure(ctx context.Context) error {
-	cache.mu.RLock()
-	fresh := cache.keys != nil && time.Now().Before(cache.expiresAt)
-	cache.mu.RUnlock()
-	if fresh {
-		return nil
+func (cache *Cache) currentTime() time.Time {
+	if cache.now == nil {
+		return time.Now()
 	}
+	return cache.now()
+}
+
+// Ensure loads the key set when it is empty or past its cache lifetime. A
+// completed upstream failure enters a fixed failure cooldown: requests during
+// that window return ErrUnavailable without another HTTP fetch.
+func (cache *Cache) Ensure(ctx context.Context) error {
 	return cache.Refresh(ctx, false)
 }
 
-// Refresh reloads the key set. A forced refresh returns ErrRefreshCooldown
-// inside the cooldown interval; a non-forced refresh returns nil while the
-// cache is still fresh.
+// Refresh reloads the key set. A non-forced refresh returns nil while the
+// cache is still fresh. A refresh inside the failure cooldown returns
+// ErrUnavailable without fetching. A forced refresh while the cache is fresh
+// and inside the successful-refresh cooldown returns ErrRefreshCooldown.
 func (cache *Cache) Refresh(ctx context.Context, force bool) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: canceled", ErrUnavailable)
+	}
 	cache.refreshMu.Lock()
 	defer cache.refreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: canceled", ErrUnavailable)
+	}
 
-	now := time.Now()
+	now := cache.currentTime()
 	cache.mu.RLock()
 	fresh := cache.keys != nil && now.Before(cache.expiresAt)
-	lastTry := cache.lastTry
+	lastAttempt := cache.lastAttempt
+	lastFailure := cache.lastFailure
 	etag := cache.etag
 	cache.mu.RUnlock()
 	if fresh && !force {
 		return nil
 	}
-	if force && !lastTry.IsZero() && now.Sub(lastTry) < cache.cooldown {
+	if !lastFailure.IsZero() && now.Sub(lastFailure) < cache.cooldown {
+		cache.discardExpired(now)
+		return ErrUnavailable
+	}
+	if force && fresh && !lastAttempt.IsZero() && now.Sub(lastAttempt) < cache.cooldown {
 		return ErrRefreshCooldown
 	}
-
-	cache.mu.Lock()
-	cache.lastTry = now
-	cache.mu.Unlock()
 
 	requestCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -249,6 +274,7 @@ func (cache *Cache) Refresh(ctx context.Context, force bool) error {
 	}
 	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, cache.url, nil)
 	if err != nil {
+		cache.recordFailure(cache.currentTime())
 		return fmt.Errorf("%w: create request", ErrUnavailable)
 	}
 	request.Header.Set("Accept", "application/json")
@@ -257,38 +283,75 @@ func (cache *Cache) Refresh(ctx context.Context, force bool) error {
 	}
 	response, err := cache.client.Do(request)
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w: fetch", ErrUnavailable)
+		}
+		cache.recordFailure(cache.currentTime())
 		return fmt.Errorf("%w: fetch", ErrUnavailable)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusNotModified {
+		completed := cache.currentTime()
 		cache.mu.Lock()
-		cache.fetchedAt = now
-		cache.expiresAt = now.Add(cache.cacheLifetime(response.Header.Get("Cache-Control")))
+		cache.fetchedAt = completed
+		cache.expiresAt = completed.Add(cache.cacheLifetime(response.Header.Get("Cache-Control")))
+		cache.lastAttempt = completed
+		cache.lastFailure = time.Time{}
 		cache.mu.Unlock()
 		return nil
 	}
 	if response.StatusCode != http.StatusOK {
+		cache.recordFailure(cache.currentTime())
 		return fmt.Errorf("%w: status %d", ErrUnavailable, response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, defaultMaxBodyBytes+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w: read body", ErrUnavailable)
+		}
+		cache.recordFailure(cache.currentTime())
 		return fmt.Errorf("%w: read body", ErrUnavailable)
 	}
 	if len(body) > defaultMaxBodyBytes {
+		cache.recordFailure(cache.currentTime())
 		return fmt.Errorf("%w: body too large", ErrUnavailable)
 	}
 	set, err := Parse(body)
 	if err != nil {
+		cache.recordFailure(cache.currentTime())
 		return err
 	}
 	lifetime := cache.cacheLifetime(response.Header.Get("Cache-Control"))
+	completed := cache.currentTime()
 	cache.mu.Lock()
 	cache.keys = set
 	cache.etag = response.Header.Get("ETag")
-	cache.fetchedAt = now
-	cache.expiresAt = now.Add(lifetime)
+	cache.fetchedAt = completed
+	cache.expiresAt = completed.Add(lifetime)
+	cache.lastAttempt = completed
+	cache.lastFailure = time.Time{}
 	cache.mu.Unlock()
 	return nil
+}
+
+func (cache *Cache) recordFailure(now time.Time) {
+	cache.mu.Lock()
+	cache.lastAttempt = now
+	cache.lastFailure = now
+	if cache.keys != nil && !now.Before(cache.expiresAt) {
+		cache.keys = nil
+		cache.etag = ""
+	}
+	cache.mu.Unlock()
+}
+
+func (cache *Cache) discardExpired(now time.Time) {
+	cache.mu.Lock()
+	if cache.keys != nil && !now.Before(cache.expiresAt) {
+		cache.keys = nil
+		cache.etag = ""
+	}
+	cache.mu.Unlock()
 }
 
 func (cache *Cache) cacheLifetime(header string) time.Duration {
@@ -314,7 +377,9 @@ func (cache *Cache) cacheLifetime(header string) time.Duration {
 	return lifetime
 }
 
-// PublicKey returns the key for kid, if it has been loaded.
+// PublicKey returns the key for kid, if it has been loaded. It is a raw lookup
+// and does not check freshness; callers must complete Ensure or a successful
+// Refresh before trusting a returned key.
 func (cache *Cache) PublicKey(kid string) (ed25519.PublicKey, bool) {
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()

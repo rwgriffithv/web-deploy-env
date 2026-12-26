@@ -101,4 +101,7 @@ func TestServiceError(t *testing.T) {
 	if !strings.Contains(serviceErr.Body, "denied") {
 		t.Fatalf("body = %q", serviceErr.Body)
 	}
+	if strings.Contains(err.Error(), "denied") || strings.Contains(err.Error(), "{") {
+		t.Fatalf("error text leaked response body: %q", err.Error())
+	}
 }

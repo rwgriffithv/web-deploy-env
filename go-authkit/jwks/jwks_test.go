@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -121,7 +122,7 @@ func TestCacheFetchAndRefresh(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cache := jwks.NewCache(server.URL, jwks.WithHTTPClient(server.Client()), jwks.WithCooldown(5*time.Millisecond))
+	cache := jwks.NewCache(server.URL, jwks.WithHTTPClient(server.Client()), jwks.WithCooldown(100*time.Millisecond))
 	if err := cache.Ensure(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +139,7 @@ func TestCacheFetchAndRefresh(t *testing.T) {
 	if requests.Load() != 1 {
 		t.Fatalf("fresh Ensure refetched: %d", requests.Load())
 	}
-	time.Sleep(10 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	if err := cache.Refresh(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -206,5 +207,309 @@ func TestThumbprint(t *testing.T) {
 	}
 	if _, err := jwks.Thumbprint(make([]byte, 3)); err == nil {
 		t.Fatal("expected invalid key length to fail")
+	}
+}
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(duration time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(duration)
+	c.mu.Unlock()
+}
+
+func TestCacheFailureCooldownAndRecovery(t *testing.T) {
+	public, _, kid := keyMaterial(t)
+	body := document(t, keyJSON(t, public, kid))
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	var requests atomic.Int64
+	var fail atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if fail.Load() {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=1")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	cache := jwks.NewCache(server.URL,
+		jwks.WithHTTPClient(server.Client()),
+		jwks.WithClock(clock.Now),
+		jwks.WithCooldown(30*time.Second),
+	)
+	if err := cache.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("initial requests = %d", requests.Load())
+	}
+	clock.Advance(2 * time.Second)
+	fail.Store(true)
+	if err := cache.Ensure(context.Background()); !errors.Is(err, jwks.ErrUnavailable) {
+		t.Fatalf("stale failure err = %v", err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("requests after failure = %d", requests.Load())
+	}
+	if _, ok := cache.PublicKey(kid); ok {
+		t.Fatal("expired keys retained after failure")
+	}
+	for i := 0; i < 3; i++ {
+		if err := cache.Ensure(context.Background()); !errors.Is(err, jwks.ErrUnavailable) {
+			t.Fatalf("cooldown Ensure err = %v", err)
+		}
+		if err := cache.Refresh(context.Background(), true); !errors.Is(err, jwks.ErrUnavailable) {
+			t.Fatalf("cooldown forced Refresh err = %v", err)
+		}
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("failure cooldown fetched: %d", requests.Load())
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cache.Ensure(context.Background()); !errors.Is(err, jwks.ErrUnavailable) {
+				t.Errorf("concurrent cooldown err = %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if requests.Load() != 2 {
+		t.Fatalf("concurrent cooldown fetched: %d", requests.Load())
+	}
+	clock.Advance(29 * time.Second)
+	if err := cache.Ensure(context.Background()); !errors.Is(err, jwks.ErrUnavailable) {
+		t.Fatalf("within cooldown err = %v", err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("within cooldown fetched: %d", requests.Load())
+	}
+	clock.Advance(2 * time.Second)
+	fail.Store(false)
+	if err := cache.Ensure(context.Background()); err != nil {
+		t.Fatalf("recovery Ensure: %v", err)
+	}
+	if requests.Load() != 3 {
+		t.Fatalf("recovery requests = %d", requests.Load())
+	}
+	if _, ok := cache.PublicKey(kid); !ok {
+		t.Fatal("key missing after recovery")
+	}
+	if err := cache.Refresh(context.Background(), true); !errors.Is(err, jwks.ErrRefreshCooldown) {
+		t.Fatalf("fresh success cooldown err = %v, want ErrRefreshCooldown", err)
+	}
+	if requests.Load() != 3 {
+		t.Fatalf("success cooldown fetched: %d", requests.Load())
+	}
+}
+
+func TestCacheNotModifiedClearsFailureCooldown(t *testing.T) {
+	public, _, kid := keyMaterial(t)
+	body := document(t, keyJSON(t, public, kid))
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	var requests atomic.Int64
+	var fail atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if fail.Load() {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Cache-Control", "max-age=1")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	cache := jwks.NewCache(server.URL,
+		jwks.WithHTTPClient(server.Client()),
+		jwks.WithClock(clock.Now),
+		jwks.WithCooldown(30*time.Second),
+	)
+	if err := cache.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Second)
+	fail.Store(true)
+	if err := cache.Ensure(context.Background()); !errors.Is(err, jwks.ErrUnavailable) {
+		t.Fatalf("failure err = %v", err)
+	}
+	clock.Advance(31 * time.Second)
+	fail.Store(false)
+	if err := cache.Ensure(context.Background()); err != nil {
+		t.Fatalf("304 recovery err = %v", err)
+	}
+	if _, ok := cache.PublicKey(kid); !ok {
+		t.Fatal("key missing after 304")
+	}
+	if requests.Load() != 3 {
+		t.Fatalf("requests = %d, want 3", requests.Load())
+	}
+	if err := cache.Refresh(context.Background(), true); !errors.Is(err, jwks.ErrRefreshCooldown) {
+		t.Fatalf("304 did not clear failure cooldown: %v", err)
+	}
+}
+
+func TestCacheCallerCancellationDoesNotPoisonCooldown(t *testing.T) {
+	public, _, kid := keyMaterial(t)
+	body := document(t, keyJSON(t, public, kid))
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	var requests atomic.Int64
+	var block atomic.Bool
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if block.Load() {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=60")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	block.Store(true)
+
+	cache := jwks.NewCache(server.URL,
+		jwks.WithHTTPClient(server.Client()),
+		jwks.WithClock(clock.Now),
+		jwks.WithCooldown(30*time.Second),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- cache.Ensure(ctx) }()
+	<-started
+	cancel()
+	if err := <-result; !errors.Is(err, jwks.ErrUnavailable) {
+		t.Fatalf("canceled err = %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("requests after cancel = %d", requests.Load())
+	}
+	block.Store(false)
+	if err := cache.Ensure(context.Background()); err != nil {
+		t.Fatalf("retry after cancellation: %v", err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("retry requests = %d", requests.Load())
+	}
+	if _, ok := cache.PublicKey(kid); !ok {
+		t.Fatal("key missing after retry")
+	}
+}
+
+func TestCacheCanceledWaiterDoesNotFetchOrPoison(t *testing.T) {
+	public, _, kid := keyMaterial(t)
+	body := document(t, keyJSON(t, public, kid))
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	var requests atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		w.Header().Set("Cache-Control", "max-age=60")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	cache := jwks.NewCache(server.URL,
+		jwks.WithHTTPClient(server.Client()),
+		jwks.WithClock(clock.Now),
+		jwks.WithCooldown(30*time.Second),
+	)
+	first := make(chan error, 1)
+	go func() { first <- cache.Ensure(context.Background()) }()
+	<-started
+	waitCtx, cancel := context.WithCancel(context.Background())
+	waiter := make(chan error, 1)
+	go func() { waiter <- cache.Ensure(waitCtx) }()
+	// Let the waiter block on the refresh mutex, then cancel it.
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first Ensure: %v", err)
+	}
+	if err := <-waiter; !errors.Is(err, jwks.ErrUnavailable) {
+		t.Fatalf("canceled waiter err = %v, want ErrUnavailable", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("requests = %d, want 1", requests.Load())
+	}
+	if _, ok := cache.PublicKey(kid); !ok {
+		t.Fatal("key missing after first fetch")
+	}
+	if err := cache.Ensure(context.Background()); err != nil {
+		t.Fatalf("later Ensure: %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("later Ensure refetched: %d", requests.Load())
+	}
+}
+
+func TestCacheConcurrentStaleFailureSingleFetch(t *testing.T) {
+	public, _, kid := keyMaterial(t)
+	body := document(t, keyJSON(t, public, kid))
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	var requests atomic.Int64
+	var fail atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if fail.Load() {
+			time.Sleep(10 * time.Millisecond)
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=1")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	cache := jwks.NewCache(server.URL,
+		jwks.WithHTTPClient(server.Client()),
+		jwks.WithClock(clock.Now),
+		jwks.WithCooldown(30*time.Second),
+	)
+	if err := cache.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Second)
+	fail.Store(true)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cache.Ensure(context.Background()); !errors.Is(err, jwks.ErrUnavailable) {
+				t.Errorf("err = %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if requests.Load() != 2 {
+		t.Fatalf("concurrent stale failure fetches = %d, want 2", requests.Load())
 	}
 }

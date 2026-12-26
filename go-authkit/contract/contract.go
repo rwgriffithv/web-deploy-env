@@ -33,8 +33,8 @@ func (c *Contract) Validate() error {
 	if c == nil {
 		return errors.New("contract is required")
 	}
-	if c.Version != 1 {
-		return fmt.Errorf("unsupported contract version %d", c.Version)
+	if c.Version < 1 {
+		return errors.New("contract version must be positive")
 	}
 	if c.Audience == "" {
 		return errors.New("contract audience is required")

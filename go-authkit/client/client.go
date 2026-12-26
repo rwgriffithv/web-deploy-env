@@ -45,7 +45,7 @@ type ServiceError struct {
 }
 
 func (e *ServiceError) Error() string {
-	return fmt.Sprintf("auth service error (%d): %s", e.Status, e.Body)
+	return fmt.Sprintf("auth service error (%d)", e.Status)
 }
 
 type Client struct {
