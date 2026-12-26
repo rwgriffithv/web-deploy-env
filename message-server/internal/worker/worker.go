@@ -305,9 +305,12 @@ func deliveryLogValue(deliveryID *string) string {
 
 func (w *Worker) buildEmail(ctx context.Context, job *store.EmailJob) (email.Email, error) {
 	message := email.Email{
-		To:        job.ToAddress,
 		MessageID: job.ID,
 	}
+	if job.ToAddress == nil || *job.ToAddress == "" {
+		return message, fmt.Errorf("%w: email job missing recipient address", errInvalidJob)
+	}
+	message.To = *job.ToAddress
 	switch job.Purpose {
 	case store.EmailPurposeVerification:
 		if job.VerificationURL == nil || *job.VerificationURL == "" {

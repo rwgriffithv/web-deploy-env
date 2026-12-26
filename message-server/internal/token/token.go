@@ -3,33 +3,22 @@
 package token
 
 import (
-	"crypto/hmac"
 	"net/http"
-	"strings"
+
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/httpauth"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
 )
 
-func BearerToken(header string) string {
-	fields := strings.Fields(header)
-	if len(fields) != 2 || fields[0] != "Bearer" {
-		return ""
-	}
-	return fields[1]
-}
-
-// SafeEqual compares two credentials in constant time with crypto/hmac.
-func SafeEqual(a, b string) bool {
-	return hmac.Equal([]byte(a), []byte(b))
-}
-
 // RequireAPIToken authenticates the shared service token for internal/admin
-// routes. An unset configured token fails closed.
+// routes using the shared HTTP credential parser. An unset configured token
+// fails closed.
 func RequireAPIToken(r *http.Request, configured string) error {
 	if configured == "" {
 		return ErrAPITokenNotConfigured
 	}
-	if !SafeEqual(BearerToken(r.Header.Get("Authorization")), configured) {
+	value, result := httpauth.ParseAuthorization(r.Header, "Bearer")
+	if result != httpauth.OK || !httpauth.EqualSecret(value, configured) {
 		return ErrUnauthorized
 	}
 	return nil

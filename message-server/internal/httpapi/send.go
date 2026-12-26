@@ -214,7 +214,7 @@ func (s *Server) sendServiceMessage(w http.ResponseWriter, r *http.Request) erro
 }
 
 func (s *Server) sendGrant(r *http.Request) (*authcap.SendGrant, error) {
-	tokenValue, err := authcap.CapabilityFromHeader(r.Header.Get("Authorization"))
+	tokenValue, err := authcap.CapabilityFromHeader(r.Header)
 	if err != nil {
 		return nil, err
 	}

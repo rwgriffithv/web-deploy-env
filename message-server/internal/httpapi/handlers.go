@@ -44,7 +44,7 @@ func (s *Server) contract(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) readGrant(r *http.Request) (*authcap.ReadGrant, error) {
-	tokenValue, err := authcap.CapabilityFromHeader(r.Header.Get("Authorization"))
+	tokenValue, err := authcap.CapabilityFromHeader(r.Header)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +52,7 @@ func (s *Server) readGrant(r *http.Request) (*authcap.ReadGrant, error) {
 }
 
 func (s *Server) addressGrant(r *http.Request) (*authcap.AddressGrant, error) {
-	tokenValue, err := authcap.CapabilityFromHeader(r.Header.Get("Authorization"))
+	tokenValue, err := authcap.CapabilityFromHeader(r.Header)
 	if err != nil {
 		return nil, err
 	}

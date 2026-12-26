@@ -67,7 +67,7 @@ type EmailJob struct {
 	Purpose         string  `json:"purpose"`
 	AuthSub         string  `json:"authSub"`
 	DeliveryID      *string `json:"deliveryId,omitempty"`
-	ToAddress       string  `json:"-"`
+	ToAddress       *string `json:"-"`
 	VerificationURL *string `json:"-"`
 	State           string  `json:"state"`
 	SkipReason      *string `json:"skipReason,omitempty"`

@@ -666,7 +666,7 @@ func insertEmailJobIgnoreConflict(ctx context.Context, tx *sql.Tx, job EmailJob)
 		  claim_token, last_error, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING`,
-		job.ID, job.Purpose, job.AuthSub, nullString(job.DeliveryID), job.ToAddress,
+		job.ID, job.Purpose, job.AuthSub, nullString(job.DeliveryID), nullString(job.ToAddress),
 		nullString(job.VerificationURL), job.State, nullString(job.SkipReason),
 		job.Attempts, nullInt(job.NextAttemptAt), nullInt(job.LeasedUntil),
 		nullInt(job.SentAt), nullString(job.ClaimToken), nullString(job.LastError),

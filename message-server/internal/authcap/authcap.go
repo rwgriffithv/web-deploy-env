@@ -1,35 +1,25 @@
-// Package authcap verifies message capabilities with go-authkit. It adapts
-// issuer discovery and the shared JWKS cache to the service's four narrow
-// purposes: message_box, message_send, message_notifications, and
-// message_group_manage. It never signs tokens and never reads auth data.
+// Package authcap is message's capability verifier wrapper. It delegates the
+// shared verification pipeline to go-authkit/verifier and retains only
+// message's purpose allowlists, grant extraction, user-principal policy, and
+// error envelopes. It never signs tokens and never stores private keys.
 package authcap
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	authkitcap "github.com/rwgriffithv/web-deploy-env/go-authkit/capability"
-	authkitclient "github.com/rwgriffithv/web-deploy-env/go-authkit/client"
-	authkitjwks "github.com/rwgriffithv/web-deploy-env/go-authkit/jwks"
+	authkitcontract "github.com/rwgriffithv/web-deploy-env/go-authkit/contract"
+	"github.com/rwgriffithv/web-deploy-env/go-authkit/httpauth"
 	authkitjwt "github.com/rwgriffithv/web-deploy-env/go-authkit/jwt"
+	authkitverifier "github.com/rwgriffithv/web-deploy-env/go-authkit/verifier"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcontract"
-)
-
-const (
-	maxTokenBytes     = 8192
-	issuerRetryDelay  = 5 * time.Second
-	maxIdentityLength = 128
 )
 
 var (
@@ -140,100 +130,78 @@ type GroupManageGrant struct {
 	ExpiresAt  int64
 }
 
-// Options configures the verifier.
+// Options configures the verifier. Config.Load validates URL syntax; New
+// delegates required-value, contract, schema, skew, identity, and error
+// classification to the shared verifier.
 type Options struct {
 	AuthServiceURL string
 	JWKSURL        string
 	ClockSkew      time.Duration
 	HTTPClient     *http.Client
+	Now            func() time.Time
 }
 
 // Verifier verifies capability JWTs for the message service.
 type Verifier struct {
-	client  *authkitclient.Client
-	keys    *authkitjwks.Cache
-	skew    int64
-	schemas map[string]*authkitcap.Schema
-
-	issuerMu      sync.Mutex
-	issuerValue   string
-	issuerRetryAt time.Time
+	verifier *authkitverifier.Verifier
 }
 
 // New builds a verifier. It performs no network I/O; issuer and JWKS
 // discovery happen lazily on the first capability request.
 func New(options Options) (*Verifier, error) {
-	if options.AuthServiceURL == "" {
-		return nil, errors.New("auth service URL is required")
+	return newVerifier(options, authcontract.Contract(), authcontract.Audience)
+}
+
+func newVerifier(options Options, contract authkitcontract.Contract, audience string) (*Verifier, error) {
+	inner, err := authkitverifier.New(authkitverifier.Options{
+		Contract:       contract,
+		Audience:       audience,
+		AuthServiceURL: options.AuthServiceURL,
+		JWKSURL:        options.JWKSURL,
+		ClockSkew:      options.ClockSkew,
+		HTTPClient:     options.HTTPClient,
+		Now:            options.Now,
+	})
+	if err != nil {
+		return nil, err
 	}
-	if options.JWKSURL == "" {
-		return nil, errors.New("auth JWKS URL is required")
+	return &Verifier{verifier: inner}, nil
+}
+
+func mapVerifyError(err error) error {
+	if err == nil {
+		return nil
 	}
-	if options.ClockSkew < 0 {
-		return nil, errors.New("clock skew must not be negative")
+	if errors.Is(err, authkitverifier.ErrUnavailable) {
+		return ErrUnavailable
 	}
-	httpClient := options.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
-	}
-	messageContract := authcontract.Contract()
-	if messageContract.Version != authcontract.Version ||
-		messageContract.Audience != authcontract.Audience ||
-		len(messageContract.Purposes) != 4 {
-		return nil, errors.New("invalid message capability contract")
-	}
-	schemas := make(map[string]*authkitcap.Schema, len(messageContract.Purposes))
-	for _, purpose := range messageContract.Purposes {
-		if purpose.Audience != messageContract.Audience ||
-			purpose.DefaultTTLSeconds < 1 ||
-			purpose.MaxTTLSeconds < purpose.DefaultTTLSeconds ||
-			purpose.MaxMintsPerMinute < 1 {
-			return nil, errors.New("invalid message capability purpose")
-		}
-		schema, err := authkitcap.ParseSchema(string(purpose.ClaimSchema))
-		if err != nil {
-			return nil, err
-		}
-		schemas[purpose.Name] = schema
-	}
-	authClient := authkitclient.New(options.AuthServiceURL, "")
-	authClient.HTTP = httpClient
-	return &Verifier{
-		client:  authClient,
-		keys:    authkitjwks.NewCache(options.JWKSURL, authkitjwks.WithHTTPClient(httpClient)),
-		skew:    int64(options.ClockSkew / time.Second),
-		schemas: schemas,
-	}, nil
+	return ErrInvalid
 }
 
 // VerifyRead verifies a message_box capability.
 func (v *Verifier) VerifyRead(ctx context.Context, token string) (*ReadGrant, error) {
-	purpose, err := peekPurpose(token)
-	if err != nil || purpose != authcontract.PurposeBox {
-		return nil, ErrInvalid
-	}
-	claims, err := v.verify(ctx, purpose, token)
+	claims, err := v.verifier.Verify(ctx, token, authcontract.PurposeBox)
 	if err != nil {
-		return nil, err
+		return nil, mapVerifyError(err)
 	}
 	authSub, err := userAuthSub(claims)
 	if err != nil {
 		return nil, err
 	}
 	box, ok := claims.Claims["box"].(string)
-	if !ok || (box != "inbox" && box != "outbox" && box != "both" && box != "none") {
+	if !ok {
 		return nil, ErrInvalid
 	}
 	groupScope := ""
 	if raw, exists := claims.Claims["group_scope"]; exists {
 		value, ok := raw.(string)
-		if !ok || (value != "member" && value != "all") {
+		if !ok {
 			return nil, ErrInvalid
 		}
 		groupScope = value
 	}
 	return &ReadGrant{
-		Purpose:    purpose,
+		Purpose:    claims.Purpose,
 		AuthSub:    authSub,
 		Box:        box,
 		GroupScope: groupScope,
@@ -250,13 +218,9 @@ func (v *Verifier) VerifyRead(ctx context.Context, token string) (*ReadGrant, er
 
 // VerifySend verifies a message_send capability.
 func (v *Verifier) VerifySend(ctx context.Context, token string) (*SendGrant, error) {
-	purpose, err := peekPurpose(token)
-	if err != nil || purpose != authcontract.PurposeSend {
-		return nil, ErrInvalid
-	}
-	claims, err := v.verify(ctx, purpose, token)
+	claims, err := v.verifier.Verify(ctx, token, authcontract.PurposeSend)
 	if err != nil {
-		return nil, err
+		return nil, mapVerifyError(err)
 	}
 	authSub, err := userAuthSub(claims)
 	if err != nil {
@@ -269,7 +233,7 @@ func (v *Verifier) VerifySend(ctx context.Context, token string) (*SendGrant, er
 		return nil, ErrInvalid
 	}
 	return &SendGrant{
-		Purpose:       purpose,
+		Purpose:       claims.Purpose,
 		AuthSub:       authSub,
 		MaxRecipients: int(number),
 		Principal:     "user:" + authSub,
@@ -285,13 +249,9 @@ func (v *Verifier) VerifySend(ctx context.Context, token string) (*SendGrant, er
 
 // VerifyAddress verifies a message_notifications capability.
 func (v *Verifier) VerifyAddress(ctx context.Context, token string) (*AddressGrant, error) {
-	purpose, err := peekPurpose(token)
-	if err != nil || purpose != authcontract.PurposeNotifications {
-		return nil, ErrInvalid
-	}
-	claims, err := v.verify(ctx, purpose, token)
+	claims, err := v.verifier.Verify(ctx, token, authcontract.PurposeNotifications)
 	if err != nil {
-		return nil, err
+		return nil, mapVerifyError(err)
 	}
 	authSub, err := userAuthSub(claims)
 	if err != nil {
@@ -302,7 +262,7 @@ func (v *Verifier) VerifyAddress(ctx context.Context, token string) (*AddressGra
 		return nil, ErrInvalid
 	}
 	return &AddressGrant{
-		Purpose:   purpose,
+		Purpose:   claims.Purpose,
 		AuthSub:   authSub,
 		Action:    action,
 		Principal: "user:" + authSub,
@@ -318,13 +278,9 @@ func (v *Verifier) VerifyAddress(ctx context.Context, token string) (*AddressGra
 
 // VerifyGroupManage verifies a message_group_manage capability.
 func (v *Verifier) VerifyGroupManage(ctx context.Context, token string) (*GroupManageGrant, error) {
-	purpose, err := peekPurpose(token)
-	if err != nil || purpose != authcontract.PurposeGroupManage {
-		return nil, ErrInvalid
-	}
-	claims, err := v.verify(ctx, purpose, token)
+	claims, err := v.verifier.Verify(ctx, token, authcontract.PurposeGroupManage)
 	if err != nil {
-		return nil, err
+		return nil, mapVerifyError(err)
 	}
 	authSub, err := userAuthSub(claims)
 	if err != nil {
@@ -341,7 +297,7 @@ func (v *Verifier) VerifyGroupManage(ctx context.Context, token string) (*GroupM
 		return nil, ErrInvalid
 	}
 	return &GroupManageGrant{
-		Purpose:    purpose,
+		Purpose:    claims.Purpose,
 		AuthSub:    authSub,
 		Scope:      scope,
 		MaxMembers: int(number),
@@ -356,144 +312,31 @@ func (v *Verifier) VerifyGroupManage(ctx context.Context, token string) (*GroupM
 	}, nil
 }
 
-func (v *Verifier) verify(ctx context.Context, purpose, token string) (*authkitjwt.Claims, error) {
-	schema, ok := v.schemas[purpose]
-	if !ok {
-		return nil, ErrInvalid
-	}
-	issuer, err := v.issuer(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := v.keys.Ensure(ctx); err != nil {
-		return nil, ErrUnavailable
-	}
-	options := authkitjwt.VerifyOptions{
-		Issuer:   issuer,
-		Audience: authcontract.Audience,
-		Purpose:  purpose,
-		TokenUse: "capability",
-		Typ:      "cap+jwt",
-		Leeway:   v.skew,
-		Now:      time.Now(),
-	}
-	claims, err := authkitjwt.Verify(v.keys, token, options)
-	if errors.Is(err, authkitjwt.ErrUnknownKID) {
-		if refreshErr := v.keys.Refresh(ctx, true); refreshErr != nil {
-			if errors.Is(refreshErr, authkitjwks.ErrRefreshCooldown) {
-				return nil, ErrInvalid
-			}
-			return nil, ErrUnavailable
-		}
-		claims, err = authkitjwt.Verify(v.keys, token, options)
-	}
-	if err != nil {
-		return nil, ErrInvalid
-	}
-	if err := validateIdentity(claims); err != nil {
-		return nil, ErrInvalid
-	}
-	if err := authkitcap.ValidateClaims(schema, claims.Claims); err != nil {
-		return nil, ErrInvalid
-	}
-	return claims, nil
-}
-
-func (v *Verifier) issuer(ctx context.Context) (string, error) {
-	v.issuerMu.Lock()
-	defer v.issuerMu.Unlock()
-	if v.issuerValue != "" {
-		return v.issuerValue, nil
-	}
-	now := time.Now()
-	if now.Before(v.issuerRetryAt) {
-		return "", ErrUnavailable
-	}
-	config, err := v.client.GetConfig(ctx)
-	if err != nil {
-		v.issuerRetryAt = now.Add(issuerRetryDelay)
-		return "", ErrUnavailable
-	}
-	v.issuerValue = config.Issuer
-	return v.issuerValue, nil
-}
-
-func validVisible(value string, maxRunes int) bool {
-	if value == "" || !utf8.ValidString(value) {
-		return false
-	}
-	count := 0
-	for _, r := range value {
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			return false
-		}
-		count++
-		if count > maxRunes {
-			return false
-		}
-	}
-	return true
-}
-
-func validateIdentity(claims *authkitjwt.Claims) error {
-	if claims == nil {
-		return ErrInvalid
-	}
-	if !strings.HasPrefix(claims.Subject, "user:") ||
-		!validVisible(strings.TrimPrefix(claims.Subject, "user:"), maxIdentityLength) {
-		return ErrInvalid
-	}
-	if !validVisible(claims.ClientID, maxIdentityLength) ||
-		!validVisible(claims.JTI, maxIdentityLength) {
-		return ErrInvalid
-	}
-	if claims.SessionID != "" && !validVisible(claims.SessionID, maxIdentityLength) {
-		return ErrInvalid
-	}
-	return nil
-}
-
+// userAuthSub enforces message's service policy: every message grant is a
+// session-minted user principal. Client principals are valid for the shared
+// verifier but rejected by message routes.
 func userAuthSub(claims *authkitjwt.Claims) (string, error) {
-	if claims == nil || !strings.HasPrefix(claims.Subject, "user:") {
+	if claims == nil {
 		return "", ErrInvalid
 	}
-	authSub := strings.TrimPrefix(claims.Subject, "user:")
-	if !validVisible(authSub, maxIdentityLength) {
+	kind, err := authkitcap.ValidatePrincipal(claims.Subject, claims.SessionID)
+	if err != nil || kind != authkitcap.PrincipalKindUser {
 		return "", ErrInvalid
 	}
-	return authSub, nil
+	return strings.TrimPrefix(claims.Subject, "user:"), nil
 }
 
-func peekPurpose(token string) (string, error) {
-	if len(token) == 0 || len(token) > maxTokenBytes {
-		return "", ErrInvalid
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", ErrInvalid
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return "", ErrInvalid
-	}
-	var envelope struct {
-		Purpose string `json:"purpose"`
-	}
-	if err := json.Unmarshal(payload, &envelope); err != nil || envelope.Purpose == "" {
-		return "", ErrInvalid
-	}
-	return envelope.Purpose, nil
-}
-
-// CapabilityFromHeader returns the JWT from "Authorization: Capability <jwt>".
-// A service-token Bearer header is not a capability and never falls back.
-func CapabilityFromHeader(header string) (string, error) {
-	fields := strings.Fields(header)
-	if len(fields) == 0 || !strings.EqualFold(fields[0], "Capability") {
+// CapabilityFromHeader returns the JWT from "Authorization: Capability <jwt>"
+// using the shared HTTP credential parser. A service-token Bearer header is
+// not a capability and never falls back.
+func CapabilityFromHeader(header http.Header) (string, error) {
+	token, result := httpauth.ParseAuthorization(header, "Capability")
+	switch result {
+	case httpauth.OK:
+		return token, nil
+	case httpauth.NoMatch:
 		return "", ErrRequired
-	}
-	if len(fields) != 2 || fields[1] == "" {
+	default:
 		return "", ErrInvalid
 	}
-	return fields[1], nil
 }

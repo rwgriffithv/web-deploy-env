@@ -101,7 +101,8 @@ func (s *Store) UpsertAddressAndEnqueueVerification(ctx context.Context, input A
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE email_jobs
-		 SET state = 'skipped', skip_reason = 'address_changed', updated_at = ?
+		 SET state = 'skipped', skip_reason = 'address_changed', to_address = NULL,
+		     verification_url = NULL, updated_at = ?
 		 WHERE auth_sub = ? AND purpose = 'verification' AND state = 'pending'`,
 		input.Now, input.AuthSub,
 	); err != nil {
@@ -135,7 +136,7 @@ func (s *Store) UpsertAddressAndEnqueueVerification(ctx context.Context, input A
 		ID:              input.JobID,
 		Purpose:         EmailPurposeVerification,
 		AuthSub:         input.AuthSub,
-		ToAddress:       input.Address,
+		ToAddress:       &input.Address,
 		VerificationURL: &input.VerificationURL,
 		State:           EmailStatePending,
 		NextAttemptAt:   &next,

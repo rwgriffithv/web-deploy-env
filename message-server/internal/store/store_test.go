@@ -3,10 +3,14 @@ package store
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -24,6 +28,97 @@ func openTestStore(t *testing.T) *Store {
 }
 
 func ptrString(v string) *string { return &v }
+
+func wantEmailPayload(t *testing.T, job *EmailJob, address, verificationURL string) {
+	t.Helper()
+	if job == nil || job.ToAddress == nil || *job.ToAddress != address {
+		t.Fatalf("email job address = %+v, want %q", job, address)
+	}
+	if verificationURL == "" {
+		if job.VerificationURL != nil {
+			t.Fatalf("email job verification url = %q, want nil", *job.VerificationURL)
+		}
+		return
+	}
+	if job.VerificationURL == nil || *job.VerificationURL != verificationURL {
+		t.Fatalf("email job verification url = %+v, want %q", job.VerificationURL, verificationURL)
+	}
+}
+
+func wantNoEmailPayload(t *testing.T, job *EmailJob) {
+	t.Helper()
+	if job == nil {
+		t.Fatal("email job missing")
+	}
+	if job.ToAddress != nil || job.VerificationURL != nil {
+		t.Fatalf("email job retained payload: %+v", job)
+	}
+}
+
+func TestDatabaseDirectoryModeHasNoWorldBits(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "nested", "db")
+	s, err := Open(filepath.Join(dir, "message.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm&0o007 != 0 {
+		t.Fatalf("database directory mode = %o has world bits", perm)
+	}
+}
+
+func TestDatabaseFilesHaveNoWorldBitsWithUmask007(t *testing.T) {
+	if os.Getenv("MESSAGE_UMASK_HELPER") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDatabaseFilesHaveNoWorldBitsWithUmask007$")
+		cmd.Env = append(os.Environ(), "MESSAGE_UMASK_HELPER=1")
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("umask helper failed: %v\n%s", err, output)
+		}
+		return
+	}
+	syscall.Umask(0o007)
+	dir := filepath.Join(t.TempDir(), "db")
+	s, err := Open(filepath.Join(dir, "message.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.SetSetting(context.Background(), "umask_mode_check", "1"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o770 {
+		t.Fatalf("database directory mode = %o, want 0770", perm)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o007 != 0 {
+			t.Fatalf("sqlite file %s mode = %o has world bits", entry.Name(), info.Mode().Perm())
+		}
+		seen[entry.Name()] = true
+	}
+	for _, name := range []string{"message.db", "message.db-wal", "message.db-shm"} {
+		if !seen[name] {
+			t.Fatalf("missing sqlite file %s in %v", name, entries)
+		}
+	}
+}
 
 func opaqueEnvelope(raw string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
@@ -115,6 +210,18 @@ func TestSchemaIsCurrentShape(t *testing.T) {
 		!strings.Contains(seen["threads"], "root_message_id TEXT NOT NULL UNIQUE") ||
 		strings.Contains(seen["threads"], "ON DELETE SET NULL") {
 		t.Fatalf("messages/threads shape mismatch:\n%s\n%s", seen["messages"], seen["threads"])
+	}
+	emailJobsDDL := seen["email_jobs"]
+	if !strings.Contains(emailJobsDDL, "to_address TEXT,") ||
+		strings.Contains(emailJobsDDL, "to_address TEXT NOT NULL") ||
+		!strings.Contains(emailJobsDDL, "verification_url TEXT,") {
+		t.Fatalf("email_jobs payload columns must be nullable:\n%s", emailJobsDDL)
+	}
+	if _, err := s.db.Exec(
+		`INSERT INTO email_jobs (id, purpose, auth_sub, to_address, verification_url, state, created_at, updated_at)
+		 VALUES ('terminal-row', 'verification', 'a', NULL, NULL, 'skipped', 1, 1)`,
+	); err != nil {
+		t.Fatalf("nullable terminal email job rejected: %v", err)
 	}
 	for _, index := range []string{"idx_messages_group_seq", "idx_messages_thread_seq", "uq_groups_source_creator_client", "uq_email_jobs_notification_delivery"} {
 		var found string
@@ -608,6 +715,7 @@ func TestAddressLifecycleAndVerificationJobs(t *testing.T) {
 	if err != nil || address == nil || address.VerifiedAt != nil || job == nil || job.State != EmailStatePending {
 		t.Fatalf("upsert = %+v, %+v, %v", address, job, err)
 	}
+	wantEmailPayload(t, job, "alice@example.com", "https://app.example/confirm?token=abc")
 	if _, _, err := s.UpsertAddressAndEnqueueVerification(ctx, AddressUpsertInput{
 		AuthSub: "alice", Address: "alice@example.com", VerificationHash: "hash-2",
 		VerificationURL: "https://app.example/confirm?token=def", Now: 1010, ExpiresAt: 4610,
@@ -641,6 +749,7 @@ func TestAddressLifecycleAndVerificationJobs(t *testing.T) {
 	if firstStored.State != EmailStateSkipped || firstStored.SkipReason == nil || *firstStored.SkipReason != "address_changed" {
 		t.Fatalf("first job after address replacement = %+v", firstStored)
 	}
+	wantNoEmailPayload(t, firstStored)
 	// A pending verification job replaced by another address becomes skipped.
 	oldPending, oldJob, err := s.UpsertAddressAndEnqueueVerification(ctx, AddressUpsertInput{
 		AuthSub: "bob", Address: "bob@example.com", VerificationHash: "h-bob-1",
@@ -649,6 +758,7 @@ func TestAddressLifecycleAndVerificationJobs(t *testing.T) {
 	if err != nil || oldPending == nil || oldJob == nil {
 		t.Fatalf("bob upsert = %+v, %+v, %v", oldPending, oldJob, err)
 	}
+	wantEmailPayload(t, oldJob, "bob@example.com", "https://app.example/confirm?token=b1")
 	_, newJob, err := s.UpsertAddressAndEnqueueVerification(ctx, AddressUpsertInput{
 		AuthSub: "bob", Address: "bob2@example.com", VerificationHash: "h-bob-2",
 		VerificationURL: "https://app.example/confirm?token=b2", Now: 3100, ExpiresAt: 6700,
@@ -656,10 +766,12 @@ func TestAddressLifecycleAndVerificationJobs(t *testing.T) {
 	if err != nil || newJob == nil {
 		t.Fatal(err)
 	}
+	wantEmailPayload(t, newJob, "bob2@example.com", "https://app.example/confirm?token=b2")
 	storedOld, _ := s.GetEmailJob(ctx, oldJob.ID)
 	if storedOld.State != EmailStateSkipped || storedOld.SkipReason == nil || *storedOld.SkipReason != "address_changed" {
 		t.Fatalf("old verification job = %+v", storedOld)
 	}
+	wantNoEmailPayload(t, storedOld)
 	// Expired token is rejected.
 	if ok, err := s.ConfirmAddress(ctx, "bob", "h-bob-2", 99999); err != nil || ok {
 		t.Fatalf("expired confirm = %v, %v", ok, err)
@@ -682,11 +794,13 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantEmailPayload(t, job, "alice@example.com", "https://app.example/confirm?token=x")
 	claimed, err := s.ClaimNextEmailJob(ctx, 1000, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.ID != job.ID || claimed.State != EmailStateSending ||
 		claimed.Attempts != 1 || claimed.ClaimToken == nil {
 		t.Fatalf("claim = %+v, %v", claimed, err)
 	}
+	wantEmailPayload(t, claimed, "alice@example.com", "https://app.example/confirm?token=x")
 	token := *claimed.ClaimToken
 	if updated, err := s.CompleteEmailJobSent(ctx, job.ID, "wrong", 1001); err != nil || updated {
 		t.Fatalf("stale complete = %v, %v", updated, err)
@@ -698,6 +812,7 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 	if stored.State != EmailStateSent || stored.SentAt == nil || *stored.SentAt != 1002 || stored.ClaimToken != nil {
 		t.Fatalf("sent job = %+v", stored)
 	}
+	wantNoEmailPayload(t, stored)
 
 	// Reclaim expired lease returns job to pending; retry/fail CAS works.
 	_, job2, err := s.UpsertAddressAndEnqueueVerification(ctx, AddressUpsertInput{
@@ -707,10 +822,12 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantEmailPayload(t, job2, "bob@example.com", "https://app.example/confirm?token=y")
 	claimed, err = s.ClaimNextEmailJob(ctx, 2000, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.ID != job2.ID {
 		t.Fatalf("claim 2 = %+v, %v", claimed, err)
 	}
+	wantEmailPayload(t, claimed, "bob@example.com", "https://app.example/confirm?token=y")
 	if n, err := s.ReclaimExpiredEmailJobs(ctx, 2010); err != nil || n != 1 {
 		t.Fatalf("reclaim = %d, %v", n, err)
 	}
@@ -718,10 +835,12 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 	if stored.State != EmailStatePending || stored.NextAttemptAt == nil || stored.ClaimToken != nil {
 		t.Fatalf("reclaimed = %+v", stored)
 	}
+	wantEmailPayload(t, stored, "bob@example.com", "https://app.example/confirm?token=y")
 	claimed, err = s.ClaimNextEmailJob(ctx, 2010, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.Attempts != 2 {
 		t.Fatalf("reclaim claim = %+v, %v", claimed, err)
 	}
+	wantEmailPayload(t, claimed, "bob@example.com", "https://app.example/confirm?token=y")
 	state, err := s.RetryOrFailEmailJob(ctx, job2.ID, *claimed.ClaimToken, "smtp_450", 2, 5, 2020, 2011)
 	if err != nil || state != EmailStatePending {
 		t.Fatalf("retry result = %q, %v", state, err)
@@ -730,14 +849,18 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 	if stored.Attempts != 2 || stored.NextAttemptAt == nil || *stored.NextAttemptAt != 2020 || stored.LastError == nil || *stored.LastError != "smtp_450" {
 		t.Fatalf("after retry = %+v", stored)
 	}
+	wantEmailPayload(t, stored, "bob@example.com", "https://app.example/confirm?token=y")
 	claimed, err = s.ClaimNextEmailJob(ctx, 2020, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.Attempts != 3 {
 		t.Fatalf("claim 3 = %+v, %v", claimed, err)
 	}
+	wantEmailPayload(t, claimed, "bob@example.com", "https://app.example/confirm?token=y")
 	state, err = s.RetryOrFailEmailJob(ctx, job2.ID, *claimed.ClaimToken, "smtp_550", 3, 3, 0, 2021)
 	if err != nil || state != EmailStateFailed {
 		t.Fatalf("fail result = %q, %v", state, err)
 	}
+	stored, _ = s.GetEmailJob(ctx, job2.ID)
+	wantEmailPayload(t, stored, "bob@example.com", "https://app.example/confirm?token=y")
 	if _, err := s.RetryFailedEmailJob(ctx, job2.ID, 2030); err != nil {
 		t.Fatal(err)
 	}
@@ -745,8 +868,10 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 	if stored.State != EmailStatePending || stored.Attempts != 0 || stored.LastError != nil || stored.NextAttemptAt == nil || *stored.NextAttemptAt != 2030 {
 		t.Fatalf("admin retry = %+v", stored)
 	}
+	wantEmailPayload(t, stored, "bob@example.com", "https://app.example/confirm?token=y")
 
-	// Disabled email marks pending jobs skipped as email_disabled.
+	// Disabled email marks pending jobs skipped as email_disabled and clears
+	// both payload columns, including the earlier due job.
 	_, job3, err := s.UpsertAddressAndEnqueueVerification(ctx, AddressUpsertInput{
 		AuthSub: "carol", Address: "carol@example.com", VerificationHash: "vh3",
 		VerificationURL: "https://app.example/confirm?token=z", Now: 3000, ExpiresAt: 7000,
@@ -754,15 +879,230 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantEmailPayload(t, job3, "carol@example.com", "https://app.example/confirm?token=z")
 	if claimed, err := s.ClaimNextEmailJob(ctx, 3000, EmailLimits{LeaseSeconds: 10}, false); err != nil || claimed != nil {
 		t.Fatalf("disabled claim = %+v, %v", claimed, err)
 	}
+	stored, _ = s.GetEmailJob(ctx, job2.ID)
+	if stored.State != EmailStateSkipped || stored.SkipReason == nil || *stored.SkipReason != "email_disabled" {
+		t.Fatalf("earlier pending job after disabled claim = %+v", stored)
+	}
+	wantNoEmailPayload(t, stored)
 	stored, _ = s.GetEmailJob(ctx, job3.ID)
 	if stored.State != EmailStateSkipped || stored.SkipReason == nil || *stored.SkipReason != "email_disabled" {
 		t.Fatalf("disabled skipped job = %+v", stored)
 	}
+	wantNoEmailPayload(t, stored)
 	if stored.ClaimToken != nil || stored.LeasedUntil != nil {
 		t.Fatalf("skipped job has claim fields = %+v", stored)
+	}
+}
+
+func confirmTestAddress(t *testing.T, s *Store, authSub, address string, now int64) {
+	t.Helper()
+	ctx := context.Background()
+	if _, _, err := s.UpsertAddressAndEnqueueVerification(ctx, AddressUpsertInput{
+		AuthSub: authSub, Address: address, VerificationHash: "hash-" + authSub,
+		VerificationURL: "https://app.example/confirm?token=" + authSub,
+		Now:             now, ExpiresAt: now + 3600, CooldownSeconds: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.ConfirmAddress(ctx, authSub, "hash-"+authSub, now+1); err != nil || !ok {
+		t.Fatalf("confirm %s = %v, %v", authSub, ok, err)
+	}
+	// Clear the pending verification job (it is skipped as address_changed).
+	if job, err := s.ClaimNextEmailJob(ctx, now+1, EmailLimits{LeaseSeconds: 60}, true); err != nil || job != nil {
+		t.Fatalf("clear verification job %s = %+v, %v", authSub, job, err)
+	}
+}
+
+func notificationJobFor(t *testing.T, s *Store, authSub string) *EmailJob {
+	t.Helper()
+	jobs, err := s.ListEmailJobs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found *EmailJob
+	for i := range jobs {
+		if jobs[i].Purpose == EmailPurposeNotification && jobs[i].AuthSub == authSub {
+			if found != nil {
+				t.Fatalf("multiple notification jobs for %s: %+v", authSub, jobs)
+			}
+			job := jobs[i]
+			found = &job
+		}
+	}
+	if found == nil {
+		t.Fatalf("notification job for %s missing: %+v", authSub, jobs)
+	}
+	return found
+}
+
+func TestSkippedAtInsertNotificationHasNoPayload(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	confirmTestAddress(t, s, "alice", "alice@example.com", 1000)
+	confirmTestAddress(t, s, "bob", "bob@example.com", 1001)
+
+	disabled := serviceSendInput(t, []string{"alice"}, "disabled-insert-key", 1100)
+	disabled.EmailEnabled = false
+	if _, err := s.SendMessage(ctx, disabled); err != nil {
+		t.Fatal(err)
+	}
+	enabled := serviceSendInput(t, []string{"bob"}, "enabled-insert-key", 1101)
+	enabled.EmailEnabled = true
+	if _, err := s.SendMessage(ctx, enabled); err != nil {
+		t.Fatal(err)
+	}
+
+	disabledJob := notificationJobFor(t, s, "alice")
+	if disabledJob.State != EmailStateSkipped || disabledJob.SkipReason == nil ||
+		*disabledJob.SkipReason != "email_disabled" {
+		t.Fatalf("skipped-at-insert job = %+v", disabledJob)
+	}
+	wantNoEmailPayload(t, disabledJob)
+	var toNull, urlNull int
+	if err := s.db.QueryRow(
+		`SELECT to_address IS NULL, verification_url IS NULL FROM email_jobs WHERE id = ?`,
+		disabledJob.ID,
+	).Scan(&toNull, &urlNull); err != nil {
+		t.Fatal(err)
+	}
+	if toNull != 1 || urlNull != 1 {
+		t.Fatalf("skipped-at-insert stored columns = (%d, %d), want NULL", toNull, urlNull)
+	}
+
+	enabledJob := notificationJobFor(t, s, "bob")
+	if enabledJob.State != EmailStatePending {
+		t.Fatalf("enabled notification job = %+v", enabledJob)
+	}
+	wantEmailPayload(t, enabledJob, "bob@example.com", "")
+}
+
+func TestFailedNotificationCascadeRemovesJob(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	confirmTestAddress(t, s, "alice", "alice@example.com", 1000)
+	input := serviceSendInput(t, []string{"alice"}, "cascade-notification-key", 1100)
+	input.EmailEnabled = true
+	sent, err := s.SendMessage(ctx, input)
+	if err != nil || len(sent.Deliveries) != 1 {
+		t.Fatalf("send = %+v, %v", sent, err)
+	}
+	job := notificationJobFor(t, s, "alice")
+	if job.State != EmailStatePending {
+		t.Fatalf("pending notification job = %+v", job)
+	}
+	wantEmailPayload(t, job, "alice@example.com", "")
+	claimed, err := s.ClaimNextEmailJob(ctx, 1110, EmailLimits{LeaseSeconds: 10}, true)
+	if err != nil || claimed == nil || claimed.ID != job.ID || claimed.State != EmailStateSending {
+		t.Fatalf("claim = %+v, %v", claimed, err)
+	}
+	wantEmailPayload(t, claimed, "alice@example.com", "")
+	state, err := s.RetryOrFailEmailJob(ctx, claimed.ID, *claimed.ClaimToken,
+		"smtp_550", claimed.Attempts, claimed.Attempts, 0, 1111)
+	if err != nil || state != EmailStateFailed {
+		t.Fatalf("fail result = %q, %v", state, err)
+	}
+	failed, err := s.GetEmailJob(ctx, job.ID)
+	if err != nil || failed == nil || failed.State != EmailStateFailed {
+		t.Fatalf("failed notification job = %+v, %v", failed, err)
+	}
+	wantEmailPayload(t, failed, "alice@example.com", "")
+
+	deliveryID := sent.Deliveries[0].ID
+	if err := s.SoftDeleteDelivery(ctx, "alice", deliveryID, 1112); err != nil {
+		t.Fatal(err)
+	}
+	now := int64(1112 + 2*86400)
+	result, err := s.RunGC(ctx, GcPolicy{
+		SoftDeleteRetentionDays: 1,
+		TombstoneDays:           1,
+		EmailJobRetentionDays:   365,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.DeliveriesPurged != 1 || result.EmailJobsPurged != 1 || result.MessagesPurged != 1 {
+		t.Fatalf("gc result = %+v", result)
+	}
+	after, err := s.GetEmailJob(ctx, job.ID)
+	if err != nil || after != nil {
+		t.Fatalf("cascaded notification job = %+v, %v", after, err)
+	}
+	if _, err := s.RetryFailedEmailJob(ctx, job.ID, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retry cascaded job error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFailedVerificationRetryAfterExpiryClearsPayload(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	const url = "https://app.example/confirm?token=expired"
+	_, job, err := s.UpsertAddressAndEnqueueVerification(ctx, AddressUpsertInput{
+		AuthSub: "alice", Address: "alice@example.com", VerificationHash: "vh-exp",
+		VerificationURL: url, Now: 1000, ExpiresAt: 1500,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEmailPayload(t, job, "alice@example.com", url)
+	claimed, err := s.ClaimNextEmailJob(ctx, 1000, EmailLimits{LeaseSeconds: 10}, true)
+	if err != nil || claimed == nil || claimed.ID != job.ID {
+		t.Fatalf("claim = %+v, %v", claimed, err)
+	}
+	wantEmailPayload(t, claimed, "alice@example.com", url)
+	state, err := s.RetryOrFailEmailJob(ctx, claimed.ID, *claimed.ClaimToken,
+		"smtp_550", claimed.Attempts, claimed.Attempts, 0, 1001)
+	if err != nil || state != EmailStateFailed {
+		t.Fatalf("fail result = %q, %v", state, err)
+	}
+	failed, err := s.GetEmailJob(ctx, job.ID)
+	if err != nil || failed == nil || failed.State != EmailStateFailed {
+		t.Fatalf("failed job = %+v, %v", failed, err)
+	}
+	wantEmailPayload(t, failed, "alice@example.com", url)
+
+	retried, err := s.RetryFailedEmailJob(ctx, job.ID, 1002)
+	if err != nil || retried == nil || retried.State != EmailStatePending {
+		t.Fatalf("admin retry = %+v, %v", retried, err)
+	}
+	wantEmailPayload(t, retried, "alice@example.com", url)
+
+	if got, err := s.ClaimNextEmailJob(ctx, 1600, EmailLimits{LeaseSeconds: 10}, true); err != nil || got != nil {
+		t.Fatalf("expired retry claim = %+v, %v", got, err)
+	}
+	skipped, err := s.GetEmailJob(ctx, job.ID)
+	if err != nil || skipped == nil || skipped.State != EmailStateSkipped ||
+		skipped.SkipReason == nil || *skipped.SkipReason != "address_changed" {
+		t.Fatalf("expired retry skipped job = %+v, %v", skipped, err)
+	}
+	wantNoEmailPayload(t, skipped)
+}
+
+func TestEmailJobJSONHidesPayload(t *testing.T) {
+	job := EmailJob{
+		ID:              "job-1",
+		Purpose:         EmailPurposeVerification,
+		AuthSub:         "alice",
+		ToAddress:       ptrString("alice@example.com"),
+		VerificationURL: ptrString("https://app.example/confirm?token=secret"),
+		State:           EmailStateSending,
+		ClaimToken:      ptrString("claim-secret"),
+	}
+	raw, err := json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := string(raw)
+	for _, forbidden := range []string{
+		"alice@example.com", "toAddress", "verificationUrl", "confirm?token",
+		"claim-secret", "claimToken",
+	} {
+		if strings.Contains(encoded, forbidden) {
+			t.Fatalf("email job JSON leaked %q: %s", forbidden, encoded)
+		}
 	}
 }
 

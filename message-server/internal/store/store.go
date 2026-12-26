@@ -81,7 +81,7 @@ var schemaObjects = []string{
   purpose TEXT NOT NULL CHECK (purpose IN ('verification','notification')),
   auth_sub TEXT NOT NULL CHECK (length(auth_sub) BETWEEN 1 AND 128),
   delivery_id TEXT REFERENCES deliveries(id) ON DELETE CASCADE,
-  to_address TEXT NOT NULL,
+  to_address TEXT,
   verification_url TEXT,
   state TEXT NOT NULL CHECK (state IN ('pending','sending','sent','failed','skipped')),
   skip_reason TEXT CHECK (skip_reason IS NULL OR skip_reason IN ('no_verified_address','notifications_disabled','sender_muted','email_disabled','address_changed','source_unavailable')),
@@ -308,7 +308,7 @@ type Store struct {
 // Open opens SQLite and initializes absent tables and indexes for the current
 // schema.
 func Open(dbPath string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o770); err != nil {
 		return nil, err
 	}
 	dsn := "file:" + dbPath + "?_txlock=immediate"

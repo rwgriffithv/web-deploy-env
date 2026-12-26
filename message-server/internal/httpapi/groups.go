@@ -10,7 +10,7 @@ import (
 )
 
 func (s *Server) groupManageGrant(r *http.Request) (*authcap.GroupManageGrant, error) {
-	tokenValue, err := authcap.CapabilityFromHeader(r.Header.Get("Authorization"))
+	tokenValue, err := authcap.CapabilityFromHeader(r.Header)
 	if err != nil {
 		return nil, err
 	}

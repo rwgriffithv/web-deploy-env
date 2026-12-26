@@ -234,7 +234,8 @@ func TestWorkerSendsVerificationAndDoesNotLogPayloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	if stored.State != store.EmailStateSent || stored.Attempts != 1 || stored.SentAt == nil ||
-		*stored.SentAt != clock || stored.ClaimToken != nil {
+		*stored.SentAt != clock || stored.ClaimToken != nil ||
+		stored.ToAddress != nil || stored.VerificationURL != nil {
 		t.Fatalf("stored job = %+v", stored)
 	}
 	for _, secret := range []string{"alice@example.com", "secret-token-value", "app.example", "Confirm your forwarding address"} {
@@ -266,6 +267,10 @@ func TestWorkerNotificationUsesOnlyMetadataAndSkipsSelf(t *testing.T) {
 	jobs := notificationJobs(t, db, "alice")
 	if len(jobs) != 1 {
 		t.Fatalf("alice notification jobs = %+v", jobs)
+	}
+	if jobs[0].ToAddress == nil || *jobs[0].ToAddress != "alice@example.com" ||
+		jobs[0].VerificationURL != nil {
+		t.Fatalf("pending notification payload = %+v", jobs[0])
 	}
 	if bobJobs := notificationJobs(t, db, "bob"); len(bobJobs) != 0 {
 		t.Fatalf("self notification job created: %+v", bobJobs)
@@ -308,6 +313,11 @@ func TestWorkerNotificationUsesOnlyMetadataAndSkipsSelf(t *testing.T) {
 		if strings.Contains(mail.Text, forbidden) || strings.Contains(logs.String(), forbidden) {
 			t.Fatalf("notification leaked %q:\ntext=%s\nlogs=%s", forbidden, mail.Text, logs.String())
 		}
+	}
+	sentJob, err := db.GetEmailJob(ctx, jobs[0].ID)
+	if err != nil || sentJob.State != store.EmailStateSent ||
+		sentJob.ToAddress != nil || sentJob.VerificationURL != nil {
+		t.Fatalf("sent notification job = %+v, %v", sentJob, err)
 	}
 }
 
@@ -541,7 +551,7 @@ func TestWorkerNotificationPreferenceAndSourceRechecks(t *testing.T) {
 			tc.setup(t, db, clock, sent.Message.ID)
 			clock = clock + 5
 			sender := &fakeSender{}
-			w, _ := newTestWorker(db, testPolicy(), sender, &clock)
+			w, logs := newTestWorker(db, testPolicy(), sender, &clock)
 			if claimed, err := w.ProcessNext(ctx); err != nil || claimed {
 				t.Fatalf("ProcessNext = %v, %v (want skipped before claim)", claimed, err)
 			}
@@ -554,6 +564,14 @@ func TestWorkerNotificationPreferenceAndSourceRechecks(t *testing.T) {
 			}
 			if stored.State != store.EmailStateSkipped || stored.SkipReason == nil || *stored.SkipReason != tc.wantReason {
 				t.Fatalf("stored job = %+v, want skipped %s", stored, tc.wantReason)
+			}
+			if stored.ToAddress != nil || stored.VerificationURL != nil {
+				t.Fatalf("skipped job retained payload: %+v", stored)
+			}
+			for _, secret := range []string{"alice@example.com", "new@example.com", "confirm?token="} {
+				if strings.Contains(logs.String(), secret) {
+					t.Fatalf("skip log leaked %q: %s", secret, logs.String())
+				}
 			}
 		})
 	}
@@ -586,7 +604,8 @@ func TestWorkerNotificationSourceUnavailableWhenGroupDeleted(t *testing.T) {
 	}
 	jobs := notificationJobs(t, db, "alice")
 	if len(jobs) != 1 || jobs[0].State != store.EmailStateSkipped ||
-		jobs[0].SkipReason == nil || *jobs[0].SkipReason != "source_unavailable" {
+		jobs[0].SkipReason == nil || *jobs[0].SkipReason != "source_unavailable" ||
+		jobs[0].ToAddress != nil || jobs[0].VerificationURL != nil {
 		t.Fatalf("deleted group notification = %+v", jobs)
 	}
 }
@@ -641,11 +660,14 @@ func TestWorkerTransientBackoffPermanentAndRetry(t *testing.T) {
 	stored, _ := db.GetEmailJob(ctx, job.ID)
 	if stored.State != store.EmailStatePending || stored.Attempts != 1 ||
 		stored.LastError == nil || *stored.LastError != "smtp_450" ||
-		stored.NextAttemptAt == nil || *stored.NextAttemptAt != clock+10 {
+		stored.NextAttemptAt == nil || *stored.NextAttemptAt != clock+10 ||
+		stored.ToAddress == nil || *stored.ToAddress != "alice@example.com" ||
+		stored.VerificationURL == nil ||
+		*stored.VerificationURL != "https://app.example/confirm?token=secret-token-value" {
 		t.Fatalf("after attempt 1 = %+v", stored)
 	}
-	if stderr := logs.String(); strings.Contains(stderr, "alice@example.com") {
-		t.Fatalf("failure log leaked address: %s", stderr)
+	if stderr := logs.String(); strings.Contains(stderr, "alice@example.com") || strings.Contains(stderr, "secret-token-value") {
+		t.Fatalf("failure log leaked payload: %s", stderr)
 	}
 	if claimed, err := w.ProcessNext(ctx); err != nil || claimed {
 		t.Fatalf("early retry = %v, %v", claimed, err)
@@ -675,18 +697,29 @@ func TestWorkerTransientBackoffPermanentAndRetry(t *testing.T) {
 	}
 	stored, _ = db.GetEmailJob(ctx, job.ID)
 	if stored.State != store.EmailStateFailed || stored.Attempts != 4 ||
-		stored.LastError == nil || *stored.LastError != "smtp_550" || stored.ClaimToken != nil {
+		stored.LastError == nil || *stored.LastError != "smtp_550" || stored.ClaimToken != nil ||
+		stored.ToAddress == nil || *stored.ToAddress != "alice@example.com" ||
+		stored.VerificationURL == nil ||
+		*stored.VerificationURL != "https://app.example/confirm?token=secret-token-value" {
 		t.Fatalf("after permanent failure = %+v", stored)
 	}
 	if _, err := db.RetryFailedEmailJob(ctx, job.ID, clock); err != nil {
 		t.Fatal(err)
+	}
+	stored, _ = db.GetEmailJob(ctx, job.ID)
+	if stored.State != store.EmailStatePending ||
+		stored.ToAddress == nil || *stored.ToAddress != "alice@example.com" ||
+		stored.VerificationURL == nil ||
+		*stored.VerificationURL != "https://app.example/confirm?token=secret-token-value" {
+		t.Fatalf("after admin retry = %+v", stored)
 	}
 	sender.send = nil
 	if claimed, err := w.ProcessNext(ctx); err != nil || !claimed {
 		t.Fatalf("retry send = %v, %v", claimed, err)
 	}
 	stored, _ = db.GetEmailJob(ctx, job.ID)
-	if stored.State != store.EmailStateSent || stored.Attempts != 1 || stored.LastError != nil {
+	if stored.State != store.EmailStateSent || stored.Attempts != 1 || stored.LastError != nil ||
+		stored.ToAddress != nil || stored.VerificationURL != nil {
 		t.Fatalf("after retry = %+v", stored)
 	}
 }
@@ -896,9 +929,11 @@ func TestWorkerBuildEmailErrorClassification(t *testing.T) {
 
 	invalid := []*store.EmailJob{
 		{Purpose: store.EmailPurposeVerification},
+		{Purpose: store.EmailPurposeVerification, ToAddress: ptr("alice@example.com")},
 		{Purpose: store.EmailPurposeNotification},
-		{Purpose: store.EmailPurposeNotification, DeliveryID: ptr("missing-delivery")},
-		{Purpose: "unknown"},
+		{Purpose: store.EmailPurposeNotification, ToAddress: ptr("alice@example.com")},
+		{Purpose: store.EmailPurposeNotification, ToAddress: ptr("alice@example.com"), DeliveryID: ptr("missing-delivery")},
+		{Purpose: "unknown", ToAddress: ptr("alice@example.com")},
 	}
 	for _, job := range invalid {
 		if _, err := w.buildEmail(ctx, job); !errors.Is(err, errInvalidJob) {
@@ -909,7 +944,8 @@ func TestWorkerBuildEmailErrorClassification(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := w.buildEmail(ctx, &store.EmailJob{
-		Purpose: store.EmailPurposeNotification, DeliveryID: ptr("some-delivery"),
+		Purpose: store.EmailPurposeNotification, ToAddress: ptr("alice@example.com"),
+		DeliveryID: ptr("some-delivery"),
 	})
 	if err == nil || errors.Is(err, errInvalidJob) {
 		t.Fatalf("closed-db buildEmail = %v, want operational error", err)

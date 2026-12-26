@@ -188,12 +188,16 @@ func prepareNotificationJob(ctx context.Context, tx *sql.Tx, message *Message, d
 	if !preferenceAllows(prefs, category, message.SenderAuthSub) {
 		return nil
 	}
+	var toAddress *string
+	if emailEnabled {
+		toAddress = &address
+	}
 	job := EmailJob{
 		ID:         NewID(),
 		Purpose:    EmailPurposeNotification,
 		AuthSub:    recipientAuthSub,
 		DeliveryID: &deliveryID,
-		ToAddress:  address,
+		ToAddress:  toAddress,
 		State:      EmailStatePending,
 		CreatedAt:  now,
 		UpdatedAt:  now,

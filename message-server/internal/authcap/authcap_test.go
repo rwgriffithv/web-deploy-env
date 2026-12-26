@@ -27,6 +27,14 @@ func wantAPIError(t *testing.T, err error, status int, code string) {
 	}
 }
 
+func authorizationHeader(values ...string) http.Header {
+	header := make(http.Header)
+	for _, value := range values {
+		header.Add("Authorization", value)
+	}
+	return header
+}
+
 func TestVerifyGrantsAndClaims(t *testing.T) {
 	harness := authcaptest.New(t)
 	ctx := context.Background()
@@ -35,7 +43,6 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 		token := harness.Sign(authcontract.PurposeBox, map[string]any{"box": box}, func(c *authkitjwt.Claims) {
 			c.Subject = "user:alice"
 			c.ClientID = "app-client"
-			c.SessionID = ""
 		})
 		grant, err := harness.Verifier.VerifyRead(ctx, token)
 		if err != nil {
@@ -44,7 +51,7 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 		if grant.AuthSub != "alice" || grant.Principal != "user:alice" ||
 			grant.SourceApp != "app-client" || grant.Box != box ||
 			grant.Purpose != authcontract.PurposeBox || grant.JTI == "" ||
-			grant.IssuedAt == 0 || grant.ExpiresAt <= grant.IssuedAt {
+			grant.SessionID == "" || grant.IssuedAt == 0 || grant.ExpiresAt <= grant.IssuedAt {
 			t.Fatalf("read grant = %+v", grant)
 		}
 		if grant.AllowsInbox() != (box == "inbox" || box == "both") {
@@ -65,7 +72,7 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 	}
 	if sendGrant.AuthSub != "alice" || sendGrant.Principal != "user:alice" ||
 		sendGrant.MaxRecipients != 25 || sendGrant.SourceApp != "app-client" ||
-		sendGrant.Purpose != authcontract.PurposeSend {
+		sendGrant.Purpose != authcontract.PurposeSend || sendGrant.SessionID == "" {
 		t.Fatalf("send grant = %+v", sendGrant)
 	}
 
@@ -92,7 +99,8 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	if addressGrant.AuthSub != "alice" || addressGrant.Principal != "user:alice" ||
-		addressGrant.Action != "manage" || addressGrant.SourceApp != "app-client" {
+		addressGrant.Action != "manage" || addressGrant.SourceApp != "app-client" ||
+		addressGrant.SessionID == "" {
 		t.Fatalf("address grant = %+v", addressGrant)
 	}
 
@@ -106,35 +114,43 @@ func TestVerifyGrantsAndClaims(t *testing.T) {
 	}
 	if groupGrant.AuthSub != "alice" || groupGrant.Principal != "user:alice" ||
 		groupGrant.Scope != "owned" || groupGrant.MaxMembers != 25 ||
-		groupGrant.SourceApp != "app-client" || groupGrant.Purpose != authcontract.PurposeGroupManage {
+		groupGrant.SourceApp != "app-client" || groupGrant.Purpose != authcontract.PurposeGroupManage ||
+		groupGrant.SessionID == "" {
 		t.Fatalf("group manage grant = %+v", groupGrant)
 	}
 }
 
 func TestCapabilityHeader(t *testing.T) {
-	if _, err := authcap.CapabilityFromHeader(""); err == nil {
+	empty := http.Header{}
+	if _, err := authcap.CapabilityFromHeader(empty); err == nil {
 		t.Fatal("empty header accepted")
 	} else {
 		wantAPIError(t, err, 401, "capability_required")
 	}
-	if _, err := authcap.CapabilityFromHeader("Bearer service-token"); err == nil {
+	if _, err := authcap.CapabilityFromHeader(authorizationHeader("Bearer service-token")); err == nil {
 		t.Fatal("Bearer service token accepted as capability")
 	} else {
 		wantAPIError(t, err, 401, "capability_required")
 	}
-	if _, err := authcap.CapabilityFromHeader("Capability"); err == nil {
-		t.Fatal("missing token accepted")
-	} else {
-		wantAPIError(t, err, 401, "invalid_capability")
+	for _, values := range [][]string{
+		{"Capability"},
+		{"Capability a b"},
+		{"Capability "},
+		{"Capability abc.def.ghi", "Capability abc.def.ghi"},
+		{"Capability\tabc.def.ghi extra"},
+		{"Capability abc.def.ghi\xc3\xa9"},
+	} {
+		if _, err := authcap.CapabilityFromHeader(authorizationHeader(values...)); err == nil {
+			t.Fatalf("malformed header %q accepted", values)
+		} else {
+			wantAPIError(t, err, 401, "invalid_capability")
+		}
 	}
-	if _, err := authcap.CapabilityFromHeader("Capability a b"); err == nil {
-		t.Fatal("extra field accepted")
-	} else {
-		wantAPIError(t, err, 401, "invalid_capability")
-	}
-	token, err := authcap.CapabilityFromHeader("capability abc.def.ghi")
-	if err != nil || token != "abc.def.ghi" {
-		t.Fatalf("header parse = %q, %v", token, err)
+	for _, header := range []string{"capability abc.def.ghi", "  Capability\tabc.def.ghi \t"} {
+		token, err := authcap.CapabilityFromHeader(authorizationHeader(header))
+		if err != nil || token != "abc.def.ghi" {
+			t.Fatalf("header %q parse = %q, %v", header, token, err)
+		}
 	}
 }
 
@@ -230,19 +246,29 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 			_, err := harness.Verifier.VerifyRead(ctx, token)
 			return err
 		}},
+		{"paired client principal", authcontract.PurposeBox, map[string]any{"box": "inbox"}, func(ctx context.Context, token string) error {
+			_, err := harness.Verifier.VerifyRead(ctx, token)
+			return err
+		}},
 	}
 	for _, tc := range badClaimCases {
 		t.Run(tc.name, func(t *testing.T) {
 			token := harness.Sign(tc.purpose, tc.claims, func(c *authkitjwt.Claims) {
-				if tc.name == "client subject" {
+				switch tc.name {
+				case "client subject":
 					c.Subject = "client:other"
+					c.SessionID = ""
+				case "paired client principal":
+					c.Subject = "client:other"
+					c.SessionID = ""
 				}
 			})
 			wantAPIError(t, tc.verify(ctx, token), 401, "invalid_capability")
 		})
 	}
 
-	// Identity limits and malformed identity fields.
+	// Identity pair and bounds are validated by the shared verifier, then the
+	// message service rejects valid client principals.
 	identities := []struct {
 		name      string
 		configure func(*authkitjwt.Claims)
@@ -250,6 +276,8 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 		{"empty auth sub", func(c *authkitjwt.Claims) { c.Subject = "user:" }},
 		{"whitespace auth sub", func(c *authkitjwt.Claims) { c.Subject = "user:bad sub" }},
 		{"long auth sub", func(c *authkitjwt.Claims) { c.Subject = "user:" + strings.Repeat("a", 129) }},
+		{"user missing sid", func(c *authkitjwt.Claims) { c.SessionID = "" }},
+		{"client with sid", func(c *authkitjwt.Claims) { c.Subject = "client:other" }},
 		{"empty client id", func(c *authkitjwt.Claims) { c.ClientID = "" }},
 		{"long client id", func(c *authkitjwt.Claims) { c.ClientID = strings.Repeat("c", 129) }},
 		{"long session id", func(c *authkitjwt.Claims) { c.SessionID = strings.Repeat("s", 129) }},
@@ -306,7 +334,7 @@ func TestVerifyRejectsWrongPurposeAndMalformedClaims(t *testing.T) {
 
 	// Non-capability JOSE type is rejected.
 	jwtTyped := harness.SignWithHeader(authkitjwt.Header{Typ: "JWT"}, authkitjwt.Claims{
-		Subject: "user:alice", Audience: authcontract.Audience, ClientID: "app", Purpose: authcontract.PurposeBox,
+		Subject: "user:alice", SessionID: "sid-1", Audience: authcontract.Audience, ClientID: "app", Purpose: authcontract.PurposeBox,
 		TokenUse: "capability", Claims: map[string]any{"box": "inbox"},
 	})
 	_, err := harness.Verifier.VerifyRead(ctx, jwtTyped)

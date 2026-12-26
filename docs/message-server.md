@@ -27,6 +27,13 @@ outer shape, the protection enum, and route derivation/matching. The parent app
 owns the user/admin UI and the canonical browser/server codec
 ([`docs/features/messages.md`](../../docs/features/messages.md)).
 
+One deployment is one trust domain
+([`deployment-identity.md`](deployment-identity.md)). `source_app` scoping
+separates clients' message content inside a deployment, but
+`email_addresses`/`email_preferences` and authorization principals are keyed by
+`auth_sub` rather than `source_app`; this is not a security boundary between
+mutually untrusted apps co-hosted in one deployment.
+
 The deployment seed registers the service's four purposes:
 `message_box`, `message_send`, `message_notifications`, and
 `message_group_manage` (`scope: "owned"` only). Breaking message/auth
@@ -59,7 +66,20 @@ for local runs.
 
 The message service initializes its current schema itself at startup (current
 schema DDL with `IF NOT EXISTS`). There is no migration or legacy-shape
-detection; schema details are listed below.
+detection; schema details are listed below. In the current shape
+`email_jobs.to_address` and `email_jobs.verification_url` are both nullable;
+existing message data directories with the old `to_address TEXT NOT NULL`
+shape are unsupported and require the destructive `HOST_MESSAGE_DATA_DIR`
+reset and re-seed described under
+[Reset and deletion limitations](#reset-and-deletion-limitations).
+
+At startup the service sets umask `007` before initializing the database,
+workers, or any storage paths. The DB parent directory is created `0770`, and
+SQLite `message.db`, `-wal`, and `-shm` files inherit the process umask (no
+world bits). Host data directories are created `0770` and files `0660` by
+`bootstrap.sh`/`restore.sh`; re-running those scripts applies the same modes
+to existing host paths. No permission migration is performed in application
+code ([`README.md`](../README.md) owns the runtime permission policy).
 
 Tables:
 
@@ -83,11 +103,19 @@ Tables:
   timestamps, and recipient/state/seq/message indexes.
 - `email_jobs` — durable queue for purposes `verification` and `notification`
   with state, attempts, backoff, lease/claim token, sanitized `last_error`,
-  `to_address`, optional `verification_url`, and internal skip reasons
-  (`no_verified_address`, `notifications_disabled`, `sender_muted`,
-  `email_disabled`, `address_changed`, `source_unavailable`). Notification jobs
-  reference a delivery; verification jobs do not. No content or `actionUrl`
-  is stored.
+  nullable `to_address`, nullable optional `verification_url`, and internal
+  skip reasons (`no_verified_address`, `notifications_disabled`,
+  `sender_muted`, `email_disabled`, `address_changed`, `source_unavailable`).
+  Pending, sending, reclaimed-to-pending, and failed rows retain the required
+  recipient address (and the verification URL for verification jobs). Every
+  transition to `sent` or `skipped` clears both `to_address` and
+  `verification_url` to SQL NULL, including address supersede bulk skips,
+  claim-time skip reasons, retry-after-expiry claim skips, and
+  skipped-at-insert notification rows (`email_disabled`). Failed notification
+  jobs retain their address until retry, delivery-cascade deletion, or GC.
+  Notification jobs reference a delivery; verification jobs do not. No content
+  or `actionUrl` is stored; JSON excludes both payload columns and logs are
+  metadata-only.
 - `email_addresses` — per-`auth_sub` notification address, verification hash
   and expiry/cooldown timestamps. Addresses are not globally unique. Replacing,
   removing, or re-verifying never resets the preferences row.
@@ -128,11 +156,23 @@ Class: **backend-only** per [service-exposure.md](service-exposure.md).
 | Credential | Header | Routes | Behavior |
 |---|---|---|---|
 | None | — | `GET /healthz` | Liveness and SQLite check; exempt from rate limits |
-| Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC/email retry/fan-out list | Required at startup; missing/blank fails startup. Constant-time comparison. Never accepted by sender-retry route (404). |
+| Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC/email retry/fan-out list | Required at startup; missing/blank fails startup. Shared `httpauth` Bearer parsing (single header, ASCII OWS, case-insensitive scheme) and constant-time comparison. Never accepted by sender-retry route (404). |
 | `message_box` capability | `Authorization: Capability <jwt>` | inbox/outbox read/state/delete, sender fan-out retry, group/thread reads and message lists, directories | Required `box`: `inbox`/`outbox`/`both`/`none`; optional `group_scope`: `member`/`all`. Sender retry requires `box` covering outbox and no body. Admin scope `all` reads all groups including direct/deleted; group-less messages are excluded from scope-all reads. |
 | `message_send` capability | `Authorization: Capability <jwt>` | `/direct-groups`, group/thread sends, `/audiences` create/get/entries/seal/messages/delete | Required `max_recipients` 1–1,000,000; enforced as total delivery budget at entry add/seal/send and bounded by runtime limits. Audience operations are creator-only (`(source_app, created_by_auth_sub)`); non-owner gets 404. |
 | `message_notifications` capability | `Authorization: Capability <jwt>` | `/addresses`, `/addresses/confirm`, `/preferences` | Required `action: "manage"` (exact schema). Caller-only. |
 | `message_group_manage` capability | `Authorization: Capability <jwt>` | group create/patch/delete, membership batch, role update | Required `scope: "owned"` only and `max_members` 1–1,000,000. |
+
+Capability verification delegates the shared pipeline to
+`go-authkit/verifier`: issuer discovery, JWKS cache/forced refresh and failure
+cooldown, local or per-purpose introspection rules, principal identity pair
+and claim-schema validation, and invalid vs unavailable classification. The
+message wrapper retains only its four-purpose allowlist, grant extraction,
+session-minted user-principal policy (a `user:` principal requires a non-empty
+`sid`; a valid paired `client:` principal is rejected by message routes),
+`source_app` scoping, and route error envelopes. `Authorization: Capability`
+parsing uses shared `go-authkit/httpauth`: missing/wrong scheme maps to
+`401 capability_required`, while malformed matching schemes map to
+`401 invalid_capability`. See [go-authkit.md](go-authkit.md).
 
 Capabilities are minted by auth for audience `message` with one of the four
 purposes; the service verifies signature, issuer, audience, purpose, time
@@ -223,7 +263,7 @@ shapes and error mapping.
 | POST | `/audiences/{id}/messages` | `message_send` | Send one plaintext envelope to the sealed audience |
 | GET/PATCH | `/admin/settings` | service | Read definitions/settings or update validated settings |
 | GET | `/admin/stats` | service | Counters and storage/email-job stats |
-| POST | `/admin/email/{job_id}/retry` | service | Retry a failed/skipped email job |
+| POST | `/admin/email/{job_id}/retry` | service | Retry a failed email job |
 | GET | `/admin/fanout` | service | Read-only failed/all fan-out discovery including direct/expanded/service rows |
 | POST | `/admin/maintenance/gc` | service | Run one retention/GC pass |
 
@@ -357,6 +397,18 @@ Notification semantics are recipient-controlled (P9) and metadata-only
   verified address/SMTP disabled produce internal skipped reasons. These
   suppressions are visible only to the service/workers and are never exposed to
   senders or in outbox views.
+- Email-job payload follows terminal lifecycle minimization: pending,
+  sending, reclaimed, and failed verification/notification rows retain
+  `to_address` (and `verification_url` for verification jobs); every
+  `sent`/`skipped` transition clears both columns to NULL, including
+  skipped-at-insert `email_disabled` notification rows, address supersede
+  skips, claim-time skip reasons, and a failed verification job retried after
+  its stored token expired (skipped at claim). Failed notification jobs retain
+  their address until retry, delivery-cascade deletion, or GC. Admin retry is
+  service-token only at `POST /message/api/v1/admin/email/{job_id}/retry`: it
+  requeues only a failed job (missing or cascade-deleted job returns
+  `404 not_found`, other states return `409 invalid_email_state`). Email-job
+  JSON excludes `toAddress`/`verificationUrl` and logs remain metadata-only.
 - The rendered email contains only the sender display snapshot (sanitized and
   truncated), bounded group display name, thread catalog label only (never root
   subject/title), and a safe link. It never includes content, `actionUrl`,
@@ -475,6 +527,14 @@ verification resend cooldown uses auth_sub.
 
 ## Reset and deletion limitations
 
+- Breaking schema reset: the current schema makes `email_jobs.to_address`
+  nullable alongside nullable `verification_url`. Existing message data
+  directories retain the old `to_address TEXT NOT NULL` shape and are
+  unsupported. Remove and recreate `HOST_MESSAGE_DATA_DIR` (destructive) and
+  re-seed; this discards all message data — messages, deliveries, groups,
+  memberships, threads, audiences, addresses, preferences, email/fan-out jobs,
+  tombstones, and settings — with no preservation or backfill. Never restore an
+  older-shape message backup into the new schema.
 - Wiping `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR` is the destructive
   reset for breaking message/auth contract or data changes; there is no
   backup/restore path from old message rows. Also delete every `auth_sub`-keyed
@@ -530,9 +590,11 @@ Run on a host with the updated submodule and deployment files:
    `display_name`; `threads.root_message_id NOT NULL UNIQUE` without
    `ON DELETE SET NULL`; root messages `thread_id NULL`; `email_preferences`
    categories/mute arrays; optional `notification_path` SQL NULL or valid
-   relative path. For E2EE/managed flows, unique test plaintext/`actionUrl` must
-   not appear in message DB/email payloads; never claim plaintext mode is
-   secret.
+   relative path; `email_jobs.to_address` and `verification_url` nullable with
+   `sent`/`skipped` rows storing NULL for both and pending/sending/failed rows
+   retaining required payload. For E2EE/managed flows, unique
+   test plaintext/`actionUrl` must not appear in message DB/email payloads;
+   never claim plaintext mode is secret.
 6. Record failures as deployment blockers. Logs must contain no secrets,
    content, recovery codes, group keys, raw auth subjects from E2EE/wraps, or
    recipient mute lists.

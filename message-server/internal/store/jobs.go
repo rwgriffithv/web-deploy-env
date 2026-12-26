@@ -18,6 +18,7 @@ func scanEmailJob(row interface{ Scan(dest ...any) error }) (*EmailJob, error) {
 	var (
 		job             EmailJob
 		deliveryID      sql.NullString
+		toAddress       sql.NullString
 		verificationURL sql.NullString
 		skipReason      sql.NullString
 		nextAttemptAt   sql.NullInt64
@@ -27,7 +28,7 @@ func scanEmailJob(row interface{ Scan(dest ...any) error }) (*EmailJob, error) {
 		lastError       sql.NullString
 	)
 	if err := row.Scan(
-		&job.ID, &job.Purpose, &job.AuthSub, &deliveryID, &job.ToAddress,
+		&job.ID, &job.Purpose, &job.AuthSub, &deliveryID, &toAddress,
 		&verificationURL, &job.State, &skipReason, &job.Attempts,
 		&nextAttemptAt, &leasedUntil, &sentAt, &claimToken, &lastError,
 		&job.CreatedAt, &job.UpdatedAt,
@@ -40,6 +41,10 @@ func scanEmailJob(row interface{ Scan(dest ...any) error }) (*EmailJob, error) {
 	if deliveryID.Valid {
 		value := deliveryID.String
 		job.DeliveryID = &value
+	}
+	if toAddress.Valid {
+		value := toAddress.String
+		job.ToAddress = &value
 	}
 	if verificationURL.Valid {
 		value := verificationURL.String
@@ -78,7 +83,7 @@ func insertEmailJob(ctx context.Context, tx *sql.Tx, job EmailJob) error {
 		  state, skip_reason, attempts, next_attempt_at, leased_until, sent_at,
 		  claim_token, last_error, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		job.ID, job.Purpose, job.AuthSub, nullString(job.DeliveryID), job.ToAddress,
+		job.ID, job.Purpose, job.AuthSub, nullString(job.DeliveryID), nullString(job.ToAddress),
 		nullString(job.VerificationURL), job.State, nullString(job.SkipReason),
 		job.Attempts, nullInt(job.NextAttemptAt), nullInt(job.LeasedUntil),
 		nullInt(job.SentAt), nullString(job.ClaimToken), nullString(job.LastError),
@@ -127,8 +132,9 @@ func (s *Store) ReclaimExpiredEmailJobs(ctx context.Context, now int64) (int64, 
 func skipEmailJobTx(ctx context.Context, tx *sql.Tx, id, reason string, now int64) error {
 	_, err := tx.ExecContext(ctx,
 		`UPDATE email_jobs
-		 SET state = 'skipped', skip_reason = ?, leased_until = NULL,
-		     claim_token = NULL, updated_at = ?
+		 SET state = 'skipped', skip_reason = ?, to_address = NULL,
+		     verification_url = NULL, leased_until = NULL, claim_token = NULL,
+		     updated_at = ?
 		 WHERE id = ? AND state = 'pending'`,
 		reason, now, id,
 	)
@@ -141,6 +147,11 @@ func skipEmailJobTx(ctx context.Context, tx *sql.Tx, id, reason string, now int6
 func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailEnabled bool, now int64) (string, error) {
 	if !emailEnabled {
 		return "email_disabled", nil
+	}
+	if job.ToAddress == nil || *job.ToAddress == "" {
+		// Let the claim proceed so the worker rejects the malformed snapshot
+		// as an invalid job instead of treating it as an eligibility skip.
+		return "", nil
 	}
 	if job.Purpose == EmailPurposeNotification {
 		if job.DeliveryID == nil {
@@ -191,7 +202,7 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 		if !verifiedAt.Valid {
 			return "no_verified_address", nil
 		}
-		if address != job.ToAddress {
+		if address != *job.ToAddress {
 			return "address_changed", nil
 		}
 		category := NotificationCategoryGroup
@@ -236,7 +247,7 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 	if err != nil {
 		return "", err
 	}
-	if verifiedAt.Valid || address != job.ToAddress || !hash.Valid ||
+	if verifiedAt.Valid || address != *job.ToAddress || !hash.Valid ||
 		!expiresAt.Valid || expiresAt.Int64 <= now {
 		return "address_changed", nil
 	}
@@ -377,7 +388,8 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 func (s *Store) CompleteEmailJobSent(ctx context.Context, id, claimToken string, now int64) (bool, error) {
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_jobs
-		 SET state = 'sent', sent_at = ?, leased_until = NULL, claim_token = NULL,
+		 SET state = 'sent', sent_at = ?, to_address = NULL,
+		     verification_url = NULL, leased_until = NULL, claim_token = NULL,
 		     last_error = NULL, updated_at = ?
 		 WHERE id = ? AND state = 'sending' AND claim_token = ?`,
 		now, now, id, claimToken,
