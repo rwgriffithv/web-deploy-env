@@ -806,10 +806,11 @@ users sign in again.
     purpose definitions and exposes them on a management endpoint. The seed
     copies absent purposes through auth's management API, fails on drift, and
     unions in each app's minter. Media's contract is the worked example.
-    Message publishes its capability contract with the purposes
-    `message_box`, `message_send`, `message_notifications`, and
-    `message_group_manage` (`owned` only). The seed registers absent purposes
-    and fails closed on message-owned drift. Exact schemas live in
+    Message publishes capability contract revision 3 with the purposes
+    `message_box`, `message_send`, `message_notifications`,
+    `message_group_manage` (`owned` only), and `message_moderation`
+    (`action`: `"status"` or `"acknowledge"`). The seed registers absent
+    purposes and fails closed on message-owned drift. Exact schemas live in
     [Message Server](message-server.md#purpose-registration).
 11. **Session UI:** list/revoke by public session id; show client, created,
     last seen, idle/absolute expiry, and the current marker. Admin routes can

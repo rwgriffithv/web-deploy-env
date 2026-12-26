@@ -150,6 +150,8 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `retrySenderFanout` (`message_box` outbox) | `fanoutRetryResponse` (`success`, `job` of `fanoutAdminJob`); sender-only failed-fanout retry, no body; service-token callers return `404` |
 | `getAddress` | `addressResponse` (`address` nullable string, `verified`) |
 | `getPreferences`, `putPreferences` | `preferencesResponse` (`success`, `preferences` with strict six fields `direct`/`group`/`thread` booleans and canonical `mutedDirect`/`mutedGroup`/`mutedThread` string arrays) |
+| `getModerationStatus` (`message_moderation` `status`) | `moderationStatusResponse` (`activeBan` null or `{bannedUntil, optional reason}`, `warnings` of `{id, reason, createdAt}`); never terms or message content |
+| `acknowledgeModerationWarning` (`message_moderation` `acknowledge`) | `successResponse`; empty-body self-only acknowledgement, missing/other-user/revoked returns `404` |
 | `listGroups` | `groupListResponse` (`groups` of `store.Group`, optional `nextCursor`) |
 | `createGroup`, `createDirectGroup` | `createGroupResponse` (`group`, `created`); `201` for a new group and `200` for a client-key replay |
 | `getGroup`, `patchGroup`, `deleteGroup` | `groupResponse` (`group` of `store.Group`) |
@@ -165,11 +167,18 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `getThread` | `threadResponse` (`thread` of `store.Thread` with required `rootMessageId`, optional derived `contentProtection`, optional `label`/`groupId`, optional `callerIsParticipant` for group-less standalone threads) |
 | `listThreadParticipants` | `threadParticipantsResponse` (`participants` of `store.ThreadParticipant`, optional `nextCursor`) |
 | `listFanoutJobs` (service `GET /admin/fanout`) | `fanoutListResponse` (`jobs` of `fanoutAdminJob`, optional `nextCursor`); read-only, jobs always carry `audienceKind`, with optional `groupId`/`membershipVersion` for group audiences and joined `targetCount` |
-| `getSettings` | `settingsListResponse` (`settings` map, `definitions` — 36 definitions) |
+| `getModerationLexicon`, `replaceModerationLexicon` | `lexiconResponse` (`revision`, `updatedAt`, `terms` of `{term, action}`); PUT takes `expectedRevision`, `terms`, optional `actorAuthSub` and returns `400 invalid_lexicon`/`409 lexicon_conflict` |
+| `getModerationUser` | `moderationUserDetailResponse` (`authSub`, `activeBan`, `warningSummary` of `active`/`acknowledged`/`revoked`/`total`, `warnings` of `moderationAdminWarningResponse` with optional `matchedTerm`/`messageId`/`acknowledgedAt`/`revokedAt`/`revokedBy`) |
+| `getModerationSummaries` | `moderationSummariesResponse` (`users` of `{authSub, activeBan, unacknowledgedWarnings, totalWarnings}`) |
+| `createModerationWarning`, `revokeModerationWarning` | `moderationWarningEnvelope` (`warning` of `moderationAdminWarningResponse`); revoke returns `409 warning_not_active` when no active unacknowledged warning |
+| `banModerationUser` | `moderationBanEnvelope` (`ban` of `{bannedUntil, optional reason, issuedBy, issuedAt, updatedAt}`); duration 1–315,360,000 seconds |
+| `unbanModerationUser` | `successResponse`; `409 user_not_banned` when no active ban |
+| `listModerationEvents` | `moderationEventsResponse` (`events` of `{seq, kind, optional authSub, actor, optional detail, createdAt}`, optional `nextCursor`); GET `limit` ≤100 |
+| `getSettings` | `settingsListResponse` (`settings` map, `definitions` — 38 definitions) |
 | `patchSettings` | `settingsUpdateResponse` (`settings` map) |
 | `stats` | `statsResponse` (`uptimeSeconds`, `counters` `metrics.CounterSnapshot`, `storage` `messageStorageStats` with `messages`/`deliveries`/`unread`/`read`/`archived`/`softDeleted`/`addresses`/`tombstones`/`preferences`, `emailJobs` `store.EmailJobStats`) |
 | `retryEmail` | `retryEmailResponse` (`success`, `emailJob`) |
-| `maintenanceGC` | `gcResponse` (`result` of `store.GcResult`) |
+| `maintenanceGC` | `gcResponse` (`result` of `store.GcResult`, including `moderationWarningsPurged`/`moderationEventsPurged`) |
 
 `store.EmailJob` serializes `id`, `purpose`, `authSub`, optional `deliveryId`,
 `state`, optional `skipReason`, `attempts`, optional `nextAttemptAt`,
@@ -185,9 +194,17 @@ included), optional `notificationPath`, `idempotencyKey`, `createdAt`, and
 optional `groupId`/`threadId`/`replyToMessageId`; `seq`, `senderDisplayName`,
 `requestHash`, and `recipientLimit` are internal (`json:"-"`).
 `store.Delivery` and `store.EmailAddress` internal fields are likewise omitted.
-Empty lists (inbox/outbox/group/thread messages, deliveries, groups, members,
-participants, admin fan-out jobs) marshal as `[]`, and optional
-`nextCursor`/`nextDeliveriesCursor` keys are omitted on the last page.
+Moderation responses never echo `moderationText`, message envelopes, lexicon
+internal actor fields, or service tokens: warnings expose bounded reason,
+source, optional matched normalized term, optional message id, issuer, and
+timestamps; events expose kind, optional auth subject, actor label, bounded
+detail, and time. Event kinds are `warning_issued`, `warning_revoked`,
+`ban_issued`, `ban_lifted`, and `lexicon_replaced`. Optional `matchedTerm`,
+`messageId`, `acknowledgedAt`, `revokedAt`, and `revokedBy` are omitted when
+absent. Empty lists (inbox/outbox/group/thread messages, deliveries, groups,
+members, participants, admin fan-out jobs, moderation warnings/users/events/
+terms) marshal as `[]`, and optional `nextCursor`/`nextDeliveriesCursor` keys
+are omitted on the last page.
 
 Outbox detail pagination/summaries:
 
@@ -278,11 +295,13 @@ The web app models these envelopes in `src/lib/auth-client.ts`,
 `src/lib/message-contract.ts`. Each client guards the whole envelope at the
 boundary, including fields the UI does not render yet, and unwraps to a leaf
 only where the public function intentionally returns one. The message contract
-guard requires contract version 2, the `message` audience, valid purpose shape,
-and unique purpose names; the deployment seed additionally requires the four
+guard requires contract revision 3, the `message` audience, valid purpose shape,
+and unique purpose names; the deployment seed additionally requires the five
 purpose names (`message_box`, `message_send`, `message_notifications`,
-`message_group_manage`, with owned-only `message_group_manage.scope`) and
-drift-checks each stored definition against the service's published contract.
+`message_group_manage`, and `message_moderation`), including owned-only
+`message_group_manage.scope` and `message_moderation.action` (`status`/
+`acknowledge`), and drift-checks each stored definition against the service's
+published contract.
 The client-safe manifest guards in `src/lib/media-manifest.ts`
 (shared with status polling) validate `MediaManifest` single/batch responses
 (common fields, branch presence by kind, format/variant order, container MIME,
@@ -290,11 +309,11 @@ nullable sizes and dimensions, enum statuses); the media client imports them
 and guards settings definitions/variants, stats derivative counters, and error
 codes. `message-client.ts` validates the message list/detail/send/address/preferences/
 groups/members/threads/participants/conversation/outbox-pagination/admin-fanout/
-settings/stats/GC/audience envelopes and display-allowlists rows through view
-models, with distinct immediate/group-snapshot/selected-subset/staged-audience
-operations and presence/absence checks for `fanout`; `message-audiences.ts`
-wraps staged-audience calls and terminal cleanup; `message-contract.ts`
-validates the four-purpose version-2 capability contract. `getMediaStats()`
+settings/stats/GC/audience/moderation envelopes and display-allowlists rows
+through view models, with distinct immediate/group-snapshot/selected-subset/
+staged-audience operations and presence/absence checks for `fanout`;
+`message-audiences.ts` wraps staged-audience calls and terminal cleanup;
+`message-contract.ts` validates the five-purpose version-3 capability contract. `getMediaStats()`
 remains a reference implementation for a read-only consumer: it validates the
 stats envelope and applies a finite timeout. Add a field to the Go struct and
 this record first, then extend the corresponding client type and guard.

@@ -4,8 +4,10 @@ The message service (`message-server/`) is an application-neutral Go service
 that stores bounded opaque content envelopes, delivers inbox/outbox messages,
 owns durable groups (including direct groups), flat threads, send-time
 explicit audiences, asynchronous fan-out, recipient notification preferences,
-verification/notification email jobs, sealed-cursor pagination, and retention.
-It is a Go 1.27.5 service using `modernc.org/sqlite` and `go-authkit`.
+verification/notification email jobs, normalized sensitive-word moderation,
+warnings, messaging-scoped timed bans, moderation audit history, sealed-cursor
+pagination, and retention. It is a Go 1.27.5 service using `modernc.org/sqlite`
+and `go-authkit`.
 
 The service is **backend-only**. There is no Caddy proxy route and no host
 port: `/message/*` returns 404 at the edge, no CORS headers are sent, and no
@@ -25,7 +27,12 @@ route metadata. E2EE, app-managed (app key), and plaintext protection are
 chosen explicitly by the caller on every send; the service only enforces the
 outer shape, the protection enum, and route derivation/matching. The parent app
 owns the user/admin UI and the canonical browser/server codec
-([`docs/features/messages.md`](../../docs/features/messages.md)).
+([`docs/features/messages.md`](../../docs/features/messages.md)). The service
+owns normalization, lexicon validation/matching, automatic warning/block
+enforcement, and messaging-scoped bans; the parent BFF extracts bounded
+transient `moderationText` for app-readable capability sends and never sends it
+for E2EE. Moderation never depends on the content key, and E2EE envelopes are
+never scanned.
 
 One deployment is one trust domain
 ([`deployment-identity.md`](deployment-identity.md)). `source_app` scoping
@@ -34,10 +41,11 @@ separates clients' message content inside a deployment, but
 `auth_sub` rather than `source_app`; this is not a security boundary between
 mutually untrusted apps co-hosted in one deployment.
 
-The deployment seed registers the service's four purposes:
-`message_box`, `message_send`, `message_notifications`, and
-`message_group_manage` (`scope: "owned"` only). Breaking message/auth
-contract changes require the destructive resets documented below and in
+The deployment seed registers the service's five purposes at capability
+contract revision 3: `message_box`, `message_send`, `message_notifications`,
+`message_group_manage` (`scope: "owned"` only), and `message_moderation`
+(`action: "status"` or `"acknowledge"`). Breaking message/auth contract changes
+require the destructive resets documented below and in
 [`auth-server.md`](auth-server.md). Canonical `PUBLIC_ORIGIN` is required at
 startup and used to validate verification-link origins and render
 notification links at claim time; SMTP sender identity is configured
@@ -67,8 +75,9 @@ for local runs.
 The message service initializes its current schema itself at startup (current
 schema DDL with `IF NOT EXISTS`). There is no migration or legacy-shape
 detection; schema details are listed below. In the current shape
-`email_jobs.to_address` and `email_jobs.verification_url` are both nullable;
-existing message data directories with the old `to_address TEXT NOT NULL`
+`email_jobs.to_address` and `email_jobs.verification_url` are both nullable,
+the `moderation_*` tables exist, and the capability contract is revision 3 with
+five purposes. Existing data directories from an older schema or contract
 shape are unsupported and require the destructive `HOST_MESSAGE_DATA_DIR`
 reset and re-seed described under
 [Reset and deletion limitations](#reset-and-deletion-limitations).
@@ -123,6 +132,25 @@ Tables:
   required `notify_direct`/`notify_group`/`notify_thread` booleans (default 1)
   and canonical no-whitespace JSON arrays `muted_direct`/`muted_group`/
   `muted_thread` (default `[]`). Absent rows behave as all enabled/empty.
+- `moderation_lexicon`, `moderation_terms` — sole-row lexicon metadata
+  (`id=1`, `revision`, `updated_at`, `updated_by`) and normalized terms
+  (`term` primary key, `raw_term`, `action` `warn`/`block`). Admin replacement
+  compiles/validates before swapping the stored terms and revision atomically.
+- `moderation_warnings` — sensitive-word or manual admin warnings (`id`,
+  `auth_sub`, bounded `reason` 1–256 bytes, `source` `sensitive_word`/`admin`,
+  optional normalized `matched_term` required for sensitive-word warnings,
+  optional `message_id` `ON DELETE SET NULL`, `issued_by`, timestamps, and
+  nullable acknowledgement/revocation columns). Acknowledged/revoked warnings
+  are terminal for acknowledgement/revocation; GC purges inactive history.
+- `moderation_bans` — one current row per `auth_sub` (`banned_until`, optional
+  bounded reason, `issued_by`, `issued_at`, `updated_at`); active while
+  `banned_until > now`. Expired rows remain inert until replaced/unbanned.
+- `moderation_events` — append-only audit log (`seq`, kind
+  `warning_issued`/`warning_revoked`/`ban_issued`/`ban_lifted`/
+  `lexicon_replaced`, optional `auth_sub`, `actor`, optional bounded `detail`,
+  `created_at`). It records no message content, lexicon terms, or
+  `moderationText`.
+- No table, projection, response, error body, or log stores `moderationText`.
 - `idempotency_tombstones`, `settings`.
 - `groups` — durable roster metadata: `id`, `source_app`, `label` (lowercase
   token; direct groups use `direct`), `kind` (`list`/`room`/`direct`),
@@ -156,17 +184,18 @@ Class: **backend-only** per [service-exposure.md](service-exposure.md).
 | Credential | Header | Routes | Behavior |
 |---|---|---|---|
 | None | — | `GET /healthz` | Liveness and SQLite check; exempt from rate limits |
-| Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC/email retry/fan-out list | Required at startup; missing/blank fails startup. Shared `httpauth` Bearer parsing (single header, ASCII OWS, case-insensitive scheme) and constant-time comparison. Never accepted by sender-retry route (404). |
+| Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC/email retry/fan-out list, moderation lexicon/user summaries/detail/warnings/bans/audit events | Required at startup; missing/blank fails startup. Shared `httpauth` Bearer parsing (single header, ASCII OWS, case-insensitive scheme) and constant-time comparison. Never accepted by sender-retry route (404). |
 | `message_box` capability | `Authorization: Capability <jwt>` | inbox/outbox read/state/delete, sender fan-out retry, group/thread reads and message lists, directories | Required `box`: `inbox`/`outbox`/`both`/`none`; optional `group_scope`: `member`/`all`. Sender retry requires `box` covering outbox and no body. Admin scope `all` reads all groups including direct/deleted; group-less messages are excluded from scope-all reads. |
 | `message_send` capability | `Authorization: Capability <jwt>` | `/direct-groups`, group/thread sends, `/audiences` create/get/entries/seal/messages/delete | Required `max_recipients` 1–1,000,000; enforced as total delivery budget at entry add/seal/send and bounded by runtime limits. Audience operations are creator-only (`(source_app, created_by_auth_sub)`); non-owner gets 404. |
 | `message_notifications` capability | `Authorization: Capability <jwt>` | `/addresses`, `/addresses/confirm`, `/preferences` | Required `action: "manage"` (exact schema). Caller-only. |
 | `message_group_manage` capability | `Authorization: Capability <jwt>` | group create/patch/delete, membership batch, role update | Required `scope: "owned"` only and `max_members` 1–1,000,000. |
+| `message_moderation` capability | `Authorization: Capability <jwt>` | `GET /moderation/status`, `POST /moderation/warnings/{id}/acknowledge` | Required `action`: `"status"` for status, `"acknowledge"` for acknowledgement (exact schema). Scoped to the verified `auth_sub`; missing/other-user/revoked warning returns 404. |
 
 Capability verification delegates the shared pipeline to
 `go-authkit/verifier`: issuer discovery, JWKS cache/forced refresh and failure
 cooldown, local or per-purpose introspection rules, principal identity pair
 and claim-schema validation, and invalid vs unavailable classification. The
-message wrapper retains only its four-purpose allowlist, grant extraction,
+message wrapper retains only its five-purpose allowlist, grant extraction,
 session-minted user-principal policy (a `user:` principal requires a non-empty
 `sid`; a valid paired `client:` principal is rejected by message routes),
 `source_app` scoping, and route error envelopes. `Authorization: Capability`
@@ -174,7 +203,7 @@ parsing uses shared `go-authkit/httpauth`: missing/wrong scheme maps to
 `401 capability_required`, while malformed matching schemes map to
 `401 invalid_capability`. See [go-authkit.md](go-authkit.md).
 
-Capabilities are minted by auth for audience `message` with one of the four
+Capabilities are minted by auth for audience `message` with one of the five
 purposes; the service verifies signature, issuer, audience, purpose, time
 window with configurable clock skew, JOSE `typ`, and the purpose claim schema.
 `source_app` comes from the verified client id (or required `sourceApp` on
@@ -191,15 +220,17 @@ Runbook for a fresh or reset deployment:
    the app DB, preserving only non-keyed settings such as `site_config`).
 2. Deploy the matching seed, auth, message, and app images together.
 3. The seed fetches `GET /message/api/v1/capability-contract` with
-   `MESSAGE_API_TOKEN`, validates contract version **2** and audience
-   `message`, requires all four purposes and their exact claim schemas
-   (including owned-only `scope`), fails closed on any message-owned drift,
-   registers absent purposes through auth's management API, and unions the app
-   as a minter. An unset `MESSAGE_SERVICE_URL` skips the stage cleanly.
+   `MESSAGE_API_TOKEN`, validates contract revision **3** and audience
+   `message`, requires all five purposes and their exact claim schemas
+   (including owned-only `scope: "owned"` and moderation `action` enum), fails
+   closed on any message-owned drift, registers absent purposes through auth's
+   management API, and unions the app as a minter. An unset
+   `MESSAGE_SERVICE_URL` skips the stage cleanly.
 4. Confirm auth's registry contains only `message_box`, `message_send`,
-   `message_notifications`, and `message_group_manage` for this contract, with
-   `message_group_manage` accepting only `scope: "owned"`. Old names and
-   `all` claims are rejected.
+   `message_notifications`, `message_group_manage`, and `message_moderation`
+   for this contract, with `message_group_manage` accepting only
+   `scope: "owned"` and `message_moderation` accepting only `action: "status"`
+   or `"acknowledge"`. Old names and `all` claims are rejected.
 
 ### Protection route classes and error contract
 
@@ -218,7 +249,7 @@ responses emit no legacy `RateLimit-*` headers.
 
 | Outcome | Status and code | Retry behavior |
 |---|---|---|
-| Per-principal send/read/address/group/thread/audience buckets, shared global send buckets, cooldown, and service-token settings/GC buckets | `429 {"error":"rate_limited"}` | `Retry-After` is the computed ceiling reset delay (minimum `1`); cooldown uses its remaining delay |
+| Per-principal send/read/address/group/thread/audience buckets, shared global send buckets, cooldown, and service-token settings/GC/moderation-write buckets | `429 {"error":"rate_limited"}` | `Retry-After` is the computed ceiling reset delay (minimum `1`); cooldown uses its remaining delay |
 | Per-principal pending fan-out job cap | `429 {"error":"fanout_backlog_full"}` | Terminal caller quota; no `Retry-After` |
 | Shared pending fan-out delivery capacity | `503 {"error":"fanout_capacity_exhausted"}` | Shared capacity with unbounded worker drain time; no `Retry-After` |
 | Per-principal audience quota | `429 {"error":"audience_limit"}` | Terminal caller quota; no `Retry-After` |
@@ -245,7 +276,9 @@ shapes and error mapping.
 | GET/PUT/DELETE | `/addresses` | `message_notifications` | Get / set (enqueue verification) / remove notification address |
 | POST | `/addresses/confirm` | `message_notifications` | Confirm one-time verification token |
 | GET/PUT | `/preferences` | `message_notifications` | Get defaults/current or strict full-replacement recipient preferences |
-| POST | `/service/messages` | service | Sync service-principal message (`plaintext` only) |
+| GET | `/moderation/status` | `message_moderation` `action:"status"` | Caller's active ban (optional reason) and active unacknowledged warnings; never lexicon terms or content |
+| POST | `/moderation/warnings/{id}/acknowledge` | `message_moderation` `action:"acknowledge"` | Self-only idempotent warning acknowledgement; empty body; missing/other-user/revoked returns 404 |
+| POST | `/service/messages` | service | Sync service-principal message (`plaintext` only); exempt from moderation and rejects `moderationText` |
 | POST | `/direct-groups` | `message_send` | Group-only fresh direct start (1..N non-self recipients, explicit protection, required displayName, optional retry-only clientKey) |
 | GET/POST | `/groups` | `message_box` `group_scope` / `message_group_manage` | List visible/all groups / fresh group create with explicit protection, required displayName, initialMembers, policies, optional clientKey |
 | GET/PATCH/DELETE | `/groups/{id}` | `message_box` / `message_group_manage` / `message_group_manage` | Metadata / patch allowed fields (never protection) / soft delete |
@@ -266,6 +299,14 @@ shapes and error mapping.
 | POST | `/admin/email/{job_id}/retry` | service | Retry a failed email job |
 | GET | `/admin/fanout` | service | Read-only failed/all fan-out discovery including direct/expanded/service rows |
 | POST | `/admin/maintenance/gc` | service | Run one retention/GC pass |
+| GET/PUT | `/admin/moderation/lexicon` | service | Read lexicon revision/terms or replace the whole lexicon with `expectedRevision` CAS |
+| POST | `/admin/moderation/users/summaries` | service | Active-ban/warning summaries for ≤100 unique auth subjects |
+| GET | `/admin/moderation/users/{auth_sub}` | service | Active ban, warning summary, and bounded recent warning history |
+| POST | `/admin/moderation/users/{auth_sub}/warnings` | service | Create manual admin warning (`reason`, optional `actorAuthSub`) |
+| POST | `/admin/moderation/users/{auth_sub}/warnings/{warning_id}/revoke` | service | Revoke an active unacknowledged warning (`actorAuthSub` optional; `409 warning_not_active`) |
+| POST | `/admin/moderation/users/{auth_sub}/ban` | service | Timed messaging ban (`durationSeconds`, optional `reason`/`actorAuthSub`); replaces/extends from now |
+| POST | `/admin/moderation/users/{auth_sub}/unban` | service | Lift current active messaging ban (`409 user_not_banned` when none active) |
+| GET | `/admin/moderation/events` | service | Recent moderation audit events (`limit` ≤100, sealed cursor) |
 
 ## Send content and protection
 
@@ -309,6 +350,62 @@ idempotency_expired`.
 single leading `/`, not `//`, no scheme/host, backslash, whitespace/control,
 query, or fragment (`/` is accepted); invalid fails `400
 invalid_notification_path`. Absent is stored as SQL NULL.
+
+## Sensitive-word moderation and messaging bans
+
+- **`moderationText` send field:** Capability envelope-send routes
+  (`POST /groups/{id}/messages`, `POST /threads`, `POST /threads/{id}/messages`,
+  `POST /audiences/{id}/messages`) require a strict UTF-8 string
+  `moderationText` of 0–65,536 bytes for `plaintext`/`managed` sends and forbid
+  it for `e2ee` (`400 invalid_request` for missing/extra/wrong type). Unknown
+  fields still reject. The parent BFF extracts it from the validated structured
+  payload (subject, body, and recursively sorted string values in `data`); for
+  `managed` this caller-supplied extract is a trust boundary, not a
+  cryptographic binding to ciphertext. Group/direct `displayName`,
+  `senderDisplayName`, and thread first-reply `label` are scanned directly;
+  admin label catalog tokens are excluded. `moderationText` is used only
+  in-request for matching and is excluded from request hashes, stored rows,
+  responses, logs, and error bodies; idempotent replays skip moderation.
+  `/service/messages` keeps its strict shape, is exempt, and rejects
+  `moderationText`.
+- **Matching and verdicts:** deterministic NFKC + Unicode case folding, strip
+  control/format/default-ignorable/selector characters, collapse
+  space/punctuation/symbol separator runs to single spaces, and match bounded
+  literals with ASCII word-boundary awareness through a compiled automaton (no
+  regex rules). Bounds: ≤5,000 terms, each raw and normalized term ≤128 code
+  points and ≤512 UTF-8 bytes, total normalized lexicon ≤512 KiB. Verdict
+  precedence is any `block` match, else any `warn` match, else allow; at most
+  one automatic warning per send/mutation. `warn` stores a `sensitive_word`
+  warning atomically with the mutation; `block` persists nothing—no message,
+  delivery, email/fan-out job, warning, event, or idempotency tombstone—and
+  returns `403 content_blocked`. Lexicon replacement validates/compiles first,
+  then swaps atomically with `expectedRevision` CAS (`409 lexicon_conflict`;
+  invalid terms/schema `400 invalid_lexicon`).
+- **E2EE boundary:** `e2ee` envelopes are opaque and are not keyword-scanned.
+  Admins can still issue manual warnings or messaging bans; there is no
+  automatic strike-based messaging ban.
+- **Messaging bans:** keyed by the verified capability `auth_sub`, independent
+  of auth account bans (auth still owns login, sessions, and account status).
+  Checked after capability verification and before query/body parsing and
+  quota/rate-limit acquisition. While active (`banned_until > now`), blocked
+  mutations return `403 messaging_banned`: capability sends and thread create
+  (`POST /groups/{id}/messages`, `POST /threads`, `POST
+  /threads/{id}/messages`, `POST /audiences/{id}/messages`), `POST
+  /direct-groups`, group create/patch and membership batch/role updates, and
+  audience create/entries/seal. Still allowed: `message_box` reads and inbox
+  receipt state/delete, notification address/preferences routes, sender-only
+  retry of an existing message, deleting own groups/audiences (`DELETE
+  /groups/{id}`, `DELETE /audiences/{id}`), service-token routes,
+  `/service/messages`, and self moderation routes. Admin ban replaces/extends
+  the single row from now; unban deletes it; expiry is evaluated without
+  restart. Admin writes accept optional `actorAuthSub` only as an audit label
+  stored as `admin:<sub>` (otherwise `service:api`); the service token remains
+  the authorization boundary.
+- **Errors:** `403 content_blocked`, `403 messaging_banned`, `400
+  invalid_lexicon`, `409 lexicon_conflict`, `400 invalid_reason`, `400
+  invalid_duration`, `409 warning_not_active`, and `409 user_not_banned`.
+  Warning reasons are trimmed, 1–256 bytes, with no control characters;
+  durations are integer seconds 1–315,360,000.
 
 ## Recipient paths and conversations
 
@@ -483,10 +580,14 @@ only by changing the key, which invalidates all outstanding cursors as
   `soft_delete_retention_days`, optionally delivery rows older than
   `delivery_max_age_days`, idle tombstones after `idempotency_tombstone_days`,
   terminal email jobs after `email_job_retention_days`, expired group-membership
-  intervals, unreferenced audiences, and old failed fan-out jobs. Soft-delete of
-  a group keeps its message history; hard cleanup/purge removes associated
-  content/wraps in the parent app as documented in the parent schema. No
-  content is written to logs.
+  intervals, unreferenced audiences, old failed fan-out jobs, and
+  acknowledged/revoked moderation warnings plus moderation audit events older
+  than `moderation_history_retention_days` (active warnings, expired/active
+  bans, and the lexicon are preserved). Soft-delete of a group keeps its
+  message history; hard cleanup/purge removes associated content/wraps in the
+  parent app as documented in the parent schema. GC results include
+  `moderationWarningsPurged` and `moderationEventsPurged`. No content is
+  written to logs.
 
 ## App-owned crypto rows and GC orphans
 
@@ -505,9 +606,12 @@ GC.
 
 Runtime configuration is stored in SQLite (`settings`), seeded on first boot
 from `.env.message` only when the row is absent; the database is authoritative
-afterward. There are **36** definitions; replace keys through
+afterward. There are **38** definitions; replace keys through
 `PATCH /admin/settings` or read the current effective shapes with
-`GET /admin/settings`.
+`GET /admin/settings`. The moderation additions are
+`rate_limit_moderation_write` (default 60, 1–100000, req/window, service-token
+admin moderation writes) and `moderation_history_retention_days` (default 365,
+1–3650, days).
 
 The authoritative table of setting keys, labels, defaults, ranges, and units
 is [`message-server/internal/settings/settings.go`](../message-server/internal/settings/settings.go).
@@ -527,14 +631,15 @@ verification resend cooldown uses auth_sub.
 
 ## Reset and deletion limitations
 
-- Breaking schema reset: the current schema makes `email_jobs.to_address`
-  nullable alongside nullable `verification_url`. Existing message data
-  directories retain the old `to_address TEXT NOT NULL` shape and are
-  unsupported. Remove and recreate `HOST_MESSAGE_DATA_DIR` (destructive) and
-  re-seed; this discards all message data — messages, deliveries, groups,
-  memberships, threads, audiences, addresses, preferences, email/fan-out jobs,
-  tombstones, and settings — with no preservation or backfill. Never restore an
-  older-shape message backup into the new schema.
+- Breaking schema/contract reset: the current schema includes the nullable
+  email-job columns and the `moderation_*` tables, and the capability contract
+  is revision 3 with five purposes. Existing data directories from an older
+  schema or contract shape are unsupported. Remove and recreate
+  `HOST_MESSAGE_DATA_DIR` (destructive) and re-seed; this discards all message
+  data — messages, deliveries, groups, memberships, threads, audiences,
+  addresses, preferences, email/fan-out jobs, tombstones, moderation
+  lexicon/warnings/bans/events, and settings — with no preservation or
+  backfill. Never restore an older-shape message backup into the new schema.
 - Wiping `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR` is the destructive
   reset for breaking message/auth contract or data changes; there is no
   backup/restore path from old message rows. Also delete every `auth_sub`-keyed
@@ -565,7 +670,10 @@ verification resend cooldown uses auth_sub.
 Run on a host with the updated submodule and deployment files:
 
 1. Confirm `.env.message` has `MESSAGE_API_TOKEN`, `MESSAGE_CURSOR_KEY`, valid
-   `PUBLIC_ORIGIN`, optional SMTP settings, and **no** `MESSAGE_CONTENT_KEY`;
+   `PUBLIC_ORIGIN`, optional SMTP settings (moderation adds no secret or
+   Compose topology; `.env.message` seeds `MESSAGE_RATE_LIMIT_MODERATION_WRITE`
+   and `MESSAGE_MODERATION_HISTORY_RETENTION_DAYS`), and **no**
+   `MESSAGE_CONTENT_KEY`;
    `npm run config:check` must pass and Compose must forward
    `MESSAGE_CONTENT_KEY` only to the app service (use a redacted presence check,
    never print raw Compose config).
@@ -575,8 +683,10 @@ Run on a host with the updated submodule and deployment files:
 3. Stop the deployment; wipe `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR`
    (destructive per the reset above); delete all `auth_sub`-keyed app rows or
    reset the app DB; redeploy matching images and run the seed; verify the
-   auth capability purposes and the message contract registration, `/healthz`
-   OK, and the current message schema (initialized with `IF NOT EXISTS`).
+   auth capability purposes (contract revision 3 with five purposes) and the
+   message contract registration, `/healthz` OK, and the current message schema
+   (initialized with `IF NOT EXISTS`, including the `moderation_*` tables and
+   38 settings definitions).
 4. Reinitialize first account/roles and create non-admin test users A/B through
    the app/admin flow; each user establishes their own E2EE identity+backup.
    Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,
@@ -584,10 +694,16 @@ Run on a host with the updated submodule and deployment files:
    sender-only failed-fanout retry (service-token rows worker-only), metadata-only
    notification SMTP with recipient
    preferences/mutes/self exclusion, P19 first-reply threads/flat replies/board
-   group, broadcast composer/auto-runner, cursor pagination recovery, and P20/
-   P21 limitations.
-5. Inspect SQLite read-only: envelope/protection bounds, required group
-   `display_name`; `threads.root_message_id NOT NULL UNIQUE` without
+   group, broadcast composer/auto-runner, cursor pagination recovery, moderation
+   lexicon block/warn on plaintext/managed, E2EE unscanned behavior, warning
+   acknowledgement/banner dismissal, admin warning/ban/unban with self-action
+   guards, banned-user read-only access and blocked mutations, and P20/P21
+   limitations.
+5. Inspect SQLite read-only: envelope/protection bounds; moderation tables and
+   constraints (lexicon revision/terms, warning acknowledgement/revocation
+   states, ban expiry filtering, event metadata) and verify no `moderationText`
+   or test plaintext markers were stored; required group `display_name`;
+   `threads.root_message_id NOT NULL UNIQUE` without
    `ON DELETE SET NULL`; root messages `thread_id NULL`; `email_preferences`
    categories/mute arrays; optional `notification_path` SQL NULL or valid
    relative path; `email_jobs.to_address` and `verification_url` nullable with

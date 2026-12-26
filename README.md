@@ -248,7 +248,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
 | **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, a bounded auth API client, and the process-local fixed-window rate limiter for services consuming `auth-server`. |
 | **Speech service** | Shared speech server (`speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
-| **Message service** | Shared message server (`message-server/`): backend-only opaque-envelope inbox/outbox, durable groups/flat threads, send-time explicit audiences, fan-out worker, recipient notification preferences, metadata-only notification email over optional verified SMTP, durable email job queue, sealed cursor pagination, and capability/service-token API (four purposes: `message_box`, `message_send`, `message_notifications`, `message_group_manage`). |
+| **Message service** | Shared message server (`message-server/`): backend-only opaque-envelope inbox/outbox, durable groups/flat threads, send-time explicit audiences, fan-out worker, recipient notification preferences, metadata-only notification email over optional verified SMTP, durable email job queue, sealed cursor pagination, normalized sensitive-word moderation and messaging-scoped bans with admin controls, and capability/service-token API (contract revision 3, five purposes: `message_box`, `message_send`, `message_notifications`, `message_group_manage`, `message_moderation`). |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
@@ -283,7 +283,7 @@ Configuration is split across seven files, all created by `bootstrap.sh` (mode 6
 | `.env.media` | `media` only | Media runtime and tuning |
 | `.env.auth` | `auth` only | Auth runtime, issuer, and tuning; signing keys self-generate under `data/auth/keys` |
 | `.env.speech` | `speech` only | Speech runtime, tuning, recognition/persona limits, and phrase-profile policy |
-| `.env.message` | `message` only | Message SMTP notification settings, required service-only `MESSAGE_CURSOR_KEY`, and first-boot rate-limit/retention/email seeds (no content key) |
+| `.env.message` | `message` only | Message SMTP notification settings, required service-only `MESSAGE_CURSOR_KEY`, and first-boot rate-limit/retention/email/moderation seeds (no content key) |
 
 The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), [`templates/.env.auth.example`](templates/.env.auth.example), [`templates/.env.speech.example`](templates/.env.speech.example), and [`templates/.env.message.example`](templates/.env.message.example). This README describes ownership and precedence, not a second copy of that list.
 

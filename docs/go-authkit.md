@@ -237,7 +237,7 @@ auth and fails on drift. The package performs no file or network I/O.
 least one purpose, unique purpose names, purpose audiences matching the
 contract audience, valid TTL bounds, a positive mint rate, and a parseable
 claim schema. Each service's `authcontract` owns its exact wire version and
-purpose set (message version 2; media and speech version 1); version is not
+purpose set (message version 3; media and speech version 1); version is not
 restricted to one globally.
 
 Media's contract is the worked example; see
