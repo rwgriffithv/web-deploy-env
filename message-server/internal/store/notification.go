@@ -109,15 +109,15 @@ func (s *Store) PutNotificationPreferences(ctx context.Context, authSub string, 
 }
 
 // notificationCategory classifies by current routing metadata: thread_id
-// precedence, then direct for direct groups and group-less messages, else
-// group for top-level list/room messages.
+// precedence, then direct for reserved direct-label groups and group-less
+// messages, else group for top-level general-group messages.
 func notificationCategory(ctx context.Context, q queryer, messageID string) (string, error) {
-	var threadID, groupID, groupKind sql.NullString
+	var threadID, groupID, groupLabel sql.NullString
 	err := q.QueryRowContext(ctx,
-		`SELECT m.thread_id, m.group_id, g.kind
+		`SELECT m.thread_id, m.group_id, g.label
 		 FROM messages m LEFT JOIN groups g ON g.id = m.group_id
 		 WHERE m.id = ?`, messageID,
-	).Scan(&threadID, &groupID, &groupKind)
+	).Scan(&threadID, &groupID, &groupLabel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
@@ -127,7 +127,7 @@ func notificationCategory(ctx context.Context, q queryer, messageID string) (str
 	if threadID.Valid && threadID.String != "" {
 		return NotificationCategoryThread, nil
 	}
-	if !groupID.Valid || (groupKind.Valid && groupKind.String == GroupKindDirect) {
+	if !groupID.Valid || (groupLabel.Valid && groupLabel.String == ReservedDirectLabel) {
 		return NotificationCategoryDirect, nil
 	}
 	return NotificationCategoryGroup, nil

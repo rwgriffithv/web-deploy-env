@@ -3,7 +3,7 @@ package store
 import "context"
 
 // DirectGroupInput is a validated fresh direct-group create request. Every
-// logical direct start (N=1 or N>1) creates a fresh kind='direct' group unless
+// logical direct start (N=1 or N>1) creates a fresh label='direct' group unless
 // the per-request creator-scoped clientKey replays the same canonical request.
 type DirectGroupInput struct {
 	SourceApp           string
@@ -63,8 +63,7 @@ func (s *Store) CreateDirectGroup(ctx context.Context, input DirectGroupInput) (
 	}
 	hash, err := GroupCreateRequestHash(GroupCreateHashPayload{
 		SourceApp:         input.SourceApp,
-		Label:             "direct",
-		Kind:              GroupKindDirect,
+		Label:             ReservedDirectLabel,
 		DisplayName:       cleanName,
 		ContentProtection: input.ContentProtection,
 		PostPolicy:        GroupPostPolicyMembers,
@@ -78,8 +77,7 @@ func (s *Store) CreateDirectGroup(ctx context.Context, input DirectGroupInput) (
 	return s.createGroupRecord(ctx, CreateGroupInput{
 		SourceApp:         input.SourceApp,
 		ActorAuthSub:      input.ActorAuthSub,
-		Label:             "direct",
-		Kind:              GroupKindDirect,
+		Label:             ReservedDirectLabel,
 		DisplayName:       cleanName,
 		ContentProtection: input.ContentProtection,
 		PostPolicy:        GroupPostPolicyMembers,

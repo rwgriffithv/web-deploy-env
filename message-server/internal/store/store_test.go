@@ -258,10 +258,10 @@ func TestSchemaIsCurrentShape(t *testing.T) {
 		 VALUES ('m', 'a', 'user:a', 'user', 'a', ' name', 'plaintext', 'abc', '` + strings.Repeat("a", 64) + `', 'idempotency-key', 1, 1)`,
 		`INSERT INTO messages (id, source_app, sender_principal, sender_kind, content_protection, content_envelope, notification_path, request_hash, idempotency_key, created_at, recipient_limit)
 		 VALUES ('m', 'a', 'service:a', 'service', 'plaintext', 'abc', '//evil', '` + strings.Repeat("a", 64) + `', 'idempotency-key', 1, 1)`,
-		`INSERT INTO groups (id, source_app, label, kind, display_name, content_protection, post_policy, member_visibility, member_limit, membership_version, created_by_auth_sub, created_at, updated_at)
-		 VALUES ('g', 'a', 'ops', 'room', ' ', 'plaintext', 'members', 'members', 10, 1, 'a', 1, 1)`,
-		`INSERT INTO groups (id, source_app, label, kind, display_name, content_protection, post_policy, member_visibility, member_limit, membership_version, created_by_auth_sub, client_key, created_at, updated_at)
-		 VALUES ('g', 'a', 'ops', 'room', 'Ops', 'plaintext', 'members', 'members', 10, 1, 'a', 'key', 1, 1)`,
+		`INSERT INTO groups (id, source_app, label, display_name, content_protection, post_policy, member_visibility, member_limit, membership_version, created_by_auth_sub, created_at, updated_at)
+		 VALUES ('g', 'a', 'ops', ' ', 'plaintext', 'members', 'members', 10, 1, 'a', 1, 1)`,
+		`INSERT INTO groups (id, source_app, label, display_name, content_protection, post_policy, member_visibility, member_limit, membership_version, created_by_auth_sub, client_key, created_at, updated_at)
+		 VALUES ('g', 'a', 'ops', 'Ops', 'plaintext', 'members', 'members', 10, 1, 'a', 'key', 1, 1)`,
 		`INSERT INTO email_preferences (auth_sub, muted_direct, updated_at) VALUES ('a', '["x y"]', 1)`,
 		`INSERT INTO email_jobs (id, purpose, auth_sub, to_address, state, created_at, updated_at)
 		 VALUES ('j', 'forward', 'a', 'a@example.com', 'pending', 1, 1)`,
@@ -673,7 +673,7 @@ func TestGCSkipsPendingFanoutAndClearsExpiredVerificationHash(t *testing.T) {
 	s := openTestStore(t)
 	// Pending fanout message with no deliveries retains its message and delivery exemption.
 	group, err := s.CreateGroup(ctx, CreateGroupInput{
-		SourceApp: testSourceApp, ActorAuthSub: "alice", Label: "ops", Kind: GroupKindRoom,
+		SourceApp: testSourceApp, ActorAuthSub: "alice", Label: "ops",
 		DisplayName: "Ops", ContentProtection: ContentProtectionPlaintext,
 		PostPolicy: GroupPostPolicyMembers, MemberVisibility: GroupVisibilityMembers,
 		MemberLimit: 10, InitialMembers: []string{"bob"}, Scope: GroupManageScopeOwned,

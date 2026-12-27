@@ -135,7 +135,6 @@ var schemaObjects = []string{
   id TEXT PRIMARY KEY,
   source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
   label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 64 AND substr(label, 1, 1) GLOB '[a-z]' AND label NOT GLOB '*[^a-z0-9._-]*'),
-  kind TEXT NOT NULL CHECK (kind IN ('list','room','direct')),
   display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 80 AND length(CAST(display_name AS BLOB)) BETWEEN 1 AND 320 AND substr(display_name, 1, 1) <> ' ' AND substr(display_name, -1) <> ' ' AND instr(display_name, char(8232)) = 0 AND instr(display_name, char(8233)) = 0 AND display_name NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || ']*')),
   content_protection TEXT NOT NULL CHECK (content_protection IN ('e2ee','managed','plaintext')),
   post_policy TEXT NOT NULL CHECK (post_policy IN ('members','owners')),
@@ -148,7 +147,6 @@ var schemaObjects = []string{
   created_at INTEGER NOT NULL CHECK (created_at >= 0),
   updated_at INTEGER NOT NULL CHECK (updated_at >= 0),
   deleted_at INTEGER,
-  CHECK ((kind = 'direct' AND label = 'direct') OR (kind IN ('list','room') AND label <> 'direct')),
   CHECK ((client_key IS NULL AND client_request_hash IS NULL) OR (client_key IS NOT NULL AND client_request_hash IS NOT NULL))
 ) STRICT`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS uq_groups_source_creator_client ON groups(source_app, created_by_auth_sub, client_key) WHERE client_key IS NOT NULL`,

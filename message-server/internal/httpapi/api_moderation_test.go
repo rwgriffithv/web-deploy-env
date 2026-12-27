@@ -654,7 +654,7 @@ func TestModerationContentContractsBlockAndReplay(t *testing.T) {
 
 	e.putLexicon(t, 1, lexiconTerms("ForbiddenWord"))
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("moderated", "room", "Moderated", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("moderated", "Moderated", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)
@@ -720,7 +720,7 @@ func TestModerationContentContractsBlockAndReplay(t *testing.T) {
 
 	// E2EE rejects moderationText presence and works without it.
 	e2eeGroup := e.createGroup(t, aliceOwned,
-		groupPayload("secretroom", "room", "Secret", "e2ee", "members", "members", 10, func(p map[string]any) {
+		groupPayload("secretroom", "Secret", "e2ee", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)["id"].(string)
 	response, payload = e.capability(t, http.MethodPost,
@@ -848,7 +848,7 @@ func TestModerationContentContractsBlockAndReplay(t *testing.T) {
 		}
 	}
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups", aliceOwned,
-		groupPayload("blockedgroup", "room", "ForbiddenWord", "plaintext", "members", "members", 10))
+		groupPayload("blockedgroup", "ForbiddenWord", "plaintext", "members", "members", 10))
 	wantError(t, response, payload, 403, "content_blocked")
 	_, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups?limit=50",
 		e.signReadGroupScope("alice", "none"), nil)
@@ -964,7 +964,7 @@ func TestModerationContentContractsBlockAndReplay(t *testing.T) {
 	// Group display name and patch scans: clean names pass and no warnings are
 	// recorded; display name patches reject block terms.
 	calmGroup := e.createGroup(t, aliceOwned,
-		groupPayload("calmgroup", "room", "Calm group", "plaintext", "members", "members", 10))["group"].(map[string]any)
+		groupPayload("calmgroup", "Calm group", "plaintext", "members", "members", 10))["group"].(map[string]any)
 	calmGroupID := calmGroup["id"].(string)
 	if got := e.moderationTotalWarnings(t, "alice"); got != 0 {
 		t.Fatalf("group create created warnings: %d", got)
@@ -1041,12 +1041,12 @@ func TestModerationBanEnforcementMatrix(t *testing.T) {
 
 	// Setup data that must remain usable while alice is messaging-banned.
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("bansetup", "room", "Ban setup", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("bansetup", "Ban setup", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)
 	cleanupGroup := e.createGroup(t, aliceOwned,
-		groupPayload("cleanup", "room", "Cleanup", "plaintext", "members", "members", 10))["group"].(map[string]any)
+		groupPayload("cleanup", "Cleanup", "plaintext", "members", "members", 10))["group"].(map[string]any)
 	cleanupGroupID := cleanupGroup["id"].(string)
 
 	response, payload := e.capability(t, http.MethodPost, "/message/api/v1/audiences", aliceSend,
@@ -1289,7 +1289,7 @@ func TestModerationBanCheckPrecedesRateLimit(t *testing.T) {
 	aliceOwned := e.signGroupManage("alice", "owned", 10)
 	aliceSend := e.signSend("alice", 1)
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("quotablocked", "room", "Quota Blocked", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("quotablocked", "Quota Blocked", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)
@@ -1333,7 +1333,7 @@ func TestModerationPrivacyLoggingAndAdminOnlyContext(t *testing.T) {
 		t.Fatalf("manual warning = %v", warning)
 	}
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("secretgroup", "room", "Secret Group", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("secretgroup", "Secret Group", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)

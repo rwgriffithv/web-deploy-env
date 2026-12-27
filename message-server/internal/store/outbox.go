@@ -13,7 +13,6 @@ const OutboxSummaryMaxRows = 10000
 type GroupRef struct {
 	ID                string `json:"id"`
 	Label             string `json:"label"`
-	Kind              string `json:"kind"`
 	DisplayName       string `json:"displayName"`
 	ContentProtection string `json:"contentProtection"`
 	PostPolicy        string `json:"postPolicy"`
@@ -123,11 +122,11 @@ func (s *Store) GetOutboxDetail(ctx context.Context, sourceApp, senderPrincipal 
 	if message.GroupID != nil {
 		var ref GroupRef
 		err := tx.QueryRowContext(ctx,
-			`SELECT id, label, kind, display_name, content_protection,
+			`SELECT id, label, display_name, content_protection,
 			        post_policy, member_visibility
 			 FROM groups WHERE id = ?`,
 			*message.GroupID,
-		).Scan(&ref.ID, &ref.Label, &ref.Kind, &ref.DisplayName,
+		).Scan(&ref.ID, &ref.Label, &ref.DisplayName,
 			&ref.ContentProtection, &ref.PostPolicy, &ref.MemberVisibility)
 		if err == nil {
 			detail.Group = &ref

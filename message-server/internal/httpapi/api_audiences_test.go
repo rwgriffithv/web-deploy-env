@@ -340,7 +340,7 @@ func TestAudienceCapsDeleteAndEmptySend(t *testing.T) {
 	// group audiences). Shape has groupId/membershipVersion and no entryCount.
 	aliceOwned := e4.signGroupManage("alice", "owned", 10)
 	group := e4.createGroup(t, aliceOwned,
-		groupPayload("audgroup", "room", "Aud Group", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("audgroup", "Aud Group", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupSend := e4.sendGroup(t, e4.signSend("alice", 10), group["id"].(string),

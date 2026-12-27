@@ -13,7 +13,7 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 
 	// Group manage scope=all is rejected at capability verification.
 	response, payload := e.capability(t, http.MethodPost, "/message/api/v1/groups", aliceAll,
-		groupPayload("ops", "room", "Ops", "plaintext", "members", "members", 10))
+		groupPayload("ops", "Ops", "plaintext", "members", "members", 10))
 	wantError(t, response, payload, 401, "invalid_capability")
 
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups", aliceOwned, []byte(`{}`))
@@ -21,12 +21,12 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups", aliceOwned, []byte(`[]`))
 	wantError(t, response, payload, 400, "invalid_json_body")
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups?x=1", aliceOwned,
-		groupPayload("ops", "room", "Ops", "plaintext", "members", "members", 10))
+		groupPayload("ops", "Ops", "plaintext", "members", "members", 10))
 	wantError(t, response, payload, 400, "invalid_request")
 
 	base := func() map[string]any {
 		return map[string]any{
-			"label": "ops", "kind": "room", "displayName": "Ops",
+			"label": "ops", "displayName": "Ops",
 			"contentProtection": "plaintext", "postPolicy": "members",
 			"memberVisibility": "members", "memberLimit": 10,
 		}
@@ -40,8 +40,7 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 		{"label missing", func(p map[string]any) { delete(p, "label") }, 400, "invalid_request"},
 		{"label bad", func(p map[string]any) { p["label"] = "Bad" }, 400, "invalid_request"},
 		{"label direct reserved", func(p map[string]any) { p["label"] = "direct" }, 400, "invalid_request"},
-		{"kind invalid", func(p map[string]any) { p["kind"] = "voice" }, 400, "invalid_request"},
-		{"kind direct on generic", func(p map[string]any) { p["kind"] = "direct" }, 400, "invalid_request"},
+		{"kind removed", func(p map[string]any) { p["kind"] = "room" }, 400, "invalid_request"},
 		{"displayName missing", func(p map[string]any) { delete(p, "displayName") }, 400, "invalid_request"},
 		{"displayName blank", func(p map[string]any) { p["displayName"] = "   " }, 400, "invalid_request"},
 		{"displayName control", func(p map[string]any) { p["displayName"] = "Bad\nName" }, 400, "invalid_request"},
@@ -94,7 +93,7 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 
 	// Trimmed display names, 80 emoji (320 bytes) accepted.
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups", aliceOwned,
-		groupPayload("ops", "room", "  Ops Room  ", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("ops", "  Ops Room  ", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))
 	if response.StatusCode != http.StatusCreated {
@@ -104,7 +103,7 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 	firstGroup := first["group"].(map[string]any)
 	wantKeys(t, "group create", first, "group", "created")
 	if first["created"] != true || firstGroup["displayName"] != "Ops Room" ||
-		firstGroup["label"] != "ops" || firstGroup["kind"] != "room" ||
+		firstGroup["label"] != "ops" ||
 		firstGroup["postPolicy"] != "members" || firstGroup["memberCount"] != float64(2) ||
 		firstGroup["role"] != "owner" || firstGroup["membershipVersion"] != float64(1) ||
 		firstGroup["contentProtection"] != "plaintext" {
@@ -115,7 +114,7 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 		t.Fatalf("group leaked sourceApp: %v", firstGroup)
 	}
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups", aliceOwned,
-		groupPayload("ops", "room", strings.Repeat("😀", 80), "plaintext", "members", "members", 10))
+		groupPayload("ops", strings.Repeat("😀", 80), "plaintext", "members", "members", 10))
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("80 emoji group = %d %s", response.StatusCode, payload)
 	}
@@ -125,14 +124,14 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 	}
 	// Duplicate label and display name are allowed for fresh groups.
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups", aliceOwned,
-		groupPayload("ops", "room", "Ops Room", "plaintext", "members", "members", 10))
+		groupPayload("ops", "Ops Room", "plaintext", "members", "members", 10))
 	if response.StatusCode != http.StatusCreated || decodeJSON(t, payload)["group"].(map[string]any)["id"] == firstID {
 		t.Fatalf("duplicate name create = %d %s", response.StatusCode, payload)
 	}
 
 	// clientKey replay/conflict and fresh clientKey-scoped namespace.
 	keyedBody := func(name string, members []string) []byte {
-		return groupPayload("keyed", "room", name, "managed", "members", "members", 10, func(p map[string]any) {
+		return groupPayload("keyed", name, "managed", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = members
 			p["clientKey"] = "group-key-1"
 		})
@@ -174,7 +173,7 @@ func TestGroupCreateFreshNamesClientKeyAndAdminReadOnly(t *testing.T) {
 
 	// E2EE create with non-empty initialMembers works; empty rejects.
 	e2eeBody := func(members []string) []byte {
-		return groupPayload("secret", "room", "Secret", "e2ee", "members", "members", 10, func(p map[string]any) {
+		return groupPayload("secret", "Secret", "e2ee", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = members
 		})
 	}
@@ -360,7 +359,7 @@ func TestGroupMembersRolesVisibilityAndDeletedState(t *testing.T) {
 
 	// Create with owners-only visibility and owners post policy.
 	created := e.createGroup(t, aliceOwned,
-		groupPayload("ownersroom", "room", "Owners Room", "plaintext", "owners", "owners", 5, func(p map[string]any) {
+		groupPayload("ownersroom", "Owners Room", "plaintext", "owners", "owners", 5, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))
 	groupID := created["group"].(map[string]any)["id"].(string)
@@ -520,7 +519,7 @@ func TestGroupMembershipSnapshotAndMemberDeliveryFilter(t *testing.T) {
 	aliceOutbox := e.signRead("alice", "both")
 
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("filtered", "room", "Filtered", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("filtered", "Filtered", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)
@@ -636,7 +635,7 @@ func TestGroupMembershipSnapshotAndMemberDeliveryFilter(t *testing.T) {
 	wantError(t, response, payload, 409, "idempotency_conflict")
 	// Different group with same key is a conflict due groupId in hash.
 	group2 := e.createGroup(t, aliceOwned,
-		groupPayload("filtered2", "room", "Filtered 2", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("filtered2", "Filtered 2", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	response, payload = e.capability(t, http.MethodPost,

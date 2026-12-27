@@ -302,7 +302,7 @@ func TestInboxAndOutboxPaginationSameSecondAndOutboxDetail(t *testing.T) {
 	aliceOwned := e.signGroupManage("alice", "owned", 10)
 	aliceSend := e.signSend("alice", 10)
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("team", "room", "Team", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("team", "Team", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)
@@ -365,7 +365,7 @@ func TestInboxAndOutboxPaginationSameSecondAndOutboxDetail(t *testing.T) {
 	}
 	groupRef := detail["group"].(map[string]any)
 	wantKeys(t, "groupRef", groupRef,
-		"id", "label", "kind", "displayName", "contentProtection", "postPolicy", "memberVisibility")
+		"id", "label", "displayName", "contentProtection", "postPolicy", "memberVisibility")
 	fanout := detail["fanout"].(map[string]any)
 	wantKeys(t, "outbox fanout", fanout,
 		"state", "audienceKind", "groupId", "membershipVersion", "recipientLimit",
@@ -380,7 +380,7 @@ func TestInboxAndOutboxPaginationSameSecondAndOutboxDetail(t *testing.T) {
 	}
 	// Delivery pagination: add a second message to another two-member group.
 	group2 := e.createGroup(t, aliceOwned,
-		groupPayload("team2", "room", "Team 2", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("team2", "Team 2", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob", "carol"}
 		}))["group"].(map[string]any)
 	multi := e.sendGroup(t, aliceSend, group2["id"].(string), envelopeFields("outbox-multi-key"))
@@ -426,7 +426,7 @@ func TestSenderRetryAdminReadOnlyAndFanoutDiscovery(t *testing.T) {
 	aliceOwned := e.signGroupManage("alice", "owned", 10)
 	aliceSend := e.signSend("alice", 10)
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("ops", "room", "Ops", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("ops", "Ops", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)

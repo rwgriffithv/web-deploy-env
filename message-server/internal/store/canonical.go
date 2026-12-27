@@ -203,7 +203,6 @@ func sortedUnique(values []string) []string {
 type GroupCreateHashPayload struct {
 	SourceApp         string
 	Label             string
-	Kind              string
 	DisplayName       string
 	ContentProtection string
 	PostPolicy        string
@@ -220,7 +219,6 @@ func GroupCreateRequestHash(payload GroupCreateHashPayload) (string, error) {
 	}
 	encoded := `{"sourceApp":` + hashString(payload.SourceApp) +
 		`,"label":` + hashString(payload.Label) +
-		`,"kind":` + hashString(payload.Kind) +
 		`,"displayName":` + hashString(payload.DisplayName) +
 		`,"contentProtection":` + hashString(payload.ContentProtection) +
 		`,"postPolicy":` + hashString(payload.PostPolicy) +

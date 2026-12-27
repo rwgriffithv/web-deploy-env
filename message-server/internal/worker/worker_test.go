@@ -141,7 +141,7 @@ func createTestGroup(t *testing.T, db *store.Store, actor, protection, displayNa
 	t.Helper()
 	res, err := db.CreateGroup(context.Background(), store.CreateGroupInput{
 		SourceApp: testSourceApp, ActorAuthSub: actor,
-		Label: "ops", Kind: store.GroupKindRoom, DisplayName: displayName,
+		Label: "ops", DisplayName: displayName,
 		ContentProtection: protection,
 		PostPolicy:        store.GroupPostPolicyMembers, MemberVisibility: store.GroupVisibilityMembers,
 		MemberLimit: 100, InitialMembers: initial,
@@ -960,7 +960,7 @@ func TestFanoutWorkerBoundedBatchesReleasesAndCreatesNotifications(t *testing.T)
 	now := clock
 	created, err := db.CreateGroup(ctx, store.CreateGroupInput{
 		SourceApp: testSourceApp, ActorAuthSub: "alice",
-		Label: "fanout-worker", Kind: store.GroupKindRoom, DisplayName: "Fanout Group",
+		Label: "fanout-worker", DisplayName: "Fanout Group",
 		ContentProtection: store.ContentProtectionPlaintext,
 		PostPolicy:        store.GroupPostPolicyMembers,
 		MemberVisibility:  store.GroupVisibilityMembers,

@@ -17,7 +17,7 @@ func TestGroupThreadsRootMessageModelFlatRepliesAndAdminRead(t *testing.T) {
 	adminAll := e.signReadGroupScope("admin", "all")
 
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("threads", "room", "Threads", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("threads", "Threads", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)

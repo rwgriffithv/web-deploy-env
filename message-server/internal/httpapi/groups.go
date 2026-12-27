@@ -115,16 +115,12 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := rejectUnknownFields(fields, "label", "kind", "displayName",
+	if err := rejectUnknownFields(fields, "label", "displayName",
 		"contentProtection", "postPolicy", "memberVisibility", "memberLimit",
 		"initialMembers", "clientKey"); err != nil {
 		return err
 	}
 	label, err := requiredStringField(fields, "label")
-	if err != nil {
-		return err
-	}
-	kind, err := requiredStringField(fields, "kind")
 	if err != nil {
 		return err
 	}
@@ -166,7 +162,6 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) error {
 		SourceApp:           grant.SourceApp,
 		ActorAuthSub:        grant.AuthSub,
 		Label:               label,
-		Kind:                kind,
 		DisplayName:         displayName,
 		ContentProtection:   protection,
 		PostPolicy:          postPolicy,

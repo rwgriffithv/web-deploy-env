@@ -92,7 +92,7 @@ func TestRateLimitsPerPrincipalGlobalAndRetryAfter(t *testing.T) {
 		"MESSAGE_RATE_LIMIT_GROUP_SEND_GLOBAL": "100",
 	})
 	group := g.createGroup(t, g.signGroupManage("alice", "owned", 10),
-		groupPayload("limited", "room", "Limited", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("limited", "Limited", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	aliceSend := g.signSend("alice", 10)
@@ -130,7 +130,7 @@ func TestFanoutAdmissionErrorSplit(t *testing.T) {
 		"MESSAGE_FANOUT_MAX_PENDING_DELIVERIES":         "1000",
 	})
 	group := perPrincipal.createGroup(t, perPrincipal.signGroupManage("alice", "owned", 10),
-		groupPayload("perprincipal", "room", "Per principal", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("perprincipal", "Per principal", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	aliceSend := perPrincipal.signSend("alice", 10)
@@ -155,7 +155,7 @@ func TestFanoutAdmissionErrorSplit(t *testing.T) {
 		"MESSAGE_FANOUT_MAX_PENDING_DELIVERIES":         "1",
 	})
 	sharedGroup := shared.createGroup(t, shared.signGroupManage("alice", "owned", 10),
-		groupPayload("shared", "room", "Shared", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("shared", "Shared", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob", "carol"}
 		}))["group"].(map[string]any)
 	response, payload = shared.capability(t, http.MethodPost,

@@ -164,25 +164,25 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 			senderAuthSub  sql.NullString
 			threadID       sql.NullString
 			groupID        sql.NullString
-			groupKind      sql.NullString
+			groupLabel     sql.NullString
 		)
 		err := tx.QueryRowContext(ctx,
 			`SELECT m.id, d.deleted_at, g.deleted_at, m.sender_auth_sub,
-			        m.thread_id, m.group_id, g.kind
+			        m.thread_id, m.group_id, g.label
 			 FROM email_jobs ej
 			 JOIN deliveries d ON d.id = ej.delivery_id
 			 JOIN messages m ON m.id = d.message_id
 			 LEFT JOIN groups g ON g.id = m.group_id
 			 WHERE ej.id = ?`, job.ID,
 		).Scan(&messageID, &deliveryDelete, &groupDelete, &senderAuthSub,
-			&threadID, &groupID, &groupKind)
+			&threadID, &groupID, &groupLabel)
 		if errors.Is(err, sql.ErrNoRows) {
 			return "source_unavailable", nil
 		}
 		if err != nil {
 			return "", err
 		}
-		if deliveryDelete.Valid || (groupID.Valid && !groupKind.Valid) || groupDelete.Valid {
+		if deliveryDelete.Valid || (groupID.Valid && !groupLabel.Valid) || groupDelete.Valid {
 			return "source_unavailable", nil
 		}
 		var (
@@ -208,7 +208,7 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 		category := NotificationCategoryGroup
 		if threadID.Valid && threadID.String != "" {
 			category = NotificationCategoryThread
-		} else if !groupID.Valid || (groupKind.Valid && groupKind.String == GroupKindDirect) {
+		} else if !groupID.Valid || (groupLabel.Valid && groupLabel.String == ReservedDirectLabel) {
 			category = NotificationCategoryDirect
 		}
 		prefs, err := getPreferencesQ(ctx, tx, job.AuthSub)

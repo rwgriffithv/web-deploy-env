@@ -419,7 +419,7 @@ func TestCredentialSeparationAndRenamedPurposes(t *testing.T) {
 	// Group manage scope=all is removed from the contract and verifier.
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups",
 		e.signGroupManage("alice", "all", 10),
-		groupPayload("ops", "room", "Ops", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("ops", "Ops", "plaintext", "members", "members", 10, func(p map[string]any) {
 			delete(p, "clientKey")
 		}))
 	wantError(t, response, payload, 401, "invalid_capability")
@@ -504,10 +504,10 @@ func TestDirectGroupFreshCreateRolesAndBounds(t *testing.T) {
 	}
 	firstGroup := first["group"].(map[string]any)
 	wantKeys(t, "direct group", firstGroup,
-		"id", "label", "kind", "displayName", "contentProtection", "postPolicy",
+		"id", "label", "displayName", "contentProtection", "postPolicy",
 		"memberVisibility", "memberLimit", "memberCount", "membershipVersion",
 		"role", "createdAt", "updatedAt")
-	if firstGroup["label"] != "direct" || firstGroup["kind"] != "direct" ||
+	if firstGroup["label"] != "direct" ||
 		firstGroup["displayName"] != "Direct conversation" ||
 		firstGroup["postPolicy"] != "members" || firstGroup["memberVisibility"] != "members" ||
 		firstGroup["role"] != "owner" || firstGroup["memberCount"] != float64(2) {

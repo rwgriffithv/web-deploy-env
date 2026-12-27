@@ -19,7 +19,7 @@ func TestMessagePageBoundOneMiBAndCursorContinuation(t *testing.T) {
 	aliceSend := e.signSend("alice", 10)
 	adminAll := e.signReadGroupScope("admin", "all")
 	group := e.createGroup(t, aliceOwned,
-		groupPayload("pages", "room", "Pages", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("pages", "Pages", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	groupID := group["id"].(string)

@@ -76,8 +76,9 @@ The message service initializes its current schema itself at startup (current
 schema DDL with `IF NOT EXISTS`). There is no migration or legacy-shape
 detection; schema details are listed below. In the current shape
 `email_jobs.to_address` and `email_jobs.verification_url` are both nullable,
-the `moderation_*` tables use the block-list/manual-warning shape, and the
-capability contract is revision 3 with five purposes. Existing data directories from an older schema or contract
+the `moderation_*` tables use the block-list/manual-warning shape, `groups` has
+no `kind` column (direct groups are identified by the reserved `label='direct'`),
+and the capability contract is revision 3 with five purposes. Existing data directories from an older schema or contract
 shape are unsupported and require the destructive `HOST_MESSAGE_DATA_DIR`
 reset and re-seed described under
 [Reset and deletion limitations](#reset-and-deletion-limitations).
@@ -153,8 +154,8 @@ Tables:
 - No table, projection, response, error body, or log stores `moderationText`.
 - `idempotency_tombstones`, `settings`.
 - `groups` — durable roster metadata: `id`, `source_app`, `label` (lowercase
-  token; direct groups use `direct`), `kind` (`list`/`room`/`direct`),
-  **required non-null `display_name`** (1–80 Unicode code points, ≤320 UTF-8
+  token; direct groups use the reserved `direct` label), **required non-null
+  `display_name`** (1–80 Unicode code points, ≤320 UTF-8
   bytes, ASCII-space trimmed, rejecting control/format/line/paragraph chars),
   `content_protection`, `post_policy`, `member_visibility`, `member_limit`,
   `membership_version`, creator, optional `client_key` +
@@ -342,7 +343,7 @@ Message/group idempotency hashes are canonical and route/target-bound: message
 sends hash source app, group id, root/thread/reply ids, recipients or audience,
 protection, exact envelope hash, and normalized notification path/NULL
 (`senderDisplayName` excluded); group/direct create hash protection, sorted
-initial members, display name, kind, and policies. Same principal + key + hash
+initial members, label, display name, and policies. Same principal + key + hash
 replays the stored result (idempotent); changed hash conflicts
 (`409 idempotency_conflict`); expired tombstones return `410
 idempotency_expired`.
@@ -429,11 +430,11 @@ invalid_notification_path`. Absent is stored as SQL NULL.
   (caps from `max_group_batch_recipients`, `max_group_members`,
   `max_group_recipients`, and grant `max_recipients`). N=1 creates symmetric
   owners; N>1 creates the sender as owner and recipients as members. Every call
-  is a fresh `kind='direct'` group; there is no dedupe or pair reuse.
+  is a fresh `label='direct'` group; there is no dedupe or pair reuse.
   `clientKey` is creator-scoped retry idempotency (same payload replays; changed
   payload conflicts; deleted/inactive resource invalid state).
-- **General groups:** explicit `label` (configured catalog token), `kind`
-  (`list`/`room`), required `displayName`, explicit `contentProtection`,
+- **General groups:** explicit `label` (configured catalog token, never the
+  reserved `direct`), required `displayName`, explicit `contentProtection`,
   `postPolicy`, `memberVisibility`, `memberLimit`, optional `initialMembers`
   (unique non-self, bounded); E2EE groups require a non-empty roster. Members
   can be added/removed in non-E2EE groups; E2EE membership is immutable
@@ -651,10 +652,12 @@ verification resend cooldown uses auth_sub.
   email-job columns, the block-list/manual-warning `moderation_*` shape
   (`moderation_terms` has no action column; `moderation_warnings` has no
   source/matched-term/message columns; `idx_moderation_events_auth_kind`
-  exists), and the capability contract is revision 3 with five purposes.
-  Existing data directories from an older schema or contract shape (including
-  the earlier warn/block lexicon or automatic-warning moderation schema) are
-  unsupported; there is no migration or backfill. Remove and recreate
+  exists), a `groups` table without `kind` (direct groups are identified by
+  reserved `label='direct'`), and the capability contract is revision 3 with
+  five purposes. Existing data directories from an older schema or contract
+  shape (including the earlier warn/block lexicon, automatic-warning moderation
+  schema, or group `kind` schema) are unsupported; there is no migration or
+  backfill. Remove and recreate
   `HOST_MESSAGE_DATA_DIR` (destructive) and re-seed; this discards all message
   data — messages, deliveries, groups, memberships, threads, audiences,
   addresses, preferences, email/fan-out jobs, tombstones, moderation
@@ -705,8 +708,11 @@ Run on a host with the updated submodule and deployment files:
    reset the app DB; redeploy matching images and run the seed; verify the
    auth capability purposes (contract revision 3 with five purposes) and the
    message contract registration, `/healthz` OK, and the current message schema
-   (initialized with `IF NOT EXISTS`, including the `moderation_*` tables and
-   38 settings definitions).
+   (initialized with `IF NOT EXISTS`, including the `moderation_*` tables,
+   `groups` without `kind`, and 38 settings definitions). If upgrading app data
+   without resetting `site_config`, explicitly re-save the message label
+   catalog (old catalogs containing group `kind` fail validation and fall back
+   to defaults with an admin warning until re-saved).
 4. Reinitialize first account/roles and create non-admin test users A/B through
    the app/admin flow; each user establishes their own E2EE identity+backup.
    Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,

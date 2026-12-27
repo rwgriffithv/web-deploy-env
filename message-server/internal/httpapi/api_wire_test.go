@@ -34,7 +34,7 @@ func TestResponseWireStructsHaveNoLegacyFields(t *testing.T) {
 func TestSenderRetryTreatsBearerAuthCaseInsensitivelyAsServiceToken(t *testing.T) {
 	e := newGroupEnv(t)
 	group := e.createGroup(t, e.signGroupManage("alice", "owned", 10),
-		groupPayload("bearer", "room", "Bearer", "plaintext", "members", "members", 10, func(p map[string]any) {
+		groupPayload("bearer", "Bearer", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
 		}))["group"].(map[string]any)
 	sent := e.sendGroup(t, e.signSend("alice", 10), group["id"].(string), envelopeFields("bearer-retry-key"))

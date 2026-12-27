@@ -9,9 +9,7 @@ import (
 )
 
 const (
-	GroupKindList   = "list"
-	GroupKindRoom   = "room"
-	GroupKindDirect = "direct"
+	ReservedDirectLabel = "direct"
 
 	GroupPostPolicyMembers = "members"
 	GroupPostPolicyOwners  = "owners"
@@ -35,7 +33,6 @@ type Group struct {
 	ID                string  `json:"id"`
 	SourceApp         string  `json:"-"`
 	Label             string  `json:"label"`
-	Kind              string  `json:"kind"`
 	DisplayName       string  `json:"displayName"`
 	ContentProtection string  `json:"contentProtection"`
 	PostPolicy        string  `json:"postPolicy"`
@@ -63,7 +60,6 @@ type CreateGroupInput struct {
 	SourceApp           string
 	ActorAuthSub        string
 	Label               string
-	Kind                string
 	DisplayName         string
 	ContentProtection   string
 	PostPolicy          string
@@ -135,7 +131,7 @@ type UpdateMemberRoleInput struct {
 	Now           int64
 }
 
-const groupColumns = `id, source_app, label, kind, display_name,
+const groupColumns = `id, source_app, label, display_name,
 	content_protection, post_policy, member_visibility, member_limit,
 	membership_version, created_by_auth_sub, client_key, client_request_hash,
 	created_at, updated_at, deleted_at`
@@ -148,7 +144,7 @@ func scanGroup(row interface{ Scan(dest ...any) error }) (*Group, error) {
 		deletedAt         sql.NullInt64
 	)
 	if err := row.Scan(
-		&group.ID, &group.SourceApp, &group.Label, &group.Kind, &group.DisplayName,
+		&group.ID, &group.SourceApp, &group.Label, &group.DisplayName,
 		&group.ContentProtection, &group.PostPolicy, &group.MemberVisibility,
 		&group.MemberLimit, &group.MembershipVersion, &group.CreatedByAuthSub,
 		&clientKey, &clientRequestHash, &group.CreatedAt, &group.UpdatedAt,
@@ -254,11 +250,8 @@ func loadGroupByID(ctx context.Context, q queryer, sourceApp, groupID string) (*
 	return group, nil
 }
 
-func validateGroupFields(label, kind, displayName, protection, postPolicy, visibility string) (string, string, error) {
-	if !labelPattern.MatchString(label) || label == "direct" {
-		return "", "", ErrInvalidRequest
-	}
-	if kind != GroupKindList && kind != GroupKindRoom {
+func validateGroupFields(label, displayName, protection, postPolicy, visibility string) (string, string, error) {
+	if !labelPattern.MatchString(label) || label == ReservedDirectLabel {
 		return "", "", ErrInvalidRequest
 	}
 	cleanName, err := ValidateGroupDisplayName(displayName)
@@ -318,7 +311,7 @@ func (s *Store) CreateGroup(ctx context.Context, input CreateGroupInput) (*Creat
 	if input.Scope != GroupManageScopeOwned {
 		return nil, ErrCapabilityScope
 	}
-	cleanName, _, err := validateGroupFields(input.Label, input.Kind, input.DisplayName,
+	cleanName, _, err := validateGroupFields(input.Label, input.DisplayName,
 		input.ContentProtection, input.PostPolicy, input.MemberVisibility)
 	if err != nil {
 		return nil, err
@@ -343,7 +336,6 @@ func (s *Store) CreateGroup(ctx context.Context, input CreateGroupInput) (*Creat
 	hash, err := GroupCreateRequestHash(GroupCreateHashPayload{
 		SourceApp:         input.SourceApp,
 		Label:             input.Label,
-		Kind:              input.Kind,
 		DisplayName:       input.DisplayName,
 		ContentProtection: input.ContentProtection,
 		PostPolicy:        input.PostPolicy,
@@ -408,12 +400,12 @@ func (s *Store) createGroupRecord(ctx context.Context, input CreateGroupInput,
 	}
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO groups
-		 (id, source_app, label, kind, display_name, content_protection,
+		 (id, source_app, label, display_name, content_protection,
 		  post_policy, member_visibility, member_limit, membership_version,
 		  created_by_auth_sub, client_key, client_request_hash, created_at,
 		  updated_at, deleted_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL)`,
-		groupID, input.SourceApp, input.Label, input.Kind, input.DisplayName,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL)`,
+		groupID, input.SourceApp, input.Label, input.DisplayName,
 		input.ContentProtection, input.PostPolicy, input.MemberVisibility,
 		input.MemberLimit, input.ActorAuthSub, nullString(input.ClientKey),
 		nullString(clientRequestHash), now, now,

@@ -297,10 +297,9 @@ func (e *env) serviceSend(t *testing.T, sourceApp string, recipients []string, k
 	return decodeJSON(t, payload)
 }
 
-func groupPayload(label, kind, displayName, protection, policy, visibility string, limit int, extra ...func(map[string]any)) []byte {
+func groupPayload(label, displayName, protection, policy, visibility string, limit int, extra ...func(map[string]any)) []byte {
 	return withFields(map[string]any{
 		"label":             label,
-		"kind":              kind,
 		"displayName":       displayName,
 		"contentProtection": protection,
 		"postPolicy":        policy,
