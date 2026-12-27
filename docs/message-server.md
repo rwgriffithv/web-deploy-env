@@ -715,7 +715,12 @@ Run on a host with the updated submodule and deployment files:
    to defaults with an admin warning until re-saved).
 4. Reinitialize first account/roles and create non-admin test users A/B through
    the app/admin flow; each user establishes their own E2EE identity+backup.
-   Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,
+   Open `/admin/messages`: verify the structured **Group labels** and **Thread
+   labels** row editors (no JSON catalog textarea), save normalized rows plus
+   the non-admin member cap atomically (old stored catalogs containing group
+   `kind` show the malformed-catalog warning and defaults until explicitly
+   re-saved), and confirm the saved `site_config.message_labels` shape has no
+   `kind`. Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,
    managed/plaintext flows, admin read-only all-group visibility and opaque E2EE,
    sender-only failed-fanout retry (service-token rows worker-only), metadata-only
    notification SMTP with recipient preferences/mutes/self exclusion, P19
@@ -733,7 +738,8 @@ Run on a host with the updated submodule and deployment files:
    source/matched-term/message columns, ban expiry filtering, event metadata,
    and `idx_moderation_events_auth_kind`) and verify no `moderationText`,
    lexicon terms in logs/events, or test plaintext markers were stored;
-   required group `display_name`; `threads.root_message_id NOT NULL UNIQUE`
+   `groups` has no `kind` column with direct groups using reserved
+   `label='direct'`; required group `display_name`; `threads.root_message_id NOT NULL UNIQUE`
    without `ON DELETE SET NULL`; root messages `thread_id NULL`;
    `email_preferences` categories/mute arrays; optional `notification_path`
    SQL NULL or valid relative path; `email_jobs.to_address` and
