@@ -39,6 +39,16 @@ func referenceStoreError(err error) error {
 		return apierr.New(409, "asset_referenced")
 	case errors.Is(err, store.ErrReferenceMissing):
 		return apierr.New(404, "reference_not_found")
+	case errors.Is(err, store.ErrInvalidTagID):
+		return apierr.New(400, "invalid_tag_id")
+	case errors.Is(err, store.ErrTooManyTags):
+		return apierr.New(400, "too_many_tags")
+	case errors.Is(err, store.ErrInvalidTagName):
+		return apierr.New(400, "invalid_tag_name")
+	case errors.Is(err, store.ErrTagNameConflict):
+		return apierr.New(409, "tag_name_conflict")
+	case errors.Is(err, store.ErrTagNotFound):
+		return apierr.New(404, "tag_not_found")
 	default:
 		return err
 	}
@@ -80,12 +90,47 @@ func (s *Server) putReference(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	var tags []string
+	if request.Tags.Present() {
+		if !request.Tags.Valid() {
+			return apierr.New(400, "invalid_tags")
+		}
+		tags, err = decodeTagIDList(request.Tags.Value())
+		if err != nil {
+			return err
+		}
+	}
 	ref, asset, err := s.db.PutReference(r.Context(), store.NewReference{
 		Namespace: namespace,
 		Key:       key,
 		AssetID:   assetID,
 		Payload:   payload,
+		Tags:      tags,
 	})
+	if err != nil {
+		return referenceStoreError(err)
+	}
+	s.writeJSON(w, http.StatusOK, referenceResponse{Ref: ref, Asset: asset})
+	return nil
+}
+
+func (s *Server) replaceReferenceTags(w http.ResponseWriter, r *http.Request) error {
+	namespace, key, err := referenceParams(r)
+	if err != nil {
+		return err
+	}
+	request, err := decodeObject[referenceTagsRequest](w, r, nil)
+	if err != nil {
+		return err
+	}
+	if !request.TagIDs.Valid() {
+		return apierr.New(400, "invalid_tags")
+	}
+	tagIDs, err := decodeTagIDList(request.TagIDs.Value())
+	if err != nil {
+		return err
+	}
+	ref, asset, err := s.db.ReplaceReferenceTags(r.Context(), namespace, key, tagIDs)
 	if err != nil {
 		return referenceStoreError(err)
 	}
@@ -110,20 +155,66 @@ func (s *Server) getReference(w http.ResponseWriter, r *http.Request) error {
 }
 
 // listReferences supports parent-owned library/collection pages. The prefix
-// is an exact string prefix, not a SQL LIKE pattern.
+// is an exact string prefix, not a SQL LIKE pattern. New filter parameters
+// validate strictly, unlike the legacy /media list endpoint.
 func (s *Server) listReferences(w http.ResponseWriter, r *http.Request) error {
-	query := r.URL.Query()
-	namespace := query.Get("namespace")
+	values, err := strictQuery(r.URL.RawQuery)
+	if err != nil {
+		return err
+	}
+	namespace := values.Get("namespace")
 	if !namespacePattern.MatchString(namespace) {
 		return apierr.New(400, "invalid_namespace")
 	}
-	prefix := query.Get("prefix")
+	prefix := values.Get("prefix")
 	if !prefixPattern.MatchString(prefix) {
 		return apierr.New(400, "invalid_prefix")
 	}
-	limit := intQuery(query.Get("limit"), 50, 1, 200)
-	offset := intQuery(query.Get("offset"), 0, 0, maxPaginateOffset)
-	items, total, err := s.db.ListReferences(r.Context(), namespace, prefix, limit, offset)
+	var tagID string
+	if raw, present := values["tag"]; present {
+		if !store.IsValidTagID(raw[0]) {
+			return apierr.New(400, "invalid_tag_id")
+		}
+		tagID = raw[0]
+	}
+	search, err := normalizedSearchQuery(values)
+	if err != nil {
+		return err
+	}
+	var visibility store.Visibility
+	if raw, present := values["visibility"]; present {
+		visibility = store.Visibility(raw[0])
+		if visibility != store.VisibilityPublic && visibility != store.VisibilityPrivate {
+			return apierr.New(400, "invalid_visibility")
+		}
+	}
+	var kinds []store.MediaKind
+	if rawKinds, present := values["kind"]; present {
+		seen := make(map[store.MediaKind]struct{}, len(rawKinds))
+		for _, raw := range rawKinds {
+			kind := store.MediaKind(raw)
+			if !kind.Valid() {
+				return apierr.New(400, "invalid_kind")
+			}
+			if _, exists := seen[kind]; exists {
+				continue
+			}
+			seen[kind] = struct{}{}
+			kinds = append(kinds, kind)
+		}
+	}
+	limit := intQuery(values.Get("limit"), 50, 1, 200)
+	offset := intQuery(values.Get("offset"), 0, 0, maxPaginateOffset)
+	items, total, err := s.db.ListReferences(r.Context(), store.ReferenceListOptions{
+		Namespace:  namespace,
+		Prefix:     prefix,
+		TagID:      tagID,
+		Query:      search,
+		Visibility: visibility,
+		Kinds:      kinds,
+		Limit:      limit,
+		Offset:     offset,
+	})
 	if err != nil {
 		return err
 	}

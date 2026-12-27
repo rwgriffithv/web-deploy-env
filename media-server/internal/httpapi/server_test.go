@@ -468,13 +468,14 @@ func assertMediaRowObject(t testing.TB, label string, object map[string]json.Raw
 	assertKind(t, label+".visibility", object["visibility"], "string")
 }
 
-var referenceKeys = []string{"namespace", "key", "assetId", "payload", "createdAt", "updatedAt"}
+var referenceKeys = []string{"namespace", "key", "assetId", "payload", "tags", "createdAt", "updatedAt"}
 
 func assertReferenceObject(t testing.TB, label string, object map[string]json.RawMessage) {
 	t.Helper()
 	assertKeys(t, label, object, referenceKeys...)
 	assertKind(t, label+".payload", object["payload"], "object")
 	assertKind(t, label+".assetId", object["assetId"], "string")
+	assertKind(t, label+".tags", object["tags"], "array")
 }
 
 var gcResultKeys = []string{

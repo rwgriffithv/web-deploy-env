@@ -10,6 +10,21 @@ live in the [media storage layout](#storage-layout). If a breaking schema
 change makes existing data unsupported, delete and recreate the service's
 data directory (or restore a backup created in the current shape).
 
+The current shape adds `assets.search_name` and the `tags`/`reference_tags`
+tables. Existing media databases with the old `assets` shape are unsupported:
+software does not detect, upgrade, or backfill them. Deploying or rolling back
+across this shape requires the operator to reset/recreate the media data
+directory, which wipes the media database (references, tags, and blobs);
+re-upload media and re-establish library/background references through app
+flows. No migration, backfill, or old-backup conversion path exists.
+
+The media service is shared by parent projects. Every consumer with runtime
+response guards must update its reference guard (`ref.tags` is now required)
+and fixtures together with the media service; mixed-version operation is
+unsupported. In this workspace, deploy `web-deploy-env` first and then the
+parent app (and document the same consumer-with-service sequencing for other
+deployments).
+
 ## Quick start
 
 1. Bootstrap creates the deployment symlinks and data directories, and generates `MEDIA_API_TOKEN` in `.env` if it is missing:
@@ -193,9 +208,20 @@ image_pipeline_unavailable` otherwise). Optional HDR tone-map filters
 ### Schema
 
 `blobs` hold immutable content facts (canonical MIME/extension, size, kind,
-nullable width/height/duration_ms). `assets` hold upload instances and
-visibility/lifecycle timestamps. `asset_refs` holds app-owned references and an
-opaque JSON payload. `derivatives` is the only
+nullable width/height/duration_ms). `assets` hold upload instances, the
+displayed `original_name`, a derived `search_name` key, and
+visibility/lifecycle timestamps; `search_name` is computed on every asset insert
+path from the displayed `original_name` through the shared `internal/textnorm`
+package (NFC, Cc/Zl/Zp mapped to spaces, Unicode whitespace trimmed/collapsed to
+ASCII space, full Unicode case-folded) and is never exposed on the wire.
+`asset_refs` holds app-owned references and an opaque JSON payload.
+`tags` holds namespace-scoped tag definitions (`id` constrained to 64
+lowercase hex characters, `namespace`, display `name`, full case-folded
+`normalized_name`, `created_at`, `updated_at`, unique `(namespace,
+normalized_name)` and unique `(id, namespace)`). `reference_tags` holds
+reference membership (`namespace`, `ref_key`, `tag_id`, `created_at`) with
+composite primary key and cascading foreign keys to `asset_refs` and `tags`
+plus `idx_reference_tags_tag(namespace, tag_id, ref_key)`. `derivatives` is the only
 owner of derivative plans/rows/file names/statuses; each row carries blob id,
 variant, format, role (`image`, `poster`, `video`, `audio`), status
 (`pending`, `running`, `ready`, `failed`), MIME, video/audio codecs, nullable
@@ -211,12 +237,16 @@ and timestamps. `file_deletions` is the durable unlink outbox with kinds
 The database separates immutable content from mutable usage:
 
 - **`blobs`** — one row per unique byte sequence, keyed by the SHA-256 of the stored bytes. Immutable content facts only (canonical MIME, extension, size, dimensions, duration, kind).
-- **`assets`** — one row per upload instance, with a random 64-hex `id`, a `blob_id`, the cleaned original name, `visibility` (`public`/`private`), and lifecycle timestamps `referenced_at` / `unreferenced_at`.
+- **`assets`** — one row per upload instance, with a random 64-hex `id`, a `blob_id`, the cleaned original name, the derived `search_name` filename-search key (never a wire field), `visibility` (`public`/`private`), and lifecycle timestamps `referenced_at` / `unreferenced_at`.
 - **`asset_refs`** — app-owned keys that keep assets live: `(namespace, key) -> asset_id` plus an opaque JSON `payload`.
+- **`tags`** — namespace-scoped tag definitions with stable random 64-lowercase-hex ids, case-preserving display names, full Unicode case-folded `normalized_name` uniqueness keys, and timestamps.
+- **`reference_tags`** — tag memberships attached to reference keys; deleting a reference or tag cascades memberships only.
 - **`derivatives`** — content-derived derivative plan/job/publication rows, keyed by `(blob_id, variant, format)`.
 - **`file_deletions`** — the durable unlink outbox used by maintenance.
 
 The lifecycle invariant is **an asset is live only while at least one reference points at it**. An upload starts unreferenced; the app creates a reference to publish or use it. Removing the last reference makes the asset unreadable immediately while keeping its bytes for a configurable retention window. There is no app-facing soft-delete flag: references are the logical lifecycle.
+
+Tags are organization metadata on references, never a liveness owner. Adding, replacing, renaming, or deleting tags or memberships never changes `assets.referenced_at`/`unreferenced_at`, retention, GC, visibility, or capability behavior; deleting a reference removes its memberships via foreign-key cascade without altering other references. Tag-only replacement writes only `reference_tags`, preserves retained membership `created_at`, and leaves `asset_refs.updated_at` unchanged.
 
 References are generic, not background-specific. The service validates the namespace/key shape, that the target asset exists, and that the payload is valid JSON under 4 KiB. It never parses `file`, `kind`, `mime`, or any other application field. Multiple references may point at one asset (the asset stays live until the last one is removed), and moving a reference from asset A to asset B is one transaction: readers never see the key missing, and A becomes unreferenced only if nothing else uses it.
 
@@ -344,22 +374,60 @@ runtime guards in `src/lib/media-manifest.ts` (shared with status polling;
 `src/lib/media-client.ts` re-exports the single-manifest guard and manifest
 types) validate every field, enum, nullable value, and status.
 
+### Tags and reference search
+
+Tags are flat, namespace-scoped definitions attached to reference keys. All tag/reference routes require the management `Bearer` token, are backend-only, and share the `api` rate-limit bucket.
+
+```
+GET    /media/api/v1/tags?namespace=&q=&limit=&offset=  -> { items, total, limit, offset }
+POST   /media/api/v1/tags                              -> store.Tag   { "namespace": "...", "name": "..." }
+GET    /media/api/v1/tags/:tagId                       -> store.Tag
+PATCH  /media/api/v1/tags/:tagId                       -> store.Tag   { "name": "..." }
+DELETE /media/api/v1/tags/:tagId                       -> { "success": true }
+PUT    /media/api/v1/refs/:namespace/:key/tags         -> { ref, asset }   { "tagIds": [...] }
+```
+
+Every tag response uses one wire shape (create, get, rename, and list items):
+
+```json
+{
+  "id": "<64-lowercase-hex>",
+  "namespace": "web-starter-app",
+  "name": "Hero",
+  "referenceCount": 2,
+  "createdAt": "2026-12-08T00:00:00.000Z",
+  "updatedAt": "2026-12-08T00:00:00.000Z"
+}
+```
+
+- Tag ids are generated with `crypto/rand` as 64 lowercase hex characters and stay stable across rename. Malformed ids in paths or inputs return `400 invalid_tag_id`; `GET`/`PATCH` on a well-formed missing id return `404 tag_not_found`; `DELETE` on a well-formed existing or missing id is idempotent `{ "success": true }`. `POST` creates with `201` and `referenceCount: 0`; a duplicate normalized name in the same namespace returns `409 tag_name_conflict`.
+- `referenceCount` counts live tagged references namespace-wide using the reference-list liveness predicate (asset `unreferenced_at IS NULL` and the reference exists), regardless of asset visibility. It is computed set-wise for each page and changes immediately on tag assignment/deletion; it is not an active-tab/result count.
+- `PATCH` accepts case-only renames and a rename to the tag's own normalized name (excluding self from conflict checks); an identical display name is a `200` no-op. Another tag's normalized name returns `409 tag_name_conflict`.
+
+Tag names and search queries use one normalization owner (`internal/textnorm`):
+
+- **Tag names:** reject any rune in Unicode categories Cc (including NUL, tab, CR/LF, NEL), Zl, or Zp before whitespace handling; NFC-normalize; trim leading/trailing Unicode whitespace and collapse every remaining internal Unicode whitespace run (including Zs such as NBSP) to one ASCII space; require 1–64 Unicode code points. Display text (case preserved) is stored in `name`; a full Unicode case-folded key (multi-rune expansions such as `ß`→`ss`, ligature `ﬀ`→`ff`, final sigma, `İ`) is stored in `normalized_name`. Uniqueness is `(namespace, normalized_name)`. Other scalar values (including Cf/private-use) are permitted. A reference may carry at most 32 distinct tags.
+- **Search queries (`q`):** absent, empty, or whitespace-only means no filter. Raw `q` and the normalized/folded result are both bounded to 128 Unicode code points; Cc/Zl/Zp and over-length values return `400 invalid_query`. Non-empty queries use the same NFC/trim/collapse/full-fold rules. Tag search matches `instr(tags.normalized_name, ?) > 0`; filename search matches `instr(assets.search_name, ?) > 0`. All matching is literal, parameterized substring matching (no `LIKE`/`GLOB` or wildcard syntax). `original_name` remains the display name; `search_name` is derived at asset insert from it without exposing a `searchName` field on the wire.
+- Tag list results are ordered by `normalized_name ASC, id ASC`; empty `items` serialize as `[]`.
+
 ### References
 
 ```
-GET    /media/api/v1/refs?namespace=...&prefix=...&limit=&offset=  -> { items, total, limit, offset }
-GET    /media/api/v1/refs/:namespace/:key   -> { ref, asset }
-PUT    /media/api/v1/refs/:namespace/:key   -> { ref, asset }   { "assetId": "...", "payload": {...} }
-DELETE /media/api/v1/refs/:namespace/:key   -> { "success": true }
+GET    /media/api/v1/refs?namespace=...&prefix=...&tag=...&q=...&visibility=...&kind=...&limit=&offset=  -> { items, total, limit, offset }
+GET    /media/api/v1/refs/:namespace/:key       -> { ref, asset }
+PUT    /media/api/v1/refs/:namespace/:key       -> { ref, asset }   { "assetId": "...", "payload": {...}, "tags": [...] }
+PUT    /media/api/v1/refs/:namespace/:key/tags  -> { ref, asset }   { "tagIds": [...] }
+DELETE /media/api/v1/refs/:namespace/:key       -> { "success": true }
 ```
 
 - `namespace` matches `^[a-z0-9][a-z0-9_-]{0,63}$`; `key` matches `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. The colon supports app-owned library keys such as `library:<assetId>`.
-- `prefix` is optional and matches `^[A-Za-z0-9._:-]{0,127}$`; it is an exact string prefix, never a `LIKE` pattern. The list is ordered by key and returns live references only.
-- `assetId` is required and must be an existing asset id.
-- `payload` is optional opaque JSON up to 4 KiB; it defaults to `{}`. App reference payloads store no file/kind/MIME selection; manifests carry delivery facts.
-- `PUT` is an atomic create-or-move. It never leaves the key absent mid-replacement, and the previous asset becomes unreferenced only when no other reference uses it.
-- `GET` returns `404 reference_not_found` when the key is absent or its asset is no longer live.
-- `DELETE` is idempotent.
+- `prefix` is optional and matches `^[A-Za-z0-9._:-]{0,127}$`; it is an exact string prefix, never a `LIKE` pattern. Without filters the list is ordered by `ref_key ASC` and returns live references only.
+- `assetId` is required and must be an existing asset id. `payload` is optional opaque JSON up to 4 KiB and defaults to `{}`; app reference payloads store no file/kind/MIME selection.
+- `PUT /refs/:namespace/:key` is an atomic create-or-move. It never leaves the key absent mid-replacement, and the previous asset becomes unreferenced only when no other reference uses it. `tags` is optional: missing preserves the key's existing memberships (empty for a new reference); `[]` replaces them with none; a supplied array replaces them atomically in the same transaction. `tags: null`, a non-array, or a non-string element returns `400 invalid_tags`. `PUT /refs/:namespace/:key/tags` requires `tagIds` (missing/null/non-array/non-string element → `400 invalid_tags`), requires an existing reference (`404 reference_not_found`), and replaces memberships only: payload, asset, `asset_refs.updated_at`, and asset liveness timestamps are unchanged, retained memberships keep `created_at`, an identical set is a no-op, and last committed write wins. Request ids are deduplicated preserving first occurrence before the 32-distinct limit (`400 too_many_tags`); malformed, unknown, or cross-namespace ids return `400 invalid_tag_id`. Writes validate before writing and recheck inside one `BEGIN IMMEDIATE` transaction; nothing changes on failure.
+- Reference responses always include `ref.tags` as an array of `{ "id", "name" }` ordered by `normalized_name ASC, id ASC` (no normalized name/timestamps on the leaf), and every tagged, untagged, new, get, put, tag-replace, and list response serializes an empty array as `[]`, never `null`.
+- `GET /refs` filters: `tag` selects one tag id (present-empty/malformed → `400 invalid_tag_id`; well-formed unknown or cross-namespace tag yields empty results, not 404); `q` searches the folded filename key; `visibility` is `public` or `private` (present-empty/invalid → `400 invalid_visibility`); repeatable `kind` values are `image`, `video`, `audio`, or `document` (empty/unknown → `400 invalid_kind`, duplicates deduplicated; multiple values OR within kind). All filter types AND together; `total` reflects all filters. Loaded page tags are fetched in one batch so multi-tag references never duplicate rows or skew totals. Offset pagination is deterministic for a static dataset, not snapshot-consistent under concurrent mutation.
+- Strict query parsing applies to `GET /refs` and `GET /tags`: malformed percent-encoding or repeated scalar parameters (`namespace`, `prefix`, `q`, `tag`, `visibility`, `limit`, `offset`) return `400 invalid_query`; unknown parameters are ignored. `limit`/`offset` follow the existing `intQuery` bounds (limit default 50, clamped 1–200; offset default 0, clamped 0–`MaxInt32`, fractions floor, invalid values fall back). The existing `/media` list filter parsing remains lenient and unchanged.
+- `GET` returns `404 reference_not_found` when the key is absent or its asset is no longer live. `DELETE` is idempotent and removes tag memberships via foreign-key cascade; deleting a tag also removes its memberships without affecting references or assets.
 
 A reference response looks like:
 
@@ -370,6 +438,7 @@ A reference response looks like:
     "key": "home_background",
     "assetId": "<64-hex>",
     "payload": {},
+    "tags": [{ "id": "<64-hex>", "name": "Hero" }],
     "createdAt": "2026-12-08T00:00:00.000Z",
     "updatedAt": "2026-12-08T00:00:00.000Z"
   },
@@ -377,23 +446,45 @@ A reference response looks like:
 }
 ```
 
+New tag/reference error codes (existing asset/upload/auth/rate-limit/JSON/reference errors still apply):
+
+| Status/code | Conditions |
+|---|---|
+| `400 invalid_namespace` / `invalid_prefix` | Missing/invalid namespace or reference prefix. |
+| `400 invalid_tag_name` | Tag name missing/non-string/empty/whitespace-only, over 64 runes, or containing Cc/Zl/Zp. |
+| `400 invalid_tag_id` | Malformed id in path/query/input, or unknown/cross-namespace id on reference tag input. |
+| `400 invalid_tags` | Missing/null/non-array `tagIds` or `tags`, or non-string element. |
+| `400 too_many_tags` | More than 32 distinct tag ids after deduplication. |
+| `400 invalid_query` | Malformed query encoding, repeated scalar params, bad `q` length/chars. |
+| `400 invalid_visibility` / `invalid_kind` | Present visibility not public/private, or empty/unknown kind. |
+| `404 tag_not_found` / `reference_not_found` | GET/PATCH well-formed absent tag id; tag replace on missing reference. |
+| `409 tag_name_conflict` | Duplicate normalized tag name in namespace (excluding self on rename). |
+
+Constraint failures are mapped to these stable errors before logging; user-supplied tag names, searches, ids, and query strings are never logged as content (only method/path/identifiers/counts/status), and expected validation/rate-limit failures are not logged as server failures.
+
 ### Management API (Bearer token, backend network only)
 
 ```
-GET    /media/api/v1/media                 list live (referenced) assets (?limit=&offset=&kind=&visibility=)
-GET    /media/api/v1/media/:mediaId        metadata for any non-purged asset, including referenced/unreferencedAt
-DELETE /media/api/v1/media/:mediaId        hard-delete an unreferenced asset (409 asset_referenced otherwise)
-GET    /media/api/v1/manifests/:assetId    plan-derived manifest for one asset
-POST   /media/api/v1/manifests             plan-derived manifests for a bounded asset id batch
-GET    /media/api/v1/capability-contract   versioned media capability contract (no-store)
-GET    /media/api/v1/refs                  list references by namespace/prefix
-GET    /media/api/v1/refs/:namespace/:key  read a reference and its live asset
-PUT    /media/api/v1/refs/:namespace/:key  atomically create or move a reference
-DELETE /media/api/v1/refs/:namespace/:key  remove a reference (idempotent)
-GET    /media/api/v1/settings              effective settings + definitions + configured variants
-PATCH  /media/api/v1/settings              update limits (validated per definition)
-GET    /media/api/v1/stats                 counters, storage usage, derivative status counts/bytes, maintenance, pending deletions, references
-POST   /media/api/v1/maintenance/gc        run all maintenance tasks; partial failures are reported
+GET    /media/api/v1/media                     list live (referenced) assets (?limit=&offset=&kind=&visibility=)
+GET    /media/api/v1/media/:mediaId            metadata for any non-purged asset, including referenced/unreferencedAt
+DELETE /media/api/v1/media/:mediaId            hard-delete an unreferenced asset (409 asset_referenced otherwise)
+GET    /media/api/v1/manifests/:assetId        plan-derived manifest for one asset
+POST   /media/api/v1/manifests                 plan-derived manifests for a bounded asset id batch
+GET    /media/api/v1/capability-contract       versioned media capability contract (no-store)
+GET    /media/api/v1/tags                      list/search tags in a namespace
+POST   /media/api/v1/tags                      create a tag definition
+GET    /media/api/v1/tags/:tagId               read a tag and its namespace-wide reference count
+PATCH  /media/api/v1/tags/:tagId               rename a tag preserving id/memberships
+DELETE /media/api/v1/tags/:tagId               delete a tag (idempotent; cascades memberships only)
+GET    /media/api/v1/refs                      list/search/filter references by namespace/prefix/tag/q/visibility/kind
+GET    /media/api/v1/refs/:namespace/:key      read a reference and its live asset
+PUT    /media/api/v1/refs/:namespace/:key      atomically create or move a reference (optional tags)
+PUT    /media/api/v1/refs/:namespace/:key/tags replace one reference's tag set only
+DELETE /media/api/v1/refs/:namespace/:key      remove a reference (idempotent)
+GET    /media/api/v1/settings                  effective settings + definitions + configured variants
+PATCH  /media/api/v1/settings                  update limits (validated per definition)
+GET    /media/api/v1/stats                     counters, storage usage, derivative status counts/bytes, maintenance, pending deletions, references
+POST   /media/api/v1/maintenance/gc            run all maintenance tasks; partial failures are reported
 ```
 
 `GET /media/api/v1/stats` exposes `storage.bytes`, `storage.media`,
@@ -571,7 +662,9 @@ Browser delivery notes:
 | Disk | Configurable storage quota checked at ingest admission and derivative publish; unreferenced-asset retention GC (single-flight: a concurrent run returns 409) |
 | Uploads | Short-lived single-upload capabilities bound to one tus upload; declared length required |
 
-Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the app therefore share the app container's bucket, which is why the per-user capability-request limit in the app remains the meaningful per-user control (see Recommended integration).
+Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the app therefore share the app container's bucket, which is why the per-user capability-request limit in the app remains the meaningful per-user control (see Recommended integration). Tag and reference-tag endpoints share the `api` bucket; an exhausted bucket returns the existing `429 rate_limited` contract with `Cache-Control: no-store` and `Retry-After` and performs no tag/reference writes.
+
+Tag/request bounds are code-owned: 64-rune tag names, raw and post-fold 128-code-point search queries, 32 distinct tags per reference, list `limit` 1–200, offset 0–`MaxInt32`, and the existing upload limits. There is no per-namespace tag quota. Full filename/tag substring scans (`instr`) and shared API-bucket traffic are accepted starter-scale trade-offs; web apps bound/debounce searches and expose bounded pagination rather than assuming ranked search. Routine successful requests, health/readiness probes, and expected client/domain validation or rate-limit failures emit no access/server-failure log entries. Tag names, filename/tag search text, and query strings are user content and are never logged as content; error logs carry only method/path (no query string), identifiers, counts, and status codes.
 
 ### Protection route classes and response contract
 
@@ -641,6 +734,18 @@ modern image policy).
 - Request bodies: 100 MB (Free/Pro), 200 MB (Business), up to 5 GB (Enterprise). Use tus chunks below the limit.
 - Cacheable responses: 512 MB on Free/Pro/Business.
 - Video and disproportionate large-file delivery are restricted by Cloudflare's terms for tunnel public hostnames; use a DNS-only hostname or private network route for large media.
+
+## Host verification
+
+Run on the operator/CI host after deploying the updated `web-deploy-env` submodule, then the parent app (wrapper apps must update runtime response guards together; mixed versions are unsupported):
+
+1. **Current-shape reset:** stop the deployment, reset/recreate `HOST_MEDIA_DATA_DIR` (destructive: wipes `media.db` references, tags, and blobs), redeploy, and re-upload media/re-establish library and background references through app flows. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh media schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), and `reference_tags` (cascading composite FKs and `idx_reference_tags_tag`), and the tag tables start empty. No migration/backfill/legacy detection runs.
+2. **Tags:** through the admin UI/Server Actions (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding conflict (`straße`/`STRASSE`), duplicate/conflict responses, stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, and stable error codes.
+3. **Reference search/filter:** tag a `library:` reference; search by folded/NFC filename (`assets.search_name`) and tag; filter by visibility and repeated `kind`; paginate with totals; verify display `originalName` is unchanged, strict malformed/repeated-parameter errors, present-empty rules, deterministic order, namespace-wide counts, and literal `instr` behavior for `%`, `_`, and `\`.
+4. **Uploads/picker:** upload public/private backgrounds and both library tabs through app flows; verify both asset insert paths derive `search_name`, strict same-visibility browse/upload, target reference writes clear tags (`tags: []`), library entries carry selected tags, target selection/replacement, idempotent finalize/reconciliation, rollback/cleanup/orphan behavior, Public/Private tab isolation, and no cross-visibility exposure.
+5. **Liveness:** delete a tag membership, delete a tag, and delete a library reference; verify references/assets/liveness follow reference rules only, tag-only replacements leave reference/asset timestamps unchanged, other references keep assets live, and retention/GC behavior is unchanged.
+6. **Privacy and exposure:** trigger success, expected validation failure, and forced failure; verify captured/operational logs contain no tag names, search text, or query strings, no service token reaches browser responses, no new public route exists (`/media/api/*` remains hidden; only existing media routes are exposed), and new Server Actions/upload/finalize handlers enforce admin, same-origin (HTTP handlers), and bounded inputs.
+7. **Backup/restore and rollback:** verify backups include the current-shape `media.db`, restore a same-shape backup and smoke-test tags/search (same-shape disaster recovery only, never an old-shape migration path), and confirm the rollback procedure is commit revert plus operator current-shape media reset/re-upload/re-establishment (no old-shape restore path).
 
 ## Development
 

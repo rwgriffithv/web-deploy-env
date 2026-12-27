@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/textnorm"
 	_ "modernc.org/sqlite"
 )
 
@@ -128,13 +129,21 @@ type NewDerivative struct {
 	Size       *int64
 }
 
+// ReferenceTag is the tag shape embedded in reference responses.
+type ReferenceTag struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // Reference is an app-owned key pointing at an asset. Payload is opaque to
-// the media service; the consuming app owns its shape.
+// the media service; the consuming app owns its shape. Tags are namespace-scoped
+// definitions attached to the reference key through reference_tags.
 type Reference struct {
 	Namespace string          `json:"namespace"`
 	Key       string          `json:"key"`
 	AssetID   string          `json:"assetId"`
 	Payload   json.RawMessage `json:"payload"`
+	Tags      []ReferenceTag  `json:"tags"`
 	CreatedAt string          `json:"createdAt"`
 	UpdatedAt string          `json:"updatedAt"`
 }
@@ -144,6 +153,32 @@ type NewReference struct {
 	Key       string
 	AssetID   string
 	Payload   []byte
+	// Tags nil preserves existing memberships (none for a new reference);
+	// a non-nil slice replaces the whole tag set atomically.
+	Tags []string
+}
+
+// Tag is a namespace-scoped tag definition with the namespace-wide count of
+// live tagged references.
+type Tag struct {
+	ID             string `json:"id"`
+	Namespace      string `json:"namespace"`
+	Name           string `json:"name"`
+	ReferenceCount int    `json:"referenceCount"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
+}
+
+// ReferenceListOptions are validated filters for listing references.
+type ReferenceListOptions struct {
+	Namespace  string
+	Prefix     string
+	TagID      string
+	Query      string
+	Visibility Visibility
+	Kinds      []MediaKind
+	Limit      int
+	Offset     int
 }
 
 type ListOptions struct {
@@ -188,6 +223,7 @@ CREATE TABLE IF NOT EXISTS assets (
   id TEXT PRIMARY KEY,
   blob_id TEXT NOT NULL REFERENCES blobs(id) ON DELETE RESTRICT,
   original_name TEXT NOT NULL,
+  search_name TEXT NOT NULL,
   visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public','private')),
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   referenced_at TEXT,
@@ -207,6 +243,29 @@ CREATE TABLE IF NOT EXISTS asset_refs (
   PRIMARY KEY (namespace, ref_key)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_asset_refs_asset ON asset_refs(asset_id);
+CREATE TABLE IF NOT EXISTS tags (
+  id TEXT PRIMARY KEY CHECK (length(id) = 64 AND id NOT GLOB '*[^0-9a-f]*'),
+  namespace TEXT NOT NULL,
+  name TEXT NOT NULL,
+  normalized_name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  CONSTRAINT uq_tags_namespace_normalized_name UNIQUE (namespace, normalized_name),
+  CONSTRAINT uq_tags_id_namespace UNIQUE (id, namespace)
+) STRICT;
+CREATE TABLE IF NOT EXISTS reference_tags (
+  namespace TEXT NOT NULL,
+  ref_key TEXT NOT NULL,
+  tag_id TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  PRIMARY KEY (namespace, ref_key, tag_id),
+  CONSTRAINT fk_reference_tags_ref FOREIGN KEY (namespace, ref_key)
+    REFERENCES asset_refs(namespace, ref_key) ON DELETE CASCADE,
+  CONSTRAINT fk_reference_tags_tag FOREIGN KEY (tag_id, namespace)
+    REFERENCES tags(id, namespace) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_reference_tags_tag
+  ON reference_tags(namespace, tag_id, ref_key);
 CREATE TABLE IF NOT EXISTS derivatives (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   blob_id TEXT NOT NULL REFERENCES blobs(id) ON DELETE CASCADE,
@@ -445,14 +504,21 @@ func (s *Store) GetBlob(ctx context.Context, id string) (*BlobRow, error) {
 	)
 }
 
+// assetSearchName derives the persisted filename search key from the display
+// name. Both asset insert paths use this single helper.
+func assetSearchName(originalName string) string {
+	return textnorm.FilenameSearchKey(originalName)
+}
+
 // InsertAsset records one logical instance of a blob. Every upload creates a
 // new asset, even when the bytes already exist. New assets are unreferenced
 // until an app creates an asset_refs row.
 func (s *Store) InsertAsset(ctx context.Context, asset NewAsset) (*MediaRow, error) {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO assets (id, blob_id, original_name, visibility)
-		 VALUES (?, ?, ?, ?)`,
-		asset.ID, asset.BlobID, asset.OriginalName, asset.Visibility,
+		`INSERT INTO assets (id, blob_id, original_name, search_name, visibility)
+		 VALUES (?, ?, ?, ?, ?)`,
+		asset.ID, asset.BlobID, asset.OriginalName,
+		assetSearchName(asset.OriginalName), asset.Visibility,
 	)
 	if err != nil {
 		return nil, err

@@ -52,13 +52,13 @@ func TestOpenInitializesCurrentSchemaIdempotently(t *testing.T) {
 		}
 		for _, name := range []string{
 			"asset_refs", "assets", "blobs", "derivatives",
-			"file_deletions", "settings", "upload_sessions",
+			"file_deletions", "reference_tags", "settings", "tags", "upload_sessions",
 		} {
 			if !tables[name] {
 				t.Fatalf("open %d missing table %s: %v", attempt, name, tables)
 			}
 		}
-		if len(tables) != 7 {
+		if len(tables) != 9 {
 			t.Fatalf("open %d tables = %v", attempt, tables)
 		}
 		if err := s.Close(); err != nil {

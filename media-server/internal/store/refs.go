@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 var (
@@ -12,6 +13,10 @@ var (
 	ErrAssetReferenced  = errors.New("asset referenced")
 	ErrReferenceMissing = errors.New("reference not found")
 )
+
+type queryContext interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
 
 func scanReference(row rowScanner) (*Reference, error) {
 	var ref Reference
@@ -26,6 +31,7 @@ func scanReference(row rowScanner) (*Reference, error) {
 		payload = "{}"
 	}
 	ref.Payload = json.RawMessage(payload)
+	ref.Tags = []ReferenceTag{}
 	return &ref, nil
 }
 
@@ -35,6 +41,65 @@ func getReferenceTx(ctx context.Context, tx *sql.Tx, namespace, key string) (*Re
 		 FROM asset_refs WHERE namespace = ? AND ref_key = ?`,
 		namespace, key,
 	))
+}
+
+// loadReferenceTags loads memberships for the given references in one query
+// and returns a non-nil empty slice for every requested key.
+func loadReferenceTags(
+	ctx context.Context,
+	q queryContext,
+	namespace string,
+	keys []string,
+) (map[string][]ReferenceTag, error) {
+	out := make(map[string][]ReferenceTag, len(keys))
+	for _, key := range keys {
+		out[key] = []ReferenceTag{}
+	}
+	if len(keys) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, namespace)
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	rows, err := q.QueryContext(ctx,
+		`SELECT rt.ref_key, t.id, t.name
+		 FROM reference_tags rt
+		 JOIN tags t ON t.id = rt.tag_id AND t.namespace = rt.namespace
+		 WHERE rt.namespace = ? AND rt.ref_key IN (`+placeholders+`)
+		 ORDER BY rt.ref_key ASC, t.normalized_name ASC, t.id ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var key string
+		var tag ReferenceTag
+		if err := rows.Scan(&key, &tag.ID, &tag.Name); err != nil {
+			return nil, err
+		}
+		out[key] = append(out[key], tag)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func attachReferenceTags(ctx context.Context, q queryContext, namespace string, ref *Reference) error {
+	if ref == nil {
+		return nil
+	}
+	tags, err := loadReferenceTags(ctx, q, namespace, []string{ref.Key})
+	if err != nil {
+		return err
+	}
+	ref.Tags = tags[ref.Key]
+	return nil
 }
 
 // GetReference returns a reference and its live asset. A reference whose
@@ -52,6 +117,9 @@ func (s *Store) GetReference(ctx context.Context, namespace, key string) (*Refer
 	if err != nil || ref == nil {
 		return ref, nil, err
 	}
+	if err := attachReferenceTags(ctx, s.db, namespace, ref); err != nil {
+		return nil, nil, err
+	}
 	asset, err := s.GetReferencedMedia(ctx, ref.AssetID)
 	if err != nil {
 		return nil, nil, err
@@ -62,10 +130,172 @@ func (s *Store) GetReference(ctx context.Context, namespace, key string) (*Refer
 	return ref, asset, nil
 }
 
+func resolveReferenceTagIDsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	namespace string,
+	tagIDs []string,
+) ([]string, error) {
+	distinct := make([]string, 0, len(tagIDs))
+	seen := make(map[string]struct{}, len(tagIDs))
+	for _, id := range tagIDs {
+		if !IsValidTagID(id) {
+			return nil, ErrInvalidTagID
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		distinct = append(distinct, id)
+	}
+	if len(distinct) > MaxReferenceTags {
+		return nil, ErrTooManyTags
+	}
+	if len(distinct) == 0 {
+		return distinct, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(distinct)), ",")
+	args := make([]any, 0, len(distinct)+1)
+	args = append(args, namespace)
+	for _, id := range distinct {
+		args = append(args, id)
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM tags WHERE namespace = ? AND id IN (`+placeholders+`)`,
+		args...,
+	).Scan(&count); err != nil {
+		return nil, err
+	}
+	if count != len(distinct) {
+		return nil, ErrInvalidTagID
+	}
+	return distinct, nil
+}
+
+func replaceReferenceTagsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	namespace, key string,
+	desired []string,
+) error {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT tag_id FROM reference_tags WHERE namespace = ? AND ref_key = ?`,
+		namespace, key,
+	)
+	if err != nil {
+		return err
+	}
+	existing := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing = append(existing, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	existingSet := make(map[string]struct{}, len(existing))
+	for _, id := range existing {
+		existingSet[id] = struct{}{}
+	}
+	desiredSet := make(map[string]struct{}, len(desired))
+	toAdd := make([]string, 0, len(desired))
+	for _, id := range desired {
+		desiredSet[id] = struct{}{}
+		if _, exists := existingSet[id]; !exists {
+			toAdd = append(toAdd, id)
+		}
+	}
+	toRemove := make([]string, 0, len(existing))
+	for _, id := range existing {
+		if _, keep := desiredSet[id]; !keep {
+			toRemove = append(toRemove, id)
+		}
+	}
+	if len(toRemove) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(toRemove)), ",")
+		args := make([]any, 0, len(toRemove)+2)
+		args = append(args, namespace, key)
+		for _, id := range toRemove {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM reference_tags
+			 WHERE namespace = ? AND ref_key = ? AND tag_id IN (`+placeholders+`)`,
+			args...,
+		); err != nil {
+			return err
+		}
+	}
+	for _, id := range toAdd {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO reference_tags (namespace, ref_key, tag_id) VALUES (?, ?, ?)`,
+			namespace, key, id,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReplaceReferenceTags replaces one existing reference's tag set atomically
+// without changing the reference, asset, payload, or liveness timestamps.
+func (s *Store) ReplaceReferenceTags(
+	ctx context.Context,
+	namespace, key string,
+	tagIDs []string,
+) (*Reference, *MediaRow, error) {
+	var ref *Reference
+	var asset *MediaRow
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		existing, err := getReferenceTx(ctx, tx, namespace, key)
+		if err != nil {
+			return err
+		}
+		if existing == nil {
+			return ErrReferenceMissing
+		}
+		desired, err := resolveReferenceTagIDsTx(ctx, tx, namespace, tagIDs)
+		if err != nil {
+			return err
+		}
+		if err := replaceReferenceTagsTx(ctx, tx, namespace, key, desired); err != nil {
+			return err
+		}
+		ref, err = getReferenceTx(ctx, tx, namespace, key)
+		if err != nil {
+			return err
+		}
+		if ref == nil {
+			return ErrReferenceMissing
+		}
+		if err := attachReferenceTags(ctx, tx, namespace, ref); err != nil {
+			return err
+		}
+		asset, err = getMediaTx(ctx, tx, ref.AssetID)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return ref, asset, nil
+}
+
 // PutReference atomically creates or moves a reference. The target asset may
 // currently be unreferenced (an explicit restore), but it must still exist.
 // The previous asset becomes unreferenced only when no other reference uses
-// it; the reference is never absent mid-replacement.
+// it; the reference is never absent mid-replacement. A non-nil Tags slice
+// replaces the reference tag set in the same transaction; nil preserves
+// existing memberships (empty for a new reference).
 func (s *Store) PutReference(ctx context.Context, value NewReference) (*Reference, *MediaRow, error) {
 	payload := string(value.Payload)
 	if payload == "" {
@@ -84,6 +314,14 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 		old, err := getReferenceTx(ctx, tx, value.Namespace, value.Key)
 		if err != nil {
 			return err
+		}
+		var desired []string
+		replaceTags := value.Tags != nil
+		if replaceTags {
+			desired, err = resolveReferenceTagIDsTx(ctx, tx, value.Namespace, value.Tags)
+			if err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO asset_refs (namespace, ref_key, asset_id, payload)
@@ -116,8 +354,16 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 				return err
 			}
 		}
+		if replaceTags {
+			if err := replaceReferenceTagsTx(ctx, tx, value.Namespace, value.Key, desired); err != nil {
+				return err
+			}
+		}
 		ref, err = getReferenceTx(ctx, tx, value.Namespace, value.Key)
 		if err != nil {
+			return err
+		}
+		if err := attachReferenceTags(ctx, tx, value.Namespace, ref); err != nil {
 			return err
 		}
 		asset, err = getMediaTx(ctx, tx, value.AssetID)
@@ -130,7 +376,7 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 }
 
 // DeleteReference removes a reference and unreferences its asset when no other
-// reference uses it. It is idempotent.
+// reference uses it. It is idempotent. Reference tag memberships cascade.
 func (s *Store) DeleteReference(ctx context.Context, namespace, key string) (bool, error) {
 	var removed bool
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
@@ -204,28 +450,59 @@ type ReferenceAsset struct {
 	Asset *MediaRow  `json:"asset"`
 }
 
-func referenceFilter(namespace, prefix string) (string, []any) {
+func referenceFilter(options ReferenceListOptions) (string, []any) {
 	query := ` WHERE r.namespace = ? AND a.unreferenced_at IS NULL
 		AND EXISTS (SELECT 1 FROM asset_refs x WHERE x.asset_id = a.id)`
-	args := []any{namespace}
-	if prefix != "" {
+	args := []any{options.Namespace}
+	if options.Prefix != "" {
 		query += ` AND substr(r.ref_key, 1, ?) = ?`
-		args = append(args, len(prefix), prefix)
+		args = append(args, len(options.Prefix), options.Prefix)
+	}
+	if options.TagID != "" {
+		query += ` AND EXISTS (
+			SELECT 1 FROM reference_tags rt
+			WHERE rt.namespace = r.namespace AND rt.ref_key = r.ref_key AND rt.tag_id = ?
+		)`
+		args = append(args, options.TagID)
+	}
+	if options.Query != "" {
+		query += ` AND instr(a.search_name, ?) > 0`
+		args = append(args, options.Query)
+	}
+	if options.Visibility != "" {
+		query += ` AND a.visibility = ?`
+		args = append(args, options.Visibility)
+	}
+	if len(options.Kinds) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(options.Kinds)), ",")
+		query += ` AND b.kind IN (` + placeholders + `)`
+		for _, kind := range options.Kinds {
+			args = append(args, kind)
+		}
 	}
 	return query, args
 }
 
-// ListReferences returns references in a namespace ordered by key, with exact
-// prefix matching and pagination.
-func (s *Store) ListReferences(ctx context.Context, namespace, prefix string, limit, offset int) ([]ReferenceAsset, int, error) {
-	filter, args := referenceFilter(namespace, prefix)
+// ListReferences returns references in a namespace ordered by key, with
+// validated filters, pagination, and batched tag loading.
+func (s *Store) ListReferences(
+	ctx context.Context,
+	options ReferenceListOptions,
+) ([]ReferenceAsset, int, error) {
+	filter, args := referenceFilter(options)
 	var total int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM asset_refs r JOIN assets a ON a.id = r.asset_id`+filter,
+		`SELECT COUNT(*)
+		 FROM asset_refs r
+		 JOIN assets a ON a.id = r.asset_id
+		 JOIN blobs b ON b.id = a.blob_id`+filter,
 		args...,
 	).Scan(&total); err != nil {
 		return nil, 0, err
 	}
+	listArgs := make([]any, 0, len(args)+2)
+	listArgs = append(listArgs, args...)
+	listArgs = append(listArgs, options.Limit, options.Offset)
 	query := `SELECT r.namespace, r.ref_key, r.asset_id, r.payload, r.created_at, r.updated_at,
 		a.id, a.blob_id, a.original_name, b.mime, b.ext, b.size, b.width, b.height, b.duration_ms,
 		b.kind, a.visibility, a.created_at, a.referenced_at, a.unreferenced_at
@@ -233,21 +510,44 @@ func (s *Store) ListReferences(ctx context.Context, namespace, prefix string, li
 		JOIN assets a ON a.id = r.asset_id
 		JOIN blobs b ON b.id = a.blob_id` + filter + `
 		ORDER BY r.ref_key ASC LIMIT ? OFFSET ?`
-	args = append(args, limit, offset)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.db.QueryContext(ctx, query, listArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer func() { _ = rows.Close() }()
 	items := []ReferenceAsset{}
 	for rows.Next() {
 		item, err := scanReferenceAsset(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, 0, err
 		}
 		items = append(items, *item)
 	}
-	return items, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	if len(items) > 0 {
+		keys := make([]string, 0, len(items))
+		for index := range items {
+			keys = append(keys, items[index].Ref.Key)
+		}
+		tagsByKey, err := loadReferenceTags(ctx, s.db, options.Namespace, keys)
+		if err != nil {
+			return nil, 0, err
+		}
+		for index := range items {
+			key := items[index].Ref.Key
+			items[index].Ref.Tags = tagsByKey[key]
+			if items[index].Ref.Tags == nil {
+				items[index].Ref.Tags = []ReferenceTag{}
+			}
+		}
+	}
+	return items, total, nil
 }
 
 func scanReferenceAsset(row rowScanner) (*ReferenceAsset, error) {
@@ -276,6 +576,7 @@ func scanReferenceAsset(row rowScanner) (*ReferenceAsset, error) {
 		payload = "{}"
 	}
 	ref.Payload = json.RawMessage(payload)
+	ref.Tags = []ReferenceTag{}
 	if width.Valid {
 		v := int(width.Int64)
 		media.Width = &v

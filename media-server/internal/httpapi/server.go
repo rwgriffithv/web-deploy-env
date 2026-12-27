@@ -446,6 +446,18 @@ func (s *Server) routes() {
 		http.MethodPut:    s.mgmt(s.putReference),
 		http.MethodDelete: s.mgmt(s.deleteReference),
 	})
+	s.route("/media/api/v1/refs/{namespace}/{key}/tags", map[string]http.HandlerFunc{
+		http.MethodPut: s.mgmt(s.replaceReferenceTags),
+	})
+	s.route("/media/api/v1/tags", map[string]http.HandlerFunc{
+		http.MethodGet:  s.mgmt(s.listTags),
+		http.MethodPost: s.mgmt(s.createTag),
+	})
+	s.route("/media/api/v1/tags/{tagId}", map[string]http.HandlerFunc{
+		http.MethodGet:    s.mgmt(s.getTag),
+		http.MethodPatch:  s.mgmt(s.patchTag),
+		http.MethodDelete: s.mgmt(s.deleteTag),
+	})
 	s.route("/media/api/v1/settings", map[string]http.HandlerFunc{
 		http.MethodGet:   s.mgmt(s.getSettings),
 		http.MethodPatch: s.mgmt(s.patchSettings),

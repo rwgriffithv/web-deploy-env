@@ -101,3 +101,10 @@ type referenceListResponse struct {
 	Limit  int                    `json:"limit"`
 	Offset int                    `json:"offset"`
 }
+
+type tagListResponse struct {
+	Items  []store.Tag `json:"items"`
+	Total  int         `json:"total"`
+	Limit  int         `json:"limit"`
+	Offset int         `json:"offset"`
+}

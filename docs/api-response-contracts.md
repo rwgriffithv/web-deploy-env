@@ -102,8 +102,11 @@ structs, their contract tests, and the web client guards together.
 | `getManifest` | `derivatives.Manifest` (plan-derived, nullable sizes/dimensions/duration, enum statuses/format variants) |
 | `batchManifests` | `manifestBatchResponse` (`items` array of `derivatives.Manifest`; deduped order, missing ids omitted) |
 | `capabilityContract` | `contract.Contract` from `go-authkit/contract` |
-| `listReferences` | `referenceListResponse` (`store.ReferenceAsset`) |
-| `putReference`, `getReference` | `referenceResponse` |
+| `listTags` | `tagListResponse` (`store.Tag`); empty `items` is `[]` |
+| `createTag`, `getTag`, `patchTag` | `store.Tag` (`id`, `namespace`, `name`, `referenceCount`, `createdAt`, `updatedAt`) |
+| `deleteTag` | `successResponse` |
+| `listReferences` | `referenceListResponse` (`store.ReferenceAsset`; requires `ref.tags` array of `store.ReferenceTag` `{id,name}` ordered by normalized name then id) |
+| `putReference`, `getReference`, `replaceReferenceTags` | `referenceResponse` (`store.Reference.tags` is always an array, never `null`) |
 | `deleteReference` | `successResponse` |
 | `getSettings` | `mediaSettingsResponse` |
 | `patchSettings` | `settingsUpdateResponse` |
@@ -308,8 +311,12 @@ The client-safe manifest guards in `src/lib/media-manifest.ts`
 (shared with status polling) validate `MediaManifest` single/batch responses
 (common fields, branch presence by kind, format/variant order, container MIME,
 nullable sizes and dimensions, enum statuses); the media client imports them
-and guards settings definitions/variants, stats derivative counters, and error
-codes. `message-client.ts` validates the message list/detail/send/address/preferences/
+and guards reference `tags` (required array of `{id,name}`, never null/optional),
+tag CRUD/list shapes (`id`, `namespace`, `name`, `referenceCount`, timestamps),
+reference-list filter serialization, settings definitions/variants, stats
+derivative counters, and error codes. Tag/reference contract changes are
+breaking: update every runtime-guard consumer together with the media service;
+mixed versions are unsupported. `message-client.ts` validates the message list/detail/send/address/preferences/
 groups/members/threads/participants/conversation/outbox-pagination/admin-fanout/
 settings/stats/GC/audience/moderation envelopes and display-allowlists rows
 through view models, with distinct immediate/group-snapshot/selected-subset/

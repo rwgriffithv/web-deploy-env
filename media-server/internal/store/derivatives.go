@@ -498,9 +498,10 @@ func (s *Store) AdmitIngest(ctx context.Context, request IngestRequest) (*MediaR
 			}
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO assets (id, blob_id, original_name, visibility)
-			 VALUES (?, ?, ?, ?)`,
-			request.Asset.ID, request.Asset.BlobID, request.Asset.OriginalName, request.Asset.Visibility,
+			`INSERT INTO assets (id, blob_id, original_name, search_name, visibility)
+			 VALUES (?, ?, ?, ?, ?)`,
+			request.Asset.ID, request.Asset.BlobID, request.Asset.OriginalName,
+			assetSearchName(request.Asset.OriginalName), request.Asset.Visibility,
 		); err != nil {
 			return err
 		}

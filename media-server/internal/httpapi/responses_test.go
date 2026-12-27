@@ -178,19 +178,27 @@ func TestMediaReferenceAndGCResponseStructs(t *testing.T) {
 		object := marshalToObject(t, referenceResponse{
 			Ref: &store.Reference{
 				Namespace: "n", Key: "k", AssetID: "a",
-				Payload: json.RawMessage(`{}`), CreatedAt: "c", UpdatedAt: "u",
+				Payload: json.RawMessage(`{}`), Tags: []store.ReferenceTag{},
+				CreatedAt: "c", UpdatedAt: "u",
 			},
 			Asset: &store.MediaRow{ID: "a", BlobID: "b", Size: 1, Kind: store.KindImage, Visibility: store.VisibilityPublic},
 		})
 		wantKeys(t, "referenceResponse", object, "ref", "asset")
-		wantKeys(t, "ref", decodeObjectRaw(t, object["ref"]),
-			"namespace", "key", "assetId", "payload", "createdAt", "updatedAt")
+		ref := decodeObjectRaw(t, object["ref"])
+		wantKeys(t, "ref", ref,
+			"namespace", "key", "assetId", "payload", "tags", "createdAt", "updatedAt")
+		if got := string(ref["tags"]); got != "[]" {
+			t.Fatalf("ref.tags = %s, want []", got)
+		}
 	})
 
 	t.Run("referenceListResponse", func(t *testing.T) {
 		object := marshalToObject(t, referenceListResponse{
 			Items: []store.ReferenceAsset{{
-				Ref:   &store.Reference{Namespace: "n", Key: "k", AssetID: "a", Payload: json.RawMessage(`{}`)},
+				Ref: &store.Reference{
+					Namespace: "n", Key: "k", AssetID: "a",
+					Payload: json.RawMessage(`{}`), Tags: []store.ReferenceTag{},
+				},
 				Asset: &store.MediaRow{ID: "a", Kind: store.KindImage, Visibility: store.VisibilityPrivate},
 			}},
 			Total: 1, Limit: 50, Offset: 0,
@@ -198,6 +206,25 @@ func TestMediaReferenceAndGCResponseStructs(t *testing.T) {
 		wantKeys(t, "referenceListResponse", object, "items", "total", "limit", "offset")
 		item := firstArrayObject(t, "referenceListResponse.items", object["items"])
 		wantKeys(t, "referenceListResponse.items[0]", item, "ref", "asset")
+	})
+
+	t.Run("tagResponse", func(t *testing.T) {
+		object := marshalToObject(t, store.Tag{
+			ID: "id", Namespace: "n", Name: "Name",
+			ReferenceCount: 2, CreatedAt: "c", UpdatedAt: "u",
+		})
+		wantKeys(t, "tag", object,
+			"id", "namespace", "name", "referenceCount", "createdAt", "updatedAt")
+	})
+
+	t.Run("tagListResponse", func(t *testing.T) {
+		object := marshalToObject(t, tagListResponse{
+			Items: []store.Tag{}, Total: 0, Limit: 50, Offset: 0,
+		})
+		wantKeys(t, "tagListResponse", object, "items", "total", "limit", "offset")
+		if got := string(object["items"]); got != "[]" {
+			t.Fatalf("tagListResponse.items = %s, want []", got)
+		}
 	})
 
 	t.Run("gcPartialResponse", func(t *testing.T) {
