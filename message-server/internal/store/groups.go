@@ -6,8 +6,6 @@ import (
 	"errors"
 	"regexp"
 	"strings"
-
-	"github.com/rwgriffithv/web-deploy-env/message-server/internal/moderation"
 )
 
 const (
@@ -400,8 +398,7 @@ func (s *Store) createGroupRecord(ctx context.Context, input CreateGroupInput,
 			return &CreateGroupResult{Group: view, Created: false}, nil
 		}
 	}
-	verdict, err := s.evaluateModeration([]string{input.DisplayName})
-	if err != nil {
+	if err := s.evaluateModeration([]string{input.DisplayName}); err != nil {
 		return nil, err
 	}
 	groupID := NewID()
@@ -455,9 +452,6 @@ func (s *Store) createGroupRecord(ctx context.Context, input CreateGroupInput,
 	}
 	view, err := groupViewForActor(ctx, tx, *group, input.ActorAuthSub, GroupScopeMember)
 	if err != nil {
-		return nil, err
-	}
-	if err := insertWarningForVerdictTx(ctx, tx, input.ActorAuthSub, verdict, nil, now); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -600,15 +594,9 @@ func (s *Store) PatchGroup(ctx context.Context, input PatchGroupInput) (*Group, 
 		}
 		memberLimit = *input.MemberLimit
 	}
-	var warnTerm *string
 	if input.DisplayName != nil {
-		verdict, err := s.evaluateModeration([]string{displayName})
-		if err != nil {
+		if err := s.evaluateModeration([]string{displayName}); err != nil {
 			return nil, err
-		}
-		if verdict.Action == moderation.ActionWarn {
-			value := verdict.MatchedTerm
-			warnTerm = &value
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -618,11 +606,6 @@ func (s *Store) PatchGroup(ctx context.Context, input PatchGroupInput) (*Group, 
 		displayName, postPolicy, memberLimit, input.Now, group.ID,
 	); err != nil {
 		return nil, err
-	}
-	if warnTerm != nil {
-		if err := issueSensitiveWarningTx(ctx, tx, input.ActorAuthSub, *warnTerm, nil, input.Now); err != nil {
-			return nil, err
-		}
 	}
 	updated, err := loadGroupByID(ctx, tx, input.SourceApp, input.GroupID)
 	if err != nil {

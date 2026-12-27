@@ -13,9 +13,6 @@ import (
 )
 
 const (
-	ActionWarn  = "warn"
-	ActionBlock = "block"
-
 	MaxLexiconTerms       = 5000
 	MaxTermRunes          = 128
 	MaxTermBytes          = 512
@@ -23,17 +20,10 @@ const (
 	ModerationTextMaxByte = 65536
 )
 
-// Term is one raw lexicon rule supplied by an administrator.
-type Term struct {
-	Term   string `json:"term"`
-	Action string `json:"action"`
-}
-
-// Entry is one validated lexicon rule with its normalized match key.
+// Entry is one validated block term with its normalized match key.
 type Entry struct {
 	Normalized string
 	Raw        string
-	Action     string
 }
 
 var ErrInvalidLexicon = errors.New("invalid lexicon")

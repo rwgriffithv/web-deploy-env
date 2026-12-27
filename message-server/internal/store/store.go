@@ -282,26 +282,20 @@ var schemaObjects = []string{
 ) STRICT`,
 	`CREATE TABLE IF NOT EXISTS moderation_terms (
   term TEXT PRIMARY KEY CHECK (length(CAST(term AS BLOB)) BETWEEN 1 AND 512),
-  raw_term TEXT NOT NULL CHECK (length(CAST(raw_term AS BLOB)) BETWEEN 1 AND 512),
-  action TEXT NOT NULL CHECK (action IN ('warn','block'))
+  raw_term TEXT NOT NULL CHECK (length(CAST(raw_term AS BLOB)) BETWEEN 1 AND 512)
 ) STRICT`,
 	`CREATE TABLE IF NOT EXISTS moderation_warnings (
   id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 128),
   auth_sub TEXT NOT NULL CHECK (length(CAST(auth_sub AS BLOB)) BETWEEN 1 AND 128),
   reason TEXT NOT NULL CHECK (length(CAST(reason AS BLOB)) BETWEEN 1 AND 256),
-  source TEXT NOT NULL CHECK (source IN ('admin','sensitive_word')),
-  matched_term TEXT CHECK (matched_term IS NULL OR length(CAST(matched_term AS BLOB)) BETWEEN 1 AND 512),
-  message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
   issued_by TEXT NOT NULL CHECK (length(CAST(issued_by AS BLOB)) BETWEEN 1 AND 160),
   created_at INTEGER NOT NULL CHECK (created_at >= 0),
   acknowledged_at INTEGER CHECK (acknowledged_at IS NULL OR acknowledged_at >= created_at),
   revoked_at INTEGER CHECK (revoked_at IS NULL OR revoked_at >= created_at),
   revoked_by TEXT CHECK (revoked_by IS NULL OR length(CAST(revoked_by AS BLOB)) BETWEEN 1 AND 160),
-  CHECK ((revoked_at IS NULL AND revoked_by IS NULL) OR (revoked_at IS NOT NULL AND revoked_by IS NOT NULL)),
-  CHECK ((source = 'admin' AND matched_term IS NULL) OR (source = 'sensitive_word' AND matched_term IS NOT NULL))
+  CHECK ((revoked_at IS NULL AND revoked_by IS NULL) OR (revoked_at IS NOT NULL AND revoked_by IS NOT NULL))
 ) STRICT`,
 	`CREATE INDEX IF NOT EXISTS idx_moderation_warnings_auth_created ON moderation_warnings(auth_sub, created_at DESC, id DESC)`,
-	`CREATE INDEX IF NOT EXISTS idx_moderation_warnings_message ON moderation_warnings(message_id) WHERE message_id IS NOT NULL`,
 	`CREATE TABLE IF NOT EXISTS moderation_bans (
   auth_sub TEXT PRIMARY KEY CHECK (length(CAST(auth_sub AS BLOB)) BETWEEN 1 AND 128),
   banned_until INTEGER NOT NULL CHECK (banned_until > 0),
@@ -319,6 +313,7 @@ var schemaObjects = []string{
   created_at INTEGER NOT NULL CHECK (created_at >= 0)
 ) STRICT`,
 	`CREATE INDEX IF NOT EXISTS idx_moderation_events_created ON moderation_events(created_at, seq)`,
+	`CREATE INDEX IF NOT EXISTS idx_moderation_events_auth_kind ON moderation_events(auth_sub, kind, created_at DESC)`,
 }
 
 var schema = strings.Join(schemaObjects, ";\n") + ";\n"

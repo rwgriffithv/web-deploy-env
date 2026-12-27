@@ -30,43 +30,27 @@ func moderationActor(fields map[string]json.RawMessage) (string, error) {
 	return "admin:" + value, nil
 }
 
-func lexiconTermsFromStore(terms []moderation.Term) []lexiconTermResponse {
-	items := make([]lexiconTermResponse, 0, len(terms))
-	for _, term := range terms {
-		items = append(items, lexiconTermResponse{Term: term.Term, Action: term.Action})
-	}
-	return items
-}
-
-func parseLexiconTerms(raw json.RawMessage) ([]moderation.Term, error) {
+func parseLexiconTerms(raw json.RawMessage) ([]string, error) {
 	if len(bytes.TrimSpace(raw)) == 0 || isJSONNull(raw) {
 		return nil, apierr.New(400, "invalid_lexicon")
 	}
-	var objects []json.RawMessage
-	if err := json.Unmarshal(raw, &objects); err != nil || objects == nil {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil || items == nil {
 		return nil, apierr.New(400, "invalid_lexicon")
 	}
-	if len(objects) > moderation.MaxLexiconTerms {
+	if len(items) > moderation.MaxLexiconTerms {
 		return nil, apierr.New(400, "invalid_lexicon")
 	}
-	terms := make([]moderation.Term, 0, len(objects))
-	for _, object := range objects {
-		fields, err := parseStrictFields(object)
-		if err != nil || rejectUnknownFields(fields, "term", "action") != nil {
+	terms := make([]string, 0, len(items))
+	for _, item := range items {
+		if len(bytes.TrimSpace(item)) == 0 || isJSONNull(item) {
 			return nil, apierr.New(400, "invalid_lexicon")
 		}
-		term, err := requiredStringField(fields, "term")
-		if err != nil {
+		var term string
+		if err := json.Unmarshal(item, &term); err != nil {
 			return nil, apierr.New(400, "invalid_lexicon")
 		}
-		action, err := requiredStringField(fields, "action")
-		if err != nil {
-			return nil, apierr.New(400, "invalid_lexicon")
-		}
-		if action != moderation.ActionWarn && action != moderation.ActionBlock {
-			return nil, apierr.New(400, "invalid_lexicon")
-		}
-		terms = append(terms, moderation.Term{Term: term, Action: action})
+		terms = append(terms, term)
 	}
 	return terms, nil
 }
@@ -100,9 +84,6 @@ func moderationWarningFromStore(warning *store.ModerationWarning) moderationAdmi
 	return moderationAdminWarningResponse{
 		ID:             warning.ID,
 		Reason:         warning.Reason,
-		Source:         warning.Source,
-		MatchedTerm:    warning.MatchedTerm,
-		MessageID:      warning.MessageID,
 		IssuedBy:       warning.IssuedBy,
 		CreatedAt:      warning.CreatedAt,
 		AcknowledgedAt: warning.AcknowledgedAt,
@@ -129,7 +110,7 @@ func (s *Server) adminModerationLexicon(w http.ResponseWriter, r *http.Request) 
 		s.writeJSON(w, http.StatusOK, lexiconResponse{
 			Revision:  lexicon.Revision,
 			UpdatedAt: lexicon.UpdatedAt,
-			Terms:     lexiconTermsFromStore(lexicon.Terms),
+			Terms:     lexicon.Terms,
 		})
 		return nil
 	}
@@ -166,7 +147,7 @@ func (s *Server) adminModerationLexicon(w http.ResponseWriter, r *http.Request) 
 	s.writeJSON(w, http.StatusOK, lexiconResponse{
 		Revision:  lexicon.Revision,
 		UpdatedAt: lexicon.UpdatedAt,
-		Terms:     lexiconTermsFromStore(lexicon.Terms),
+		Terms:     lexicon.Terms,
 	})
 	return nil
 }
@@ -251,6 +232,121 @@ func (s *Server) adminModerationSummaries(w http.ResponseWriter, r *http.Request
 		})
 	}
 	s.writeJSON(w, http.StatusOK, moderationSummariesResponse{Users: users})
+	return nil
+}
+
+func directoryOptionalString(fields map[string]json.RawMessage, key, fallback string) (string, error) {
+	raw, present := fields[key]
+	if !present {
+		return fallback, nil
+	}
+	return parseFieldString(raw)
+}
+
+func directoryOptionalInt(fields map[string]json.RawMessage, key string, fallback, min, max int) (int, error) {
+	raw, present := fields[key]
+	if !present {
+		return fallback, nil
+	}
+	value, err := parseStrictInt64(raw)
+	if err != nil || value < int64(min) || value > int64(max) {
+		return 0, apierr.New(400, "invalid_request")
+	}
+	return int(value), nil
+}
+
+func (s *Server) adminModerationDirectory(w http.ResponseWriter, r *http.Request) error {
+	if r.Method != http.MethodPost {
+		return apierr.New(404, "not_found")
+	}
+	if err := s.requireService(r); err != nil {
+		return err
+	}
+	if _, err := queryValues(r); err != nil {
+		return err
+	}
+	fields, err := readFields(w, r)
+	if err != nil {
+		return err
+	}
+	if err := rejectUnknownFields(fields, "authSubs", "limit", "offset", "banStatus",
+		"warningStatus", "minWarnings", "sort", "direction"); err != nil {
+		return err
+	}
+	var authSubs []string
+	if raw, present := fields["authSubs"]; present {
+		parsed, err := stringArrayField(raw)
+		if err != nil {
+			return err
+		}
+		if len(parsed) > store.MaxAdminWarningList {
+			return apierr.New(400, "invalid_request")
+		}
+		seen := map[string]bool{}
+		for _, authSub := range parsed {
+			if !validModerationAuthSubPath(authSub) || seen[authSub] {
+				return apierr.New(400, "invalid_request")
+			}
+			seen[authSub] = true
+		}
+		authSubs = parsed
+	}
+	limit, err := directoryOptionalInt(fields, "limit", store.DefaultDirectoryPageSize, 1, store.MaxDirectoryPageSize)
+	if err != nil {
+		return err
+	}
+	offset, err := directoryOptionalInt(fields, "offset", 0, 0, store.MaxDirectoryOffset)
+	if err != nil {
+		return err
+	}
+	banStatus, err := directoryOptionalString(fields, "banStatus", "any")
+	if err != nil {
+		return err
+	}
+	warningStatus, err := directoryOptionalString(fields, "warningStatus", "any")
+	if err != nil {
+		return err
+	}
+	minWarnings, err := directoryOptionalInt(fields, "minWarnings", 0, 0, store.MaxDirectoryMinWarnings)
+	if err != nil {
+		return err
+	}
+	sortBy, err := directoryOptionalString(fields, "sort", "last_warning")
+	if err != nil {
+		return err
+	}
+	direction, err := directoryOptionalString(fields, "direction", "desc")
+	if err != nil {
+		return err
+	}
+	page, err := s.db.ModerationDirectory(r.Context(), store.ModerationDirectoryQuery{
+		AuthSubs:      authSubs,
+		Limit:         limit,
+		Offset:        offset,
+		BanStatus:     banStatus,
+		WarningStatus: warningStatus,
+		MinWarnings:   minWarnings,
+		Sort:          sortBy,
+		Direction:     direction,
+	}, s.nowUnix())
+	if err != nil {
+		return err
+	}
+	users := make([]moderationDirectoryUserResponse, 0, len(page.Users))
+	for i := range page.Users {
+		user := &page.Users[i]
+		users = append(users, moderationDirectoryUserResponse{
+			AuthSub:                user.AuthSub,
+			ActiveBan:              moderationBanFromStore(user.ActiveBan),
+			UnacknowledgedWarnings: user.UnacknowledgedWarnings,
+			TotalWarnings:          user.TotalWarnings,
+			LastWarningAt:          user.LastWarningAt,
+			LastBannedAt:           user.LastBannedAt,
+		})
+	}
+	s.writeJSON(w, http.StatusOK, moderationDirectoryResponse{
+		Users: users, Total: page.Total, Limit: page.Limit, Offset: page.Offset,
+	})
 	return nil
 }
 

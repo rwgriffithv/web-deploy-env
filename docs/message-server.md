@@ -4,9 +4,9 @@ The message service (`message-server/`) is an application-neutral Go service
 that stores bounded opaque content envelopes, delivers inbox/outbox messages,
 owns durable groups (including direct groups), flat threads, send-time
 explicit audiences, asynchronous fan-out, recipient notification preferences,
-verification/notification email jobs, normalized sensitive-word moderation,
-warnings, messaging-scoped timed bans, moderation audit history, sealed-cursor
-pagination, and retention. It is a Go 1.27.5 service using `modernc.org/sqlite`
+verification/notification email jobs, normalized block-word moderation,
+manual warnings, messaging-scoped timed bans, moderation audit history,
+sealed-cursor pagination, and retention. It is a Go 1.27.5 service using `modernc.org/sqlite`
 and `go-authkit`.
 
 The service is **backend-only**. There is no Caddy proxy route and no host
@@ -28,10 +28,10 @@ chosen explicitly by the caller on every send; the service only enforces the
 outer shape, the protection enum, and route derivation/matching. The parent app
 owns the user/admin UI and the canonical browser/server codec
 ([`docs/features/messages.md`](../../docs/features/messages.md)). The service
-owns normalization, lexicon validation/matching, automatic warning/block
-enforcement, and messaging-scoped bans; the parent BFF extracts bounded
-transient `moderationText` for app-readable capability sends and never sends it
-for E2EE. Moderation never depends on the content key, and E2EE envelopes are
+owns normalization, block-list validation/matching, block enforcement, and
+messaging-scoped bans; the parent BFF extracts bounded transient
+`moderationText` for app-readable capability sends and never sends it for
+E2EE. Moderation never depends on the content key, and E2EE envelopes are
 never scanned.
 
 One deployment is one trust domain
@@ -76,8 +76,8 @@ The message service initializes its current schema itself at startup (current
 schema DDL with `IF NOT EXISTS`). There is no migration or legacy-shape
 detection; schema details are listed below. In the current shape
 `email_jobs.to_address` and `email_jobs.verification_url` are both nullable,
-the `moderation_*` tables exist, and the capability contract is revision 3 with
-five purposes. Existing data directories from an older schema or contract
+the `moderation_*` tables use the block-list/manual-warning shape, and the
+capability contract is revision 3 with five purposes. Existing data directories from an older schema or contract
 shape are unsupported and require the destructive `HOST_MESSAGE_DATA_DIR`
 reset and re-seed described under
 [Reset and deletion limitations](#reset-and-deletion-limitations).
@@ -133,23 +133,23 @@ Tables:
   and canonical no-whitespace JSON arrays `muted_direct`/`muted_group`/
   `muted_thread` (default `[]`). Absent rows behave as all enabled/empty.
 - `moderation_lexicon`, `moderation_terms` — sole-row lexicon metadata
-  (`id=1`, `revision`, `updated_at`, `updated_by`) and normalized terms
-  (`term` primary key, `raw_term`, `action` `warn`/`block`). Admin replacement
+  (`id=1`, `revision`, `updated_at`, `updated_by`) and normalized block terms
+  (`term` primary key, `raw_term`; no action column). Admin replacement
   compiles/validates before swapping the stored terms and revision atomically.
-- `moderation_warnings` — sensitive-word or manual admin warnings (`id`,
-  `auth_sub`, bounded `reason` 1–256 bytes, `source` `sensitive_word`/`admin`,
-  optional normalized `matched_term` required for sensitive-word warnings,
-  optional `message_id` `ON DELETE SET NULL`, `issued_by`, timestamps, and
-  nullable acknowledgement/revocation columns). Acknowledged/revoked warnings
-  are terminal for acknowledgement/revocation; GC purges inactive history.
+- `moderation_warnings` — manual admin warnings only (`id`, `auth_sub`, bounded
+  `reason` 1–256 bytes, `issued_by`, timestamps, and nullable
+  acknowledgement/revocation columns; no source, matched-term, or message
+  fields). Acknowledged/revoked warnings are terminal for
+  acknowledgement/revocation; GC purges inactive history.
 - `moderation_bans` — one current row per `auth_sub` (`banned_until`, optional
   bounded reason, `issued_by`, `issued_at`, `updated_at`); active while
   `banned_until > now`. Expired rows remain inert until replaced/unbanned.
 - `moderation_events` — append-only audit log (`seq`, kind
   `warning_issued`/`warning_revoked`/`ban_issued`/`ban_lifted`/
   `lexicon_replaced`, optional `auth_sub`, `actor`, optional bounded `detail`,
-  `created_at`). It records no message content, lexicon terms, or
-  `moderationText`.
+  `created_at`), with `idx_moderation_events_auth_kind` on
+  `(auth_sub, kind, created_at DESC)` for directory aggregates. It records no
+  message content, lexicon terms, or `moderationText`.
 - No table, projection, response, error body, or log stores `moderationText`.
 - `idempotency_tombstones`, `settings`.
 - `groups` — durable roster metadata: `id`, `source_app`, `label` (lowercase
@@ -184,7 +184,7 @@ Class: **backend-only** per [service-exposure.md](service-exposure.md).
 | Credential | Header | Routes | Behavior |
 |---|---|---|---|
 | None | — | `GET /healthz` | Liveness and SQLite check; exempt from rate limits |
-| Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC/email retry/fan-out list, moderation lexicon/user summaries/detail/warnings/bans/audit events | Required at startup; missing/blank fails startup. Shared `httpauth` Bearer parsing (single header, ASCII OWS, case-insensitive scheme) and constant-time comparison. Never accepted by sender-retry route (404). |
+| Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC/email retry/fan-out list, moderation lexicon/directory/user summaries/detail/warnings/bans/audit events | Required at startup; missing/blank fails startup. Shared `httpauth` Bearer parsing (single header, ASCII OWS, case-insensitive scheme) and constant-time comparison. Never accepted by sender-retry route (404). |
 | `message_box` capability | `Authorization: Capability <jwt>` | inbox/outbox read/state/delete, sender fan-out retry, group/thread reads and message lists, directories | Required `box`: `inbox`/`outbox`/`both`/`none`; optional `group_scope`: `member`/`all`. Sender retry requires `box` covering outbox and no body. Admin scope `all` reads all groups including direct/deleted; group-less messages are excluded from scope-all reads. |
 | `message_send` capability | `Authorization: Capability <jwt>` | `/direct-groups`, group/thread sends, `/audiences` create/get/entries/seal/messages/delete | Required `max_recipients` 1–1,000,000; enforced as total delivery budget at entry add/seal/send and bounded by runtime limits. Audience operations are creator-only (`(source_app, created_by_auth_sub)`); non-owner gets 404. |
 | `message_notifications` capability | `Authorization: Capability <jwt>` | `/addresses`, `/addresses/confirm`, `/preferences` | Required `action: "manage"` (exact schema). Caller-only. |
@@ -299,7 +299,8 @@ shapes and error mapping.
 | POST | `/admin/email/{job_id}/retry` | service | Retry a failed email job |
 | GET | `/admin/fanout` | service | Read-only failed/all fan-out discovery including direct/expanded/service rows |
 | POST | `/admin/maintenance/gc` | service | Run one retention/GC pass |
-| GET/PUT | `/admin/moderation/lexicon` | service | Read lexicon revision/terms or replace the whole lexicon with `expectedRevision` CAS |
+| GET/PUT | `/admin/moderation/lexicon` | service | Read block-term list revision/terms (`terms` is `string[]`) or replace the whole list with `expectedRevision` CAS |
+| POST | `/admin/moderation/directory` | service | Filtered/sorted/paginated moderated-user directory (`authSubs` optional ≤100 unique, `banStatus`/`warningStatus` `any\|active\|none`, `minWarnings`, `sort`, `direction`, `limit` 1–100 default 20, `offset` ≤1,000,000) |
 | POST | `/admin/moderation/users/summaries` | service | Active-ban/warning summaries for ≤100 unique auth subjects |
 | GET | `/admin/moderation/users/{auth_sub}` | service | Active ban, warning summary, and bounded recent warning history |
 | POST | `/admin/moderation/users/{auth_sub}/warnings` | service | Create manual admin warning (`reason`, optional `actorAuthSub`) |
@@ -351,7 +352,7 @@ single leading `/`, not `//`, no scheme/host, backslash, whitespace/control,
 query, or fragment (`/` is accepted); invalid fails `400
 invalid_notification_path`. Absent is stored as SQL NULL.
 
-## Sensitive-word moderation and messaging bans
+## Block-word moderation, manual warnings, and messaging bans
 
 - **`moderationText` send field:** Capability envelope-send routes
   (`POST /groups/{id}/messages`, `POST /threads`, `POST /threads/{id}/messages`,
@@ -368,22 +369,37 @@ invalid_notification_path`. Absent is stored as SQL NULL.
   responses, logs, and error bodies; idempotent replays skip moderation.
   `/service/messages` keeps its strict shape, is exempt, and rejects
   `moderationText`.
-- **Matching and verdicts:** deterministic NFKC + Unicode case folding, strip
+- **Block list and matching:** deterministic NFKC + Unicode case folding, strip
   control/format/default-ignorable/selector characters, collapse
   space/punctuation/symbol separator runs to single spaces, and match bounded
   literals with ASCII word-boundary awareness through a compiled automaton (no
-  regex rules). Bounds: ≤5,000 terms, each raw and normalized term ≤128 code
-  points and ≤512 UTF-8 bytes, total normalized lexicon ≤512 KiB. Verdict
-  precedence is any `block` match, else any `warn` match, else allow; at most
-  one automatic warning per send/mutation. `warn` stores a `sensitive_word`
-  warning atomically with the mutation; `block` persists nothing—no message,
-  delivery, email/fan-out job, warning, event, or idempotency tombstone—and
-  returns `403 content_blocked`. Lexicon replacement validates/compiles first,
-  then swaps atomically with `expectedRevision` CAS (`409 lexicon_conflict`;
-  invalid terms/schema `400 invalid_lexicon`).
+  regex rules). The lexicon is block-only: ≤5,000 terms, each raw and
+  normalized term ≤128 code points and ≤512 UTF-8 bytes, total normalized
+  lexicon ≤512 KiB. Any block match rejects the request with `403
+  content_blocked` before persistence and stores/delivers/logs nothing—no
+  message, delivery, email/fan-out job, warning, event, or idempotency
+  tombstone. There are no automatic warnings, warn rules, or automatic bans.
+  Lexicon replacement validates/compiles first, then swaps atomically with
+  `expectedRevision` CAS (`409 lexicon_conflict`; invalid terms/schema `400
+  invalid_lexicon`).
+- **Manual warnings:** admin-only create/revoke (`reason` trimmed 1–256 bytes,
+  optional `actorAuthSub` audit label); users see active unacknowledged
+  warnings through `moderation/status` and acknowledge them idempotently.
+  Warnings are advisory before bans; they never auto-escalate or auto-ban.
+- **Directory:** `POST /admin/moderation/directory` runs one read transaction
+  with one captured `now` over users with at least one non-revoked warning or an
+  active ban, returning `{users,total,limit,offset}` with per-user `authSub`,
+  `activeBan`, `unacknowledgedWarnings`, `totalWarnings` (all retained warning
+  rows), `lastWarningAt`, and `lastBannedAt` (current ban row or retained
+  `ban_issued` event). Filters: optional `authSubs` (absent unfiltered, `[]`
+  empty page, ≤100 unique valid subs), `banStatus` (`any`/`active`/`none`),
+  `warningStatus` (`any`/`active`/`none`), `minWarnings` (on `totalWarnings`).
+  Sorts: `last_warning` (default), `total_warnings`,
+  `unacknowledged_warnings`, `last_ban`, `ban_expiry` (active ban only);
+  `direction` `asc`/`desc`, nulls last, tie-break `auth_sub ASC`. No warning
+  content or lexicon terms are returned.
 - **E2EE boundary:** `e2ee` envelopes are opaque and are not keyword-scanned.
-  Admins can still issue manual warnings or messaging bans; there is no
-  automatic strike-based messaging ban.
+  Admins can still issue manual warnings or messaging bans.
 - **Messaging bans:** keyed by the verified capability `auth_sub`, independent
   of auth account bans (auth still owns login, sessions, and account status).
   Checked after capability verification and before query/body parsing and
@@ -632,9 +648,13 @@ verification resend cooldown uses auth_sub.
 ## Reset and deletion limitations
 
 - Breaking schema/contract reset: the current schema includes the nullable
-  email-job columns and the `moderation_*` tables, and the capability contract
-  is revision 3 with five purposes. Existing data directories from an older
-  schema or contract shape are unsupported. Remove and recreate
+  email-job columns, the block-list/manual-warning `moderation_*` shape
+  (`moderation_terms` has no action column; `moderation_warnings` has no
+  source/matched-term/message columns; `idx_moderation_events_auth_kind`
+  exists), and the capability contract is revision 3 with five purposes.
+  Existing data directories from an older schema or contract shape (including
+  the earlier warn/block lexicon or automatic-warning moderation schema) are
+  unsupported; there is no migration or backfill. Remove and recreate
   `HOST_MESSAGE_DATA_DIR` (destructive) and re-seed; this discards all message
   data — messages, deliveries, groups, memberships, threads, audiences,
   addresses, preferences, email/fan-out jobs, tombstones, moderation
@@ -692,25 +712,34 @@ Run on a host with the updated submodule and deployment files:
    Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,
    managed/plaintext flows, admin read-only all-group visibility and opaque E2EE,
    sender-only failed-fanout retry (service-token rows worker-only), metadata-only
-   notification SMTP with recipient
-   preferences/mutes/self exclusion, P19 first-reply threads/flat replies/board
-   group, broadcast composer/auto-runner, cursor pagination recovery, moderation
-   lexicon block/warn on plaintext/managed, E2EE unscanned behavior, warning
-   acknowledgement/banner dismissal, admin warning/ban/unban with self-action
-   guards, banned-user read-only access and blocked mutations, and P20/P21
-   limitations.
-5. Inspect SQLite read-only: envelope/protection bounds; moderation tables and
-   constraints (lexicon revision/terms, warning acknowledgement/revocation
-   states, ban expiry filtering, event metadata) and verify no `moderationText`
-   or test plaintext markers were stored; required group `display_name`;
-   `threads.root_message_id NOT NULL UNIQUE` without
-   `ON DELETE SET NULL`; root messages `thread_id NULL`; `email_preferences`
-   categories/mute arrays; optional `notification_path` SQL NULL or valid
-   relative path; `email_jobs.to_address` and `verification_url` nullable with
-   `sent`/`skipped` rows storing NULL for both and pending/sending/failed rows
-   retaining required payload. For E2EE/managed flows, unique
-   test plaintext/`actionUrl` must not appear in message DB/email payloads;
-   never claim plaintext mode is secret.
-6. Record failures as deployment blockers. Logs must contain no secrets,
+   notification SMTP with recipient preferences/mutes/self exclusion, P19
+   first-reply threads/flat replies/board group, broadcast composer/auto-runner,
+   cursor pagination recovery, the admin single block-word list (save, CAS
+   conflict, invalid list), app-readable block on plaintext/managed rejecting
+   before persistence with no warning/event created, E2EE unscanned behavior,
+   manual warning banner/acknowledgement/revoke, manual warning/ban/unban with
+   self-action guards, banned-user read-only access and blocked mutations, the
+   moderation directory (username search/filter/sort/pagination and
+   auth-unavailable fallback), and P20/P21 limitations.
+5. Inspect SQLite read-only: envelope/protection bounds; moderation current-shape
+   tables and constraints (lexicon revision/terms as strings with no action
+   column, manual warning acknowledgement/revocation states with no
+   source/matched-term/message columns, ban expiry filtering, event metadata,
+   and `idx_moderation_events_auth_kind`) and verify no `moderationText`,
+   lexicon terms in logs/events, or test plaintext markers were stored;
+   required group `display_name`; `threads.root_message_id NOT NULL UNIQUE`
+   without `ON DELETE SET NULL`; root messages `thread_id NULL`;
+   `email_preferences` categories/mute arrays; optional `notification_path`
+   SQL NULL or valid relative path; `email_jobs.to_address` and
+   `verification_url` nullable with `sent`/`skipped` rows storing NULL for both
+   and pending/sending/failed rows retaining required payload. For E2EE/managed
+   flows, unique test plaintext/`actionUrl` must not appear in message DB/email
+   payloads; logs must not contain content, lexicon terms, or moderation
+   context; never claim plaintext mode is secret.
+6. Verify rollback only as a paired service+parent image/commit restore with
+   the same destructive data reset and `auth_sub`-keyed app-row cleanup; older
+   images expecting `action`/`source`/`matched_term` columns cannot read the
+   current-shape database and old backups must not be restored into newer code.
+7. Record failures as deployment blockers. Logs must contain no secrets,
    content, recovery codes, group keys, raw auth subjects from E2EE/wraps, or
    recipient mute lists.

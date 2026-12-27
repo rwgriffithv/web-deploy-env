@@ -167,8 +167,9 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `getThread` | `threadResponse` (`thread` of `store.Thread` with required `rootMessageId`, optional derived `contentProtection`, optional `label`/`groupId`, optional `callerIsParticipant` for group-less standalone threads) |
 | `listThreadParticipants` | `threadParticipantsResponse` (`participants` of `store.ThreadParticipant`, optional `nextCursor`) |
 | `listFanoutJobs` (service `GET /admin/fanout`) | `fanoutListResponse` (`jobs` of `fanoutAdminJob`, optional `nextCursor`); read-only, jobs always carry `audienceKind`, with optional `groupId`/`membershipVersion` for group audiences and joined `targetCount` |
-| `getModerationLexicon`, `replaceModerationLexicon` | `lexiconResponse` (`revision`, `updatedAt`, `terms` of `{term, action}`); PUT takes `expectedRevision`, `terms`, optional `actorAuthSub` and returns `400 invalid_lexicon`/`409 lexicon_conflict` |
-| `getModerationUser` | `moderationUserDetailResponse` (`authSub`, `activeBan`, `warningSummary` of `active`/`acknowledged`/`revoked`/`total`, `warnings` of `moderationAdminWarningResponse` with optional `matchedTerm`/`messageId`/`acknowledgedAt`/`revokedAt`/`revokedBy`) |
+| `getModerationLexicon`, `replaceModerationLexicon` | `lexiconResponse` (`revision`, `updatedAt`, `terms` as `string[]` block words); PUT takes `expectedRevision`, `terms` strings, optional `actorAuthSub` and returns `400 invalid_lexicon`/`409 lexicon_conflict` |
+| `moderationDirectory` | `moderationDirectoryResponse` (`users` of `{authSub, activeBan, unacknowledgedWarnings, totalWarnings, lastWarningAt, lastBannedAt}`, `total`, `limit`, `offset`); POST body filters/sorts/pagination; no warning content or lexicon terms |
+| `getModerationUser` | `moderationUserDetailResponse` (`authSub`, `activeBan`, `warningSummary` of `active`/`acknowledged`/`revoked`/`total`, `warnings` of `moderationAdminWarningResponse` with optional `acknowledgedAt`/`revokedAt`/`revokedBy`) |
 | `getModerationSummaries` | `moderationSummariesResponse` (`users` of `{authSub, activeBan, unacknowledgedWarnings, totalWarnings}`) |
 | `createModerationWarning`, `revokeModerationWarning` | `moderationWarningEnvelope` (`warning` of `moderationAdminWarningResponse`); revoke returns `409 warning_not_active` when no active unacknowledged warning |
 | `banModerationUser` | `moderationBanEnvelope` (`ban` of `{bannedUntil, optional reason, issuedBy, issuedAt, updatedAt}`); duration 1–315,360,000 seconds |
@@ -195,16 +196,17 @@ optional `groupId`/`threadId`/`replyToMessageId`; `seq`, `senderDisplayName`,
 `requestHash`, and `recipientLimit` are internal (`json:"-"`).
 `store.Delivery` and `store.EmailAddress` internal fields are likewise omitted.
 Moderation responses never echo `moderationText`, message envelopes, lexicon
-internal actor fields, or service tokens: warnings expose bounded reason,
-source, optional matched normalized term, optional message id, issuer, and
-timestamps; events expose kind, optional auth subject, actor label, bounded
-detail, and time. Event kinds are `warning_issued`, `warning_revoked`,
-`ban_issued`, `ban_lifted`, and `lexicon_replaced`. Optional `matchedTerm`,
-`messageId`, `acknowledgedAt`, `revokedAt`, and `revokedBy` are omitted when
-absent. Empty lists (inbox/outbox/group/thread messages, deliveries, groups,
-members, participants, admin fan-out jobs, moderation warnings/users/events/
-terms) marshal as `[]`, and optional `nextCursor`/`nextDeliveriesCursor` keys
-are omitted on the last page.
+internal actor fields, or service tokens: warnings expose bounded manual
+reason, issuer, and timestamps; directory rows expose only auth subject, active
+ban, warning counts, and warning/ban timestamps; events expose kind, optional
+auth subject, actor label, bounded detail, and time. Event kinds are
+`warning_issued`, `warning_revoked`, `ban_issued`, `ban_lifted`, and
+`lexicon_replaced`. Optional `acknowledgedAt`, `revokedAt`, and `revokedBy`
+are omitted when absent; nullable `lastWarningAt`/`lastBannedAt` are explicit
+`null`. Empty lists (inbox/outbox/group/thread messages, deliveries, groups,
+members, participants, admin fan-out jobs, moderation warnings/users/directory
+users/events/terms) marshal as `[]`, and optional
+`nextCursor`/`nextDeliveriesCursor` keys are omitted on the last page.
 
 Outbox detail pagination/summaries:
 

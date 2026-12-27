@@ -5,16 +5,16 @@ import (
 	"unicode/utf8"
 )
 
-// Verdict is the result of scanning one or more user-authored segments.
-type Verdict struct {
-	Action      string
+// Result is the result of scanning one or more user-authored segments for
+// block terms.
+type Result struct {
+	Blocked     bool
 	MatchedTerm string
 }
 
 type pattern struct {
-	term   string
-	runes  []rune
-	action string
+	term  string
+	runes []rune
 }
 
 type node struct {
@@ -42,9 +42,9 @@ func invalidLexicon(message string) error {
 	return &CompileError{Message: message}
 }
 
-// Compile validates a lexicon and builds the immutable matcher. Empty input is
-// valid and produces a matcher that always allows.
-func Compile(terms []Term) (*Lexicon, error) {
+// Compile validates a block-term list and builds the immutable matcher. Empty
+// input is valid and produces a matcher that always allows.
+func Compile(terms []string) (*Lexicon, error) {
 	if len(terms) > MaxLexiconTerms {
 		return nil, invalidLexicon("too many terms")
 	}
@@ -52,12 +52,7 @@ func Compile(terms []Term) (*Lexicon, error) {
 	seen := make(map[string]bool, len(terms))
 	totalNormBytes := 0
 	for _, raw := range terms {
-		switch raw.Action {
-		case ActionWarn, ActionBlock:
-		default:
-			return nil, invalidLexicon("invalid action")
-		}
-		normalized, err := NormalizeTerm(raw.Term)
+		normalized, err := NormalizeTerm(raw)
 		if err != nil {
 			return nil, invalidLexicon("invalid term")
 		}
@@ -69,7 +64,7 @@ func Compile(terms []Term) (*Lexicon, error) {
 		if totalNormBytes > MaxLexiconNormBytes {
 			return nil, invalidLexicon("lexicon too large")
 		}
-		entries = append(entries, Entry{Normalized: normalized, Raw: raw.Term, Action: raw.Action})
+		entries = append(entries, Entry{Normalized: normalized, Raw: raw})
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Normalized < entries[j].Normalized
@@ -81,9 +76,8 @@ func Compile(terms []Term) (*Lexicon, error) {
 	patterns := make([]pattern, 0, len(entries))
 	for _, entry := range entries {
 		patterns = append(patterns, pattern{
-			term:   entry.Normalized,
-			runes:  []rune(entry.Normalized),
-			action: entry.Action,
+			term:  entry.Normalized,
+			runes: []rune(entry.Normalized),
 		})
 	}
 	lexicon.patterns = patterns
@@ -161,13 +155,12 @@ func boundaryOK(runes []rune, start, end int, first, last rune) bool {
 	return true
 }
 
-// Scan evaluates segments in order. Any block match wins; otherwise the first
-// warn match is returned. No regex engine is used.
-func (l *Lexicon) Scan(segments []string) Verdict {
+// Scan evaluates segments in order and returns the first bounded literal
+// block match. No regex engine is used.
+func (l *Lexicon) Scan(segments []string) Result {
 	if l == nil || len(l.patterns) == 0 {
-		return Verdict{Action: "allow"}
+		return Result{}
 	}
-	firstWarn := ""
 	for _, segment := range segments {
 		if segment == "" {
 			continue
@@ -196,19 +189,11 @@ func (l *Lexicon) Scan(segments []string) Verdict {
 				if start < 0 || !boundaryOK(runes, start, index, item.runes[0], item.runes[len(item.runes)-1]) {
 					continue
 				}
-				if item.action == ActionBlock {
-					return Verdict{Action: ActionBlock, MatchedTerm: item.term}
-				}
-				if firstWarn == "" {
-					firstWarn = item.term
-				}
+				return Result{Blocked: true, MatchedTerm: item.term}
 			}
 		}
 	}
-	if firstWarn != "" {
-		return Verdict{Action: ActionWarn, MatchedTerm: firstWarn}
-	}
-	return Verdict{Action: "allow"}
+	return Result{}
 }
 
 // ValidateText verifies a moderationText field without persisting it.

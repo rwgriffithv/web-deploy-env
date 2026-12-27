@@ -480,8 +480,7 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 	if group.PostPolicy == GroupPostPolicyOwners && *role != GroupRoleOwner {
 		return nil, ErrGroupPostForbidden
 	}
-	verdict, err := s.evaluateModeration(messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName))
-	if err != nil {
+	if err := s.evaluateModeration(messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName)); err != nil {
 		return nil, err
 	}
 	plan, err := prepareGroupFanout(ctx, tx, group, input.SenderAuthSub, input.SenderPrincipal, input.Limits)
@@ -501,9 +500,6 @@ func (s *Store) SendGroupMessage(ctx context.Context, input GroupMessageInput) (
 		return nil, err
 	}
 	if err := finalizeGroupFanout(ctx, tx, plan, messageID, now); err != nil {
-		return nil, err
-	}
-	if err := insertWarningForVerdictTx(ctx, tx, input.SenderAuthSub, verdict, &messageID, now); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -638,8 +634,7 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 	if input.Label != nil {
 		segments = append(segments, *input.Label)
 	}
-	verdict, err := s.evaluateModeration(segments)
-	if err != nil {
+	if err := s.evaluateModeration(segments); err != nil {
 		return nil, err
 	}
 
@@ -764,9 +759,6 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 			return nil, err
 		}
 	}
-	if err := insertWarningForVerdictTx(ctx, tx, input.SenderAuthSub, verdict, &messageID, now); err != nil {
-		return nil, err
-	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -877,8 +869,7 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 			return nil, err
 		}
 	}
-	verdict, err := s.evaluateModeration(messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName))
-	if err != nil {
+	if err := s.evaluateModeration(messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName)); err != nil {
 		return nil, err
 	}
 
@@ -989,9 +980,6 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 		if err := insertSyncDeliveries(ctx, tx, &message, deliveries, input.Limits, now); err != nil {
 			return nil, err
 		}
-	}
-	if err := insertWarningForVerdictTx(ctx, tx, input.SenderAuthSub, verdict, &messageID, now); err != nil {
-		return nil, err
 	}
 	thread.UpdatedAt = now
 	thread.ContentProtection = cloneStringPtr(protection)

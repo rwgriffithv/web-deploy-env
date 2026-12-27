@@ -206,6 +206,20 @@ func TestSchemaIsCurrentShape(t *testing.T) {
 			}
 		}
 	}
+	for _, forbidden := range []string{"action", "source", "matched_term", "message_id"} {
+		if strings.Contains(seen["moderation_terms"], forbidden) {
+			t.Fatalf("moderation_terms retained removed column %s: %s", forbidden, seen["moderation_terms"])
+		}
+		if strings.Contains(seen["moderation_warnings"], forbidden) {
+			t.Fatalf("moderation_warnings retained removed column %s: %s", forbidden, seen["moderation_warnings"])
+		}
+	}
+	if !strings.Contains(seen["moderation_terms"], "raw_term TEXT NOT NULL") ||
+		!strings.Contains(seen["moderation_warnings"], "issued_by TEXT NOT NULL") ||
+		!strings.Contains(seen["moderation_warnings"], "revoked_by TEXT") {
+		t.Fatalf("moderation tables shape mismatch:\n%s\n%s",
+			seen["moderation_terms"], seen["moderation_warnings"])
+	}
 	if !strings.Contains(seen["messages"], "seq INTEGER PRIMARY KEY AUTOINCREMENT") ||
 		!strings.Contains(seen["messages"], "id TEXT NOT NULL UNIQUE") ||
 		!strings.Contains(seen["threads"], "root_message_id TEXT NOT NULL UNIQUE") ||
@@ -224,11 +238,15 @@ func TestSchemaIsCurrentShape(t *testing.T) {
 	); err != nil {
 		t.Fatalf("nullable terminal email job rejected: %v", err)
 	}
-	for _, index := range []string{"idx_messages_group_seq", "idx_messages_thread_seq", "uq_groups_source_creator_client", "uq_email_jobs_notification_delivery"} {
+	for _, index := range []string{"idx_messages_group_seq", "idx_messages_thread_seq", "uq_groups_source_creator_client", "uq_email_jobs_notification_delivery", "idx_moderation_events_auth_kind"} {
 		var found string
 		if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND name=?`, index).Scan(&found); err != nil {
 			t.Fatalf("missing index %s: %v", index, err)
 		}
+	}
+	var removedIndex string
+	if err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name='idx_moderation_warnings_message'`).Scan(&removedIndex); err == nil {
+		t.Fatalf("removed index still present: %s", removedIndex)
 	}
 	// Schema CHECKs reject malformed rows.
 	inserts := []string{

@@ -12,41 +12,38 @@ import (
 )
 
 const (
-	WarningSourceAdmin         = "admin"
-	WarningSourceSensitiveWord = "sensitive_word"
-
 	ModerationEventWarningIssued   = "warning_issued"
 	ModerationEventWarningRevoked  = "warning_revoked"
 	ModerationEventBanIssued       = "ban_issued"
 	ModerationEventBanLifted       = "ban_lifted"
 	ModerationEventLexiconReplaced = "lexicon_replaced"
 
-	SensitiveWordWarningReason = "Content violates the messaging policy."
-	SystemSensitiveActor       = "system:sensitive_words"
-	ServiceModerationActor     = "service:api"
+	ServiceModerationActor = "service:api"
 
-	MaxWarningReasonBytes  = 256
-	MaxBanDurationSeconds  = 315360000
-	MaxAdminWarningList    = 100
-	MaxActiveWarningList   = 100
-	MaxModerationEventPage = 100
+	MaxWarningReasonBytes    = 256
+	MaxBanDurationSeconds    = 315360000
+	MaxAdminWarningList      = 100
+	MaxActiveWarningList     = 100
+	MaxModerationEventPage   = 100
+	DefaultDirectoryPageSize = 20
+	MaxDirectoryPageSize     = 100
+	MaxDirectoryOffset       = 1000000
+	MaxDirectoryMinWarnings  = 1000000
 )
 
-// ModerationLexicon is the stored lexicon current shape plus its CAS revision.
+// ModerationLexicon is the stored block-term list current shape plus its CAS
+// revision.
 type ModerationLexicon struct {
-	Revision  int               `json:"revision"`
-	UpdatedAt int64             `json:"updatedAt"`
-	UpdatedBy string            `json:"-"`
-	Terms     []moderation.Term `json:"terms"`
+	Revision  int      `json:"revision"`
+	UpdatedAt int64    `json:"updatedAt"`
+	UpdatedBy string   `json:"-"`
+	Terms     []string `json:"terms"`
 }
 
 type ModerationWarning struct {
 	ID             string
 	AuthSub        string
 	Reason         string
-	Source         string
-	MatchedTerm    *string
-	MessageID      *string
 	IssuedBy       string
 	CreatedAt      int64
 	AcknowledgedAt *int64
@@ -91,6 +88,35 @@ type ModerationUserDetail struct {
 	ActiveBan      *ModerationBan
 	Warnings       []ModerationWarning
 	WarningSummary ModerationWarningSummary
+}
+
+type ModerationDirectoryQuery struct {
+	// AuthSubs filters the directory to the listed auth subjects. A nil slice
+	// applies no auth-sub filter; a non-nil empty slice matches no users.
+	AuthSubs      []string
+	Limit         int
+	Offset        int
+	BanStatus     string
+	WarningStatus string
+	MinWarnings   int
+	Sort          string
+	Direction     string
+}
+
+type ModerationDirectoryUser struct {
+	AuthSub                string
+	ActiveBan              *ModerationBan
+	UnacknowledgedWarnings int
+	TotalWarnings          int
+	LastWarningAt          *int64
+	LastBannedAt           *int64
+}
+
+type ModerationDirectoryPage struct {
+	Users  []ModerationDirectoryUser
+	Total  int
+	Limit  int
+	Offset int
 }
 
 func validModerationAuthSub(value string) bool {
@@ -161,18 +187,18 @@ func (s *Store) initModeration(ctx context.Context) error {
 
 func (s *Store) loadModerationLexicon(ctx context.Context) (*moderation.Lexicon, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT raw_term, action FROM moderation_terms ORDER BY term ASC`)
+		`SELECT raw_term FROM moderation_terms ORDER BY term ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	terms := []moderation.Term{}
+	terms := []string{}
 	for rows.Next() {
-		var raw, action string
-		if err := rows.Scan(&raw, &action); err != nil {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
 			return nil, err
 		}
-		terms = append(terms, moderation.Term{Term: raw, Action: action})
+		terms = append(terms, raw)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -202,15 +228,15 @@ func (s *Store) GetLexicon(ctx context.Context) (*ModerationLexicon, error) {
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT raw_term, action FROM moderation_terms ORDER BY term ASC`)
+		`SELECT raw_term FROM moderation_terms ORDER BY term ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	meta.Terms = []moderation.Term{}
+	meta.Terms = []string{}
 	for rows.Next() {
-		var term moderation.Term
-		if err := rows.Scan(&term.Term, &term.Action); err != nil {
+		var term string
+		if err := rows.Scan(&term); err != nil {
 			return nil, err
 		}
 		meta.Terms = append(meta.Terms, term)
@@ -230,7 +256,7 @@ func (s *Store) GetLexicon(ctx context.Context) (*ModerationLexicon, error) {
 // ReplaceLexicon validates and compiles the full replacement before a CAS
 // transaction updates lexical rows and appends one audit event, then swaps
 // the live matcher.
-func (s *Store) ReplaceLexicon(ctx context.Context, expectedRevision int, terms []moderation.Term, actor string, now int64) (*ModerationLexicon, error) {
+func (s *Store) ReplaceLexicon(ctx context.Context, expectedRevision int, terms []string, actor string, now int64) (*ModerationLexicon, error) {
 	if !validModerationActor(actor) {
 		return nil, ErrInvalidRequest
 	}
@@ -270,12 +296,12 @@ func (s *Store) ReplaceLexicon(ctx context.Context, expectedRevision int, terms 
 		return nil, err
 	}
 	statement, err := tx.PrepareContext(ctx,
-		`INSERT INTO moderation_terms (term, raw_term, action) VALUES (?, ?, ?)`)
+		`INSERT INTO moderation_terms (term, raw_term) VALUES (?, ?)`)
 	if err != nil {
 		return nil, err
 	}
 	for _, entry := range entries {
-		if _, err := statement.ExecContext(ctx, entry.Normalized, entry.Raw, entry.Action); err != nil {
+		if _, err := statement.ExecContext(ctx, entry.Normalized, entry.Raw); err != nil {
 			_ = statement.Close()
 			return nil, err
 		}
@@ -295,9 +321,9 @@ func (s *Store) ReplaceLexicon(ctx context.Context, expectedRevision int, terms 
 		return nil, err
 	}
 	s.lexicon.Store(compiled)
-	apiTerms := make([]moderation.Term, 0, len(entries))
+	apiTerms := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		apiTerms = append(apiTerms, moderation.Term{Term: entry.Raw, Action: entry.Action})
+		apiTerms = append(apiTerms, entry.Raw)
 	}
 	return &ModerationLexicon{
 		Revision: revision, UpdatedAt: now, UpdatedBy: actor, Terms: apiTerms,
@@ -326,35 +352,25 @@ func itoa(value int) string {
 	return string(buf[index:])
 }
 
-const moderationWarningColumns = `id, auth_sub, reason, source, matched_term,
-	message_id, issued_by, created_at, acknowledged_at, revoked_at, revoked_by`
+const moderationWarningColumns = `id, auth_sub, reason, issued_by, created_at,
+	acknowledged_at, revoked_at, revoked_by`
 
 func scanModerationWarning(row interface{ Scan(dest ...any) error }) (*ModerationWarning, error) {
 	var (
 		warning   ModerationWarning
-		matched   sql.NullString
-		messageID sql.NullString
 		ackAt     sql.NullInt64
 		revokedAt sql.NullInt64
 		revokedBy sql.NullString
 	)
 	if err := row.Scan(
-		&warning.ID, &warning.AuthSub, &warning.Reason, &warning.Source,
-		&matched, &messageID, &warning.IssuedBy, &warning.CreatedAt,
+		&warning.ID, &warning.AuthSub, &warning.Reason,
+		&warning.IssuedBy, &warning.CreatedAt,
 		&ackAt, &revokedAt, &revokedBy,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
-	}
-	if matched.Valid {
-		value := matched.String
-		warning.MatchedTerm = &value
-	}
-	if messageID.Valid {
-		value := messageID.String
-		warning.MessageID = &value
 	}
 	if ackAt.Valid {
 		value := ackAt.Int64
@@ -371,47 +387,31 @@ func scanModerationWarning(row interface{ Scan(dest ...any) error }) (*Moderatio
 	return &warning, nil
 }
 
-func insertModerationWarningTx(ctx context.Context, tx *sql.Tx, authSub, reason, source string,
-	matchedTerm *string, messageID *string, issuedBy string, now int64) (*ModerationWarning, error) {
+func insertModerationWarningTx(ctx context.Context, tx *sql.Tx, authSub, reason, issuedBy string,
+	now int64) (*ModerationWarning, error) {
 	warning := &ModerationWarning{
-		ID:          NewID(),
-		AuthSub:     authSub,
-		Reason:      reason,
-		Source:      source,
-		MatchedTerm: matchedTerm,
-		MessageID:   messageID,
-		IssuedBy:    issuedBy,
-		CreatedAt:   now,
+		ID:        NewID(),
+		AuthSub:   authSub,
+		Reason:    reason,
+		IssuedBy:  issuedBy,
+		CreatedAt: now,
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO moderation_warnings
-		 (id, auth_sub, reason, source, matched_term, message_id, issued_by,
-		  created_at, acknowledged_at, revoked_at, revoked_by)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
-		warning.ID, warning.AuthSub, warning.Reason, warning.Source,
-		nullString(warning.MatchedTerm), nullString(warning.MessageID),
-		warning.IssuedBy, warning.CreatedAt,
+		 (id, auth_sub, reason, issued_by, created_at, acknowledged_at, revoked_at, revoked_by)
+		 VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+		warning.ID, warning.AuthSub, warning.Reason, warning.IssuedBy, warning.CreatedAt,
 	); err != nil {
 		return nil, err
 	}
-	detail := "source=" + source
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO moderation_events (kind, auth_sub, actor, detail, created_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		ModerationEventWarningIssued, authSub, issuedBy, detail, now,
+		 VALUES (?, ?, ?, NULL, ?)`,
+		ModerationEventWarningIssued, authSub, issuedBy, now,
 	); err != nil {
 		return nil, err
 	}
 	return warning, nil
-}
-
-// issueSensitiveWarningTx inserts one automatic warning in the caller's
-// mutation transaction. At most one call is made per send/mutation.
-func issueSensitiveWarningTx(ctx context.Context, tx *sql.Tx, authSub, matchedTerm string,
-	messageID *string, now int64) error {
-	_, err := insertModerationWarningTx(ctx, tx, authSub, SensitiveWordWarningReason,
-		WarningSourceSensitiveWord, &matchedTerm, messageID, SystemSensitiveActor, now)
-	return err
 }
 
 func (s *Store) CreateManualWarning(ctx context.Context, authSub, reason, actor string, now int64) (*ModerationWarning, error) {
@@ -430,8 +430,7 @@ func (s *Store) CreateManualWarning(ctx context.Context, authSub, reason, actor 
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	warning, err := insertModerationWarningTx(ctx, tx, authSub, cleanReason,
-		WarningSourceAdmin, nil, nil, actor, now)
+	warning, err := insertModerationWarningTx(ctx, tx, authSub, cleanReason, actor, now)
 	if err != nil {
 		return nil, err
 	}
@@ -557,8 +556,8 @@ func (s *Store) RevokeWarning(ctx context.Context, authSub, warningID, actor str
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO moderation_events (kind, auth_sub, actor, detail, created_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		ModerationEventWarningRevoked, authSub, actor, "source="+warning.Source, now,
+		 VALUES (?, ?, ?, NULL, ?)`,
+		ModerationEventWarningRevoked, authSub, actor, now,
 	); err != nil {
 		return nil, err
 	}
@@ -867,4 +866,241 @@ func (s *Store) ListModerationEvents(ctx context.Context, limit int, cursor *Seq
 		next = &SeqCursor{Seq: last.Seq}
 	}
 	return events, next, nil
+}
+
+func validDirectoryBanStatus(value string) bool {
+	return value == "any" || value == "active" || value == "none"
+}
+
+func validDirectoryWarningStatus(value string) bool {
+	return value == "any" || value == "active" || value == "none"
+}
+
+func validDirectorySort(value string) bool {
+	switch value {
+	case "last_warning", "total_warnings", "unacknowledged_warnings", "last_ban", "ban_expiry":
+		return true
+	default:
+		return false
+	}
+}
+
+func validDirectoryDirection(value string) bool {
+	return value == "asc" || value == "desc"
+}
+
+// ModerationDirectory returns a bounded, filtered, sorted page of moderated
+// users (users with at least one non-revoked warning or an active ban). The
+// count and page queries share one read transaction and one captured now.
+func (s *Store) ModerationDirectory(ctx context.Context, query ModerationDirectoryQuery, now int64) (*ModerationDirectoryPage, error) {
+	if query.BanStatus == "" {
+		query.BanStatus = "any"
+	}
+	if query.WarningStatus == "" {
+		query.WarningStatus = "any"
+	}
+	if query.Sort == "" {
+		query.Sort = "last_warning"
+	}
+	if query.Direction == "" {
+		query.Direction = "desc"
+	}
+	if query.Limit < 1 || query.Limit > MaxDirectoryPageSize ||
+		query.Offset < 0 || query.Offset > MaxDirectoryOffset ||
+		!validDirectoryBanStatus(query.BanStatus) ||
+		!validDirectoryWarningStatus(query.WarningStatus) ||
+		query.MinWarnings < 0 || query.MinWarnings > MaxDirectoryMinWarnings ||
+		!validDirectorySort(query.Sort) ||
+		!validDirectoryDirection(query.Direction) {
+		return nil, ErrInvalidRequest
+	}
+	if len(query.AuthSubs) > MaxAdminWarningList {
+		return nil, ErrInvalidRequest
+	}
+	seenSubs := make(map[string]bool, len(query.AuthSubs))
+	for _, authSub := range query.AuthSubs {
+		if !validModerationAuthSub(authSub) || seenSubs[authSub] {
+			return nil, ErrInvalidRequest
+		}
+		seenSubs[authSub] = true
+	}
+	if now == 0 {
+		now = nowUnix()
+	}
+	page := &ModerationDirectoryPage{
+		Users: []ModerationDirectoryUser{}, Total: 0, Limit: query.Limit, Offset: query.Offset,
+	}
+	if query.AuthSubs != nil && len(query.AuthSubs) == 0 {
+		return page, nil
+	}
+
+	const directoryCTE = `WITH warning_stats AS (
+  SELECT auth_sub,
+         COUNT(*) AS total_warnings,
+         COALESCE(SUM(CASE WHEN acknowledged_at IS NULL AND revoked_at IS NULL THEN 1 ELSE 0 END), 0) AS unack_warnings,
+         MAX(created_at) AS last_warning_at,
+         COALESCE(SUM(CASE WHEN revoked_at IS NULL THEN 1 ELSE 0 END), 0) AS non_revoked_warnings
+  FROM moderation_warnings
+  GROUP BY auth_sub
+),
+ban_rows AS (
+  SELECT auth_sub, banned_until, reason, issued_by, issued_at, updated_at,
+         CASE WHEN banned_until > ? THEN 1 ELSE 0 END AS is_active
+  FROM moderation_bans
+),
+ban_events AS (
+  SELECT auth_sub, MAX(created_at) AS last_ban_event_at
+  FROM moderation_events
+  WHERE kind = 'ban_issued' AND auth_sub IS NOT NULL
+  GROUP BY auth_sub
+),
+base AS (
+  SELECT auth_sub FROM warning_stats WHERE non_revoked_warnings > 0
+  UNION
+  SELECT auth_sub FROM ban_rows WHERE is_active = 1
+),
+combined AS (
+  SELECT b.auth_sub AS auth_sub,
+         COALESCE(w.total_warnings, 0) AS total_warnings,
+         COALESCE(w.unack_warnings, 0) AS unack_warnings,
+         w.last_warning_at AS last_warning_at,
+         COALESCE(br.is_active, 0) AS ban_active,
+         CASE WHEN COALESCE(br.is_active, 0) = 1 THEN br.banned_until ELSE NULL END AS active_ban_until,
+         br.banned_until AS banned_until,
+         br.reason AS reason,
+         br.issued_by AS issued_by,
+         br.issued_at AS issued_at,
+         br.updated_at AS updated_at,
+         CASE
+           WHEN br.issued_at IS NULL THEN be.last_ban_event_at
+           WHEN be.last_ban_event_at IS NULL THEN br.issued_at
+           WHEN br.issued_at >= be.last_ban_event_at THEN br.issued_at
+           ELSE be.last_ban_event_at
+         END AS last_banned_at
+  FROM base b
+  LEFT JOIN warning_stats w ON w.auth_sub = b.auth_sub
+  LEFT JOIN ban_rows br ON br.auth_sub = b.auth_sub
+  LEFT JOIN ban_events be ON be.auth_sub = b.auth_sub
+)`
+
+	where := " WHERE 1 = 1"
+	args := []any{now}
+	switch query.BanStatus {
+	case "active":
+		where += " AND ban_active = 1"
+	case "none":
+		where += " AND ban_active = 0"
+	}
+	switch query.WarningStatus {
+	case "active":
+		where += " AND unack_warnings > 0"
+	case "none":
+		where += " AND unack_warnings = 0"
+	}
+	if query.MinWarnings > 0 {
+		where += " AND total_warnings >= ?"
+		args = append(args, query.MinWarnings)
+	}
+	if query.AuthSubs != nil {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(query.AuthSubs)), ",")
+		where += " AND auth_sub IN (" + placeholders + ")"
+		for _, authSub := range query.AuthSubs {
+			args = append(args, authSub)
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := tx.QueryRowContext(ctx,
+		directoryCTE+" SELECT COUNT(*) FROM combined"+where, args...,
+	).Scan(&page.Total); err != nil {
+		return nil, err
+	}
+	if page.Total == 0 {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return page, nil
+	}
+
+	sortColumn := map[string]string{
+		"last_warning":            "last_warning_at",
+		"total_warnings":          "total_warnings",
+		"unacknowledged_warnings": "unack_warnings",
+		"last_ban":                "last_banned_at",
+		"ban_expiry":              "active_ban_until",
+	}[query.Sort]
+	direction := "ASC"
+	if query.Direction == "desc" {
+		direction = "DESC"
+	}
+	dataSQL := directoryCTE + ` SELECT auth_sub, ban_active, banned_until, reason, issued_by, issued_at, updated_at,
+       unack_warnings, total_warnings, last_warning_at, last_banned_at
+  FROM combined` + where +
+		` ORDER BY (` + sortColumn + ` IS NULL) ASC, ` + sortColumn + ` ` + direction + `, auth_sub ASC
+  LIMIT ? OFFSET ?`
+	dataArgs := append(append([]any{}, args...), query.Limit, query.Offset)
+	rows, err := tx.QueryContext(ctx, dataSQL, dataArgs...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var (
+			user          ModerationDirectoryUser
+			banActive     int
+			bannedUntil   sql.NullInt64
+			reason        sql.NullString
+			issuedBy      sql.NullString
+			issuedAt      sql.NullInt64
+			updatedAt     sql.NullInt64
+			lastWarningAt sql.NullInt64
+			lastBannedAt  sql.NullInt64
+		)
+		if err := rows.Scan(
+			&user.AuthSub, &banActive, &bannedUntil, &reason, &issuedBy, &issuedAt, &updatedAt,
+			&user.UnacknowledgedWarnings, &user.TotalWarnings,
+			&lastWarningAt, &lastBannedAt,
+		); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if banActive == 1 && bannedUntil.Valid {
+			ban := &ModerationBan{
+				AuthSub:     user.AuthSub,
+				BannedUntil: bannedUntil.Int64,
+				IssuedBy:    issuedBy.String,
+				IssuedAt:    issuedAt.Int64,
+				UpdatedAt:   updatedAt.Int64,
+			}
+			if reason.Valid {
+				value := reason.String
+				ban.Reason = &value
+			}
+			user.ActiveBan = ban
+		}
+		if lastWarningAt.Valid {
+			value := lastWarningAt.Int64
+			user.LastWarningAt = &value
+		}
+		if lastBannedAt.Valid {
+			value := lastBannedAt.Int64
+			user.LastBannedAt = &value
+		}
+		page.Users = append(page.Users, user)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return page, nil
 }

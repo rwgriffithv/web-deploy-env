@@ -142,6 +142,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(api+"/admin/moderation/lexicon", s.wrap(s.adminModerationLexicon))
 	s.mux.HandleFunc(api+"/admin/moderation/events", s.wrap(s.adminModerationEvents))
 	s.mux.HandleFunc(api+"/admin/moderation/users/summaries", s.wrap(s.adminModerationSummaries))
+	s.mux.HandleFunc(api+"/admin/moderation/directory", s.wrap(s.adminModerationDirectory))
 	s.mux.HandleFunc(api+"/admin/moderation/users/{auth_sub}", s.wrap(s.adminModerationUser))
 	s.mux.HandleFunc(api+"/admin/moderation/users/{auth_sub}/warnings", s.wrap(s.adminModerationCreateWarning))
 	s.mux.HandleFunc(api+"/admin/moderation/users/{auth_sub}/warnings/{warning_id}/revoke", s.wrap(s.adminModerationRevokeWarning))

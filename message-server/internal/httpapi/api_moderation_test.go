@@ -18,12 +18,8 @@ func (e *env) signModeration(subject, action string) string {
 	})
 }
 
-func lexiconTerms(rawPairs ...string) []map[string]any {
-	terms := make([]map[string]any, 0, len(rawPairs)/2)
-	for i := 0; i+1 < len(rawPairs); i += 2 {
-		terms = append(terms, map[string]any{"term": rawPairs[i], "action": rawPairs[i+1]})
-	}
-	return terms
+func lexiconTerms(raw ...string) []string {
+	return raw
 }
 
 func lexiconPutBody(expectedRevision any, terms any, mutators ...func(map[string]any)) []byte {
@@ -34,7 +30,7 @@ func lexiconPutBody(expectedRevision any, terms any, mutators ...func(map[string
 	return mustJSON(fields)
 }
 
-func (e *env) putLexicon(t *testing.T, expectedRevision int, terms []map[string]any, mutators ...func(map[string]any)) map[string]any {
+func (e *env) putLexicon(t *testing.T, expectedRevision int, terms []string, mutators ...func(map[string]any)) map[string]any {
 	t.Helper()
 	response, payload := e.service(t, http.MethodPut, "/message/api/v1/admin/moderation/lexicon",
 		lexiconPutBody(expectedRevision, terms, mutators...))
@@ -133,18 +129,14 @@ func TestModerationLexiconAdminCASAndEvents(t *testing.T) {
 		{"unknown field", lexiconPutBody(1, []any{}, func(p map[string]any) { p["extra"] = true }), 400, "invalid_request"},
 		{"bad actor", lexiconPutBody(1, []any{}, func(p map[string]any) { p["actorAuthSub"] = "bad actor" }), 400, "invalid_request"},
 		{"null actor", lexiconPutBody(1, []any{}, func(p map[string]any) { p["actorAuthSub"] = nil }), 400, "invalid_request"},
-		{"term not object", lexiconPutBody(1, []any{"raw"}), 400, "invalid_lexicon"},
-		{"term missing term", lexiconPutBody(1, []any{map[string]any{"action": "warn"}}), 400, "invalid_lexicon"},
-		{"term missing action", lexiconPutBody(1, []any{map[string]any{"term": "x"}}), 400, "invalid_lexicon"},
-		{"term wrong type", lexiconPutBody(1, []any{map[string]any{"term": 1, "action": "warn"}}), 400, "invalid_lexicon"},
-		{"term unknown field", lexiconPutBody(1, []any{map[string]any{"term": "x", "action": "warn", "extra": 1}}), 400, "invalid_lexicon"},
-		{"term duplicate key", []byte(`{"expectedRevision":1,"terms":[{"term":"a","term":"b","action":"warn"}]}`), 400, "invalid_lexicon"},
-		{"bad action", lexiconPutBody(1, lexiconTerms("x", "allow")), 400, "invalid_lexicon"},
-		{"empty term", lexiconPutBody(1, lexiconTerms("", "warn")), 400, "invalid_lexicon"},
-		{"blank term", lexiconPutBody(1, lexiconTerms(" \t ", "warn")), 400, "invalid_lexicon"},
-		{"duplicate normalized", lexiconPutBody(1, lexiconTerms("Bad\u200bWord", "warn", "badword", "block")), 400, "invalid_lexicon"},
-		{"oversized term runes", lexiconPutBody(1, lexiconTerms(strings.Repeat("a", 129), "warn")), 400, "invalid_lexicon"},
-		{"oversized term bytes", lexiconPutBody(1, lexiconTerms(strings.Repeat("禁", 171), "warn")), 400, "invalid_lexicon"},
+		{"term object", lexiconPutBody(1, []any{map[string]any{"term": "x", "action": "block"}}), 400, "invalid_lexicon"},
+		{"term wrong type", lexiconPutBody(1, []any{1}), 400, "invalid_lexicon"},
+		{"term null", lexiconPutBody(1, []any{nil}), 400, "invalid_lexicon"},
+		{"empty term", lexiconPutBody(1, lexiconTerms("")), 400, "invalid_lexicon"},
+		{"blank term", lexiconPutBody(1, lexiconTerms(" \t ")), 400, "invalid_lexicon"},
+		{"duplicate normalized", lexiconPutBody(1, lexiconTerms("Bad\u200bWord", "badword")), 400, "invalid_lexicon"},
+		{"oversized term runes", lexiconPutBody(1, lexiconTerms(strings.Repeat("a", 129))), 400, "invalid_lexicon"},
+		{"oversized term bytes", lexiconPutBody(1, lexiconTerms(strings.Repeat("禁", 171))), 400, "invalid_lexicon"},
 	}
 	for _, tc := range badBodies {
 		response, payload = e.service(t, http.MethodPut, "/message/api/v1/admin/moderation/lexicon", tc.body)
@@ -153,9 +145,9 @@ func TestModerationLexiconAdminCASAndEvents(t *testing.T) {
 		}
 		wantError(t, response, payload, tc.status, tc.code)
 	}
-	tooMany := make([]map[string]any, 5001)
+	tooMany := make([]string, 5001)
 	for i := range tooMany {
-		tooMany[i] = map[string]any{"term": "a", "action": "warn"}
+		tooMany[i] = "term-" + strings.Repeat("x", i%10)
 	}
 	response, payload = e.service(t, http.MethodPut, "/message/api/v1/admin/moderation/lexicon",
 		lexiconPutBody(1, tooMany))
@@ -169,21 +161,14 @@ func TestModerationLexiconAdminCASAndEvents(t *testing.T) {
 
 	// Successful replacement compiles before committing; raw terms are
 	// returned in canonical normalized-key order.
-	terms := lexiconTerms("Severe", "block", "Bad\u200bWord", "warn")
+	terms := lexiconTerms("Severe", "Bad\u200bWord")
 	lexicon := e.putLexicon(t, 1, terms, func(p map[string]any) { p["actorAuthSub"] = "alice-admin" })
 	wantKeys(t, "lexicon", lexicon, "revision", "updatedAt", "terms")
 	if lexicon["revision"] != float64(2) || lexicon["updatedAt"] != float64(e.clock.Unix()) {
 		t.Fatalf("lexicon = %s", mustJSON(lexicon))
 	}
 	gotTerms := lexicon["terms"].([]any)
-	if len(gotTerms) != 2 {
-		t.Fatalf("terms = %v", gotTerms)
-	}
-	firstTerm := gotTerms[0].(map[string]any)
-	wantKeys(t, "lexicon term", firstTerm, "term", "action")
-	if firstTerm["term"] != "Bad\u200bWord" || firstTerm["action"] != "warn" ||
-		gotTerms[1].(map[string]any)["term"] != "Severe" ||
-		gotTerms[1].(map[string]any)["action"] != "block" {
+	if len(gotTerms) != 2 || gotTerms[0] != "Bad\u200bWord" || gotTerms[1] != "Severe" {
 		t.Fatalf("lexicon terms = %v", gotTerms)
 	}
 	// Stale revision conflicts.
@@ -193,7 +178,7 @@ func TestModerationLexiconAdminCASAndEvents(t *testing.T) {
 
 	// Empty replacement is valid; updatedAt and events advance.
 	e.clock = e.clock.Add(5 * time.Second)
-	empty := e.putLexicon(t, 2, []map[string]any{})
+	empty := e.putLexicon(t, 2, []string{})
 	if empty["revision"] != float64(3) || empty["updatedAt"] != float64(e.clock.Unix()) ||
 		len(empty["terms"].([]any)) != 0 {
 		t.Fatalf("empty lexicon = %s", mustJSON(empty))
@@ -255,8 +240,8 @@ func TestModerationSelfStatusWarningsAckAndAdminHistory(t *testing.T) {
 	first := e.createManualWarning(t, "alice", "  First warning  ", func(p map[string]any) {
 		p["actorAuthSub"] = "root"
 	})
-	wantKeys(t, "warning", first, "id", "reason", "source", "issuedBy", "createdAt")
-	if first["reason"] != "First warning" || first["source"] != "admin" ||
+	wantKeys(t, "warning", first, "id", "reason", "issuedBy", "createdAt")
+	if first["reason"] != "First warning" ||
 		first["issuedBy"] != "admin:root" || first["createdAt"] != float64(e.clock.Unix()) {
 		t.Fatalf("first warning = %v", first)
 	}
@@ -372,6 +357,14 @@ func TestModerationSelfStatusWarningsAckAndAdminHistory(t *testing.T) {
 	// Admin detail exposes summaries and admin-only fields.
 	detail := e.moderationDetail(t, "alice")
 	wantKeys(t, "detail", detail, "authSub", "activeBan", "warningSummary", "warnings")
+	for _, rawWarning := range detail["warnings"].([]any) {
+		item := rawWarning.(map[string]any)
+		for _, forbidden := range []string{"source", "matchedTerm", "messageId"} {
+			if _, present := item[forbidden]; present {
+				t.Fatalf("admin warning exposes removed field %q: %v", forbidden, item)
+			}
+		}
+	}
 	if detail["authSub"] != "alice" || detail["activeBan"] != nil {
 		t.Fatalf("detail = %s", mustJSON(detail))
 	}
@@ -642,29 +635,6 @@ func (e *env) moderationTotalWarnings(t *testing.T, authSub string) int {
 	return int(detail["warningSummary"].(map[string]any)["total"].(float64))
 }
 
-func (e *env) latestWarning(t *testing.T, authSub string) map[string]any {
-	t.Helper()
-	detail := e.moderationDetail(t, authSub)
-	warnings := detail["warnings"].([]any)
-	if len(warnings) == 0 {
-		t.Fatalf("no warnings for %s: %s", authSub, mustJSON(detail))
-	}
-	return warnings[0].(map[string]any)
-}
-
-func (e *env) warningByMatchedTerm(t *testing.T, authSub, matchedTerm string) map[string]any {
-	t.Helper()
-	detail := e.moderationDetail(t, authSub)
-	for _, raw := range detail["warnings"].([]any) {
-		item := raw.(map[string]any)
-		if item["matchedTerm"] == matchedTerm {
-			return item
-		}
-	}
-	t.Fatalf("no warning with matchedTerm %s for %s: %s", matchedTerm, authSub, mustJSON(detail))
-	return nil
-}
-
 func (e *env) storageStats(t *testing.T) map[string]any {
 	t.Helper()
 	response, payload := e.service(t, http.MethodGet, "/message/api/v1/admin/stats", nil)
@@ -674,7 +644,7 @@ func (e *env) storageStats(t *testing.T) map[string]any {
 	return decodeJSON(t, payload)["storage"].(map[string]any)
 }
 
-func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
+func TestModerationContentContractsBlockAndReplay(t *testing.T) {
 	e := newGroupEnv(t)
 	aliceOwned := e.signGroupManage("alice", "owned", 10)
 	aliceSend := e.signSend("alice", 10)
@@ -682,12 +652,7 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 	aliceRead := e.signRead("alice", "both")
 	aliceStatus := e.signModeration("alice", "status")
 
-	e.putLexicon(t, 1, lexiconTerms(
-		"ForbiddenWord", "block",
-		"Calm", "warn",
-		"Mellow", "warn",
-		"badlabel", "warn",
-	))
+	e.putLexicon(t, 1, lexiconTerms("ForbiddenWord"))
 	group := e.createGroup(t, aliceOwned,
 		groupPayload("moderated", "room", "Moderated", "plaintext", "members", "members", 10, func(p map[string]any) {
 			p["initialMembers"] = []string{"bob"}
@@ -777,8 +742,12 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 			envelopeFields("e2ee-reject-"+name, mutate))
 		wantError(t, response, payload, 400, "invalid_request")
 	}
+	// E2EE content is never scanned: an envelope containing a block term in
+	// its opaque bytes is delivered without moderation inspection.
+	// (moderationText is forbidden for E2EE, so only app-readable content is
+	// scanned.)
 
-	// Standalone root for thread-create contract checks and later warn/block.
+	// Standalone root for thread-create contract checks and block checks.
 	rootSent := e.serviceSend(t, "sys-app", []string{"alice", "bob"}, "root-moderation-key")
 	rootID := rootSent["message"].(map[string]any)["id"].(string)
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/threads", aliceSend,
@@ -819,16 +788,15 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 	wantError(t, response, payload, 400, "invalid_request")
 
 	// Block rejects before any persistence; the same idempotency key remains
-	// usable for clean content.
+	// usable for clean content. No warning, event, or tombstone is created.
 	beforeBlock := e.storageStats(t)
-	beforeWarnings := e.moderationTotalWarnings(t, "alice")
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/groups/"+groupID+"/messages", aliceSend,
 		envelopeFields("blocked-send-key", func(p map[string]any) {
-			p["moderationText"] = "please ForbiddenWord and calm here"
+			p["moderationText"] = "please ForbiddenWord here"
 		}))
 	wantError(t, response, payload, 403, "content_blocked")
-	if strings.Contains(string(payload), "ForbiddenWord") || strings.Contains(string(payload), "calm") {
+	if strings.Contains(string(payload), "ForbiddenWord") {
 		t.Fatalf("blocked error leaked matched text: %s", payload)
 	}
 	afterBlock := e.storageStats(t)
@@ -837,8 +805,8 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 			t.Fatalf("blocked send persisted storage %s: before=%v after=%v", key, beforeBlock[key], afterBlock[key])
 		}
 	}
-	if got := e.moderationTotalWarnings(t, "alice"); got != beforeWarnings {
-		t.Fatalf("blocked send created warnings: %d -> %d", beforeWarnings, got)
+	if got := e.moderationTotalWarnings(t, "alice"); got != 0 {
+		t.Fatalf("blocked send created warnings: %d", got)
 	}
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/groups/"+groupID+"/messages", aliceSend,
@@ -850,7 +818,22 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 	}
 	cleanRootID := decodeJSON(t, payload)["message"].(map[string]any)["id"].(string)
 
-	// Sender display name snapshot and group name checks.
+	// Create a message that is clean under the initial lexicon; it will be
+	// replayed after the lexicon changes to reject its text.
+	response, payload = e.capability(t, http.MethodPost,
+		"/message/api/v1/groups/"+groupID+"/messages", aliceSend,
+		envelopeFields("pre-update-calm-key", func(p map[string]any) {
+			p["moderationText"] = "calm"
+			p["senderDisplayName"] = "Alice"
+		}))
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("pre-update message = %d %s", response.StatusCode, payload)
+	}
+	preUpdateMessageID := decodeJSON(t, payload)["message"].(map[string]any)["id"].(string)
+
+	// Sender display name snapshot and group name checks block before
+	// persistence.
+	beforeDisplay := e.storageStats(t)
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/groups/"+groupID+"/messages", aliceSend,
 		envelopeFields("blocked-display-key", func(p map[string]any) {
@@ -858,9 +841,20 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 			p["senderDisplayName"] = "ForbiddenWord"
 		}))
 	wantError(t, response, payload, 403, "content_blocked")
+	afterDisplay := e.storageStats(t)
+	for _, key := range []string{"messages", "deliveries", "tombstones"} {
+		if beforeDisplay[key] != afterDisplay[key] {
+			t.Fatalf("blocked display persisted storage %s: before=%v after=%v", key, beforeDisplay[key], afterDisplay[key])
+		}
+	}
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/groups", aliceOwned,
 		groupPayload("blockedgroup", "room", "ForbiddenWord", "plaintext", "members", "members", 10))
 	wantError(t, response, payload, 403, "content_blocked")
+	_, payload = e.capability(t, http.MethodGet, "/message/api/v1/groups?limit=50",
+		e.signReadGroupScope("alice", "none"), nil)
+	if strings.Contains(string(payload), "blockedgroup") {
+		t.Fatalf("blocked group persisted: %s", payload)
+	}
 	response, payload = e.capability(t, http.MethodPatch, "/message/api/v1/groups/"+groupID, aliceOwned,
 		[]byte(`{"displayName":"ForbiddenWord"}`))
 	wantError(t, response, payload, 403, "content_blocked")
@@ -871,16 +865,24 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 	}
 
 	// Block on thread create persists nothing; retry under the same key with a
-	// warn label succeeds and records the label warning atomically.
+	// clean label succeeds. No warning is created, and replay stays idempotent.
+	beforeThreadBlock := e.storageStats(t)
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/threads", aliceSend,
 		withFields(map[string]any{
-			"rootMessageId": cleanRootID, "label": "general",
+			"rootMessageId": cleanRootID, "label": "forbiddenword",
 			"idempotencyKey": "thread-blocked-key", "contentProtection": "plaintext",
-			"contentEnvelope": testEnvelope, "moderationText": "ForbiddenWord",
+			"contentEnvelope": testEnvelope, "moderationText": "clean thread label",
 		}))
 	wantError(t, response, payload, 403, "content_blocked")
+	afterThreadBlock := e.storageStats(t)
+	for _, key := range []string{"messages", "deliveries", "tombstones"} {
+		if beforeThreadBlock[key] != afterThreadBlock[key] {
+			t.Fatalf("blocked thread persisted storage %s: before=%v after=%v",
+				key, beforeThreadBlock[key], afterThreadBlock[key])
+		}
+	}
 	threadBody := withFields(map[string]any{
-		"rootMessageId": cleanRootID, "label": "badlabel",
+		"rootMessageId": cleanRootID, "label": "general",
 		"idempotencyKey": "thread-blocked-key", "contentProtection": "plaintext",
 		"contentEnvelope": testEnvelope, "moderationText": "clean thread label",
 		"senderDisplayName": "Alice",
@@ -891,37 +893,35 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 	}
 	threadCreated := decodeJSON(t, payload)
 	threadID := threadCreated["thread"].(map[string]any)["id"].(string)
-	firstReplyID := threadCreated["message"].(map[string]any)["id"].(string)
-	labelWarning := e.latestWarning(t, "alice")
-	wantKeys(t, "label warning", labelWarning,
-		"id", "reason", "source", "matchedTerm", "messageId", "issuedBy", "createdAt")
-	if labelWarning["source"] != "sensitive_word" || labelWarning["matchedTerm"] != "badlabel" ||
-		labelWarning["messageId"] != firstReplyID ||
-		labelWarning["reason"] != "Content violates the messaging policy." ||
-		labelWarning["issuedBy"] != "system:sensitive_words" {
-		t.Fatalf("label warning = %v", labelWarning)
+	if got := e.moderationTotalWarnings(t, "alice"); got != 0 {
+		t.Fatalf("thread create created warnings: %d", got)
 	}
-	// Replay thread create returns the stored thread without a second warning.
-	countAfterLabel := e.moderationTotalWarnings(t, "alice")
 	response, payload = e.capability(t, http.MethodPost, "/message/api/v1/threads", aliceSend, threadBody)
 	if response.StatusCode != http.StatusOK || decodeJSON(t, payload)["idempotentReplay"] != true {
 		t.Fatalf("thread replay = %d %s", response.StatusCode, payload)
 	}
-	if got := e.moderationTotalWarnings(t, "alice"); got != countAfterLabel {
-		t.Fatalf("thread replay duplicated warning: %d -> %d", countAfterLabel, got)
+	if got := e.moderationTotalWarnings(t, "alice"); got != 0 {
+		t.Fatalf("thread replay duplicated warning: %d", got)
 	}
-	// Thread reply contract and block/warn for explicit recipients not needed;
-	// missing moderationText and blocked reply fail without persistence.
+	// Thread reply contract and blocked reply fail without persistence.
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/threads/"+threadID+"/messages", bobSend,
 		envelopeFields("thread-reply-missing", func(p map[string]any) { delete(p, "moderationText") }))
 	wantError(t, response, payload, 400, "invalid_request")
+	beforeReplyBlock := e.storageStats(t)
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/threads/"+threadID+"/messages", bobSend,
 		envelopeFields("thread-reply-blocked", func(p map[string]any) {
 			p["moderationText"] = "ForbiddenWord"
 		}))
 	wantError(t, response, payload, 403, "content_blocked")
+	afterReplyBlock := e.storageStats(t)
+	for _, key := range []string{"messages", "deliveries", "tombstones"} {
+		if beforeReplyBlock[key] != afterReplyBlock[key] {
+			t.Fatalf("blocked reply persisted storage %s: before=%v after=%v",
+				key, beforeReplyBlock[key], afterReplyBlock[key])
+		}
+	}
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/threads/"+threadID+"/messages", bobSend,
 		envelopeFields("thread-reply-clean", func(p map[string]any) {
@@ -933,12 +933,20 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 
 	// Audience send block leaves the sealed audience sendable under the same
 	// key with clean content.
+	beforeAudienceBlock := e.storageStats(t)
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/audiences/"+audienceID+"/messages", aliceSend,
 		envelopeFields("audience-send-key", func(p map[string]any) {
 			p["moderationText"] = "ForbiddenWord"
 		}))
 	wantError(t, response, payload, 403, "content_blocked")
+	afterAudienceBlock := e.storageStats(t)
+	for _, key := range []string{"messages", "deliveries", "tombstones"} {
+		if beforeAudienceBlock[key] != afterAudienceBlock[key] {
+			t.Fatalf("blocked audience persisted storage %s: before=%v after=%v",
+				key, beforeAudienceBlock[key], afterAudienceBlock[key])
+		}
+	}
 	_, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/audiences/"+audienceID, aliceSend, nil)
 	if decodeJSON(t, payload)["state"] != "sealed" {
@@ -953,114 +961,39 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 		t.Fatalf("clean audience send = %d %s", response.StatusCode, payload)
 	}
 
-	// Warn on group display name and patch; policy-only patch skips scanning.
+	// Group display name and patch scans: clean names pass and no warnings are
+	// recorded; display name patches reject block terms.
 	calmGroup := e.createGroup(t, aliceOwned,
 		groupPayload("calmgroup", "room", "Calm group", "plaintext", "members", "members", 10))["group"].(map[string]any)
 	calmGroupID := calmGroup["id"].(string)
-	createNameWarning := e.warningByMatchedTerm(t, "alice", "calm")
-	if createNameWarning["source"] != "sensitive_word" {
-		t.Fatalf("group create warning = %v", createNameWarning)
+	if got := e.moderationTotalWarnings(t, "alice"); got != 0 {
+		t.Fatalf("group create created warnings: %d", got)
 	}
-	if _, present := createNameWarning["messageId"]; present {
-		t.Fatalf("group create warning has messageId: %v", createNameWarning)
-	}
-	countBeforePatch := e.moderationTotalWarnings(t, "alice")
 	response, payload = e.capability(t, http.MethodPatch, "/message/api/v1/groups/"+calmGroupID, aliceOwned,
-		[]byte(`{"displayName":"Mellow group"}`))
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("warn patch = %d %s", response.StatusCode, payload)
-	}
-	patchWarning := e.warningByMatchedTerm(t, "alice", "mellow")
-	if e.moderationTotalWarnings(t, "alice") != countBeforePatch+1 {
-		t.Fatalf("patch warning = %v", patchWarning)
-	}
+		[]byte(`{"displayName":"ForbiddenWord"}`))
+	wantError(t, response, payload, 403, "content_blocked")
 	response, payload = e.capability(t, http.MethodPatch, "/message/api/v1/groups/"+calmGroupID, aliceOwned,
 		[]byte(`{"postPolicy":"owners"}`))
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("policy patch = %d %s", response.StatusCode, payload)
 	}
-	if e.moderationTotalWarnings(t, "alice") != countBeforePatch+1 {
-		t.Fatal("policy-only patch re-scanned stored display name")
-	}
-
-	// Warn send records one warning even for multiple matched terms, returns
-	// no moderation fields, and user status hides admin match context.
-	warnBefore := e.moderationTotalWarnings(t, "alice")
-	warnBody := envelopeFields("warn-send-key-1", func(p map[string]any) {
-		p["moderationText"] = "calm and mellow text"
-		p["senderDisplayName"] = "Alice"
-	})
-	response, payload = e.capability(t, http.MethodPost,
-		"/message/api/v1/groups/"+groupID+"/messages", aliceSend, warnBody)
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("warn send = %d %s", response.StatusCode, payload)
-	}
-	if strings.Contains(string(payload), "calm and mellow") ||
-		strings.Contains(string(payload), "moderationText") ||
-		strings.Contains(string(payload), "matchedTerm") {
-		t.Fatalf("warn send response leaked moderation context: %s", payload)
-	}
-	warnMessageID := decodeJSON(t, payload)["message"].(map[string]any)["id"].(string)
-	if got := e.moderationTotalWarnings(t, "alice"); got != warnBefore+1 {
-		t.Fatalf("warn send warning count = %d, want %d", got, warnBefore+1)
-	}
-	var warn map[string]any
-	for _, raw := range e.moderationDetail(t, "alice")["warnings"].([]any) {
-		item := raw.(map[string]any)
-		if item["matchedTerm"] == "calm" && item["messageId"] == warnMessageID {
-			warn = item
-			break
-		}
-	}
-	if warn == nil {
-		t.Fatalf("warn send warning missing for message %s: %s", warnMessageID, mustJSON(e.moderationDetail(t, "alice")))
-	}
-	if warn["source"] != "sensitive_word" {
-		t.Fatalf("warn send warning = %v", warn)
-	}
-	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/moderation/status", aliceStatus, nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d %s", response.StatusCode, payload)
-	}
-	for _, forbidden := range []string{"ForbiddenWord", "forbiddenword", "calm", "mellow", "matchedTerm", "calm and mellow"} {
-		if strings.Contains(string(payload), forbidden) {
-			t.Fatalf("user status leaked %q: %s", forbidden, payload)
-		}
-	}
-
-	// Sender display name snapshot warnings.
-	displayBefore := e.moderationTotalWarnings(t, "alice")
-	response, payload = e.capability(t, http.MethodPost,
-		"/message/api/v1/groups/"+groupID+"/messages", aliceSend,
-		envelopeFields("warn-display-snapshot", func(p map[string]any) {
-			p["moderationText"] = "clean"
-			p["senderDisplayName"] = "Mellow Snap"
-		}))
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("display warning send = %d %s", response.StatusCode, payload)
-	}
-	if e.moderationTotalWarnings(t, "alice") != displayBefore+1 ||
-		e.warningByMatchedTerm(t, "alice", "mellow")["matchedTerm"] != "mellow" {
-		t.Fatalf("display warning mismatch")
+	if got := e.moderationTotalWarnings(t, "alice"); got != 0 {
+		t.Fatalf("policy patch created warnings: %d", got)
 	}
 
 	// Lexicon change does not re-moderate replays (even if moderationText now
-	// contains a block term or differs on the request) and does not duplicate
-	// warnings; a fresh key hits the new block rule.
-	e.putLexicon(t, 2, lexiconTerms("Calm", "block"))
-	replayCount := e.moderationTotalWarnings(t, "alice")
-	replayChangedText := envelopeFields("warn-send-key-1", func(p map[string]any) {
-		p["moderationText"] = "calm"
+	// contains a block term or differs on the request); a fresh key hits the
+	// new block rule. Policy-only group patch also skips scanning stored names.
+	e.putLexicon(t, 2, lexiconTerms("ForbiddenWord", "Calm"))
+	replayChangedText := envelopeFields("pre-update-calm-key", func(p map[string]any) {
+		p["moderationText"] = "Calm"
 		p["senderDisplayName"] = "Alice"
 	})
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/groups/"+groupID+"/messages", aliceSend, replayChangedText)
 	if response.StatusCode != http.StatusOK || decodeJSON(t, payload)["idempotentReplay"] != true ||
-		decodeJSON(t, payload)["message"].(map[string]any)["id"] != warnMessageID {
+		decodeJSON(t, payload)["message"].(map[string]any)["id"] != preUpdateMessageID {
 		t.Fatalf("replay after lexicon change = %d %s", response.StatusCode, payload)
-	}
-	if e.moderationTotalWarnings(t, "alice") != replayCount {
-		t.Fatal("replay duplicated warning")
 	}
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/groups/"+groupID+"/messages", aliceSend,
@@ -1068,6 +1001,28 @@ func TestModerationContentContractsBlockWarnAndReplay(t *testing.T) {
 			p["moderationText"] = "calm"
 		}))
 	wantError(t, response, payload, 403, "content_blocked")
+	response, payload = e.capability(t, http.MethodPatch, "/message/api/v1/groups/"+calmGroupID, aliceOwned,
+		[]byte(`{"postPolicy":"members"}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("policy patch after lexicon update = %d %s", response.StatusCode, payload)
+	}
+	response, payload = e.capability(t, http.MethodPatch, "/message/api/v1/groups/"+calmGroupID, aliceOwned,
+		[]byte(`{"displayName":"Calm group"}`))
+	wantError(t, response, payload, 403, "content_blocked")
+	if got := e.moderationTotalWarnings(t, "alice"); got != 0 {
+		t.Fatalf("blocked paths created warnings: %d", got)
+	}
+	// User moderation status contains no lexicons/terms and no automatic
+	// warnings.
+	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/moderation/status", aliceStatus, nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d %s", response.StatusCode, payload)
+	}
+	for _, forbidden := range []string{"ForbiddenWord", "forbiddenword", "Calm", "calm", "matchedTerm", "source"} {
+		if strings.Contains(string(payload), forbidden) {
+			t.Fatalf("user status leaked %q: %s", forbidden, payload)
+		}
+	}
 	// Outbox read remains allowed and includes the moderated messages.
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/outbox?limit=50", aliceRead, nil)
 	if response.StatusCode != http.StatusOK {
@@ -1366,16 +1321,14 @@ func TestModerationPrivacyLoggingAndAdminOnlyContext(t *testing.T) {
 	aliceSend := e.signSend("alice", 1)
 
 	// Admin-authorized responses may expose lexicon terms; logs must not.
-	terms := lexiconTerms(
-		"SECRET_BLOCK_TERM", "block",
-		"SECRET_WARN_TERM_XYZ", "warn",
-	)
+	terms := lexiconTerms("SECRET_BLOCK_TERM")
 	lexicon := e.putLexicon(t, 1, terms)
-	firstTerm := lexicon["terms"].([]any)[0].(map[string]any)
-	if firstTerm["term"] != "SECRET_BLOCK_TERM" || firstTerm["action"] != "block" {
+	lexiconItems := lexicon["terms"].([]any)
+	if len(lexiconItems) != 1 || lexiconItems[0] != "SECRET_BLOCK_TERM" {
 		t.Fatalf("lexicon = %s", mustJSON(lexicon))
 	}
 	warning := e.createManualWarning(t, "alice", "SECRET_REASON_XYZ")
+	wantKeys(t, "manual warning", warning, "id", "reason", "issuedBy", "createdAt")
 	if warning["reason"] != "SECRET_REASON_XYZ" {
 		t.Fatalf("manual warning = %v", warning)
 	}
@@ -1398,20 +1351,6 @@ func TestModerationPrivacyLoggingAndAdminOnlyContext(t *testing.T) {
 		}
 	}
 
-	// A matching warn rule creates an admin-context warning.
-	response, payload = e.capability(t, http.MethodPost,
-		"/message/api/v1/groups/"+groupID+"/messages", aliceSend,
-		envelopeFields("secret-warn-key", func(p map[string]any) {
-			p["moderationText"] = "has SECRET_WARN_TERM_XYZ"
-		}))
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("warn send = %d %s", response.StatusCode, payload)
-	}
-	latest := e.warningByMatchedTerm(t, "alice", "secret warn term xyz")
-	if latest["matchedTerm"] != "secret warn term xyz" || latest["source"] != "sensitive_word" {
-		t.Fatalf("latest warning = %v", latest)
-	}
-
 	ban := e.banUser(t, "alice", 3600, func(p map[string]any) {
 		p["reason"] = "SECRET_BAN_REASON_XYZ"
 	})
@@ -1419,33 +1358,220 @@ func TestModerationPrivacyLoggingAndAdminOnlyContext(t *testing.T) {
 		t.Fatalf("ban = %v", ban)
 	}
 
-	// The user status response must not leak the matched term or automatic
-	// warning reason; manual warning reason remains visible by design.
+	// No automatic warning was created for the blocked attempt; only the
+	// manual warning remains, with its admin-entered reason by design.
 	response, payload = e.capability(t, http.MethodGet,
 		"/message/api/v1/moderation/status", e.signModeration("alice", "status"), nil)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d %s", response.StatusCode, payload)
 	}
-	for _, forbidden := range []string{"SECRET_BLOCK_TERM", "SECRET_WARN_TERM_XYZ"} {
-		if strings.Contains(string(payload), forbidden) {
-			t.Fatalf("status leaked %q: %s", forbidden, payload)
-		}
+	if strings.Contains(string(payload), "SECRET_BLOCK_TERM") {
+		t.Fatalf("status leaked block term: %s", payload)
 	}
 
 	// Logs remain free of content, lexicon terms, and reasons.
 	logOutput := logs.String()
 	for _, forbidden := range []string{
-		"SECRET_BLOCK_TERM", "SECRET_WARN_TERM_XYZ", "SECRET_REASON_XYZ", "SECRET_BAN_REASON_XYZ",
+		"SECRET_BLOCK_TERM", "SECRET_REASON_XYZ", "SECRET_BAN_REASON_XYZ",
 		"SECRET_BLOCK", "secretblockkey",
 	} {
 		if strings.Contains(logOutput, forbidden) {
 			t.Fatalf("log leaked %q:\n%s", forbidden, logOutput)
 		}
 	}
-	// Admin detail still exposes the matched term.
+	// Admin detail exposes manual warning history but no removed automatic
+	// context fields.
 	detail := e.moderationDetail(t, "alice")
-	if !strings.Contains(string(mustJSON(detail)), "secret warn term xyz") {
-		t.Fatalf("admin detail missing matched term: %s", mustJSON(detail))
+	detailJSON := string(mustJSON(detail))
+	if !strings.Contains(detailJSON, "SECRET_REASON_XYZ") {
+		t.Fatalf("admin detail missing manual warning: %s", detailJSON)
+	}
+	for _, forbidden := range []string{"matchedTerm", "source", "messageId"} {
+		if strings.Contains(detailJSON, forbidden) {
+			t.Fatalf("admin detail exposes removed field %q: %s", forbidden, detailJSON)
+		}
+	}
+}
+
+func TestModerationDirectoryHTTP(t *testing.T) {
+	e := newGroupEnv(t)
+	path := "/message/api/v1/admin/moderation/directory"
+
+	// Service-token gate, method, and query strictness.
+	response, payload := e.anonymous(t, http.MethodPost, path, []byte(`{}`))
+	wantError(t, response, payload, 401, "unauthorized")
+	response, payload = e.capability(t, http.MethodPost, path, e.signSend("alice", 10), []byte(`{}`))
+	wantError(t, response, payload, 401, "unauthorized")
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		response, payload = e.service(t, method, path, nil)
+		wantError(t, response, payload, 404, "not_found")
+	}
+	response, payload = e.service(t, http.MethodPost, path+"?x=1", []byte(`{}`))
+	wantError(t, response, payload, 400, "invalid_request")
+
+	// Strict field validation.
+	for _, tc := range []struct {
+		name string
+		body string
+		code string
+	}{
+		{"array body", `[]`, "invalid_json_body"},
+		{"malformed", `{`, "invalid_json_body"},
+		{"duplicate key", `{"limit":20,"limit":20}`, "invalid_request"},
+		{"unknown field", `{"extra":1}`, "invalid_request"},
+		{"null authSubs", `{"authSubs":null}`, "invalid_request"},
+		{"string authSubs", `{"authSubs":"alice"}`, "invalid_request"},
+		{"duplicate authSubs", `{"authSubs":["alice","alice"]}`, "invalid_request"},
+		{"bad authSub", `{"authSubs":["bad sub"]}`, "invalid_request"},
+		{"limit zero", `{"limit":0}`, "invalid_request"},
+		{"limit high", `{"limit":101}`, "invalid_request"},
+		{"limit fraction", `{"limit":1.5}`, "invalid_request"},
+		{"limit string", `{"limit":"20"}`, "invalid_request"},
+		{"limit null", `{"limit":null}`, "invalid_request"},
+		{"offset negative", `{"offset":-1}`, "invalid_request"},
+		{"offset high", `{"offset":1000001}`, "invalid_request"},
+		{"offset string", `{"offset":"0"}`, "invalid_request"},
+		{"ban status", `{"banStatus":"expired"}`, "invalid_request"},
+		{"ban status null", `{"banStatus":null}`, "invalid_request"},
+		{"warning status", `{"warningStatus":"revoked"}`, "invalid_request"},
+		{"min warnings negative", `{"minWarnings":-1}`, "invalid_request"},
+		{"min warnings high", `{"minWarnings":1000001}`, "invalid_request"},
+		{"sort", `{"sort":"lexicon"}`, "invalid_request"},
+		{"direction", `{"direction":"sideways"}`, "invalid_request"},
+	} {
+		response, payload = e.service(t, http.MethodPost, path, []byte(tc.body))
+		if response.StatusCode != 400 {
+			t.Fatalf("%s: status = %d body=%s", tc.name, response.StatusCode, payload)
+		}
+		wantError(t, response, payload, 400, tc.code)
+	}
+	manySubs := make([]string, 101)
+	for i := range manySubs {
+		manySubs[i] = "user-" + strings.Repeat("x", i+1)
+	}
+	response, payload = e.service(t, http.MethodPost, path, mustJSON(map[string]any{"authSubs": manySubs}))
+	wantError(t, response, payload, 400, "invalid_request")
+
+	// Empty directory envelope defaults.
+	response, payload = e.service(t, http.MethodPost, path, []byte(`{}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("empty directory = %d %s", response.StatusCode, payload)
+	}
+	empty := decodeJSON(t, payload)
+	wantKeys(t, "empty directory", empty, "users", "total", "limit", "offset")
+	if empty["total"] != float64(0) || empty["limit"] != float64(20) || empty["offset"] != float64(0) ||
+		len(empty["users"].([]any)) != 0 {
+		t.Fatalf("empty directory = %s", payload)
+	}
+
+	// Seed two moderated users at distinct timestamps.
+	aliceWarnTime := e.clock.Unix()
+	e.createManualWarning(t, "alice", "SECRET_WARNING_REASON")
+	e.clock = e.clock.Add(10 * time.Second)
+	bobWarnTime := e.clock.Unix()
+	e.createManualWarning(t, "bob", "Bob advisory")
+	e.clock = e.clock.Add(10 * time.Second)
+	aliceBanTime := e.clock.Unix()
+	e.banUser(t, "alice", 3600, func(p map[string]any) {
+		p["reason"] = "Spam wave"
+		p["actorAuthSub"] = "root"
+	})
+	aliceBannedUntil := aliceBanTime + 3600
+
+	response, payload = e.service(t, http.MethodPost, path, []byte(`{}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("directory = %d %s", response.StatusCode, payload)
+	}
+	directory := decodeJSON(t, payload)
+	wantKeys(t, "directory", directory, "users", "total", "limit", "offset")
+	if directory["total"] != float64(2) || directory["limit"] != float64(20) ||
+		directory["offset"] != float64(0) {
+		t.Fatalf("directory envelope = %s", payload)
+	}
+	users := directory["users"].([]any)
+	if len(users) != 2 {
+		t.Fatalf("directory users = %s", payload)
+	}
+	userKeys := []string{"authSub", "activeBan", "unacknowledgedWarnings", "totalWarnings", "lastWarningAt", "lastBannedAt"}
+	firstUser := users[0].(map[string]any)
+	wantKeys(t, "directory user", firstUser, userKeys...)
+	if firstUser["authSub"] != "bob" || firstUser["activeBan"] != nil ||
+		firstUser["unacknowledgedWarnings"] != float64(1) || firstUser["totalWarnings"] != float64(1) ||
+		firstUser["lastWarningAt"] != float64(bobWarnTime) || firstUser["lastBannedAt"] != nil {
+		t.Fatalf("bob directory row = %v", firstUser)
+	}
+	secondUser := users[1].(map[string]any)
+	wantKeys(t, "directory user", secondUser, userKeys...)
+	if secondUser["authSub"] != "alice" || secondUser["unacknowledgedWarnings"] != float64(1) ||
+		secondUser["totalWarnings"] != float64(1) ||
+		secondUser["lastWarningAt"] != float64(aliceWarnTime) ||
+		secondUser["lastBannedAt"] != float64(aliceBanTime) {
+		t.Fatalf("alice directory row = %v", secondUser)
+	}
+	activeBan := secondUser["activeBan"].(map[string]any)
+	wantKeys(t, "directory active ban", activeBan, "bannedUntil", "reason", "issuedBy", "issuedAt", "updatedAt")
+	if activeBan["bannedUntil"] != float64(aliceBannedUntil) || activeBan["reason"] != "Spam wave" ||
+		activeBan["issuedBy"] != "admin:root" || activeBan["issuedAt"] != float64(aliceBanTime) {
+		t.Fatalf("directory active ban = %v", activeBan)
+	}
+	if strings.Contains(string(payload), "SECRET_WARNING_REASON") {
+		t.Fatalf("directory leaked warning reason: %s", payload)
+	}
+
+	// authSubs, filters, sorting, and pagination.
+	response, payload = e.service(t, http.MethodPost, path, []byte(`{"authSubs":[]}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("empty authSubs = %d %s", response.StatusCode, payload)
+	}
+	emptySubs := decodeJSON(t, payload)
+	if emptySubs["total"] != float64(0) || len(emptySubs["users"].([]any)) != 0 ||
+		emptySubs["limit"] != float64(20) || emptySubs["offset"] != float64(0) {
+		t.Fatalf("empty authSubs = %s", payload)
+	}
+	response, payload = e.service(t, http.MethodPost, path, []byte(`{"authSubs":["alice"]}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("authSubs filter = %d %s", response.StatusCode, payload)
+	}
+	filtered := decodeJSON(t, payload)
+	if filtered["total"] != float64(1) || filtered["users"].([]any)[0].(map[string]any)["authSub"] != "alice" {
+		t.Fatalf("authSubs filter = %s", payload)
+	}
+	response, payload = e.service(t, http.MethodPost, path,
+		[]byte(`{"banStatus":"active","warningStatus":"active","minWarnings":1,"sort":"ban_expiry","direction":"desc"}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("combined directory filters = %d %s", response.StatusCode, payload)
+	}
+	combined := decodeJSON(t, payload)
+	if combined["total"] != float64(1) || combined["users"].([]any)[0].(map[string]any)["authSub"] != "alice" {
+		t.Fatalf("combined directory filters = %s", payload)
+	}
+	response, payload = e.service(t, http.MethodPost, path, []byte(`{"banStatus":"none"}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("banStatus none = %d %s", response.StatusCode, payload)
+	}
+	noBan := decodeJSON(t, payload)
+	if noBan["total"] != float64(1) || noBan["users"].([]any)[0].(map[string]any)["authSub"] != "bob" {
+		t.Fatalf("banStatus none = %s", payload)
+	}
+	response, payload = e.service(t, http.MethodPost, path,
+		[]byte(`{"warningStatus":"none","limit":1,"offset":0,"sort":"last_ban","direction":"asc"}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("warningStatus none = %d %s", response.StatusCode, payload)
+	}
+	noWarning := decodeJSON(t, payload)
+	if noWarning["total"] != float64(0) || len(noWarning["users"].([]any)) != 0 ||
+		noWarning["limit"] != float64(1) || noWarning["offset"] != float64(0) {
+		t.Fatalf("warningStatus none = %s", payload)
+	}
+	response, payload = e.service(t, http.MethodPost, path, []byte(`{"limit":1,"offset":1}`))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("directory pagination = %d %s", response.StatusCode, payload)
+	}
+	paged := decodeJSON(t, payload)
+	if paged["total"] != float64(2) || paged["limit"] != float64(1) || paged["offset"] != float64(1) ||
+		len(paged["users"].([]any)) != 1 ||
+		paged["users"].([]any)[0].(map[string]any)["authSub"] != "alice" {
+		t.Fatalf("directory pagination = %s", payload)
 	}
 }
 

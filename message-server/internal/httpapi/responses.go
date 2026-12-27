@@ -243,15 +243,10 @@ type moderationStatusResponse struct {
 	Warnings  []moderationUserWarningResponse `json:"warnings"`
 }
 
-type lexiconTermResponse struct {
-	Term   string `json:"term"`
-	Action string `json:"action"`
-}
-
 type lexiconResponse struct {
-	Revision  int                   `json:"revision"`
-	UpdatedAt int64                 `json:"updatedAt"`
-	Terms     []lexiconTermResponse `json:"terms"`
+	Revision  int      `json:"revision"`
+	UpdatedAt int64    `json:"updatedAt"`
+	Terms     []string `json:"terms"`
 }
 
 type moderationAdminBanResponse struct {
@@ -265,9 +260,6 @@ type moderationAdminBanResponse struct {
 type moderationAdminWarningResponse struct {
 	ID             string  `json:"id"`
 	Reason         string  `json:"reason"`
-	Source         string  `json:"source"`
-	MatchedTerm    *string `json:"matchedTerm,omitempty"`
-	MessageID      *string `json:"messageId,omitempty"`
 	IssuedBy       string  `json:"issuedBy"`
 	CreatedAt      int64   `json:"createdAt"`
 	AcknowledgedAt *int64  `json:"acknowledgedAt,omitempty"`
@@ -298,6 +290,22 @@ type moderationUserSummaryResponse struct {
 
 type moderationSummariesResponse struct {
 	Users []moderationUserSummaryResponse `json:"users"`
+}
+
+type moderationDirectoryUserResponse struct {
+	AuthSub                string                      `json:"authSub"`
+	ActiveBan              *moderationAdminBanResponse `json:"activeBan"`
+	UnacknowledgedWarnings int                         `json:"unacknowledgedWarnings"`
+	TotalWarnings          int                         `json:"totalWarnings"`
+	LastWarningAt          *int64                      `json:"lastWarningAt"`
+	LastBannedAt           *int64                      `json:"lastBannedAt"`
+}
+
+type moderationDirectoryResponse struct {
+	Users  []moderationDirectoryUserResponse `json:"users"`
+	Total  int                               `json:"total"`
+	Limit  int                               `json:"limit"`
+	Offset int                               `json:"offset"`
 }
 
 type moderationWarningEnvelope struct {

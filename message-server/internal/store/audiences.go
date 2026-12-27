@@ -497,8 +497,7 @@ func (s *Store) SendAudienceMessage(ctx context.Context, input AudienceMessageIn
 	if err := checkFanoutAdmission(ctx, tx, input.SenderPrincipal, target, input.Limits); err != nil {
 		return nil, err
 	}
-	verdict, err := s.evaluateModeration(messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName))
-	if err != nil {
+	if err := s.evaluateModeration(messageModerationSegments(input.ModerationText, input.Content.SenderDisplayName)); err != nil {
 		return nil, err
 	}
 	res, err := tx.ExecContext(ctx,
@@ -530,9 +529,6 @@ func (s *Store) SendAudienceMessage(ctx context.Context, input AudienceMessageIn
 		return nil, err
 	}
 	if err := insertAudienceFanoutJob(ctx, tx, messageID, audience.ID, now); err != nil {
-		return nil, err
-	}
-	if err := insertWarningForVerdictTx(ctx, tx, input.SenderAuthSub, verdict, &messageID, now); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
