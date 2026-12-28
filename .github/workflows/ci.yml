@@ -12,7 +12,7 @@ jobs:
   shellcheck:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Verify stage script contract
         run: |
           test -x scripts/setup-host.sh
@@ -23,7 +23,7 @@ jobs:
   library-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Test health wait helper
         run: bash scripts/tests/health_test.sh
       - name: Test env helpers
@@ -38,7 +38,7 @@ jobs:
   images:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Build Node/TypeScript base
         run: docker build -t local/web-deploy-ts-base:latest -f Dockerfile.ts-base .
       - name: Build Go service base
@@ -78,8 +78,8 @@ jobs:
       message: ${{ steps.filter.outputs.message }}
       authkit: ${{ steps.filter.outputs.authkit }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@v7.0.1
+      - uses: dorny/paths-filter@v4.0.3
         id: filter
         with:
           filters: |
@@ -111,8 +111,8 @@ jobs:
       run:
         working-directory: go-authkit
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
           cache: false
@@ -134,8 +134,8 @@ jobs:
       run:
         working-directory: media-server
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
           cache-dependency-path: media-server/go.sum
@@ -161,8 +161,8 @@ jobs:
       run:
         working-directory: auth-server
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
           cache-dependency-path: auth-server/go.sum
@@ -184,8 +184,8 @@ jobs:
       run:
         working-directory: message-server
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
           cache-dependency-path: message-server/go.sum
@@ -208,8 +208,8 @@ jobs:
       run:
         working-directory: speech-server
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
           cache-dependency-path: speech-server/go.sum
@@ -217,7 +217,7 @@ jobs:
       # libraries through its Go module.
       - run: sudo apt-get update && sudo apt-get install -y libopus-dev
       - name: Cache pinned models
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: speech-server/models
           key: speech-models-${{ hashFiles('speech-server/models.lock') }}
