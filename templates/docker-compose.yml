@@ -285,8 +285,8 @@ services:
       <<: *deployment-labels
       com.web-deploy-env.role: "speech"
     volumes:
-      # Configuration only: settings and phrase profiles. No audio,
-      # transcripts, or TTS output are ever written here.
+      # Configuration only: settings, phrase profiles, and schema init
+      # metadata. No audio, transcripts, or TTS output are ever written here.
       - ${HOST_SPEECH_DATA_DIR:-./data/speech}:/app/data/speech
     env_file:
       - .env.speech

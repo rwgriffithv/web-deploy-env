@@ -146,7 +146,7 @@ Only `ready` derivative rows own files; `pending`, `running`, and `failed` rows 
 - Local-disk storage is the design. An S3-compatible backend behind the storage interface (Garage, SeaweedFS, R2, …) is a possible future option, deliberately not chosen today — neither promised nor planned; revisit only if a deployment needs off-host media storage (see `TODO.md`).
 - Identical bytes deduplicate to one **blob** (`originals/<sha256>.<ext>`), and share one derivative set/rows, while every upload records its own **asset** row. Visibility and lifecycle belong to the asset, so the same bytes can be referenced both publicly and privately.
 - Files are immutable once written, so public derivative reads are served with `Cache-Control: public, max-age=31536000, immutable`.
-- Every service database (`prod.db`, `media.db`, `auth.db`, `speech.db`) is backed up consistently by `backup.sh` using `sqlite3 .backup`.
+- Every service database (`prod.db`, `media.db`, `auth.db`, `speech.db`, `message.db`) is backed up consistently by `backup.sh` using `sqlite3 .backup` (see [Backup and Restore](backup-restore.md)).
 
 ## Configuration
 

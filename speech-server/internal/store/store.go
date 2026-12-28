@@ -1,6 +1,7 @@
 // Package store owns the speech SQLite schema and every query. The database is
-// configuration only: settings and phrase profiles. It never stores audio,
-// transcripts, TTS input text, sessions, or users.
+// configuration only: settings, phrase profiles, and single-row schema
+// initialization metadata. It never stores audio, transcripts, TTS input text,
+// sessions, or users.
 package store
 
 import (

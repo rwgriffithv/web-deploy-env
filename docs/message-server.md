@@ -322,11 +322,12 @@ from hashes; service sends reject it. Unknown content fields are rejected.
 The service validates the outer envelope only: canonical unpadded base64url
 characters, encoded length 1–174,763, and decoded length ≤131,072 bytes via
 canonical decoding (padding/whitespace/non-zero trailing bits reject). It never
-decodes the inner JSON or enforces inner payload fields. `/service/messages`,
-audience sends, and group-less root threads accept only `plaintext` (E2EE
-rejects with `400 content_protection_unsupported`); admin broadcasts are
-plaintext. Every group/thread send must match its group's or derived thread's
-protection, else `409 content_protection_mismatch`. Protection is immutable.
+decodes the inner JSON or enforces inner payload fields. `/service/messages`
+and audience sends accept only `plaintext`, and admin broadcasts are plaintext;
+group-less root threads accept explicit `managed`/`plaintext` matching the root
+and reject E2EE with `400 content_protection_unsupported`. Every group/thread
+send must match its group's or derived thread's protection, else
+`409 content_protection_mismatch`. Protection is immutable.
 
 The parent app's codec owns the structured payload inside the opaque envelope
 and uses canonical wire names `kind`, `subject`, `body`, optional `data`,
@@ -601,8 +602,8 @@ only by changing the key, which invalidates all outstanding cursors as
   acknowledged/revoked moderation warnings plus moderation audit events older
   than `moderation_history_retention_days` (active warnings, expired/active
   bans, and the lexicon are preserved). Soft-delete of a group keeps its
-  message history; hard cleanup/purge removes associated content/wraps in the
-  parent app as documented in the parent schema. GC results include
+  message history; GC hard-purges a soft-deleted group row only after its
+  messages, threads, and audiences are gone. GC results include
   `moderationWarningsPurged` and `moderationEventsPurged`. No content is
   written to logs.
 
@@ -611,13 +612,15 @@ only by changing the key, which invalidates all outstanding cursors as
 The parent app owns `message_crypto_identities`, `message_crypto_backups`,
 `message_crypto_group_wraps`, and `message_prepared_sends`; the message service
 never reads or writes those tables and its GC does not cascade across the
-service/app boundary. Soft-deleting a group or delivery keeps the app's wraps
-and message history; only parent hard-purge/message-reset cleanup removes
-wraps for that group, and auth/message resets remove all `auth_sub`-keyed app
-rows as part of the operator runbook. Orphaned wraps or prepared-send cache
-rows left by message/fan-out GC are cleaned by the parent lifecycle (prepared
-sends after expiry/retention, wraps on hard purge or reset), never by service
-GC.
+service/app boundary. Soft-deleting or hard-purging a group or delivery keeps
+the app's wraps and message history: the service returns no per-group purge
+signal to the parent, so wraps for removed groups remain inert rows until the
+operator resets/wipes the auth-sub-keyed app data (or removes them manually).
+Auth/message resets remove all `auth_sub`-keyed app rows as part of the
+operator runbook. Prepared-send cache rows are cleaned by the parent admin GC
+action, which calls `purgeExpiredPreparedSends()` after the service GC succeeds
+and deletes rows past their 31-day TTL plus 60-day post-expiry grace; the
+service GC never touches them.
 
 ## Settings and retention
 
@@ -641,8 +644,9 @@ email delivery, and group/audience/fan-out admission.
 
 Settings require the service token (`MESSAGE_API_TOKEN`), are validated as
 integers against each definition's min/max (`invalid_setting` for
-unknown/invalid values, including fractional numbers and strings), and are
-updateable only through the admin API. Rate limits key on the verified
+unknown/invalid values, including fractional numbers and non-numeric or
+fractional strings; integer numeric strings are accepted), and are updateable
+only through the admin API. Rate limits key on the verified
 principal (`user:<auth_sub>` or `service:<source_app>`), never client IP;
 verification resend cooldown uses auth_sub.
 
@@ -681,8 +685,9 @@ verification resend cooldown uses auth_sub.
   where the caller is recipient, keeps caller-created wraps for others, blocks
   repairing wraps into groups predating the caller's current identity, and does
   not revoke old keys. The service treats wraps as opaque app data and keeps
-  group history; the reset caller needs a new group. Soft-deleted groups retain
-  app wraps until hard purge/message reset.
+  group history; the reset caller needs a new group. Soft-deleted and
+  hard-purged groups retain app wraps until auth-sub-keyed app data wipe or
+  manual cleanup; the service has no per-group app-wrap cleanup hook.
 - The service has no content key, no message decryption, no admin escrow, and
   no key rotation for managed/E2EE content. Plaintext envelopes remain readable
   by anyone with DB/app access and are used only where appropriate (public

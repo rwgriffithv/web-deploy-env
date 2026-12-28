@@ -160,7 +160,7 @@ parent-project/
 │   │   ├── db/             # Auth accounts SQLite database
 │   │   └── keys/           # Ed25519 signing keys (0700 directory, 0600 files)
 │   ├── speech/             # HOST_SPEECH_DATA_DIR: speech volume (./data/speech:/app/data/speech)
-│   │   └── db/             # Speech settings and phrase-profile config SQLite database
+│   │   └── db/             # Speech settings, phrase-profile, and schema-metadata SQLite database
 │   └── message/            # HOST_MESSAGE_DATA_DIR: message volume (./data/message:/app/data/message)
 │       └── db/             # Messages, deliveries, addresses, and email-job SQLite database
 ├── backups/                # Backup snapshots (outside Docker volume)
@@ -203,7 +203,9 @@ In short: `CF-Connecting-IP` is the only trusted edge header; `X-Forwarded-For` 
 
 ### Health Checks
 
-Each service has a Docker health check configured in `docker-compose.yml`:
+Each long-running service except the Cloudflare Tunnel has a Docker health
+check configured in `docker-compose.yml` (the one-shot `seed` job has none; the
+deploy script waits for it to exit successfully instead):
 
 - Caddy exposes `/healthz` **only on localhost inside the Caddy container** for Docker healthchecks.
 - The public `{$DOMAIN}` site block explicitly returns 404 for `/healthz` to avoid exposing internal health endpoints via Cloudflare Tunnel.
@@ -217,6 +219,7 @@ Each service has a Docker health check configured in `docker-compose.yml`:
 | **speech** | Binary check: `/app/server healthcheck` → probes the configured `SPEECH_PORT` (default 8083) | 30s | 3 | 90s |
 | **message** | Binary check: `/app/server healthcheck` → probes the configured `MESSAGE_PORT` (default 8084) | 30s | 3 | 15s |
 | **caddy** | `wget --spider http://localhost:80/healthz` (Caddy local health endpoint) | 30s | 3 | 10s |
+| **tunnel** | None — the deploy script requires the container to be `running` | — | — | — |
 
 Check health status at any time (these commands require `DEPLOYMENT_NAME` in
 `.env`; run `./deploy.sh` first — see [Deployment identity](docs/deployment-identity.md#direct-compose-commands)):

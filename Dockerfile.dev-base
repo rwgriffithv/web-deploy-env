@@ -1,7 +1,7 @@
 # Development/toolchain base for parent-project devcontainers and for building
 # the Go backend services this toolkit ships. It is never a runtime base:
 # deployment runs on web-deploy-ts-base (app) or web-deploy-go-base (Go
-# services). The media service uses this image as its cgo builder.
+# services). The media and speech services use this image as their cgo builder.
 #
 # The image name is fixed (web-deploy-dev-base:latest) and registry-relative;
 # IMAGE_REGISTRY relocates it. Consumers that need a different base own it.

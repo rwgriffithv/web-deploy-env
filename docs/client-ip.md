@@ -55,7 +55,7 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 
 | Service | Exposure | Resolution (source) | Consequence |
 |---|---|---|---|
-| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only for identity, validates it as an IP, and asserts it as `X-Client-IP` for auth session login and password-reset confirmation (`src/lib/auth.ts` `forwardedClientIp`); reads `X-Forwarded-Host`/`Host` only for the same-origin CSRF check; private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
+| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only for identity, validates it as an IP, and asserts it as `X-Client-IP` on auth session login (`POST /sessions`), verification token confirmation (`POST /admin/account-tokens/confirm`), and self-service display-name updates (`PATCH /me`) (`src/lib/auth.ts` `forwardedClientIp`); reads `X-Forwarded-Host`/`Host` only for the same-origin CSRF check; private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
 | **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
 | **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
 | **speech** | edge-facing | `CF-Connecting-IP`, then socket; forwarded header only from a private peer, validated (`speech-server/internal/httpapi/client_ip.go` `ClientIP`) | edge per-IP flood buckets for client assets, recognition, and synthesis keyed by class plus resolved IP; never trusts `X-Client-IP` or `X-Forwarded-For`; capability/session identity remains the authorization authority (`speech-server/internal/httpapi/synthesis_limits.go`, `speech-server/internal/session`) |
@@ -76,16 +76,18 @@ The principled minimum set today:
 | Auth endpoint | Forward? | Why |
 |---|---|---|
 | `POST /sessions` (login) | **Always** | Always browser-originated; limits password guessing per source. |
-| `POST /password-reset/confirm` | **When an app proxies it for a browser** | Per-IP limited; the starter's reset flow proxies it. |
+| `POST /admin/account-tokens/confirm` | **When an app proxies it for a browser** | Per-IP token-confirmation limit; the starter's `/verify` flow proxies it. |
+| `PATCH /me` | **When an app proxies it for a browser** | Per-IP account-mutation limit; the starter's display-name form proxies it. |
+| `POST /password-reset/confirm` | **When an app proxies it for a browser** | Per-IP token-confirmation limit; not exercised by the starter. |
+| `POST /change-password` | **When an app proxies it for a browser** | Per-IP password-change limit; not exercised by the starter. |
 
 Not required:
 
-- bearer-authenticated calls (`/sessions/current`, `/me`, `/change-password`, session list/revoke) — the session token identifies the caller;
-- `DELETE /sessions/current` (logout) — not per-IP limited;
-- management/admin calls with the service token — the caller acts on another account, so the end-user IP is not the caller's identity.
+- calls without a per-IP limit (`GET /sessions/current`, `GET /me`, session list/revoke, `DELETE /sessions/current` logout) — the session token identifies the caller;
+- management/admin calls with the service token that act on another account — the end-user IP is not the caller's identity, except browser-proxied token confirmation listed above;
 - `POST /capabilities` and introspection — service-client or session bearer credentials; mint limits are per client/purpose.
 
-This table is the requirement set, not a description of the demo app: the demo forwards for the paths it proxies and may not exercise the others. The auth server records the asserted IP in audit metadata when present; other calls audit the calling container's address.
+This table is the requirement set, not a description of the starter: the starter forwards the client IP for login, verification confirmation, and display-name updates; it does not proxy password-reset confirmation or change-password. The auth server records the asserted IP in audit metadata when present; other calls audit the calling container's address.
 
 ## Operationally
 

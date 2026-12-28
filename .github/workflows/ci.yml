@@ -49,6 +49,14 @@ jobs:
         run: docker build -t local/media:trixie-ci -f media-server/Dockerfile .
       - name: Build speech release image
         run: docker build -t local/speech:trixie-ci -f speech-server/Dockerfile .
+      - name: Build static Go service images
+        run: |
+          for service in auth-server message-server; do
+            docker build -t "local/${service}:trixie-ci" \
+              --build-arg IMAGE_REGISTRY=local \
+              --build-arg SERVICE_DIR="${service}" \
+              -f templates/Dockerfile.go-service .
+          done
       - name: Verify the Node runtime in the bases
         run: |
           node_version="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' Dockerfile.ts-base)"

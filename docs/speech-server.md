@@ -447,9 +447,10 @@ subprotocol parsing remains speech-owned. See [go-authkit.md](go-authkit.md).
 | `GET`, `PUT`, `DELETE` | `/speech/api/v1/phrase-profiles/{id}` |
 
 Settings are typed (`int`/`float`) with code-defined ranges and defaults.
-Unknown keys, wrong types, out-of-range values, and cross-field violations
-return `400` and apply nothing. The response includes effective `settings` and
-`definitions`.
+Unknown keys, non-numeric or wrong-typed values, fractional values for `int`
+settings, out-of-range values, and cross-field violations return `400` and
+apply nothing. JSON numbers and numeric strings are accepted. The response
+includes effective `settings` and `definitions`.
 
 The management API is for backend administration only. There is no admin UI in
 the speech service, and the browser never receives the token.
@@ -563,8 +564,10 @@ Runtime configuration is environment-only and split by ownership:
 - Compose supplies the shared `PUBLIC_ORIGIN`, backend auth URL, data paths,
   and the database path.
 
-The database at `SPEECH_DB_PATH` stores settings and phrase profiles only. It
-contains no audio, transcripts, TTS input text, sessions, or users. Speech
+The database at `SPEECH_DB_PATH` stores settings, phrase profiles, and a
+single-row `schema_meta` table recording schema initialization and the one-time
+seed gate. It contains no audio, transcripts, TTS input text, sessions, or
+users. Speech
 counters are in memory and reset on restart. `SPEECH_DB_PATH` must be inside
 `SPEECH_DATA_DIR`; the data directory is writable only for the config volume.
 Service startup sets process umask `007` before opening storage; the database

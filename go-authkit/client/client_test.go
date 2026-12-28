@@ -38,6 +38,7 @@ func TestGetConfigRejectsBadIssuer(t *testing.T) {
 		"path":       "https://auth.example/path",
 		"query":      "https://auth.example?x=1",
 		"fragment":   "https://auth.example#x",
+		"userinfo":   "https://user:secret@auth.example",
 		"bad scheme": "ftp://auth.example",
 	} {
 		t.Run(name, func(t *testing.T) {
