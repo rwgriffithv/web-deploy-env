@@ -3,7 +3,7 @@ module github.com/rwgriffithv/web-deploy-env/speech-server
 go 1.27.5
 
 require (
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/csukuangfj/piper-phonemize-go-linux v1.5.2
 	github.com/k2-fsa/sherpa-onnx-go/v2 v2.0.4
 	github.com/rwgriffithv/web-deploy-env/go-authkit v0.0.0

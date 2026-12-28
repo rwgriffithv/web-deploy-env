@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/rwgriffithv/web-deploy-env/go-authkit v0.0.0
-	golang.org/x/text v0.44.0
+	golang.org/x/text v0.45.0
 	modernc.org/sqlite v1.64.0
 )
 
