@@ -1,7 +1,7 @@
 # Node/TypeScript app runtime base: Node 26 on Debian 13 (trixie), slim, with
 # UID/GID 1000 `developer`. Built by bootstrap.sh; the app image and the
 # development base inherit from it.
-ARG NODE_VERSION=26.15.0
+ARG NODE_VERSION=26.15.1
 FROM node:${NODE_VERSION}-trixie-slim
 
 # Prevent unnecessary npm noise
