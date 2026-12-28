@@ -4,7 +4,7 @@
 # app image: Go services need no Node runtime. Auth and message ship static
 # binaries; media and speech add their native runtime libraries in their own
 # images.
-FROM debian:trixie-20261123-slim
+FROM debian:trixie-20261218-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
