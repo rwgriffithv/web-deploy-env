@@ -417,7 +417,7 @@ services:
 
   # The Cloudflare Tunnel
   tunnel:
-    image: cloudflare/cloudflared:2026.12.0
+    image: cloudflare/cloudflared:2026.12.2
     restart: unless-stopped
     mem_limit: "${TUNNEL_MEM_LIMIT:-256m}"
     cpus: "${TUNNEL_CPUS:-0.5}"

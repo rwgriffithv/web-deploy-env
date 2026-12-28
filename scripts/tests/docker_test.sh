@@ -31,7 +31,7 @@ services:
   caddy:
     image: caddy:2.11.9-alpine
   tunnel:
-    image: "cloudflare/cloudflared:2026.12.0"
+    image: "cloudflare/cloudflared:2026.12.2"
   local:
     image: 'local/app:latest'
   built:
@@ -40,7 +40,7 @@ services:
     image: caddy:2.11.9-alpine
 YAML
 
-expected=$'caddy:2.11.9-alpine\ncloudflare/cloudflared:2026.12.0\nlocal/app:latest'
+expected=$'caddy:2.11.9-alpine\ncloudflare/cloudflared:2026.12.2\nlocal/app:latest'
 actual="$(compose_literal_images "$compose_file")"
 [[ "$actual" == "$expected" ]] ||
     fail_test "unexpected literal images: ${actual}"
