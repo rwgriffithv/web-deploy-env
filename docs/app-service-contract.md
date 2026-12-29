@@ -13,7 +13,7 @@ The root `Dockerfile` must define two build targets:
 | Target | Purpose | Requirements |
 | --- | --- | --- |
 | `prod` | Long-running app service image | Runs as UID/GID 1000 (`developer`); reads `APP_SERVER_PORT`; provides executable `/app/start` (long-running server), `/app/healthcheck` (exits 0 when healthy), and `/app/seed` (one-shot Tier 3 initialization, or omit the `seed` service when the app has no seed); defines no wrapper `ENTRYPOINT` that conflicts with Compose invocation. |
-| `caddy` | Edge proxy image | Built from the pinned Caddy base (`CADDY_IMAGE`, default `caddy:2.11.9-alpine`); may bake built static assets (for example `/srv/app`); includes no application runtime such as Node or Go. |
+| `caddy` | Edge proxy image | Built from the pinned Caddy base (`CADDY_IMAGE`; defaults and comments are owned by [`templates/.env.example`](../templates/.env.example)); may bake built static assets (for example `/srv/app`); includes no application runtime such as Node or Go. |
 
 A runtime image must not require a toolchain it does not use. For example, a
 Go app-server `prod` image must not contain Node; a static SPA `caddy` image
@@ -34,13 +34,13 @@ The toolkit-owned `.env` keys and defaults are documented in
 [`templates/.env.example`](../templates/.env.example). The app contract keys
 are:
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `APP_SERVER_PORT` | `3000` | Listening port passed to `app`/`caddy`; Caddy proxies to `app:${APP_SERVER_PORT}`. No `PORT`/`APP_PORT` aliases exist. |
-| `APP_DEV_BASE_IMAGE` | `web-deploy-ts-base:latest` | Registry-relative build-stage base (parent Dockerfile consumes it). |
-| `APP_PROD_BASE_IMAGE` | `web-deploy-go-base:latest` | Registry-relative `prod` runtime base. A Node/Next parent using `templates/Dockerfile.ts` must set `APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest` in `.env`. |
-| `GO_IMAGE` | `golang:1.27.5-trixie` | Full Go builder image reference passed to the app build. |
-| `CADDY_IMAGE` | `caddy:2.11.9-alpine` | Full Caddy base image reference passed to the caddy build. |
+| Key | Meaning |
+| --- | --- |
+| `APP_SERVER_PORT` | Listening port passed to `app`/`caddy`; Caddy proxies to `app:${APP_SERVER_PORT}`. No `PORT`/`APP_PORT` aliases exist. |
+| `APP_DEV_BASE_IMAGE` | Registry-relative build-stage base (parent Dockerfile consumes it). |
+| `APP_PROD_BASE_IMAGE` | Registry-relative `prod` runtime base. Compose's default targets the Go runtime base, so a Node/Next parent using `templates/Dockerfile.ts` must override it to the TypeScript base documented in [`templates/.env.example`](../templates/.env.example). |
+| `GO_IMAGE` | Full Go builder image reference passed to the app build. |
+| `CADDY_IMAGE` | Full Caddy base image reference passed to the caddy build. |
 
 Base image names are registry-relative only where noted; `IMAGE_REGISTRY`
 remains the single registry prefix for toolkit-relative images. Toolkit base
@@ -104,10 +104,11 @@ template or fully custom).
 | `templates/Dockerfile.vite-go` | Vue/Vite SPA + Go `server/` | `web-build`, `caddy` (dist at `/srv/app`), `server-build`, `prod` (Go runtime, `/app/server` + contract wrappers; no Node) |
 | `templates/Dockerfile.ts` | Node/Next.js | `build`, `caddy` (bare), `prod` (Node runtime + contract wrappers; `/app/seed` only when `dist/scripts/seed.js` exists) |
 
-`templates/Dockerfile.ts` retains a `web-deploy-ts-base` default for its
-`APP_PROD_BASE_IMAGE` ARG; because Compose supplies its own default
-(`web-deploy-go-base:latest`) to every app build, a Node parent must set
-`APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest` in `.env`.
+`templates/Dockerfile.ts` defaults its `APP_PROD_BASE_IMAGE` ARG to the
+TypeScript base, but Compose supplies its own default (the Go runtime base)
+to every app build; a Node/Next parent must therefore override
+`APP_PROD_BASE_IMAGE` in `.env` to the TypeScript base documented in
+[`templates/.env.example`](../templates/.env.example).
 
 ### Selection and Bootstrap
 
@@ -137,7 +138,8 @@ must:
 2. Commit a parent-owned `Caddyfile.app` that routes app traffic via
    `import app_proxy` (and any static/SPA policy).
 3. Set `APP_SERVER_PORT` (replacing `PORT`/`APP_PORT`) and, when using the Node
-   template, `APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest`.
+   template, override `APP_PROD_BASE_IMAGE` to the TypeScript base documented
+   in [`templates/.env.example`](../templates/.env.example).
 4. Keep the shared service set, networks, security options, and data paths
    unchanged.
 

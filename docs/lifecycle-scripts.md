@@ -136,7 +136,7 @@ also runs the shared library tests.
 
 - `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down}.sh`
 - `web-deploy-env/scripts/lib/*.sh` (see the library table above)
-- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test}.sh`
+- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test,template_test}.sh`
 - `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
 - `agent-dev-env/scripts/lib/paths.sh`
 - `setup.sh` (`--check`, stage contract)

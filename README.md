@@ -56,23 +56,23 @@ Seven long-running Docker services plus a one-shot seed job, connected over thre
               [backend network] (internal, no internet)
                     |
      ┌─────────┬─────────┬─────────┬─────────┬─────────┐
-     app (:3000)  media (:8081)  auth (:8082)  speech (:8083)  message (:8084) ──▶ [egress network]
+     app         media         auth         speech         message     ──▶ [egress network]
           |              |              |              |              |             (outbound SMTP only)
    SQLite (prod.db)  SQLite (media.db) + media files   SQLite (auth.db)  SQLite (speech.db)  SQLite (message.db)
 ```
 
 | Service | Image | Networks | Purpose |
 |---------|-------|----------|---------|
-| **tunnel** | `cloudflare/cloudflared:2026.12.2` | frontend only | Outbound-only connection to Cloudflare edge |
-| **caddy** | Build from `Dockerfile` target `caddy` (pinned `CADDY_IMAGE` base, default `caddy:2.11.9-alpine`) | frontend + backend | Security gateway — shared edge routes, reverse proxy, security headers, network isolation; imports parent-owned `Caddyfile.app` |
-| **app** | Build from `Dockerfile` target `prod` | backend only | Application server implementing the app-service contract (`/app/start`, `/app/healthcheck`, `/app/seed`) on `APP_SERVER_PORT` (default 3000); isolated from the internet |
+| **tunnel** | `cloudflare/cloudflared` (tag pinned in `templates/docker-compose.yml`) | frontend only | Outbound-only connection to Cloudflare edge |
+| **caddy** | Build from `Dockerfile` target `caddy` (pinned `CADDY_IMAGE` base; default in [`templates/.env.example`](templates/.env.example)) | frontend + backend | Security gateway — shared edge routes, reverse proxy, security headers, network isolation; imports parent-owned `Caddyfile.app` |
+| **app** | Build from `Dockerfile` target `prod` | backend only | Application server implementing the app-service contract (`/app/start`, `/app/healthcheck`, `/app/seed`) on `APP_SERVER_PORT`; isolated from the internet |
 | **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, tus uploads, capability-gated private reads |
 | **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
 | **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
 | **message** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=message-server` (Go) | backend + egress | Opaque-envelope inbox/outbox, durable groups/flat threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, recipient notification preferences, optional metadata-only notification email with double opt-in address verification, durable email job queue, and backend-only capability/service-token API; no Caddy route, no content key. `egress` carries outbound SMTP only and is not published |
 | **seed** | Same as `app` (one-shot, profile `seed`, entrypoint `/app/seed`) | backend only | First-party client registration, first-account initialization, media/speech/message capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after present backend services are healthy and before the app is (re)started (skipped when the service is absent from the Compose model) |
 
-The ports shown are defaults; each is configurable in `.env` (see [Configuration](#1-configuration)).
+Each service port is configurable in `.env`; defaults are owned by [`templates/.env.example`](templates/.env.example) (see [Configuration](#1-configuration)).
 
 The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the app, media, auth, speech, and message services have no inbound internet exposure, and only caddy can reach them (and message has no caddy route). The **egress** network is non-internal but private to `message`: it has no published ports and no other service joins it, giving only the message SMTP worker outbound access to Gmail SMTP while all other services remain without internet egress.
 
@@ -147,7 +147,8 @@ A typical project using this submodule looks like this:
 ```text
 parent-project/
 ├── .dockerignore           # Synced from submodule (reduces build context)
-├── Dockerfile              # Synced from submodule (multi-stage build)
+├── Dockerfile              # Parent-selected build (symlink to a toolkit template or custom file)
+├── Caddyfile.app           # Parent-owned app route policy imported by Caddyfile
 ├── data/                   # All service data (gitignored)
 │   ├── app/                # HOST_APP_DATA_DIR: app volume (./data/app:/app/data/app)
 │   │   └── sqlite/         # Web app SQLite database
@@ -185,7 +186,7 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 | Setting | Value |
 |---------|-------|
 | TLS | None — Cloudflare terminates TLS at the edge. Traffic arrives at Caddy over HTTP through the tunnel. |
-| App route policy | The shared `Caddyfile` owns the localhost health site, `@internal` boundary, media/speech/JWKS/auth/message blocks, security headers, and the `(app_proxy)` snippet (upstream `app:${APP_SERVER_PORT:-3000}` and CF header rules), then `import /etc/caddy/Caddyfile.app`. The parent-owned `Caddyfile.app` routes app paths (for example `/api/*`, `/assets/*`, and the SPA fallback) with `import app_proxy`. `/media/*` routes to `media:${MEDIA_PORT:-8081}` (see [docs/media-server.md](docs/media-server.md)); `/speech/*` routes to `speech:${SPEECH_PORT:-8083}` (see [docs/speech-server.md](docs/speech-server.md)); `/auth/*` and `/message/*` return 404 (backend-only; see [docs/message-server.md](docs/message-server.md)) |
+| App route policy | The shared `Caddyfile` owns the localhost health site, `@internal` boundary, media/speech/JWKS/auth/message blocks, security headers, and the `(app_proxy)` snippet (upstream `app:${APP_SERVER_PORT}` and CF header rules), then `import /etc/caddy/Caddyfile.app`. The parent-owned `Caddyfile.app` routes app paths (for example `/api/*`, `/assets/*`, and the SPA fallback) with `import app_proxy`. `/media/*` routes to `media:${MEDIA_PORT}` (see [docs/media-server.md](docs/media-server.md)); `/speech/*` routes to `speech:${SPEECH_PORT}` (see [docs/speech-server.md](docs/speech-server.md)); `/auth/*` and `/message/*` return 404 (backend-only; see [docs/message-server.md](docs/message-server.md)). Port defaults live in [`templates/.env.example`](templates/.env.example) |
 | Client IP forwarding | Preserves `CF-Connecting-IP`, strips `X-Client-IP` and `X-Forwarded-For` (see [docs/client-ip.md](docs/client-ip.md)) |
 | Compression | `gzip` (skipped for media and speech responses) |
 | HSTS | `max-age=31536000; includeSubDomains; preload` |
@@ -211,15 +212,18 @@ deploy script waits for it to exit successfully instead):
 - The public `{$DOMAIN}` site block explicitly returns 404 for `/healthz` to avoid exposing internal health endpoints via Cloudflare Tunnel.
 - The app `/api/health` endpoint is internal-only: Caddy returns 404 for it and the app publishes no host port. Keep it minimal (status only); use a separate authenticated endpoint for external monitoring.
 
-| Service | Test | Interval | Retries | Start Period |
-|---------|------|----------|---------|-------------|
-| **app** | Contract executable: `/app/healthcheck` → exits 0 when the app `/api/health` probe succeeds | 30s | 3 | 15s |
-| **media** | Binary check: `/app/server healthcheck` → probes the configured `MEDIA_PORT` (default 8081) | 30s | 3 | 15s |
-| **auth** | Binary check: `/app/server healthcheck` → probes the configured `AUTH_PORT` (default 8082) | 30s | 3 | 15s |
-| **speech** | Binary check: `/app/server healthcheck` → probes the configured `SPEECH_PORT` (default 8083) | 30s | 3 | 90s |
-| **message** | Binary check: `/app/server healthcheck` → probes the configured `MESSAGE_PORT` (default 8084) | 30s | 3 | 15s |
-| **caddy** | `wget --spider http://localhost:80/healthz` (Caddy local health endpoint) | 30s | 3 | 10s |
-| **tunnel** | None — the deploy script requires the container to be `running` | — | — | — |
+| Service | Test |
+|---------|------|
+| **app** | Contract executable: `/app/healthcheck` → exits 0 when the app `/api/health` probe succeeds |
+| **media** | Binary check: `/app/server healthcheck` → probes the configured `MEDIA_PORT` |
+| **auth** | Binary check: `/app/server healthcheck` → probes the configured `AUTH_PORT` |
+| **speech** | Binary check: `/app/server healthcheck` → probes the configured `SPEECH_PORT` |
+| **message** | Binary check: `/app/server healthcheck` → probes the configured `MESSAGE_PORT` |
+| **caddy** | `wget --spider http://localhost:80/healthz` (Caddy local health endpoint) |
+| **tunnel** | None — the deploy script requires the container to be `running` |
+
+Health-check intervals, retries, and start periods are owned by
+`templates/docker-compose.yml`.
 
 Check health status at any time (these commands require `DEPLOYMENT_NAME` in
 `.env`; run `./deploy.sh` first — see [Deployment identity](docs/deployment-identity.md#direct-compose-commands)):
@@ -259,8 +263,9 @@ Because these components live in a shared repository, improvements can be rolled
 
 The speech service provides streaming STT, detection-only phrase matching on
 finalized STT text with a request-scoped profile (`speech_phrases`/`phrases`),
-ASR interrupt detection, and Piper/VITS TTS (`speech_tts`). The completed release
-gates (G1–G4), status, and host smoke procedures are in
+ASR interrupt detection, and Piper/VITS TTS (`speech_tts`). Release gate status
+(including G4's pre-migration app verification and pending current-app host
+re-verification) and host smoke procedures are in
 [`docs/speech-server.md`](docs/speech-server.md).
 
 ---
@@ -369,7 +374,7 @@ and selection steps.
 | Step | Action |
 |------|--------|
 | 1 | **Project-root resolution** — Resolves the project root from the invocation path; running from the submodule or a subdirectory is supported |
-| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `Dockerfile.ts-base` on Node 26 / Debian 13 (skips if already exists; use `--force` after Dockerfile changes) |
+| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `Dockerfile.ts-base` (runtime version owned there; skips if already exists; use `--force` after Dockerfile changes) |
 | 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
 | 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media and speech builders and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
 | 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`, `HOST_SPEECH_DATA_DIR`, `HOST_MESSAGE_DATA_DIR`, and the empty mode-`0700` auth key directory exist and are owned by UID/GID 1000 |

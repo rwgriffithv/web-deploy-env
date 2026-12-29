@@ -16,12 +16,12 @@ Deployment and development images are separate lineages. Nothing built for devel
 
 Deployment (runtime only):
 
-1. **`web-deploy-ts-base`**: The TypeScript/Node build/runtime base (Debian 13 trixie, Node 26, UID 1000 `developer`). Built by bootstrap from `Dockerfile.ts-base`; the local image is `:latest` only and is rebuilt explicitly with `--force`. It serves Node/Next app images and the toolkit's web-build stage.
+1. **`web-deploy-ts-base`**: The TypeScript/Node build/runtime base (Debian 13 trixie, Node, UID 1000 `developer`; exact base pins are owned by `Dockerfile.ts-base`). Built by bootstrap from `Dockerfile.ts-base`; the local image is `:latest` only and is rebuilt explicitly with `--force`. It serves Node/Next app images and the toolkit's web-build stage.
 2. **App build stages**: The selected Dockerfile template defines its own build stages — `web-build` in `templates/Dockerfile.vite-go` (Vue/Vite SPA build on `web-deploy-ts-base`) and `server-build` (Go app-server binary on `GO_IMAGE`), or `build` in `templates/Dockerfile.ts` (Node/Next build). Build stages install project dependencies and compile artifacts; they do **not** include agent/dev tooling and are never shipped as runtime images.
 3. **`project-repo` (`prod` app target)**: The parent selects a Dockerfile template (or owns a custom Dockerfile) implementing the app-service contract: `/app/start`, `/app/healthcheck`, `/app/seed`, run as UID 1000, listening on `APP_SERVER_PORT`. The Vue/Vite template ships only the static Go `app-server` on `web-deploy-go-base` (no Node); the Node template ships the Next standalone output on `web-deploy-ts-base`. Apps without a seed remove the `seed` service from Compose; `deploy.sh` runs it whenever it is present. See [App Service Contract](app-service-contract.md).
-4. **`project-repo` (`caddy` target)**: Built from the parent root `Dockerfile` target `caddy` using the pinned `CADDY_IMAGE` base (default `caddy:2.11.9-alpine`). The Vue/Vite template bakes the built SPA at `/srv/app`; the Node template is a bare proxy-only Caddy image. No app runtime is installed.
+4. **`project-repo` (`caddy` target)**: Built from the parent root `Dockerfile` target `caddy` using the pinned `CADDY_IMAGE` base (defaults documented in `templates/.env.example`). The Vue/Vite template bakes the built SPA at `/srv/app`; the Node template is a bare proxy-only Caddy image. No app runtime is installed.
 5. **`web-deploy-go-base`**: The Go backend and Go app-server runtime: Debian 13 trixie slim + CA certificates + UID 1000 `developer`, with **no Node.js and no Go toolchain**. Built by bootstrap from `Dockerfile.go-base`.
-6. **Go service images**: The auth and message services use a `golang:1.27.5-trixie` builder stage and run on `web-deploy-go-base` (`templates/Dockerfile.go-service`; Compose selects the source directory with `SERVICE_DIR`). The cgo services use the shared development base as their builder: media is built against libvips and carries `libvips42t64` plus `ffmpeg` in its runtime image (`media-server/Dockerfile`); speech is built against sherpa-onnx/Opus, bakes the pinned ASR/TTS models, and carries `libopus0`, `libstdc++6`, and `libgomp1` plus the sherpa shared libraries in its runtime image (`speech-server/Dockerfile`).
+6. **Go service images**: The auth and message services use the pinned `GO_IMAGE` builder stage and run on `web-deploy-go-base` (`templates/Dockerfile.go-service`; Compose selects the source directory with `SERVICE_DIR`). The cgo services use the shared development base as their builder: media is built against libvips and carries `libvips42t64` plus `ffmpeg` in its runtime image (`media-server/Dockerfile`); speech is built against sherpa-onnx/Opus, bakes the pinned ASR/TTS models, and carries `libopus0`, `libstdc++6`, and `libgomp1` plus the sherpa shared libraries in its runtime image (`speech-server/Dockerfile`).
 
 Development (never deployed):
 
@@ -45,7 +45,7 @@ The authoritative list of variable names, defaults, and comments is the `.env.ex
 | Template | Configuration method |
 |---|---|
 | `Dockerfile.vite-go` | Docker `ARG` defaults for `IMAGE_REGISTRY`, `APP_DEV_BASE_IMAGE`, `APP_PROD_BASE_IMAGE`, `GO_IMAGE`, and `CADDY_IMAGE`; targets `web-build`, `caddy`, `server-build`, `prod` |
-| `Dockerfile.ts` | Docker `ARG` defaults for `IMAGE_REGISTRY`, `APP_DEV_BASE_IMAGE`, `APP_PROD_BASE_IMAGE`, and `CADDY_IMAGE`; targets `build`, `caddy`, `prod`; Node parents set `APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest` because Compose defaults to the Go prod base |
+| `Dockerfile.ts` | Docker `ARG` defaults for `IMAGE_REGISTRY`, `APP_DEV_BASE_IMAGE`, `APP_PROD_BASE_IMAGE`, and `CADDY_IMAGE`; targets `build`, `caddy`, `prod`; Node parents override `APP_PROD_BASE_IMAGE` because Compose defaults to the Go prod base |
 | `Dockerfile.go-service` | Docker `ARG` defaults for the registry prefix, builder image, and main package |
 | `.dockerignore` | Static exclusion list |
 | `docker-compose.yml` | Build args from `.env`, app-service contract commands (`/app/start`, `/app/healthcheck`, `/app/seed`), per-service `env_file`, explicit shared `environment:` values, and volume/port interpolation |
@@ -86,10 +86,6 @@ names and their defaults:
 # .env — use a different build base in the same registry
 APP_DEV_BASE_IMAGE=my-build-base:latest
 
-# full image references for Go builds and the Caddy image target
-GO_IMAGE=golang:1.27.5-trixie
-CADDY_IMAGE=caddy:2.11.9-alpine
-
 # or point at a different registry namespace
 IMAGE_REGISTRY=ghcr.io/myorg
 ```
@@ -109,7 +105,7 @@ User (203.0.113.42)
   → Cloudflare Edge (TLS termination, sets CF-Connecting-IP: 203.0.113.42)
   → Cloudflare Tunnel (encrypted)
   → cloudflared → Caddy (HTTP on :80)
-  → app (HTTP on APP_SERVER_PORT, default :3000, sees CF-Connecting-IP: 203.0.113.42)
+  → app (HTTP on APP_SERVER_PORT, sees CF-Connecting-IP: 203.0.113.42)
 ```
 
 Client-IP handling (which headers are trusted, and by which service) is documented in [client-ip.md](client-ip.md). The app sees the real client IP from `CF-Connecting-IP`; `X-Forwarded-For` is never trusted.

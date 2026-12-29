@@ -6,8 +6,8 @@ owns durable groups (including direct groups), flat threads, send-time
 explicit audiences, asynchronous fan-out, recipient notification preferences,
 verification/notification email jobs, normalized block-word moderation,
 manual warnings, messaging-scoped timed bans, moderation audit history,
-sealed-cursor pagination, and retention. It is a Go 1.27.5 service using `modernc.org/sqlite`
-and `go-authkit`.
+sealed-cursor pagination, and retention. It is a Go service using `modernc.org/sqlite`
+and `go-authkit`, with its Go version pinned in `message-server/go.mod`.
 
 The service is **backend-only**. There is no Caddy proxy route and no host
 port: `/message/*` returns 404 at the edge, no CORS headers are sent, and no
@@ -626,12 +626,11 @@ service GC never touches them.
 
 Runtime configuration is stored in SQLite (`settings`), seeded on first boot
 from `.env.message` only when the row is absent; the database is authoritative
-afterward. There are **38** definitions; replace keys through
-`PATCH /admin/settings` or read the current effective shapes with
-`GET /admin/settings`. The moderation additions are
-`rate_limit_moderation_write` (default 60, 1–100000, req/window, service-token
-admin moderation writes) and `moderation_history_retention_days` (default 365,
-1–3650, days).
+afterward. Replace keys through `PATCH /admin/settings` or read the current
+effective shapes with `GET /admin/settings`. The moderation additions are
+`rate_limit_moderation_write` (service-token admin moderation writes) and
+`moderation_history_retention_days`; their defaults, ranges, and units are owned
+by the settings definitions linked below.
 
 The authoritative table of setting keys, labels, defaults, ranges, and units
 is [`message-server/internal/settings/settings.go`](../message-server/internal/settings/settings.go).
@@ -714,7 +713,7 @@ Run on a host with the updated submodule and deployment files:
    auth capability purposes (contract revision 3 with five purposes) and the
    message contract registration, `/healthz` OK, and the current message schema
    (initialized with `IF NOT EXISTS`, including the `moderation_*` tables,
-   `groups` without `kind`, and 38 settings definitions). If upgrading app data
+   `groups` without `kind`, and the current settings definitions linked above). If upgrading app data
    without resetting `site_config`, explicitly re-save the message label
    catalog (old catalogs containing group `kind` fail validation and fall back
    to defaults with an admin warning until re-saved).

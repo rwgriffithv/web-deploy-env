@@ -16,7 +16,7 @@ verified identity may use.
 
 ## Quick start
 
-The module requires Go 1.27.5 and has no third-party dependencies. Add it to the
+The module requires the Go version pinned in `go-authkit/go.mod` and has no third-party dependencies. Add it to the
 consumer's `go.mod` and point the replace at the checked-out `go-authkit`
 directory:
 

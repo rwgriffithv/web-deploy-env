@@ -40,8 +40,9 @@ single-deployment service, not a multi-tenant public API.
 | `/speech/api/*` | Management API | `backend-only` (hidden by Caddy) |
 | `/speech/healthz` | Readiness | `backend-only` (hidden by Caddy) |
 
-Caddy forwards `/speech/*` to `speech:${SPEECH_PORT:-8083}` with streaming
-flushing and gzip disabled. No host port is published.
+Caddy forwards `/speech/*` to `speech:${SPEECH_PORT}` with streaming
+flushing and gzip disabled. No host port is published; the port default is owned
+by [`templates/.env.example`](../templates/.env.example).
 
 ### Protection route classes
 
@@ -536,13 +537,14 @@ line, because `bootstrap.sh` never rewrites an existing env file.
 | G1 | Recognition core host smoke passes; STT/interrupt latency and resource limits are acceptable; no persistence verified. | Passed (2026-12-14) |
 | G2 | TTS model/license is approved; the complete release image passes TTS and resource smoke: time-to-first-audio, full playback, cancellation, and four separate recognition sessions plus TTS within the accepted profile. “Concurrent recognition” means separate sessions; one connection has only one active mode/ASR stream at a time. | Passed (2026-12-14) |
 | G3 | Shared browser-client integration passes on Android Chrome and desktop Chrome; AEC/interrupt behavior is accepted. | Passed (2026-12-14) |
-| G4 | App integration (demo/admin UI, capability BFF, active interrupt profile, request-scoped phrases profile) passes host verification. | Passed (2026-12-15; phrases addendum 2026-12-16) |
+| G4 | App integration (demo/admin UI, capability BFF, active interrupt profile, request-scoped phrases profile) passes host verification. | Passed for the pre-migration consuming app (2026-12-15; phrases addendum 2026-12-16); current consuming-app host re-verification pending |
 
 G2 passed with Opus-only synthesis, including a backup/restore and post-restore
 synthesis on the rebuilt image.
 Recognition's separate PCM16 input fallback is unchanged. G4's checklist and
-evidence are owned by the consuming app; the request-scoped phrases addendum
-was confirmed on the host on 2026-12-16.
+evidence are owned by the consuming app; the recorded passes were on the
+pre-migration app, and the current app stack requires operator host
+re-verification of the consuming app's checklist.
 
 ## Configuration and data
 
@@ -557,8 +559,8 @@ Runtime configuration is environment-only and split by ownership:
   owns profile definitions and grammar, not the app's active selection.
 - `.env.speech` is loaded only by the speech container and supplies model
   paths, auth/JWKS, first-boot settings seeds, and the optional phrase-profile
-  seed. Optional logging uses the shared `LOG_LEVEL` convention (default
-  `info`; see [Service Logging](service-logging.md)). Management, asset, and
+  seed. Optional logging uses the shared `LOG_LEVEL` convention (see
+  [Service Logging](service-logging.md)). Management, asset, and
   health requests have no access log; recognition and synthesis emit only
   metadata-only session and outcome events.
 - Compose supplies the shared `PUBLIC_ORIGIN`, backend auth URL, data paths,

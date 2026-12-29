@@ -143,7 +143,7 @@ Derivative file names are fixed by `internal/derivatives`:
 
 Only `ready` derivative rows own files; `pending`, `running`, and `failed` rows own none. Published outputs are validated with `ffprobe` before the ready row commits. Output names match the strict derivatives allowlist (no user-controlled paths). Maintenance reconciles derivative storage: invalid-path derivative files and unowned derivative files are removed regardless of mtime, missing ready files are marked `failed` with diagnostics, and temp leftovers past the temp grace are removed.
 
-- Local-disk storage is the design. An S3-compatible backend behind the storage interface (Garage, SeaweedFS, R2, …) is a possible future option, deliberately not chosen today — neither promised nor planned; revisit only if a deployment needs off-host media storage (see `TODO.md`).
+- Local-disk storage is the design. An S3-compatible backend behind the storage interface (Garage, SeaweedFS, R2, …) is a possible future option, deliberately not chosen today — neither promised nor planned; revisit only if a deployment needs off-host media storage.
 - Identical bytes deduplicate to one **blob** (`originals/<sha256>.<ext>`), and share one derivative set/rows, while every upload records its own **asset** row. Visibility and lifecycle belong to the asset, so the same bytes can be referenced both publicly and privately.
 - Files are immutable once written, so public derivative reads are served with `Cache-Control: public, max-age=31536000, immutable`.
 - Every service database (`prod.db`, `media.db`, `auth.db`, `speech.db`, `message.db`) is backed up consistently by `backup.sh` using `sqlite3 .backup` (see [Backup and Restore](backup-restore.md)).
@@ -184,7 +184,7 @@ Two body limits apply inside the media service: JSON and form bodies are capped 
 
 Capability verification configuration:
 
-- `AUTH_SERVICE_URL` is Compose-owned (default `http://auth:8082`). Media uses it to discover the issuer from `GET /config`; there is deliberately no `AUTH_ISSUER` override.
+- `AUTH_SERVICE_URL` is Compose-owned and derived from `AUTH_PORT` (see [`templates/.env.example`](../templates/.env.example)). Media uses it to discover the issuer from `GET /config`; there is deliberately no `AUTH_ISSUER` override.
 - `AUTH_JWKS_URL` optionally overrides the internal JWKS URL. The default is `${AUTH_SERVICE_URL}/auth/api/v1/jwks.json`, not the issuer-derived `jwksUrl`.
 - `MEDIA_AUTH_CLOCK_SKEW_SECONDS` defaults to `60` (range 0–300).
 - `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. Set the same value in `.env.seed`; the deployment seed fails before registration when a purpose requires introspection and the verifier secret is absent, and the shared verifier constructor fails at startup if a purpose requires introspection without the secret. The current media contract is TTL-only and verifies locally; non-empty optional secrets are still accepted for future contract flips. Shared verifier semantics are documented in [go-authkit.md](go-authkit.md).

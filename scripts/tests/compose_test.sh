@@ -371,7 +371,6 @@ fi
 # Env example documents the contract keys and drops stale Next/port keys.
 for pattern in \
     '^# APP_SERVER_PORT=3000$' \
-    '^# APP_VITE_PORT=3000$' \
     '^# APP_PROD_BASE_IMAGE=web-deploy-go-base:latest$' \
     '^# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest$' \
     '^# GO_IMAGE=golang:1\.27\.5-trixie$' \
@@ -381,6 +380,9 @@ for pattern in \
 done
 if grep -Eq '^# PORT=3000$' "$env_example"; then
     fail_test "templates/.env.example must not document the removed PORT key"
+fi
+if grep -Eq 'APP_VITE_PORT' "$env_example"; then
+    fail_test "templates/.env.example must not document parent-owned local dev port APP_VITE_PORT"
 fi
 
 # Bootstrap preserves a parent-selected Dockerfile and never manages

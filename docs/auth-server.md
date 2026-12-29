@@ -153,7 +153,8 @@ Only a few values are deployment environment:
 | `AUTH_ISSUER` | `.env.auth` (optional) | `iss` value; defaults to the internal service URL. Set the public origin when external verifiers validate tokens. Must be an `http`/`https` origin with no path, query, fragment, or userinfo; malformed values fail startup. |
 | `AUTH_KEY_DIR` | `.env.auth` (optional) | Key directory; defaults to `AUTH_DATA_DIR/keys`. Compose fixes it at `/app/data/auth/keys`. |
 | `AUTH_DATA_DIR` / `AUTH_DB_PATH` | Compose | Fixed container paths. |
-| `AUTH_PORT` | `.env` | Internal listen port (default 8082). |
+| `AUTH_PORT` | `.env` | Internal listen port (default documented in [`templates/.env.example`](../templates/.env.example)). |
+| `LOG_LEVEL` | `.env.auth` (optional) | Generic service log level; see [Service Logging](service-logging.md). |
 
 Everything else — session/access/capability TTLs, password minimum, password
 work capacity, rate limits, audit retention — is a **runtime setting** in the
