@@ -80,7 +80,8 @@ Options:
   --copy              Replace toolkit symlinks with project-owned copies
   --symlink           Symlink templates from the submodule (default)
   --force             Force overwrite existing templates / rebuild base images
-                      (never overwrites env files or data)
+                      (never overwrites env files, data, Dockerfile, or
+                      Caddyfile.app)
 EOF
             exit 0
             ;;
@@ -256,10 +257,24 @@ sync_template() {
 }
 
 info "Syncing infrastructure templates (${MODE})..."
-sync_template "templates/Dockerfile.ts" "Dockerfile"
 sync_template "templates/docker-compose.yml" "docker-compose.yml"
 sync_template "templates/Caddyfile" "Caddyfile"
 sync_template "templates/.dockerignore" ".dockerignore"
+
+# Dockerfile selection is parent-owned. Preserve an existing symlink (to any
+# toolkit template) or parent-owned regular file; create the default template
+# only when no Dockerfile exists. --force never clobbers the selection.
+DOCKERFILE_PATH="${PROJECT_DIR}/Dockerfile"
+if [[ -e "$DOCKERFILE_PATH" || -L "$DOCKERFILE_PATH" ]]; then
+    info "Preserving existing Dockerfile (parent-selected template symlink or custom file)."
+else
+    if [[ "$MODE" == "symlink" ]]; then
+        ln -sfn "${SUBMODULE_REL}/templates/Dockerfile.ts" "$DOCKERFILE_PATH"
+    else
+        cp "${SUBMODULE_DIR}/templates/Dockerfile.ts" "$DOCKERFILE_PATH"
+    fi
+    success "Created default Dockerfile template: templates/Dockerfile.ts (select another template or provide your own Dockerfile; bootstrap preserves it)."
+fi
 success "Templates synchronized."
 
 ########################################

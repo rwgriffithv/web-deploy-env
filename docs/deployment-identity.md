@@ -77,7 +77,7 @@ stored `.env` keep direct `docker compose` commands pointed at the same project.
 | Compose project | `<deployment>` (template `name:`) |
 | Networks | `<deployment>_frontend`, `<deployment>_backend`, `<deployment>_egress` |
 | Containers | `<deployment>-app-1`, `<deployment>-media-1`, … |
-| Built images | `<IMAGE_REGISTRY>/<deployment>-app:latest`, `<IMAGE_REGISTRY>/<deployment>-media:latest`, `<IMAGE_REGISTRY>/<deployment>-auth:latest`, `<IMAGE_REGISTRY>/<deployment>-speech:latest`, `<IMAGE_REGISTRY>/<deployment>-message:latest` (default `IMAGE_REGISTRY=local`) |
+| Built images | `<IMAGE_REGISTRY>/<deployment>-app:latest`, `<IMAGE_REGISTRY>/<deployment>-caddy:latest`, `<IMAGE_REGISTRY>/<deployment>-media:latest`, `<IMAGE_REGISTRY>/<deployment>-auth:latest`, `<IMAGE_REGISTRY>/<deployment>-speech:latest`, `<IMAGE_REGISTRY>/<deployment>-message:latest` (default `IMAGE_REGISTRY=local`) |
 | Labels | `com.web-deploy-env.{deployment,domain,managed,role}` |
 
 Base images (`web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-dev-base`)

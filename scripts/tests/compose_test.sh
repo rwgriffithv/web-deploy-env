@@ -296,4 +296,109 @@ for service in app media auth speech message; do
     assert_grep "${service}\)" "$services_lib" "scripts/lib/services.sh (${service})"
 done
 
+# --- Stack-neutral app-service contract ------------------------------------
+# App/seed/caddy invoke the image contract only; no stack-specific commands.
+app_block="$(service_block app)"
+app_active="$(grep -v '^[[:space:]]*#' <<<"$app_block" | grep -v '^[[:space:]]*$')"
+seed_active="$(service_block seed | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$')"
+caddy_block="$(service_block caddy)"
+caddy_active="$(grep -v '^[[:space:]]*#' <<<"$caddy_block" | grep -v '^[[:space:]]*$')"
+
+for pattern in \
+    'target: prod' \
+    'command: \["/app/start"\]' \
+    'APP_SERVER_PORT=.*APP_SERVER_PORT:-3000}' \
+    'test: \["CMD", "/app/healthcheck"\]' \
+    'APP_PROD_BASE_IMAGE=.*APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest}' \
+    'GO_IMAGE=.*GO_IMAGE:-golang:1\.27\.5-trixie}'; do
+    grep -Eq -- "$pattern" <<<"$app_active" ||
+        fail_test "app service block missing '${pattern}'"
+done
+if grep -Eq '(^|[[:space:]])(node|npm|npx)([[:space:]]|$)|/app/server|dist/scripts|\.next|APP_PORT|[^_]PORT=' <<<"$app_active"; then
+    fail_test "app service must not embed Node/Next/Go commands or stale port keys"
+fi
+if grep -Eq 'command:|entrypoint:' <<<"$seed_active" && ! grep -Eq 'entrypoint: \["/app/seed"\]' <<<"$seed_active"; then
+    fail_test "seed must run the /app/seed entrypoint"
+fi
+if grep -Eq '(^|[[:space:]])(node|npm|npx)([[:space:]]|$)|dist/scripts|\.next|APP_PORT|[^_]PORT=' <<<"$seed_active"; then
+    fail_test "seed service must not embed Node/Next commands or stale port keys"
+fi
+if grep -Eq '^[[:space:]]+command:' <<<"$seed_active"; then
+    fail_test "seed must not override the /app/seed entrypoint with a command"
+fi
+
+for pattern in \
+    'context: \.' \
+    'dockerfile: Dockerfile' \
+    'target: caddy' \
+    'CADDY_IMAGE=.*CADDY_IMAGE:-caddy:2\.11\.9-alpine}' \
+    'image: ".*IMAGE_REGISTRY:-local.*DEPLOYMENT_NAME.*-caddy:latest"' \
+    './Caddyfile:/etc/caddy/Caddyfile:ro' \
+    './Caddyfile\.app:/etc/caddy/Caddyfile\.app:ro' \
+    'APP_SERVER_PORT=.*APP_SERVER_PORT:-3000}'; do
+    grep -Eq -- "$pattern" <<<"$caddy_active" ||
+        fail_test "caddy service block missing '${pattern}'"
+done
+if grep -Eq '^[[:space:]]+image:[[:space:]]+caddy:|APP_PORT|[^_]PORT=' <<<"$caddy_active"; then
+    fail_test "caddy must be built from the app caddy target with APP_SERVER_PORT"
+fi
+if grep -Eq '\.next|node -e|node dist|dist/scripts' "$compose"; then
+    fail_test "Compose must not contain Node/Next app commands or .next tmpfs paths"
+fi
+if grep -Eq 'APP_PORT|^[[:space:]]*- PORT=' "$compose"; then
+    fail_test "Compose must use APP_SERVER_PORT, not PORT/APP_PORT"
+fi
+
+# Shared Caddyfile: reusable proxy snippet + parent import, no catch-all app
+# route, and the existing boundary blocks preserved.
+for pattern in \
+    '^\(app_proxy\) \{' \
+    'reverse_proxy app:.*APP_SERVER_PORT:3000' \
+    'header_up CF-Connecting-IP \{http\.request\.header\.CF-Connecting-IP\}' \
+    'header_up -X-Client-IP' \
+    'header_up -X-Forwarded-For' \
+    '^[[:space:]]*import /etc/caddy/Caddyfile\.app$' \
+    '^[[:space:]]*@internal path .*api/health' \
+    'respond "not found" 404'; do
+    assert_grep "$pattern" "$caddy" "templates/Caddyfile"
+done
+if grep -Eq '[$]APP_PORT' "$caddy"; then
+    fail_test "templates/Caddyfile must use APP_SERVER_PORT"
+fi
+[[ "$(grep -Ec 'reverse_proxy app:' "$caddy")" == "1" ]] ||
+    fail_test "templates/Caddyfile must define the app reverse proxy only in the shared snippet"
+
+# Env example documents the contract keys and drops stale Next/port keys.
+for pattern in \
+    '^# APP_SERVER_PORT=3000$' \
+    '^# APP_VITE_PORT=3000$' \
+    '^# APP_PROD_BASE_IMAGE=web-deploy-go-base:latest$' \
+    '^# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest$' \
+    '^# GO_IMAGE=golang:1\.27\.5-trixie$' \
+    '^# CADDY_IMAGE=caddy:2\.11\.9-alpine$' \
+    'Caddyfile\.app'; do
+    assert_grep "$pattern" "$env_example" "templates/.env.example"
+done
+if grep -Eq '^# PORT=3000$' "$env_example"; then
+    fail_test "templates/.env.example must not document the removed PORT key"
+fi
+
+# Bootstrap preserves a parent-selected Dockerfile and never manages
+# Caddyfile.app; shared templates are still synced.
+for pattern in \
+    'DOCKERFILE_PATH=' \
+    'Preserving existing Dockerfile' \
+    'templates/Dockerfile\.ts" "' \
+    'sync_template "templates/docker-compose\.yml" "docker-compose\.yml"' \
+    'sync_template "templates/Caddyfile" "Caddyfile"' \
+    'sync_template "templates/\.dockerignore" "\.dockerignore"'; do
+    assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
+done
+if grep -Eq 'sync_template "templates/Dockerfile\.ts" "Dockerfile"' "$bootstrap"; then
+    fail_test "scripts/bootstrap.sh must not manage the root Dockerfile as a synced template"
+fi
+if grep -Eq 'sync_template .*Caddyfile\.app' "$bootstrap"; then
+    fail_test "scripts/bootstrap.sh must never sync Caddyfile.app"
+fi
+
 printf 'compose wiring tests passed\n'

@@ -57,7 +57,7 @@ The current design is session-rooted and asymmetric:
 
 The auth service is a **backend-only control plane**: Caddy answers 404 for
 every public `/auth/*` path except the exact public JWKS route. The app proxies
-login and session handling from its own server actions/route handlers.
+login and session handling through its own server endpoints.
 
 ## Exposure
 
@@ -79,7 +79,7 @@ browser cookie owned by the app.
 ## Architecture
 
 ```
-Cloudflare Tunnel → Caddy → app:${APP_PORT:-3000} ──(backend network)──→ auth:${AUTH_PORT:-8082}
+Cloudflare Tunnel → Caddy → app:${APP_SERVER_PORT:-3000} ──(backend network)──→ auth:${AUTH_PORT:-8082}
                               │  login / session / logout / access tokens
                               └── app stores the auth sub + its own roles
 
@@ -778,7 +778,7 @@ users sign in again.
 2. **Own authorization in the app.** Store the auth `sub` alongside local role
    assignments (for example `user_roles(auth_sub, role)`). Admin checks read
    the app database, never an auth field.
-3. **Proxy login through the app.** The server action posts
+3. **Proxy login through the app.** The app server's login endpoint posts
    `{identifier, password, clientId}` to auth, sets one `__Host-` session
    cookie (`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`), and
    asserts the original client IP in `X-Client-IP`. Never forward

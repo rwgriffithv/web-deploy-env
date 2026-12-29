@@ -133,7 +133,7 @@ The origin policy is intentional:
 
 - `/speech/client/*`: `public, no-cache` plus `ETag`; browsers revalidate.
 - App and remote-dev HTML/APIs: `private`/`no-store`.
-- Content-addressed `/_next/static/*` and public media: immutable.
+- Content-addressed static assets (for example `/assets/*` from a Vite SPA) and public media: immutable.
 
 This setting is zone-wide. If another hostname in the zone needs Cloudflare's
 default, add a scoped Cache Rule instead: match the speech client and

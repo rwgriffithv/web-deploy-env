@@ -104,4 +104,20 @@ build_image_if_needed "test image" "missing:latest" "Dockerfile.test" "."
 [[ "${docker_calls[1]}" == "build -t missing:latest -f Dockerfile.test ." ]] ||
     fail_test "unexpected missing-image build call: ${docker_calls[1]}"
 
+# dockerfile_arg_default reads an ARG default and fails when absent.
+dockerfile="${tmp_dir}/Dockerfile.test"
+cat >"$dockerfile" <<'DOCKER'
+ARG IMAGE_REGISTRY=local
+ARG CADDY_IMAGE=caddy:2.11.9-alpine
+ARG EMPTY=
+DOCKER
+[[ "$(dockerfile_arg_default "$dockerfile" CADDY_IMAGE)" == "caddy:2.11.9-alpine" ]] ||
+    fail_test "dockerfile_arg_default should read CADDY_IMAGE"
+if dockerfile_arg_default "$dockerfile" MISSING >/dev/null 2>&1; then
+    fail_test "dockerfile_arg_default should fail for a missing ARG"
+fi
+if dockerfile_arg_default "${tmp_dir}/missing.Dockerfile" CADDY_IMAGE >/dev/null 2>&1; then
+    fail_test "dockerfile_arg_default should fail for a missing file"
+fi
+
 printf 'docker tests passed\n'

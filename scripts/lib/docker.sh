@@ -21,6 +21,9 @@
 #                                  line, sorted and deduplicated. Interpolated
 #                                  references (${...}) are skipped because the
 #                                  owning script builds or resolves them.
+#   dockerfile_arg_default <file> <arg>
+#                                  Print the default value of an `ARG <arg>=...`
+#                                  line in a Dockerfile, or fail when absent.
 
 require_docker() {
     command -v docker >/dev/null 2>&1 || fail "Docker not found. Please install Docker."
@@ -73,4 +76,14 @@ compose_literal_images() {
             printf '%s\n' "$image"
         done \
         | sort -u
+}
+
+dockerfile_arg_default() {
+    local dockerfile="${1:?dockerfile_arg_default: dockerfile required}"
+    local arg="${2:?dockerfile_arg_default: arg required}"
+    [[ -f "$dockerfile" ]] || return 1
+    local value
+    value="$(sed -nE "s/^[[:space:]]*ARG[[:space:]]+${arg}=([^[:space:]]+).*$/\\1/p" "$dockerfile" | head -n 1)"
+    [[ -n "$value" ]] || return 1
+    printf '%s\n' "$value"
 }

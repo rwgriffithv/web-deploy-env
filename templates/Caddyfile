@@ -1,8 +1,12 @@
 # templates/Caddyfile
-# {$DOMAIN}, {$MEDIA_PORT}, {$SPEECH_PORT}, {$APP_PORT}, {$AUTH_PORT}, and
-# {$MEDIA_MAX_UPLOAD_MB} are injected by Docker Compose at runtime.
+# {$DOMAIN}, {$MEDIA_PORT}, {$SPEECH_PORT}, {$APP_SERVER_PORT}, {$AUTH_PORT},
+# and {$MEDIA_MAX_UPLOAD_MB} are injected by Docker Compose at runtime.
 # Cloudflare handles TLS termination at the edge. Caddy serves
 # HTTP-only behind the Cloudflare Tunnel.
+#
+# App route policy lives in the parent-owned Caddyfile.app mounted at
+# /etc/caddy/Caddyfile.app. It imports the shared (app_proxy) snippet below so
+# the edge header contract stays in one place.
 
 # Local health endpoint for container healthchecks.
 http://127.0.0.1:80, http://localhost:80 {
@@ -13,6 +17,21 @@ http://127.0.0.1:80, http://localhost:80 {
 
 	handle {
 		respond "not found" 404
+	}
+}
+
+# Shared reverse proxy to the internal application container. Parent route
+# policies import this snippet; it owns the edge header contract.
+# Preserve Cloudflare's CF-Connecting-IP (the verified real client IP).
+# Strip X-Forwarded-For explicitly: its leftmost entry is client-controlled,
+# and services must never use it as identity.
+(app_proxy) {
+	reverse_proxy app:{$APP_SERVER_PORT:3000} {
+		header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
+		# X-Client-IP is an app-tier assertion, never an edge header.
+		header_up -X-Client-IP
+		# Remove the header Caddy adds by default; no service reads it.
+		header_up -X-Forwarded-For
 	}
 }
 
@@ -99,20 +118,6 @@ http://{$DOMAIN} {
 		respond "not found" 404
 	}
 
-	# Reverse proxy to the internal application container.
-	# Preserve Cloudflare's CF-Connecting-IP (the verified real client IP).
-	# Strip X-Forwarded-For explicitly: its leftmost entry is
-	# client-controlled, and services must never use it as identity.
-	handle {
-		reverse_proxy app:{$APP_PORT:3000} {
-			header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
-			# X-Client-IP is an app-tier assertion, never an edge header.
-			header_up -X-Client-IP
-			# Remove the header Caddy adds by default; no service reads it.
-			header_up -X-Forwarded-For
-		}
-	}
-
 	# Compression (skip already-compressed media and speech streaming)
 	@compressible not path /media/* /speech/*
 	encode @compressible gzip
@@ -129,4 +134,7 @@ http://{$DOMAIN} {
 		Permissions-Policy "camera=(), microphone=(self), geolocation=()"
 		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https://images.unsplash.com https:; font-src 'self' https://fonts.gstatic.com; media-src 'self' https:; connect-src 'self'"
 	}
+
+	# App routing policy is parent-owned (mounted at /etc/caddy/Caddyfile.app).
+	import /etc/caddy/Caddyfile.app
 }

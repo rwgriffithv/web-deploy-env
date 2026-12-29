@@ -34,6 +34,8 @@ jobs:
         run: bash scripts/tests/compose_test.sh
       - name: Test lifecycle service-set contracts
         run: bash scripts/tests/lifecycle_test.sh
+      - name: Test app-service contract and templates
+        run: bash scripts/tests/template_test.sh
 
   images:
     runs-on: ubuntu-latest

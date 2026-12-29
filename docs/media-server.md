@@ -93,7 +93,7 @@ Caddy
   /media/private/*  -> media:${MEDIA_PORT:-8081}   (capability-gated reads)
   /media/uploads*   -> media:${MEDIA_PORT:-8081}   (tus, requires upload capability)
   /media/api/*      -> 404         (internal only)
-  everything else   -> app:${APP_PORT:-3000}   (APP_PORT from PORT)
+  app routes        -> app:${APP_SERVER_PORT:-3000} (parent Caddyfile.app policy)
 ```
 
 - `media` joins only the `backend` network (no internet access).
@@ -369,10 +369,10 @@ The fixed-shape `MediaManifest` contains:
 - Documents have none of those branch fields and remain original downloads.
 
 All expected derivative entries are present even when rows are missing or lazy
-image files are not yet materialized. The Go response structs and TypeScript
-runtime guards in `src/lib/media-manifest.ts` (shared with status polling;
-`src/lib/media-client.ts` re-exports the single-manifest guard and manifest
-types) validate every field, enum, nullable value, and status.
+image files are not yet materialized. The Go response structs, the parent app
+server's media contract, and the browser manifest guards in
+`src/lib/media-manifest.ts` (used by feature API modules for rendering and
+status polling) validate every field, enum, nullable value, and status.
 
 ### Tags and reference search
 
@@ -592,7 +592,7 @@ credential failures to `401 capability_required`.
 
 ## Recommended Web App Integration
 
-1. **Keep the service token server-side.** Never ship `MEDIA_API_TOKEN` to the browser (no `NEXT_PUBLIC_`-style exposure, no client bundles, no logs). Treat it like a database password.
+1. **Keep the service token server-side.** Never ship `MEDIA_API_TOKEN` to the browser (no public client env variable, client bundle, or log). Treat it like a database password.
 2. **Authorize in your app first.** Every capability request, manifest read, and media mutation must pass your own session/role check. The media server enforces the capability, not your user model.
 3. **Never expose the management API publicly.** Route only `/media/public/*`, `/media/private/*`, and (if needed) `/media/uploads*` through your reverse proxy; keep `/media/api/*` internal.
 4. **Choose visibility at ingest.** Upload public media for anything every visitor may see and private media for user-owned or restricted content. Visibility belongs to the asset and is enforced on the public read; the private route is capability-gated.
@@ -740,11 +740,11 @@ modern image policy).
 Run on the operator/CI host after deploying the updated `web-deploy-env` submodule, then the parent app (wrapper apps must update runtime response guards together; mixed versions are unsupported):
 
 1. **Current-shape reset:** stop the deployment, reset/recreate `HOST_MEDIA_DATA_DIR` (destructive: wipes `media.db` references, tags, and blobs), redeploy, and re-upload media/re-establish library and background references through app flows. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh media schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), and `reference_tags` (cascading composite FKs and `idx_reference_tags_tag`), and the tag tables start empty. No migration/backfill/legacy detection runs.
-2. **Tags:** through the admin UI/Server Actions (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding conflict (`straße`/`STRASSE`), duplicate/conflict responses, stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, and stable error codes.
+2. **Tags:** through the admin UI/app-server API (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding conflict (`straße`/`STRASSE`), duplicate/conflict responses, stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, and stable error codes.
 3. **Reference search/filter:** tag a `library:` reference; search by folded/NFC filename (`assets.search_name`) and tag; filter by visibility and repeated `kind`; paginate with totals; verify display `originalName` is unchanged, strict malformed/repeated-parameter errors, present-empty rules, deterministic order, namespace-wide counts, and literal `instr` behavior for `%`, `_`, and `\`.
 4. **Uploads/picker:** upload public/private backgrounds and both library tabs through app flows; verify both asset insert paths derive `search_name`, strict same-visibility browse/upload, target reference writes clear tags (`tags: []`), library entries carry selected tags, target selection/replacement, idempotent finalize/reconciliation, rollback/cleanup/orphan behavior, Public/Private tab isolation, and no cross-visibility exposure.
 5. **Liveness:** delete a tag membership, delete a tag, and delete a library reference; verify references/assets/liveness follow reference rules only, tag-only replacements leave reference/asset timestamps unchanged, other references keep assets live, and retention/GC behavior is unchanged.
-6. **Privacy and exposure:** trigger success, expected validation failure, and forced failure; verify captured/operational logs contain no tag names, search text, or query strings, no service token reaches browser responses, no new public route exists (`/media/api/*` remains hidden; only existing media routes are exposed), and new Server Actions/upload/finalize handlers enforce admin, same-origin (HTTP handlers), and bounded inputs.
+6. **Privacy and exposure:** trigger success, expected validation failure, and forced failure; verify captured/operational logs contain no tag names, search text, or query strings, no service token reaches browser responses, no new public route exists (`/media/api/*` remains hidden; only existing media routes are exposed), and new app-server upload/finalize handlers enforce admin, same-origin, and bounded inputs.
 7. **Backup/restore and rollback:** verify backups include the current-shape `media.db`, restore a same-shape backup and smoke-test tags/search (same-shape disaster recovery only, never an old-shape migration path), and confirm the rollback procedure is commit revert plus operator current-shape media reset/re-upload/re-establishment (no old-shape restore path).
 
 ## Development

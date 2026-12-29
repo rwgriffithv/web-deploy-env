@@ -15,7 +15,7 @@ browser
       ├─ /speech/* → speech:${SPEECH_PORT:-8083} (edge-facing, backend network)
       ├─ /auth/*    → 404         (backend-only; no public route)
       ├─ /message/* → 404         (backend-only; no public route)
-      └─ /*         → app:${APP_PORT:-3000}   (APP_PORT from PORT)
+      └─ app routes → app:${APP_SERVER_PORT:-3000} (parent Caddyfile.app policy)
                        └─ X-Client-IP ─→ auth:${AUTH_PORT:-8082}  (backend-only)
 ```
 
@@ -37,15 +37,19 @@ The app's same-origin CSRF check compares the browser's `Origin` host to the req
 
 - `Host` is the browser's target host; Caddy passes it through unchanged.
 - `X-Forwarded-Host` is Caddy's assertion of that same host. Caddy sets it from `Host` by default and ignores a client-supplied value unless the peer is configured as a trusted proxy; this deployment configures none. Do not add `trusted_proxies` without revalidating the app's Origin check.
-- Next.js standalone builds `request.url` from `HOSTNAME`/`PORT` (`http://0.0.0.0:3000`), not from `Host`, so the app compares `X-Forwarded-Host`/`Host` instead of the URL. The scheme is ignored because Cloudflare terminates TLS: the browser's Origin is `https://<host>` while the forwarding hop is HTTP.
+- The app compares `X-Forwarded-Host`/`Host` rather than deriving the public host from its own request URL or listen address. The scheme is ignored because Cloudflare terminates TLS: the browser's Origin is `https://<host>` while the forwarding hop is HTTP.
 
 A missing `Origin` is allowed for server-to-server callers; a foreign or `null` Origin is rejected. Rejection logs strip control characters and clamp each header value, and never include cookies, bodies, or query strings.
 
 ## Edge (Caddy)
 
-`templates/Caddyfile`:
+`templates/Caddyfile` (and the parent-owned `Caddyfile.app` mounted at
+`/etc/caddy/Caddyfile.app` and imported by it):
 
-- preserves `CF-Connecting-IP` for the app (explicitly), media, and speech (Caddy passes headers through by default); speech resolves it only as a per-IP flood-bucket input, never for identity;
+- preserves `CF-Connecting-IP` for the app (via the shared `(app_proxy)`
+  snippet imported by `Caddyfile.app`), media, and speech (Caddy passes headers
+  through by default); speech resolves it only as a per-IP flood-bucket input,
+  never for identity;
 - removes `X-Forwarded-For` on every public route (`header_up -X-Forwarded-For`), so neither a client-supplied chain nor Caddy's default peer entry reaches any service — it is never trusted as identity or used for rate limiting;
 - deletes `X-Client-IP` on every public route (`header_up -X-Client-IP`), for the app, media, and speech routes;
 - answers `404` for `/auth/*`, except the exact public `/.well-known/jwks.json`
@@ -55,7 +59,7 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 
 | Service | Exposure | Resolution (source) | Consequence |
 |---|---|---|---|
-| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only for identity, validates it as an IP, and asserts it as `X-Client-IP` on auth session login (`POST /sessions`), verification token confirmation (`POST /admin/account-tokens/confirm`), and self-service display-name updates (`PATCH /me`) (`src/lib/auth.ts` `forwardedClientIp`); reads `X-Forwarded-Host`/`Host` only for the same-origin CSRF check; private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
+| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only for identity, validates it as an IP, and asserts it as `X-Client-IP` on auth session login (`POST /sessions`), verification token confirmation (`POST /admin/account-tokens/confirm`), and self-service display-name updates (`PATCH /me`) through its client-IP helper; reads `X-Forwarded-Host`/`Host` only for the same-origin CSRF check; private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
 | **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
 | **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
 | **speech** | edge-facing | `CF-Connecting-IP`, then socket; forwarded header only from a private peer, validated (`speech-server/internal/httpapi/client_ip.go` `ClientIP`) | edge per-IP flood buckets for client assets, recognition, and synthesis keyed by class plus resolved IP; never trusts `X-Client-IP` or `X-Forwarded-For`; capability/session identity remains the authorization authority (`speech-server/internal/httpapi/synthesis_limits.go`, `speech-server/internal/session`) |
@@ -93,7 +97,7 @@ This table is the requirement set, not a description of the starter: the starter
 
 - Bans in the auth service are **account-level** (`banned_until` on an identity), not IP-level. Any app that adds an IP-based block list must key it on the IP resolved here, never on a raw header.
 - Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Outside the deployed trust boundary, a local proxy may set forwarded headers; the services still only honor them from a private peer.
-- The resolution is pinned by unit tests in all four client-IP consumers: `src/lib/auth.test.ts`, `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`), and `speech-server/internal/httpapi/client_ip_test.go` (`TestClientIP`).
+- The resolution is pinned by unit tests in all four client-IP consumers: `server/internal/http/server_test.go` (`TestResolveClientIPTrustBoundary` in the parent app), `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`), and `speech-server/internal/httpapi/client_ip_test.go` (`TestClientIP`).
 
 ## Related
 

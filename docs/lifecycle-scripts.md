@@ -49,7 +49,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | Library | Responsibility |
 |---|---|
 | `logging.sh` | `info`, `success`, `warn`, `fail`, `section`; `warn`/`fail` to stderr |
-| `docker.sh` | Docker, Compose, and image helpers (`image_exists`, `build_image_if_needed`); `compose_literal_images` |
+| `docker.sh` | Docker, Compose, and image helpers (`image_exists`, `build_image_if_needed`); `compose_literal_images`; `dockerfile_arg_default` |
 | `host-guard.sh` | Host-only guard |
 | `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example`, `append_missing_env_keys` |
 | `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`) |
@@ -113,10 +113,16 @@ Without `--force`, a changed Dockerfile does not affect an existing image.
 
 ### Copy vs. symlink
 
-`--copy` applies only to declarative artifacts (Dockerfile, Compose file,
-Caddyfile, `.dockerignore`, devcontainer templates). Lifecycle scripts and
-shared skills are always symlinked; copying them would fork security-sensitive
-logic. Env files are created from examples, not copied as artifacts.
+`--copy` applies only to declarative shared artifacts managed by the toolkit
+(the Compose file, Caddyfile, `.dockerignore`, devcontainer templates).
+Lifecycle scripts and shared skills are always symlinked; copying them would
+fork security-sensitive logic. Env files are created from examples, not copied
+as artifacts. The root `Dockerfile` is a parent-owned selection: bootstrap
+symlinks a default template only when no root Dockerfile exists and never
+overwrites an existing symlink or regular file (even with `--force`);
+`Caddyfile.app` is parent-owned and never managed. The default `--copy`
+behavior for a missing Dockerfile copies the default template, while an
+existing selection is preserved.
 
 ### Contract enforcement
 

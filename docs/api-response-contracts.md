@@ -4,12 +4,11 @@
 - **Status:** Active.
 - **Scope:** `auth-server/internal/httpapi`, `media-server/internal/httpapi`,
   and `message-server/internal/httpapi`.
-- **Consumers:** `src/lib/auth-client.ts`, `src/lib/media-client.ts`,
-  `src/lib/media-manifest.ts`, `src/lib/message-client.ts`,
-  `src/lib/message-contract.ts` (client-safe manifest guards shared with status
-  polling; `media-client.ts` imports them and re-exports the single-manifest
-  guard and types; runtime guards validate the full envelope for every
-  endpoint the app calls), plus any backend caller of the management APIs.
+- **Consumers:** the parent app server's typed clients and contract guards in
+  `server/internal/clients/` (auth, media, speech, and message), plus the
+  browser-safe response guards in `src/features/*/api.ts` and
+  `src/lib/media-manifest.ts` that validate derived app-server payloads for
+  every endpoint the SPA calls, plus any backend caller of the management APIs.
   Endpoints with no app consumer remain unguarded; the guards are not a
   generic JSON-schema engine.
 
@@ -294,38 +293,36 @@ guard; do not add a silent map literal.
 
 ### Client adherence
 
-The web app models these envelopes in `src/lib/auth-client.ts`,
-`src/lib/media-client.ts`, `src/lib/media-manifest.ts`,
-`src/lib/message-client.ts`, `src/lib/message-audiences.ts`, and
-`src/lib/message-contract.ts`. Each client guards the whole envelope at the
-boundary, including fields the UI does not render yet, and unwraps to a leaf
-only where the public function intentionally returns one. The message contract
-guard requires contract revision 3, the `message` audience, valid purpose shape,
-and unique purpose names; the deployment seed additionally requires the five
-purpose names (`message_box`, `message_send`, `message_notifications`,
+The parent app server consumes these envelopes in `server/internal/clients/`
+using bounded Go HTTP clients and typed contract guards. The seed contract guard
+requires contract revision 3, the `message` audience, valid purpose shape, and
+unique purpose names; it additionally requires the five purpose names
+(`message_box`, `message_send`, `message_notifications`,
 `message_group_manage`, and `message_moderation`), including owned-only
 `message_group_manage.scope` and `message_moderation.action` (`status`/
 `acknowledge`), and drift-checks each stored definition against the service's
 published contract.
-The client-safe manifest guards in `src/lib/media-manifest.ts`
-(shared with status polling) validate `MediaManifest` single/batch responses
-(common fields, branch presence by kind, format/variant order, container MIME,
-nullable sizes and dimensions, enum statuses); the media client imports them
-and guards reference `tags` (required array of `{id,name}`, never null/optional),
-tag CRUD/list shapes (`id`, `namespace`, `name`, `referenceCount`, timestamps),
+Browser-facing feature APIs (`src/features/*/api.ts`) guard the derived
+`/api/*` app-server responses at the boundary, including fields the UI does not
+render yet, and unwrap to a leaf only where the public function intentionally
+returns one. The client-safe manifest guards in `src/lib/media-manifest.ts`
+validate `MediaManifest` single/batch responses (common fields, branch presence
+by kind, format/variant order, container MIME, nullable sizes and dimensions,
+enum statuses) for rendering and status polling; media feature guards validate
+reference `tags` (required array of `{id,name}`, never null/optional), tag
+CRUD/list shapes (`id`, `namespace`, `name`, `referenceCount`, timestamps),
 reference-list filter serialization, settings definitions/variants, stats
 derivative counters, and error codes. Tag/reference contract changes are
 breaking: update every runtime-guard consumer together with the media service;
-mixed versions are unsupported. `message-client.ts` validates the message list/detail/send/address/preferences/
-groups/members/threads/participants/conversation/outbox-pagination/admin-fanout/
-settings/stats/GC/audience/moderation envelopes and display-allowlists rows
-through view models, with distinct immediate/group-snapshot/selected-subset/
-staged-audience operations and presence/absence checks for `fanout`;
-`message-audiences.ts` wraps staged-audience calls and terminal cleanup;
-`message-contract.ts` validates the five-purpose version-3 capability contract. `getMediaStats()`
-remains a reference implementation for a read-only consumer: it validates the
-stats envelope and applies a finite timeout. Add a field to the Go struct and
-this record first, then extend the corresponding client type and guard.
+mixed versions are unsupported. Message feature APIs validate message
+list/detail/send/address/preferences/groups/members/threads/participants/
+conversation/outbox-pagination/admin-fanout/settings/stats/GC/audience/moderation
+envelopes and display-allowlist rows through view models, with distinct
+immediate/group-snapshot/selected-subset/staged-audience operations and
+presence/absence checks for `fanout`; the response normalizers validate the
+five-purpose version-3 capability contract and expose typed view models. Add a
+field to the Go service struct and this record first, then extend the
+corresponding parent app-server client and SPA guard together.
 
 ## Protection responses
 
@@ -358,10 +355,10 @@ contains:
 exercise the real handlers and store. When changing a response:
 
 1. Update the struct in `responses.go`.
-2. Update any web-app code that depends on the changed fields. The runtime
-   guards model the whole envelope for every endpoint the app calls, including
-   fields the UI does not render yet; endpoints with no client remain
-   unguarded.
+2. Update any parent app-server client and SPA guard that depends on the
+   changed fields. The runtime guards model the whole envelope for every
+   endpoint the app calls, including fields the UI does not render yet;
+   endpoints with no client remain unguarded.
 3. Update the unit and HTTP contract tests together.
 4. Run `gofmt -l .`, `GOWORK=off go vet ./...`, `GOWORK=off staticcheck ./...`,
    and `GOWORK=off go test -race ./...` from the service module.

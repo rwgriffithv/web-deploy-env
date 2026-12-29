@@ -101,10 +101,22 @@ pull_image() {
 
 # The Compose template is the single source of truth for pinned infrastructure
 # images. Interpolated references are built or resolved by bootstrap/deploy.
+# The Caddy service is built from the parent Dockerfile target `caddy`; its
+# pinned base image comes from the Dockerfile template catalog and is cached
+# here so the first build does not pull it unexpectedly.
 compose_file="${SUBMODULE_DIR}/templates/docker-compose.yml"
 [[ -f "$compose_file" ]] || fail "Missing Compose template: ${compose_file}."
-mapfile -t images < <(compose_literal_images "$compose_file")
-((${#images[@]} > 0)) || fail "No literal images found in ${compose_file}."
+caddy_base="$(dockerfile_arg_default "${SUBMODULE_DIR}/templates/Dockerfile.vite-go" CADDY_IMAGE 2>/dev/null || true)"
+if [[ -z "$caddy_base" ]]; then
+    fail "Could not read CADDY_IMAGE default from templates/Dockerfile.vite-go."
+fi
+mapfile -t images < <(
+    {
+        compose_literal_images "$compose_file"
+        printf '%s\n' "$caddy_base"
+    } | sed '/^$/d' | sort -u
+)
+((${#images[@]} > 0)) || fail "No deployment images found for ${compose_file}."
 
 info "Caching deployment infrastructure images (Force: ${FORCE_OVERWRITE})..."
 for image in "${images[@]}"; do

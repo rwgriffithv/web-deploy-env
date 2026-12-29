@@ -129,7 +129,7 @@ to `.env` by `deploy.sh`; run them from the project root.
 5. **Verify the data** is accessible (the app has no published host port):
 
    ```bash
-   docker compose exec app node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+   docker compose exec app /app/healthcheck
    ```
 
    `/api/health` only proves the app can query the database. When `sqlite3` is

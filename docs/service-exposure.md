@@ -55,7 +55,12 @@ credential.
 | `edge-capability` | Real-time media, private reads/uploads | Short-lived capability | `no-store` for private data; streaming flush | `/speech/recognition`, `/speech/synthesis`, `/media/private/*`, `/media/uploads*` |
 | `edge-public-key` | Verification keys only | None | Short public cache | `/.well-known/jwks.json` |
 | `backend-only` | Management, settings, health, refs, message inbox/admin APIs | Service/management token and/or verified capability | No public cache | `/auth/api/*`, `/media/api/*`, `/speech/api/*`, `/message/api/*`, service `/healthz` |
-| `app/BFF` | Browser application and control plane | Session cookie + CSRF | App-owned | `/*` to the app |
+| `app/BFF` | Browser application and control plane | Session cookie + CSRF | App-owned | Parent `Caddyfile.app` routes (for example `/api/*` via the shared `(app_proxy)` snippet, `/assets/*`, SPA fallback) |
+
+The shared `templates/Caddyfile` owns the edge boundary, media/speech/JWKS
+routes, the `(app_proxy)` header snippet, and `import /etc/caddy/Caddyfile.app`.
+The parent-owned `Caddyfile.app` owns application routes and must route them
+through the snippet so the header contract does not drift.
 
 Exact route paths and protocol behavior belong to the service docs:
 [`auth-server.md`](auth-server.md), [`media-server.md`](media-server.md),
