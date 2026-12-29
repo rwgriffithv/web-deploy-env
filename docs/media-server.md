@@ -42,11 +42,15 @@ deployments).
 3. From the web app (server-side), ask auth for a capability, then use it directly:
 
    ```bash
-   curl -s -X POST http://auth:${AUTH_PORT:-8082}/auth/api/v1/capabilities \
+   curl -s -X POST http://auth:${AUTH_PORT}/auth/api/v1/capabilities \
      -H "Authorization: Bearer ${APP_SESSION_TOKEN}" \
      -H "Content-Type: application/json" \
      -d '{"purpose":"media_read_asset","claims":{"asset_id":"<64-hex>"}}'
    ```
+
+   `AUTH_PORT` and the other service ports are Compose interpolation
+   variables; their defaults are owned by
+   [`templates/.env.example`](../templates/.env.example).
 
    The response `token` is a short-lived `cap+jwt` capability. Send it to media as `?cap=<token>` for a private read or as `Authorization: Upload <token>` for tus. The app never signs tokens and never stores media signing keys.
 
@@ -89,12 +93,14 @@ The service lives in this repository rather than a separate submodule because it
 
 ```
 Caddy
-  /media/public/*   -> media:${MEDIA_PORT:-8081}   (public reads, immutable cache)
-  /media/private/*  -> media:${MEDIA_PORT:-8081}   (capability-gated reads)
-  /media/uploads*   -> media:${MEDIA_PORT:-8081}   (tus, requires upload capability)
+  /media/public/*   -> media:${MEDIA_PORT}   (public reads, immutable cache)
+  /media/private/*  -> media:${MEDIA_PORT}   (capability-gated reads)
+  /media/uploads*   -> media:${MEDIA_PORT}   (tus, requires upload capability)
   /media/api/*      -> 404         (internal only)
-  app routes        -> app:${APP_SERVER_PORT:-3000} (parent Caddyfile.app policy)
+  app routes        -> app:${APP_SERVER_PORT} (parent Caddyfile.app policy)
 ```
+
+Port defaults are owned by [`templates/.env.example`](../templates/.env.example).
 
 - `media` joins only the `backend` network (no internet access).
 - One process: Go (`net/http`) + libvips via govips (cgo) + one ffmpeg/ffprobe adapter (`internal/transcode`) + SQLite. No Redis; file deletion runs in an in-process background worker.

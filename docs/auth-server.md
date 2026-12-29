@@ -47,13 +47,17 @@ The current design is session-rooted and asymmetric:
 3. From the app's server code, log in and resolve the session:
 
    ```bash
-   curl -s -X POST http://auth:${AUTH_PORT:-8082}/auth/api/v1/sessions \
+   curl -s -X POST http://auth:${AUTH_PORT}/auth/api/v1/sessions \
      -H "Content-Type: application/json" \
      -d '{"identifier":"alice","password":"…","clientId":"app"}'
 
-   curl -s http://auth:${AUTH_PORT:-8082}/auth/api/v1/sessions/current \
+   curl -s http://auth:${AUTH_PORT}/auth/api/v1/sessions/current \
      -H "Authorization: Bearer <sessionToken>"
    ```
+
+`AUTH_PORT` and the other service ports are Compose interpolation variables;
+their defaults are owned by
+[`templates/.env.example`](../templates/.env.example).
 
 The auth service is a **backend-only control plane**: Caddy answers 404 for
 every public `/auth/*` path except the exact public JWKS route. The app proxies
@@ -79,7 +83,7 @@ browser cookie owned by the app.
 ## Architecture
 
 ```
-Cloudflare Tunnel → Caddy → app:${APP_SERVER_PORT:-3000} ──(backend network)──→ auth:${AUTH_PORT:-8082}
+Cloudflare Tunnel → Caddy → app:${APP_SERVER_PORT} ──(backend network)──→ auth:${AUTH_PORT}
                               │  login / session / logout / access tokens
                               └── app stores the auth sub + its own roles
 

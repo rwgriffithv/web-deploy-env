@@ -662,6 +662,8 @@ source ./web-deploy-env/scripts/lib/env.sh
 load_env .env
 load_env .env.app
 load_env .env.seed
+# Optional service ports default as documented in templates/.env.example; export
+# the deployment's effective AUTH_PORT and SPEECH_PORT if .env leaves them unset.
 export SPEECH_SMOKE_IDENTIFIER="${ADMIN_USERNAME:?ADMIN_USERNAME is missing from .env.seed}"
 export SPEECH_SMOKE_PASSWORD="${ADMIN_PASSWORD:?ADMIN_PASSWORD is missing from .env.seed}"
 
@@ -673,7 +675,7 @@ docker run --rm \
   -v /tmp/speech-smoke:/smoke:ro \
   -v "$PWD/web-deploy-env/speech-server/testdata:/fixtures:ro" \
   "${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest" /smoke \
-  -auth-url http://auth:8082 \
+  -auth-url "http://auth:${AUTH_PORT}" \
   -client-id "${AUTH_CLIENT_ID:-app}" \
   -speech-url "wss://${DOMAIN}" \
   -origin "https://${DOMAIN}" \
@@ -693,7 +695,7 @@ the default per-subject cap is 2.
 Useful variants:
 
 - Direct backend check (bypass Caddy):
-  `-speech-url ws://speech:8083 -origin ""`.
+  `-speech-url ws://speech:${SPEECH_PORT} -origin ""`.
 - Caddy routing check from the backend network:
   `-speech-url ws://caddy:80 -host "${DOMAIN}" -origin "https://${DOMAIN}"`.
 - Cloudflare idle check: add `-hold 10m -timeout 15m`. The client requests a
@@ -705,7 +707,7 @@ Useful variants:
 ### Health, route, and hidden-path checks
 
 ```bash
-docker compose exec -T caddy wget -qO- http://speech:8083/speech/healthz
+docker compose exec -T caddy sh -c 'wget -qO- "http://speech:${SPEECH_PORT}/speech/healthz"'
 # {"status":"ok"}
 
 curl -sS -o /dev/null -w '%{http_code}\n' "https://${DOMAIN}/speech/healthz"      # 404

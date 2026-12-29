@@ -11,13 +11,16 @@ browser
   → Cloudflare edge (TLS termination, sets CF-Connecting-IP)
   → Cloudflare Tunnel (cloudflared)
   → Caddy :80
-      ├─ /media/*  → media:${MEDIA_PORT:-8081}   (edge-facing, backend network)
-      ├─ /speech/* → speech:${SPEECH_PORT:-8083} (edge-facing, backend network)
+      ├─ /media/*  → media:${MEDIA_PORT}   (edge-facing, backend network)
+      ├─ /speech/* → speech:${SPEECH_PORT} (edge-facing, backend network)
       ├─ /auth/*    → 404         (backend-only; no public route)
       ├─ /message/* → 404         (backend-only; no public route)
-      └─ app routes → app:${APP_SERVER_PORT:-3000} (parent Caddyfile.app policy)
-                       └─ X-Client-IP ─→ auth:${AUTH_PORT:-8082}  (backend-only)
+      └─ app routes → app:${APP_SERVER_PORT} (parent Caddyfile.app policy)
+                       └─ X-Client-IP ─→ auth:${AUTH_PORT}  (backend-only)
 ```
+
+The diagram shows Compose interpolation variables; port defaults are owned by
+[`templates/.env.example`](../templates/.env.example).
 
 ## Trust table
 
