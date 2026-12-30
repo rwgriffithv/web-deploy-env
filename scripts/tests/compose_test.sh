@@ -196,7 +196,7 @@ for example in .env.app.example .env.message.example .env.speech.example; do
     fi
 done
 
-# Message env template carries all 36 first-boot settings seeds and no active
+# Message env template carries all 38 first-boot settings seeds and no active
 # MESSAGE_API_TOKEN assignment (the token is owned by .env).
 message_example="${ROOT}/templates/.env.message.example"
 for var in \
@@ -208,11 +208,13 @@ for var in \
     MESSAGE_RATE_LIMIT_SETTINGS_WRITE \
     MESSAGE_RATE_LIMIT_WINDOW_SECONDS \
     MESSAGE_RATE_LIMIT_MAX_ENTRIES \
+    MESSAGE_RATE_LIMIT_MODERATION_WRITE \
     MESSAGE_SOFT_DELETE_RETENTION_DAYS \
     MESSAGE_DELIVERY_MAX_AGE_DAYS \
     MESSAGE_IDEMPOTENCY_TOMBSTONE_DAYS \
     MESSAGE_EMAIL_JOB_RETENTION_DAYS \
     MESSAGE_GC_INTERVAL_HOURS \
+    MESSAGE_MODERATION_HISTORY_RETENTION_DAYS \
     MESSAGE_VERIFICATION_RESEND_COOLDOWN_SECONDS \
     MESSAGE_EMAIL_MAX_ATTEMPTS \
     MESSAGE_EMAIL_BACKOFF_BASE_SECONDS \
