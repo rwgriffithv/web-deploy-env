@@ -263,9 +263,8 @@ Because these components live in a shared repository, improvements can be rolled
 
 The speech service provides streaming STT, detection-only phrase matching on
 finalized STT text with a request-scoped profile (`speech_phrases`/`phrases`),
-ASR interrupt detection, and Piper/VITS TTS (`speech_tts`). Release gate status
-(including G4's pre-migration app verification and pending current-app host
-re-verification) and host smoke procedures are in
+ASR interrupt detection, and Piper/VITS TTS (`speech_tts`). Host smoke
+procedures and verification gates are in
 [`docs/speech-server.md`](docs/speech-server.md).
 
 ---

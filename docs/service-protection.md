@@ -23,7 +23,7 @@ definitions, config package, and `.env.*.example` template, not here.
 
 Every service returns protection refusals through its documented JSON error
 envelope with `Cache-Control: no-store`. The shared rule owns when `Retry-After`
-is present, its integer ceiling semantics, and the absence of legacy quota
+is present, its integer ceiling semantics, and the absence of non-contract quota
 headers; each service doc states which of its routes and error codes produce
 those outcomes.
 
@@ -34,7 +34,7 @@ process-local fixed-window bucket mechanics used across services:
 
 - callers provide the key, limit, window, live max-entries bound, and timestamp;
 - `Result` exposes only `Allowed` and `ResetAt`, so callers cannot accidentally
-  publish legacy quota values;
+  publish limit, remaining, or reset quota values;
 - `Reset` drops a bucket when a service clears it after a successful action;
 - inputs are normalized defensively, the sweep clock starts on the first hit,
   and all time comes from the caller;
@@ -121,7 +121,7 @@ tests do not prove container caps.
   in each changed service.
 - Verify each changed service's documented allowed/refused boundaries, status
   codes, `Retry-After` presence/absence, `Cache-Control: no-store`, and absence
-  of legacy quota headers in its tests.
+  of `RateLimit-*`/quota headers in its tests.
 - Verify client-IP trust changes against [client-ip.md](client-ip.md), including
   private-peer resolution, invalid values, public peers, and rejected
   forwarding headers.

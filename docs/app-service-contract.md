@@ -126,23 +126,6 @@ git add Dockerfile
 
 `Caddyfile.app` is parent-owned and never managed by bootstrap.
 
-## Adopting This Toolkit Version
-
-Updating a parent to a `web-deploy-env` revision with this contract is a
-breaking change; no compatibility aliases or branches are provided. A parent
-must:
-
-1. Commit a root `Dockerfile` (selected template symlink or custom file)
-   implementing the `prod`/`caddy` targets and `/app/start`, `/app/healthcheck`,
-   `/app/seed` contract (or select the updated `Dockerfile.ts` for Node/Next).
-2. Commit a parent-owned `Caddyfile.app` that routes app traffic via
-   `import app_proxy` (and any static/SPA policy).
-3. Set `APP_SERVER_PORT` (replacing `PORT`/`APP_PORT`) and, when using the Node
-   template, override `APP_PROD_BASE_IMAGE` to the TypeScript base documented
-   in [`templates/.env.example`](../templates/.env.example).
-4. Keep the shared service set, networks, security options, and data paths
-   unchanged.
-
 ## Shared Compose Boundaries
 
 `templates/docker-compose.yml` intentionally contains no Node/Next or Go

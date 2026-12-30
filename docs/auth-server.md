@@ -301,7 +301,7 @@ with no separate maximum constant:
 
 - Login calls it with a zero minimum for `password`, and change-password does
   the same for `currentPassword`: presence and a maximum of 1024 bytes apply,
-  but no minimum, so legacy short passwords still verify at login and compare
+  but no minimum, so stored short passwords still verify at login and compare
   equal for admin reset. Errors are field-specific: `password_required` /
   `currentPassword_required` for missing, null, wrong-type, or empty values,
   and `password_too_long` / `currentPassword_too_long` above 1024 bytes. No
@@ -311,7 +311,7 @@ with no separate maximum constant:
   below it returns `password_too_short` (and above 1024 bytes returns the
   field's `*_too_long` code).
 - Admin reset validates presence and the 1024-byte maximum first, then compares
-  the submitted value with the stored hash: equality (including legacy short
+  the submitted value with the stored hash: equality (including stored short
   passwords) returns `Changed:false` without revoking sessions; otherwise the
   live minimum is enforced before hashing and the response is `Changed:true`
   after updating the password and revoking sessions.
@@ -876,7 +876,7 @@ when saturated, and context cancellation is not mapped to busy. See
 
 Every caller-scoped refusal is `429 {"error":"rate_limited"}` with
 `Cache-Control: no-store`, an integer `Retry-After` computed by rounding the
-reset delay up with a minimum of one second, and no legacy `RateLimit-*`
+reset delay up with a minimum of one second, and no `RateLimit-*` quota
 headers. Both `429 rate_limited` and `503 password_busy` emit `Retry-After`
 through the single [`httpapi.writeError`](../auth-server/internal/httpapi/server.go)
 owner using [`apierr.RetryAfter`](../auth-server/internal/apierr/apierr.go);

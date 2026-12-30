@@ -2,9 +2,8 @@
 
 Which services in this toolkit ship browser JavaScript, and the test to apply
 before adding more. The general ownership, security, and serving rules are
-`agent-dev-env/rules/go-standards.md` §6 and
-`agent-dev-env/rules/client-assets.md`; this document records the per-service
-decision and does not restate those rules.
+owned by `agent-dev-env/rules/go-standards.md` §6; this document records the
+per-service decision and does not restate those rules.
 
 ## Decision
 

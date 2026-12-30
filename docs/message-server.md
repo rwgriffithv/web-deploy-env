@@ -241,7 +241,7 @@ Runbook for a fresh or reset deployment:
    `message_notifications`, `message_group_manage`, and `message_moderation`
    for this contract, with `message_group_manage` accepting only
    `scope: "owned"` and `message_moderation` accepting only `action: "status"`
-   or `"acknowledge"`. Old names and `all` claims are rejected.
+   or `"acknowledge"`. Other names and `all` claims are rejected.
 
 ### Protection route classes and error contract
 
@@ -256,7 +256,7 @@ and [`templates/.env.message.example`](../templates/.env.message.example).
 
 Fixed-window buckets use the shared limiter with the live tracked-entry bound
 on every hit. Every response is `Cache-Control: no-store`; success and refusal
-responses emit no legacy `RateLimit-*` headers.
+responses emit no `RateLimit-*` quota headers.
 
 | Outcome | Status and code | Retry behavior |
 |---|---|---|
@@ -681,15 +681,11 @@ message service soft-deletes the group, the parent synchronously deletes all
 intentionally and permanently unrecoverable; the service emits no per-group
 purge signal and its bounded group hard-purge stage only removes eligible
 empty soft-deleted groups. Non-E2EE deleted groups retain readable history in
-the parent. Soft-delete or GC hard-purge of a legacy group does not create a
-retroactive wrap cleanup hook: pre-change orphan wrap rows are not migrated or
-backfilled and require manual cleanup or the destructive auth-sub-keyed app
-data reset/wipe documented in the operator runbook. Auth/message resets remove
-all `auth_sub`-keyed app rows as part of that runbook. Prepared-send cache rows
-are cleaned by the parent-owned bounded maintenance loop
-(`PurgeExpiredPreparedSendsBatch`) past their 31-day TTL plus 60-day
-post-expiry grace; the message service GC never touches them and parent admin
-GC no longer performs synchronous prepared-send cleanup.
+the parent. Auth/message resets remove all `auth_sub`-keyed app rows as part of
+the reset procedure. Prepared-send cache rows are cleaned by the parent-owned
+bounded maintenance loop (`PurgeExpiredPreparedSendsBatch`) past their 31-day
+TTL plus 60-day post-expiry grace; the message service GC never touches them
+and admin GC triggers only message-service GC.
 
 ## Settings and retention
 
@@ -727,10 +723,8 @@ verification resend cooldown uses auth_sub.
   source/matched-term/message columns; `idx_moderation_events_auth_kind`
   exists), a `groups` table without `kind` (direct groups are identified by
   reserved `label='direct'`), and the capability contract is revision 3 with
-  five purposes. Existing data directories from an older schema or contract
-  shape (including the earlier warn/block lexicon, automatic-warning moderation
-  schema, group `kind` schema, or pre-async-GC schema without `gc_run_state`)
-  are unsupported; there is no migration or backfill. Remove and recreate
+  five purposes. Existing data directories with an unsupported schema or
+  contract shape are not migrated or backfilled. Remove and recreate
   `HOST_MESSAGE_DATA_DIR` (destructive) and re-seed; this discards all message
   data — messages, deliveries, groups, memberships, threads, audiences,
   addresses, preferences, email/fan-out jobs, tombstones, moderation
@@ -758,9 +752,7 @@ verification resend cooldown uses auth_sub.
   outside its database and keeps group history; the reset caller needs a new
   group. Parent deletion of an E2EE conversation synchronously removes its
   wraps, making deleted encrypted history permanently unrecoverable; the
-  service has no per-group app-wrap cleanup hook or purge signal. Pre-change
-  orphan wraps require manual cleanup or the documented auth-sub-keyed app
-  data wipe/reset.
+  service has no per-group app-wrap cleanup hook or purge signal.
 - The service has no content key, no message decryption, no admin escrow, and
   no key rotation for managed/E2EE content. Plaintext envelopes remain readable
   by anyone with DB/app access and are used only where appropriate (public
@@ -789,16 +781,15 @@ Run on a host with the updated submodule and deployment files:
    (initialized with `IF NOT EXISTS`, including the `moderation_*` tables,
    `gc_run_state`, `groups` without `kind`, and the current settings definitions linked above). If upgrading app data
    without resetting `site_config`, explicitly re-save the message label
-   catalog (old catalogs containing group `kind` fail validation and fall back
-   to defaults with an admin warning until re-saved).
+   catalog (malformed stored catalogs fail validation and fall back to
+   defaults with an admin warning until re-saved).
 4. Reinitialize first account/roles and create non-admin test users A/B through
    the app/admin flow; each user establishes their own E2EE identity+backup.
    Open `/admin/messages`: verify the structured **Group labels** and **Thread
    labels** row editors (no JSON catalog textarea), save normalized rows plus
-   the non-admin member cap atomically (old stored catalogs containing group
-   `kind` show the malformed-catalog warning and defaults until explicitly
-   re-saved), and confirm the saved `site_config.message_labels` shape has no
-   `kind`. Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,
+   the non-admin member cap atomically (malformed stored catalogs show the
+   malformed-catalog warning and defaults until explicitly re-saved), and
+   confirm the saved `site_config.message_labels` shape has no `kind`. Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,
    managed/plaintext flows, admin read-only all-group visibility and opaque E2EE,
    sender-only failed-fanout retry (service-token rows worker-only), metadata-only
    notification SMTP with recipient preferences/mutes/self exclusion, P19
@@ -829,9 +820,8 @@ Run on a host with the updated submodule and deployment files:
    payloads; logs must not contain content, lexicon terms, or moderation
    context; never claim plaintext mode is secret.
 6. Verify rollback only as a paired service+parent image/commit restore with
-   the same destructive data reset and `auth_sub`-keyed app-row cleanup; older
-   images expecting `action`/`source`/`matched_term` columns cannot read the
-   current-shape database and old backups must not be restored into newer code.
+   the same destructive data reset and `auth_sub`-keyed app-row cleanup; restore
+   only same-shape backups into the current binaries.
 7. Record failures as deployment blockers. Logs must contain no secrets,
    content, recovery codes, group keys, raw auth subjects from E2EE/wraps, or
    recipient mute lists.

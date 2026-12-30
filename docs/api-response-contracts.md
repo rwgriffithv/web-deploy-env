@@ -216,8 +216,7 @@ GC run/status wire contract:
   `finishedAt` non-null and `errorCode` null, `failed` => `finishedAt`
   non-null and `errorCode:"gc_error"`, `interrupted` => `finishedAt` non-null
   and `errorCode:"interrupted"`. No `hasMore` field exists; the internal pass
-  continuation flag never serializes. The old bare `{result}` GC response is
-  removed (breaking).
+  continuation flag never serializes.
 - Stats `counters` is the exact closed flat 15-key object owned by
   `message-server/internal/metrics`: `requests`, `rateLimited`,
   `httpServerErrors`, `emailSent`, `emailRetried`, `emailFailed`,
@@ -360,7 +359,7 @@ corresponding parent app-server client and SPA guard together.
 
 Protection refusals use the same `errorResponse` (`{"error":"..."}`) envelope as
 other API errors. Cross-service HTTP status, `Retry-After`, no-store, and
-legacy quota-header absence semantics are owned by
+quota-header absence semantics are owned by
 [Resource Protection Standards](../../agent-dev-env/rules/resource-protection-standards.md);
 deployment layering and the shared limiter are owned by
 [Service Protection](service-protection.md); each service doc owns its published

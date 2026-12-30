@@ -8,7 +8,9 @@ and served same-origin at `/speech/client/v1/`:
 - `/speech/client/v1/capture-worklet.js` is the same-origin capture worklet.
 
 Consumers load those versioned routes through the reverse proxy. They do not
-vendor, fork, or re-bundle a copy (see `rules/client-assets.md`).
+vendor, fork, or re-bundle a copy (see
+[`go-standards.md`](../../../agent-dev-env/rules/go-standards.md#6-static-frontend-assets)
+and [Browser Client Assets](../../docs/client-assets.md)).
 
 ## Caching
 

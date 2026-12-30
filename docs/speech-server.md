@@ -62,7 +62,7 @@ consume another. Every HTTP admission attempt consumes its class bucket before
 handler work, including requests later refused by origin, capability, or body
 checks. Over-limit requests receive `429 {"error":"rate_limited"}` with
 `Cache-Control: no-store`, a computed whole-second ceiling `Retry-After` with a
-minimum of one second, and no legacy quota headers. Limits, window, and tracked
+minimum of one second, and no `RateLimit-*` quota headers. Limits, window, and tracked
 entry bound are live settings owned by
 [`speech-server/internal/settings/definitions.go`](../speech-server/internal/settings/definitions.go),
 env seed names by
@@ -523,28 +523,18 @@ line, because `bootstrap.sh` never rewrites an existing env file.
   [`speech-server/internal/config/config.go`](../speech-server/internal/config/config.go),
   and first-boot examples by
   [`templates/.env.speech.example`](../templates/.env.speech.example).
-  The one-time seed gate is unchanged: an existing database ignores new env
-  seeds and uses new definitions' defaults in memory until the operator PATCHes
-  values; fresh databases receive env seeds. The retired
-  `tts_requests_per_minute` row remains inert and ignored, never migrated or
-  read as an error; operators may remove that stale row manually outside the
-  app lifecycle.
+  The one-time seed gate applies: an existing database ignores new env seeds
+  and uses current definitions' defaults in memory until the operator PATCHes
+  values; fresh databases receive env seeds.
 
-## Release gates
+## Verification gates
 
-| Gate | Requirement | Status |
-|---|---|---|
-| G1 | Recognition core host smoke passes; STT/interrupt latency and resource limits are acceptable; no persistence verified. | Passed (2026-12-14) |
-| G2 | TTS model/license is approved; the complete release image passes TTS and resource smoke: time-to-first-audio, full playback, cancellation, and four separate recognition sessions plus TTS within the accepted profile. “Concurrent recognition” means separate sessions; one connection has only one active mode/ASR stream at a time. | Passed (2026-12-14) |
-| G3 | Shared browser-client integration passes on Android Chrome and desktop Chrome; AEC/interrupt behavior is accepted. | Passed (2026-12-14) |
-| G4 | App integration (demo/admin UI, capability BFF, active interrupt profile, request-scoped phrases profile) passes host verification. | Passed for the pre-migration consuming app (2026-12-15; phrases addendum 2026-12-16); current consuming-app host re-verification pending |
-
-G2 passed with Opus-only synthesis, including a backup/restore and post-restore
-synthesis on the rebuilt image.
-Recognition's separate PCM16 input fallback is unchanged. G4's checklist and
-evidence are owned by the consuming app; the recorded passes were on the
-pre-migration app, and the current app stack requires operator host
-re-verification of the consuming app's checklist.
+| Gate | Requirement |
+|---|---|
+| G1 | Recognition core host smoke passes; STT/interrupt latency and resource limits are acceptable; no persistence verified. |
+| G2 | TTS model/license is approved; the complete release image passes TTS and resource smoke: time-to-first-audio, full playback, cancellation, and four separate recognition sessions plus TTS within the accepted profile. “Concurrent recognition” means separate sessions; one connection has only one active mode/ASR stream at a time. G2 covers Opus-only synthesis, including backup/restore and post-restore synthesis on the rebuilt image; recognition's separate PCM16 input fallback is unchanged. |
+| G3 | Shared browser-client integration passes on Android Chrome and desktop Chrome; AEC/interrupt behavior is accepted. |
+| G4 | App integration (demo/admin UI, capability BFF, active interrupt profile, request-scoped phrases profile) passes host verification. The consuming app owns the G4 checklist. |
 
 ## Configuration and data
 
