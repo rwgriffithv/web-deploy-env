@@ -100,7 +100,7 @@ This table is the requirement set, not a description of the starter: the starter
 
 - Bans in the auth service are **account-level** (`banned_until` on an identity), not IP-level. Any app that adds an IP-based block list must key it on the IP resolved here, never on a raw header.
 - Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Outside the deployed trust boundary, a local proxy may set forwarded headers; the services still only honor them from a private peer.
-- The resolution is pinned by unit tests in all four client-IP consumers: `server/internal/http/server_test.go` (`TestResolveClientIPTrustBoundary` in the parent app), `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`), and `speech-server/internal/httpapi/client_ip_test.go` (`TestClientIP`).
+- The resolution is pinned by unit tests in all four client-IP consumers: the parent app's client-IP trust-boundary test (`TestResolveClientIPTrustBoundary`), `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`), and `speech-server/internal/httpapi/client_ip_test.go` (`TestClientIP`).
 
 ## Related
 

@@ -4,13 +4,12 @@
 - **Status:** Active.
 - **Scope:** `auth-server/internal/httpapi`, `media-server/internal/httpapi`,
   and `message-server/internal/httpapi`.
-- **Consumers:** the parent app server's typed clients and contract guards in
-  `server/internal/clients/` (auth, media, speech, and message), plus the
-  browser-safe response guards in `src/features/*/api.ts` and
-  `src/lib/media-manifest.ts` that validate derived app-server payloads for
-  every endpoint the SPA calls, plus any backend caller of the management APIs.
-  Endpoints with no app consumer remain unguarded; the guards are not a
-  generic JSON-schema engine.
+- **Consumers:** the parent app server's typed clients and contract guards
+  (auth, media, speech, and message), plus the parent application's browser-safe
+  response guards for feature API modules and media manifests that validate
+  derived app-server payloads for every endpoint the browser app calls, plus any
+  backend caller of the management APIs. Endpoints with no app consumer remain
+  unguarded; the guards are not a generic JSON-schema engine.
 
 ## Context
 
@@ -324,20 +323,21 @@ guard; do not add a silent map literal.
 
 ### Client adherence
 
-The parent app server consumes these envelopes in `server/internal/clients/`
-using bounded Go HTTP clients and typed contract guards. The seed contract guard
-requires contract revision 3, the `message` audience, valid purpose shape, and
+The parent app server consumes these envelopes through its typed service
+clients using bounded Go HTTP clients and typed contract guards. The seed
+contract guard requires contract revision 3, the `message` audience, valid
+purpose shape, and
 unique purpose names; it additionally requires the five purpose names
 (`message_box`, `message_send`, `message_notifications`,
 `message_group_manage`, and `message_moderation`), including owned-only
 `message_group_manage.scope` and `message_moderation.action` (`status`/
 `acknowledge`), and drift-checks each stored definition against the service's
 published contract.
-Browser-facing feature APIs (`src/features/*/api.ts`) guard the derived
-`/api/*` app-server responses at the boundary, including fields the UI does not
-render yet, and unwrap to a leaf only where the public function intentionally
-returns one. The client-safe manifest guards in `src/lib/media-manifest.ts`
-validate `MediaManifest` single/batch responses (common fields, branch presence
+Browser-facing feature API modules guard the derived `/api/*` app-server
+responses at the boundary, including fields the UI does not render yet, and
+unwrap to a leaf only where the public function intentionally returns one. The
+parent application's client-safe media manifest guards validate `MediaManifest`
+single/batch responses (common fields, branch presence
 by kind, format/variant order, container MIME, nullable sizes and dimensions,
 enum statuses) for rendering and status polling; media feature guards validate
 reference `tags` (required array of `{id,name}`, never null/optional), tag

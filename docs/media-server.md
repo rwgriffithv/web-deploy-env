@@ -384,9 +384,9 @@ The fixed-shape `MediaManifest` contains:
 
 All expected derivative entries are present even when rows are missing or lazy
 image files are not yet materialized. The Go response structs, the parent app
-server's media contract, and the browser manifest guards in
-`src/lib/media-manifest.ts` (used by feature API modules for rendering and
-status polling) validate every field, enum, nullable value, and status.
+server's media contract, and the parent application's client-safe manifest
+guards (used by feature API modules for rendering and status polling) validate
+every field, enum, nullable value, and status.
 
 ### Tags and reference search
 
