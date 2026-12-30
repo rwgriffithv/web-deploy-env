@@ -118,13 +118,37 @@ type statsResponse struct {
 	EmailJobs     store.EmailJobStats     `json:"emailJobs"`
 }
 
-type retryEmailResponse struct {
-	Success  bool           `json:"success"`
-	EmailJob store.EmailJob `json:"emailJob"`
+type adminEmailJob struct {
+	ID            string  `json:"id"`
+	Purpose       string  `json:"purpose"`
+	State         string  `json:"state"`
+	Attempts      int     `json:"attempts"`
+	NextAttemptAt *int64  `json:"nextAttemptAt"`
+	CreatedAt     int64   `json:"createdAt"`
+	UpdatedAt     int64   `json:"updatedAt"`
+	SkipReason    *string `json:"skipReason"`
+	LastError     *string `json:"lastError"`
+	SentAt        *int64  `json:"sentAt"`
 }
 
-type gcResponse struct {
-	Result store.GcResult `json:"result"`
+type adminEmailJobsResponse struct {
+	Jobs       []adminEmailJob `json:"jobs"`
+	NextCursor *string         `json:"nextCursor"`
+}
+
+type gcRunResponse struct {
+	RunID      string         `json:"runId"`
+	Trigger    string         `json:"trigger"`
+	State      string         `json:"state"`
+	StartedAt  int64          `json:"startedAt"`
+	UpdatedAt  int64          `json:"updatedAt"`
+	FinishedAt *int64         `json:"finishedAt"`
+	ErrorCode  *string        `json:"errorCode"`
+	Result     store.GcResult `json:"result"`
+}
+
+type gcStatusResponse struct {
+	Run *gcRunResponse `json:"run"`
 }
 
 type groupResponse struct {

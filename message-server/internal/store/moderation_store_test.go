@@ -127,10 +127,7 @@ func TestRunGCPrunesModerationHistoryPreservesActiveState(t *testing.T) {
 	_ = ban
 
 	gcNow := now + 2*86400
-	result, err := s.RunGC(ctx, GcPolicy{ModerationHistoryRetentionDays: 1}, gcNow)
-	if err != nil {
-		t.Fatalf("run gc: %v", err)
-	}
+	result := runGCOnce(t, s, GcPolicy{ModerationHistoryRetentionDays: 1}, gcNow).Result
 	if result.ModerationWarningsPurged != 1 || result.ModerationEventsPurged < 1 {
 		t.Fatalf("gc moderation purges = warnings %d events %d, want warnings 1 events >=1: %+v",
 			result.ModerationWarningsPurged, result.ModerationEventsPurged, result)

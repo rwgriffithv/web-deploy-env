@@ -44,6 +44,7 @@ const (
 	RouteThreadParticipants    = "thread_participants"
 	RouteAdminFanout           = "admin_fanout"
 	RouteAdminModerationEvents = "admin_moderation_events"
+	RouteAdminEmailJobs        = "admin_email_jobs"
 )
 
 // ErrInvalid reports any malformed, tampered, expired, or route-mismatched
@@ -67,6 +68,14 @@ var (
 	}
 	outboxRoutes = map[string]bool{
 		RouteOutboxDeliveries: true,
+	}
+	emailJobStates = map[string]bool{
+		"failed":  true,
+		"skipped": true,
+		"pending": true,
+		"sending": true,
+		"sent":    true,
+		"all":     true,
 	}
 )
 
@@ -121,7 +130,14 @@ type payload struct {
 	MessageID *string `json:"messageId,omitempty"`
 	AuthSub   *string `json:"authSub,omitempty"`
 	CreatedAt *int64  `json:"createdAt,omitempty"`
+	UpdatedAt *int64  `json:"updatedAt,omitempty"`
 	ID        *string `json:"id,omitempty"`
+}
+
+// UpdatedPosition is the keyset position for updated-at descending lists.
+type UpdatedPosition struct {
+	UpdatedAt int64
+	ID        string
 }
 
 func visibleString(value string, maxRunes int) bool {
@@ -219,7 +235,7 @@ func (c *Codec) OpenInbox(raw string) (int64, error) {
 		return 0, err
 	}
 	if body.Seq == nil || *body.Seq <= 0 || body.MessageID != nil ||
-		body.AuthSub != nil || body.CreatedAt != nil || body.ID != nil {
+		body.AuthSub != nil || body.CreatedAt != nil || body.UpdatedAt != nil || body.ID != nil {
 		return 0, ErrInvalid
 	}
 	return *body.Seq, nil
@@ -243,7 +259,7 @@ func (c *Codec) OpenSeq(route, raw string) (int64, error) {
 		return 0, err
 	}
 	if body.Seq == nil || *body.Seq <= 0 || body.MessageID != nil ||
-		body.AuthSub != nil || body.CreatedAt != nil || body.ID != nil {
+		body.AuthSub != nil || body.CreatedAt != nil || body.UpdatedAt != nil || body.ID != nil {
 		return 0, ErrInvalid
 	}
 	return *body.Seq, nil
@@ -269,7 +285,7 @@ func (c *Codec) OpenOutbox(route, messageID, raw string) (int64, error) {
 	}
 	if body.Seq == nil || *body.Seq <= 0 || body.MessageID == nil ||
 		*body.MessageID != messageID || body.AuthSub != nil ||
-		body.CreatedAt != nil || body.ID != nil {
+		body.CreatedAt != nil || body.UpdatedAt != nil || body.ID != nil {
 		return 0, ErrInvalid
 	}
 	return *body.Seq, nil
@@ -297,10 +313,42 @@ func (c *Codec) OpenCreated(route, raw string) (CreatedPosition, error) {
 	}
 	if body.CreatedAt == nil || *body.CreatedAt <= 0 ||
 		body.ID == nil || !visibleString(*body.ID, 128) ||
-		body.Seq != nil || body.MessageID != nil || body.AuthSub != nil {
+		body.Seq != nil || body.MessageID != nil || body.AuthSub != nil ||
+		body.UpdatedAt != nil {
 		return CreatedPosition{}, ErrInvalid
 	}
 	return CreatedPosition{CreatedAt: *body.CreatedAt, ID: *body.ID}, nil
+}
+
+// SealEmailJobs encodes an updated-at keyset position bound to the admin email
+// list route and its state filter.
+func (c *Codec) SealEmailJobs(state string, position UpdatedPosition) (string, error) {
+	if !emailJobStates[state] || position.UpdatedAt < 0 || !visibleString(position.ID, 128) {
+		return "", ErrInvalid
+	}
+	return c.seal(RouteAdminEmailJobs, state, payload{
+		UpdatedAt: &position.UpdatedAt,
+		ID:        &position.ID,
+	})
+}
+
+// OpenEmailJobs validates and opens an admin email list cursor for the same
+// route and state filter.
+func (c *Codec) OpenEmailJobs(state, raw string) (UpdatedPosition, error) {
+	if !emailJobStates[state] {
+		return UpdatedPosition{}, ErrInvalid
+	}
+	body, err := c.open(RouteAdminEmailJobs, state, raw)
+	if err != nil {
+		return UpdatedPosition{}, err
+	}
+	if body.UpdatedAt == nil || *body.UpdatedAt < 0 ||
+		body.ID == nil || !visibleString(*body.ID, 128) ||
+		body.Seq != nil || body.MessageID != nil || body.AuthSub != nil ||
+		body.CreatedAt != nil {
+		return UpdatedPosition{}, ErrInvalid
+	}
+	return UpdatedPosition{UpdatedAt: *body.UpdatedAt, ID: *body.ID}, nil
 }
 
 // SealAuthSub encodes an alphabetical directory position for one route.
@@ -321,7 +369,8 @@ func (c *Codec) OpenAuthSub(route, raw string) (string, error) {
 		return "", err
 	}
 	if body.AuthSub == nil || !visibleString(*body.AuthSub, 128) ||
-		body.Seq != nil || body.MessageID != nil || body.CreatedAt != nil || body.ID != nil {
+		body.Seq != nil || body.MessageID != nil || body.CreatedAt != nil ||
+		body.UpdatedAt != nil || body.ID != nil {
 		return "", ErrInvalid
 	}
 	return *body.AuthSub, nil

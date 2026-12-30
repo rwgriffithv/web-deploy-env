@@ -117,7 +117,7 @@ func verifyWorkerAddress(t *testing.T, db *store.Store, authSub, address string,
 		t.Fatalf("confirm %s = %v, %v", authSub, ok, err)
 	}
 	// Clear the pending verification job (it is skipped as address_changed).
-	if job, err := db.ClaimNextEmailJob(ctx, now+1, store.EmailLimits{LeaseSeconds: 60}, true); err != nil || job != nil {
+	if job, _, err := db.ClaimNextEmailJob(ctx, now+1, store.EmailLimits{LeaseSeconds: 60}, true); err != nil || job != nil {
 		t.Fatalf("clear verification job %s = %+v, %v", authSub, job, err)
 	}
 }
@@ -196,7 +196,7 @@ func runFanout(t *testing.T, db *store.Store, now int64, emailEnabled bool) {
 
 func notificationJobs(t *testing.T, db *store.Store, authSub string) []store.EmailJob {
 	t.Helper()
-	jobs, err := db.ListEmailJobs(context.Background())
+	jobs, _, err := db.ListEmailJobs(context.Background(), store.EmailJobListFilter{State: "all", Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -764,7 +764,7 @@ func TestWorkerDiscardsStaleResultAndReclaimsLease(t *testing.T) {
 		if _, err := db.ReclaimExpiredEmailJobs(ctx, clock+store.EmailLeaseSeconds+1); err != nil {
 			return "", err
 		}
-		second, err := db.ClaimNextEmailJob(ctx, clock+store.EmailLeaseSeconds+1, store.EmailLimits{}, true)
+		second, _, err := db.ClaimNextEmailJob(ctx, clock+store.EmailLeaseSeconds+1, store.EmailLimits{}, true)
 		if err != nil {
 			return "", err
 		}
@@ -823,7 +823,7 @@ func TestWorkerShutdownWaitsForInflightSend(t *testing.T) {
 	if err := w.Shutdown(shutdownCtx); err != nil {
 		t.Fatalf("shutdown after release = %v", err)
 	}
-	jobs, err := db.ListEmailJobs(context.Background())
+	jobs, _, err := db.ListEmailJobs(context.Background(), store.EmailJobListFilter{State: "all", Limit: 100})
 	if err != nil || len(jobs) != 1 || jobs[0].State != store.EmailStateSent {
 		t.Fatalf("jobs after shutdown = %+v, %v", jobs, err)
 	}
@@ -867,7 +867,7 @@ func TestWorkerReclaimsExpiredLeaseOnTick(t *testing.T) {
 	var clock atomic.Int64
 	clock.Store(10000)
 	job := createVerificationJob(t, db, clock.Load())
-	claimed, err := db.ClaimNextEmailJob(context.Background(), clock.Load(),
+	claimed, _, err := db.ClaimNextEmailJob(context.Background(), clock.Load(),
 		store.EmailLimits{LeaseSeconds: 1}, true)
 	if err != nil || claimed == nil || claimed.ID != job.ID || claimed.State != store.EmailStateSending {
 		t.Fatalf("initial claim = %+v, %v", claimed, err)
@@ -1024,7 +1024,7 @@ func TestFanoutWorkerBoundedBatchesReleasesAndCreatesNotifications(t *testing.T)
 	if err != nil || len(deliveries) != 10 {
 		t.Fatalf("after first claim deliveries = %d, %v", len(deliveries), err)
 	}
-	jobs, err := db.ListEmailJobs(ctx)
+	jobs, _, err := db.ListEmailJobs(ctx, store.EmailJobListFilter{State: "all", Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}

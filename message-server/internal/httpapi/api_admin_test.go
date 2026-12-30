@@ -29,7 +29,11 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 	}
 	stats := decodeJSON(t, payload)
 	wantKeys(t, "stats", stats, "uptimeSeconds", "counters", "storage", "emailJobs")
-	wantKeys(t, "counters", stats["counters"].(map[string]any), "requests", "rateLimited")
+	wantKeys(t, "counters", stats["counters"].(map[string]any),
+		"requests", "rateLimited", "httpServerErrors",
+		"emailSent", "emailRetried", "emailFailed", "emailSkipped", "emailReclaimed",
+		"fanoutBatches", "fanoutCompleted", "fanoutFailed",
+		"gcStarted", "gcCompleted", "gcFailed", "gcInterrupted")
 	wantKeys(t, "storage", stats["storage"].(map[string]any),
 		"messages", "deliveries", "unread", "read", "archived", "softDeleted",
 		"addresses", "tombstones", "preferences")
@@ -126,10 +130,7 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 	if messageID == "" {
 		t.Fatal("missing message")
 	}
-	jobs, err := e.server.db.ListEmailJobs(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	jobs := e.listAllEmailJobs(t)
 	var job *store.EmailJob
 	for i := range jobs {
 		if jobs[i].Purpose == store.EmailPurposeNotification && jobs[i].AuthSub == "bob" {
@@ -141,7 +142,7 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 	}
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/email/"+job.ID+"/retry", nil)
 	wantError(t, response, payload, 409, "invalid_email_state")
-	claimed, err := e.server.db.ClaimNextEmailJob(context.Background(), now+2,
+	claimed, _, err := e.server.db.ClaimNextEmailJob(context.Background(), now+2,
 		store.EmailLimits{LeaseSeconds: 120}, true)
 	if err != nil || claimed == nil {
 		t.Fatalf("claim = %+v, %v", claimed, err)
@@ -152,7 +153,7 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 		if _, err := e.server.db.CompleteEmailJobSent(context.Background(), claimed.ID, *claimed.ClaimToken, now+2); err != nil {
 			t.Fatal(err)
 		}
-		claimed, err = e.server.db.ClaimNextEmailJob(context.Background(), now+2,
+		claimed, _, err = e.server.db.ClaimNextEmailJob(context.Background(), now+2,
 			store.EmailLimits{LeaseSeconds: 120}, true)
 		if err != nil {
 			t.Fatal(err)
@@ -170,15 +171,13 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 		t.Fatalf("retry = %d %s", response.StatusCode, payload)
 	}
 	retried := decodeJSON(t, payload)
-	wantKeys(t, "retryEmail", retried, "success", "emailJob")
-	jobObject := retried["emailJob"].(map[string]any)
-	if jobObject["state"] != "pending" || jobObject["attempts"] != float64(0) {
-		t.Fatalf("retried job = %v", jobObject)
+	wantKeys(t, "retryEmail", retried, "success")
+	if retried["success"] != true {
+		t.Fatalf("retried = %v", retried)
 	}
-	for _, hidden := range []string{"toAddress", "verificationUrl", "claimToken", "lastError"} {
-		if _, present := jobObject[hidden]; present {
-			t.Fatalf("retry response leaked %s: %v", hidden, jobObject)
-		}
+	stored, err := e.server.db.GetEmailJob(context.Background(), job.ID)
+	if err != nil || stored == nil || stored.State != store.EmailStatePending || stored.Attempts != 0 {
+		t.Fatalf("retried job = %+v, %v", stored, err)
 	}
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/email/"+job.ID+"/retry", nil)
 	wantError(t, response, payload, 409, "invalid_email_state")
@@ -195,7 +194,14 @@ func TestAdminGCRetentionTombstoneAndMaxAge(t *testing.T) {
 	response, payload := e.anonymous(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
 	wantError(t, response, payload, 401, "unauthorized")
 	response, payload = e.service(t, http.MethodGet, "/message/api/v1/admin/maintenance/gc", nil)
-	wantError(t, response, payload, 404, "not_found")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("gc status before any run = %d %s", response.StatusCode, payload)
+	}
+	statusBefore := decodeJSON(t, payload)
+	wantKeys(t, "gcStatusBefore", statusBefore, "run")
+	if statusBefore["run"] != nil {
+		t.Fatalf("gc status before any run = %v", statusBefore)
+	}
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc?x=1", nil)
 	wantError(t, response, payload, 400, "invalid_request")
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", []byte(`{}`))
@@ -205,17 +211,13 @@ func TestAdminGCRetentionTombstoneAndMaxAge(t *testing.T) {
 	messageID := sent["message"].(map[string]any)["id"].(string)
 	deliveryID := sent["deliveries"].([]any)[0].(map[string]any)["id"].(string)
 	e.clock = e.clock.Add(100 * 24 * time.Hour)
-	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("gc = %d %s", response.StatusCode, payload)
-	}
-	result := decodeJSON(t, payload)["result"].(map[string]any)
+	result := e.triggerGCWait(t)["result"].(map[string]any)
 	wantKeys(t, "gcResult", result,
 		"deliveriesPurged", "messagesPurged", "emailJobsPurged", "audiencesPurged",
 		"tombstonesCreated", "tombstonesPurged", "verificationHashesCleared",
 		"moderationWarningsPurged", "moderationEventsPurged")
 	if result["deliveriesPurged"] != float64(0) {
-		t.Fatalf("disabled max age purged: %s", payload)
+		t.Fatalf("disabled max age purged: %v", result)
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox/"+deliveryID,
 		e.signRead("alice", "inbox"), nil)
@@ -228,14 +230,10 @@ func TestAdminGCRetentionTombstoneAndMaxAge(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("enable max age = %d %s", response.StatusCode, payload)
 	}
-	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("gc max age = %d %s", response.StatusCode, payload)
-	}
-	result = decodeJSON(t, payload)["result"].(map[string]any)
+	result = e.triggerGCWait(t)["result"].(map[string]any)
 	if result["deliveriesPurged"].(float64) < 1 || result["messagesPurged"].(float64) < 1 ||
 		result["tombstonesCreated"].(float64) < 1 {
-		t.Fatalf("max age gc = %s", payload)
+		t.Fatalf("max age gc = %v", result)
 	}
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/inbox/"+deliveryID,
 		e.signRead("alice", "inbox"), nil)
@@ -251,12 +249,8 @@ func TestAdminGCRetentionTombstoneAndMaxAge(t *testing.T) {
 	wantError(t, response, payload, 409, "idempotency_conflict")
 
 	e.clock = e.clock.Add(31 * 24 * time.Hour)
-	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("gc tombstone cleanup = %d %s", response.StatusCode, payload)
-	}
-	if decodeJSON(t, payload)["result"].(map[string]any)["tombstonesPurged"].(float64) < 1 {
-		t.Fatalf("expired tombstone not purged: %s", payload)
+	if e.triggerGCWait(t)["result"].(map[string]any)["tombstonesPurged"].(float64) < 1 {
+		t.Fatal("expired tombstone not purged")
 	}
 	response, payload = e.service(t, http.MethodPost, "/message/api/v1/service/messages", replayBody)
 	if response.StatusCode != http.StatusCreated {
@@ -274,13 +268,9 @@ func TestAdminGCRetentionTombstoneAndMaxAge(t *testing.T) {
 		t.Fatalf("soft delete = %d %s", response.StatusCode, payload)
 	}
 	e.clock = e.clock.Add(91 * 24 * time.Hour)
-	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("gc soft delete = %d %s", response.StatusCode, payload)
-	}
-	result = decodeJSON(t, payload)["result"].(map[string]any)
+	result = e.triggerGCWait(t)["result"].(map[string]any)
 	if result["deliveriesPurged"].(float64) < 1 || result["messagesPurged"].(float64) < 1 {
-		t.Fatalf("soft delete gc = %s", payload)
+		t.Fatalf("soft delete gc = %v", result)
 	}
 	if rows, err := e.server.db.GetDeliveriesForMessage(context.Background(),
 		softSent["message"].(map[string]any)["id"].(string)); err != nil || len(rows) != 0 {

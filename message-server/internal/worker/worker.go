@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/email"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
 
@@ -44,6 +45,7 @@ type Deps struct {
 	Now          func() time.Time
 	Interval     time.Duration
 	PublicOrigin string
+	Counters     *metrics.Counters
 	// Jitter returns extra delay seconds in [0, delay/2]. Nil uses random
 	// jitter; tests pass a deterministic function.
 	Jitter func(delay int64) int64
@@ -58,6 +60,7 @@ type Worker struct {
 	interval     time.Duration
 	jitter       func(int64) int64
 	publicOrigin string
+	counters     *metrics.Counters
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -90,6 +93,7 @@ func New(deps Deps) *Worker {
 		interval:     interval,
 		jitter:       jitter,
 		publicOrigin: deps.PublicOrigin,
+		counters:     deps.Counters,
 	}
 }
 
@@ -160,6 +164,9 @@ func (w *Worker) reclaim(ctx context.Context) {
 	if n, err := w.db.ReclaimExpiredEmailJobs(ctx, now); err != nil {
 		w.logger.Warn("email lease reclaim failed", "code", "db_error")
 	} else if n > 0 {
+		if w.counters != nil {
+			w.counters.EmailReclaimed().Add(n)
+		}
 		w.logger.Info("email leases reclaimed", "count", n)
 	}
 }
@@ -213,9 +220,12 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		PerRecipientPerHour: w.settings.Get("email_per_recipient_per_hour"),
 		LeaseSeconds:        store.EmailLeaseSeconds,
 	}
-	job, err := w.db.ClaimNextEmailJob(ctx, now, limits, w.sender != nil)
+	job, skipped, err := w.db.ClaimNextEmailJob(ctx, now, limits, w.sender != nil)
 	if err != nil {
 		return false, err
+	}
+	if skipped > 0 && w.counters != nil {
+		w.counters.EmailSkipped().Add(int64(skipped))
 	}
 	if job == nil {
 		return false, nil
@@ -235,12 +245,16 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 			return true, err
 		}
 		// The snapshot is invalid; treat as permanent without touching payload.
-		_, retryErr := w.db.RetryOrFailEmailJob(operationCtx, job.ID, *job.ClaimToken, "invalid_job", job.Attempts, job.Attempts, 0, now)
+		state, retryErr := w.db.RetryOrFailEmailJob(operationCtx, job.ID, *job.ClaimToken, "invalid_job", job.Attempts, job.Attempts, 0, now)
 		if errors.Is(retryErr, store.ErrClaimLost) {
 			w.logger.Info("stale email result discarded", "email_job_id", job.ID, "attempt", job.Attempts)
 			return true, nil
 		}
-		return true, retryErr
+		if retryErr != nil {
+			return true, retryErr
+		}
+		w.recordEmailTerminalState(state)
+		return true, nil
 	}
 	_, sendErr := w.sender.Send(operationCtx, message)
 	if sendErr == nil {
@@ -252,6 +266,9 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		if !updated {
 			w.logger.Info("stale email result discarded", "email_job_id", job.ID, "attempt", job.Attempts)
 			return true, nil
+		}
+		if w.counters != nil {
+			w.counters.EmailSent().Add(1)
 		}
 		w.logger.Info("email job sent",
 			"email_job_id", job.ID,
@@ -285,6 +302,7 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 	if err != nil {
 		return true, err
 	}
+	w.recordEmailTerminalState(state)
 	w.logger.Warn("email job send failed",
 		"email_job_id", job.ID,
 		"delivery_id", deliveryLogValue(job.DeliveryID),
@@ -294,6 +312,20 @@ func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
 		"smtp_code", code,
 	)
 	return true, nil
+}
+
+func (w *Worker) recordEmailTerminalState(state string) {
+	if w.counters == nil {
+		return
+	}
+	switch state {
+	case store.EmailStateSent:
+		w.counters.EmailSent().Add(1)
+	case store.EmailStateFailed:
+		w.counters.EmailFailed().Add(1)
+	case store.EmailStatePending:
+		w.counters.EmailRetried().Add(1)
+	}
 }
 
 func deliveryLogValue(deliveryID *string) string {

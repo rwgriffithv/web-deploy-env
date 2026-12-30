@@ -289,100 +289,158 @@ type EmailLimits struct {
 	LeaseSeconds        int
 }
 
+func emailJobKeysetClause(query string, args []any, hasCursor bool, nextAttemptAt, createdAt int64, id string) (string, []any) {
+	if !hasCursor {
+		return query, args
+	}
+	query += ` AND (next_attempt_at > ? OR (next_attempt_at = ? AND (created_at > ? OR (created_at = ? AND id > ?))))`
+	args = append(args, nextAttemptAt, nextAttemptAt, createdAt, createdAt, id)
+	return query, args
+}
+
 // ClaimNextEmailJob claims one due pending job in a short write transaction.
-func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLimits, emailEnabled bool) (*EmailJob, error) {
+// It returns the claimed job, the number of skip-eligible due jobs transitioned
+// to skipped in this call, and an error. A skip sweep runs before the global
+// and recipient caps, and the recipient-cap candidate query filters capped
+// recipients in SQL so one capped recipient cannot block unrelated recipients.
+func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLimits, emailEnabled bool) (*EmailJob, int, error) {
 	lease := limits.LeaseSeconds
 	if lease <= 0 {
 		lease = EmailLeaseSeconds
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	const maxInspect = 100
+	skipped := 0
+
+	// Phase 1: skip sweep before any cap check.
+	sweepQuery := `SELECT ` + emailJobColumns + ` FROM email_jobs
+		WHERE state = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?`
+	var sweepHasCursor bool
+	var sweepNext, sweepCreated int64
+	var sweepID string
 	for inspected := 0; inspected < maxInspect; inspected++ {
-		job, err := scanEmailJob(tx.QueryRowContext(ctx,
-			`SELECT `+emailJobColumns+` FROM email_jobs
-			 WHERE state = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?
-			 ORDER BY next_attempt_at ASC, created_at ASC, id ASC LIMIT 1`,
-			now,
-		))
+		query, args := emailJobKeysetClause(sweepQuery, []any{now},
+			sweepHasCursor, sweepNext, sweepCreated, sweepID)
+		query += ` ORDER BY next_attempt_at ASC, created_at ASC, id ASC LIMIT 1`
+		job, err := scanEmailJob(tx.QueryRowContext(ctx, query, args...))
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if job == nil {
-			if err := tx.Commit(); err != nil {
-				return nil, err
-			}
-			return nil, nil
+			break
 		}
+		sweepNext = *job.NextAttemptAt
+		sweepCreated = job.CreatedAt
+		sweepID = job.ID
+		sweepHasCursor = true
 		reason, err := skipReasonForPending(ctx, tx, job, emailEnabled, now)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		if reason == "" {
+			continue
+		}
+		if err := skipEmailJobTx(ctx, tx, job.ID, reason, now); err != nil {
+			return nil, 0, err
+		}
+		skipped++
+	}
+
+	// Phase 2: global cap once after the skip sweep.
+	if limits.GlobalPerMinute > 0 {
+		var sent int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM email_jobs WHERE sent_at IS NOT NULL AND sent_at > ?`,
+			now-60,
+		).Scan(&sent); err != nil {
+			return nil, 0, err
+		}
+		if sent >= limits.GlobalPerMinute {
+			if err := tx.Commit(); err != nil {
+				return nil, 0, err
+			}
+			return nil, skipped, nil
+		}
+	}
+
+	// Phase 3: recipient-cap candidate query with a bounded keyset loop.
+	candidateQuery := `SELECT ` + emailJobColumns + ` FROM email_jobs
+		WHERE state = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?`
+	var candidateHasCursor bool
+	var candidateNext, candidateCreated int64
+	var candidateID string
+	for inspected := 0; inspected < maxInspect; inspected++ {
+		query, args := emailJobKeysetClause(candidateQuery, []any{now},
+			candidateHasCursor, candidateNext, candidateCreated, candidateID)
+		if limits.PerRecipientPerHour > 0 {
+			query += ` AND ((SELECT COUNT(*) FROM email_jobs capped
+				WHERE capped.auth_sub = email_jobs.auth_sub
+				  AND capped.sent_at IS NOT NULL AND capped.sent_at > ?) < ?)`
+			args = append(args, now-3600, limits.PerRecipientPerHour)
+		}
+		query += ` ORDER BY next_attempt_at ASC, created_at ASC, id ASC LIMIT 1`
+		job, err := scanEmailJob(tx.QueryRowContext(ctx, query, args...))
+		if err != nil {
+			return nil, 0, err
+		}
+		if job == nil {
+			break
+		}
+		candidateNext = *job.NextAttemptAt
+		candidateCreated = job.CreatedAt
+		candidateID = job.ID
+		candidateHasCursor = true
+		reason, err := skipReasonForPending(ctx, tx, job, emailEnabled, now)
+		if err != nil {
+			return nil, 0, err
 		}
 		if reason != "" {
 			if err := skipEmailJobTx(ctx, tx, job.ID, reason, now); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
+			skipped++
 			continue
-		}
-		if limits.GlobalPerMinute > 0 {
-			var sent int
-			if err := tx.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM email_jobs WHERE sent_at IS NOT NULL AND sent_at > ?`,
-				now-60,
-			).Scan(&sent); err != nil {
-				return nil, err
-			}
-			if sent >= limits.GlobalPerMinute {
-				if err := tx.Commit(); err != nil {
-					return nil, err
-				}
-				return nil, nil
-			}
-		}
-		if limits.PerRecipientPerHour > 0 {
-			var sent int
-			if err := tx.QueryRowContext(ctx,
-				`SELECT COUNT(*) FROM email_jobs
-				 WHERE auth_sub = ? AND sent_at IS NOT NULL AND sent_at > ?`,
-				job.AuthSub, now-3600,
-			).Scan(&sent); err != nil {
-				return nil, err
-			}
-			if sent >= limits.PerRecipientPerHour {
-				if err := tx.Commit(); err != nil {
-					return nil, err
-				}
-				return nil, nil
-			}
 		}
 		token := NewID()
 		leasedUntil := now + int64(lease)
-		if _, err := tx.ExecContext(ctx,
+		update, err := tx.ExecContext(ctx,
 			`UPDATE email_jobs
 			 SET state = 'sending', attempts = attempts + 1, claim_token = ?,
 			     leased_until = ?, updated_at = ?
 			 WHERE id = ? AND state = 'pending'`,
 			token, leasedUntil, now, job.ID,
-		); err != nil {
-			return nil, err
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		changed, err := update.RowsAffected()
+		if err != nil {
+			return nil, 0, err
+		}
+		if changed != 1 {
+			return nil, 0, ErrClaimLost
 		}
 		claimed, err := scanEmailJob(tx.QueryRowContext(ctx,
 			`SELECT `+emailJobColumns+` FROM email_jobs WHERE id = ?`, job.ID))
 		if err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		if claimed == nil {
+			return nil, 0, ErrClaimLost
 		}
 		if err := tx.Commit(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		return claimed, nil
+		return claimed, skipped, nil
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return nil, nil
+	return nil, skipped, nil
 }
 
 func (s *Store) CompleteEmailJobSent(ctx context.Context, id, claimToken string, now int64) (bool, error) {
@@ -459,11 +517,6 @@ func (s *Store) RetryFailedEmailJob(ctx context.Context, id string, now int64) (
 		return nil, ErrInvalidEmailState
 	}
 	return s.GetEmailJob(ctx, id)
-}
-
-func (s *Store) ListEmailJobs(ctx context.Context) ([]EmailJob, error) {
-	return queryEmailJobs(ctx, s.db,
-		`SELECT `+emailJobColumns+` FROM email_jobs ORDER BY created_at ASC, id ASC`)
 }
 
 func (s *Store) LastEmailError(ctx context.Context, id string) (string, error) {

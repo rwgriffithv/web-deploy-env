@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
 
@@ -27,6 +28,7 @@ type FanoutDeps struct {
 	Interval     time.Duration
 	Jitter       func(delay int64) int64
 	EmailEnabled bool
+	Counters     *metrics.Counters
 }
 
 // FanoutWorker drains durable fan-out jobs in bounded batch transactions.
@@ -38,6 +40,7 @@ type FanoutWorker struct {
 	interval     time.Duration
 	jitter       func(int64) int64
 	emailEnabled bool
+	counters     *metrics.Counters
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -69,6 +72,7 @@ func NewFanout(deps FanoutDeps) *FanoutWorker {
 		interval:     interval,
 		jitter:       jitter,
 		emailEnabled: deps.EmailEnabled,
+		counters:     deps.Counters,
 	}
 }
 
@@ -200,6 +204,9 @@ func (w *FanoutWorker) ProcessNext(ctx context.Context) (bool, error) {
 	if job == nil {
 		return false, nil
 	}
+	if w.counters != nil {
+		w.counters.FanoutBatches().Add(1)
+	}
 	if job.ClaimToken == nil {
 		return true, nil
 	}
@@ -231,6 +238,7 @@ func (w *FanoutWorker) ProcessNext(ctx context.Context) (bool, error) {
 			if retryErr != nil {
 				return true, retryErr
 			}
+			w.recordFanoutTerminalState(state)
 			w.logger.Warn("fanout batch failed",
 				"message_id", job.MessageID,
 				"group_id", job.GroupID,
@@ -242,7 +250,7 @@ func (w *FanoutWorker) ProcessNext(ctx context.Context) (bool, error) {
 		}
 		batches++
 		if res.Selected < w.batchSize() {
-			done, finishErr := w.db.FinishFanoutIfExhausted(ctx, job.MessageID, token, now)
+			terminalState, done, finishErr := w.db.FinishFanoutIfExhausted(ctx, job.MessageID, token, now)
 			if finishErr != nil {
 				if errors.Is(finishErr, store.ErrClaimLost) {
 					w.logger.Info("stale fanout result discarded", "message_id", job.MessageID, "attempt", attempts)
@@ -259,6 +267,7 @@ func (w *FanoutWorker) ProcessNext(ctx context.Context) (bool, error) {
 				if retryErr != nil {
 					return true, retryErr
 				}
+				w.recordFanoutTerminalState(state)
 				w.logger.Warn("fanout completion failed",
 					"message_id", job.MessageID,
 					"group_id", job.GroupID,
@@ -269,6 +278,7 @@ func (w *FanoutWorker) ProcessNext(ctx context.Context) (bool, error) {
 				return true, nil
 			}
 			if done {
+				w.recordFanoutTerminalState(terminalState)
 				w.logger.Info("fanout job finished",
 					"message_id", job.MessageID,
 					"group_id", job.GroupID,
@@ -293,6 +303,18 @@ func (w *FanoutWorker) ProcessNext(ctx context.Context) (bool, error) {
 		return true, err
 	}
 	return true, nil
+}
+
+func (w *FanoutWorker) recordFanoutTerminalState(state string) {
+	if w.counters == nil {
+		return
+	}
+	switch state {
+	case store.FanoutStateComplete:
+		w.counters.FanoutCompleted().Add(1)
+	case store.FanoutStateFailed:
+		w.counters.FanoutFailed().Add(1)
+	}
 }
 
 func (w *FanoutWorker) release(ctx context.Context, messageID, token string) {

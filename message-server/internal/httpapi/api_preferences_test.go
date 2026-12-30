@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
 
 func TestNotificationPreferencesStrictApiAndDefaults(t *testing.T) {
@@ -255,7 +257,7 @@ func TestAddressLifecycleCooldownConfirmAndPreferencePreservation(t *testing.T) 
 	if gotAddr["address"] != "alice@example.com" || gotAddr["verified"] != false {
 		t.Fatalf("pending address = %v", gotAddr)
 	}
-	jobs, err := e.server.db.ListEmailJobs(context.Background())
+	jobs, _, err := e.server.db.ListEmailJobs(context.Background(), store.EmailJobListFilter{State: "all", Limit: 100})
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("verification jobs = %+v, %v", jobs, err)
 	}
@@ -361,7 +363,7 @@ func TestAddressLifecycleCooldownConfirmAndPreferencePreservation(t *testing.T) 
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("reverify address = %d %s", response.StatusCode, payload)
 	}
-	jobs, _ = e.server.db.ListEmailJobs(context.Background())
+	jobs, _, _ = e.server.db.ListEmailJobs(context.Background(), store.EmailJobListFilter{State: "all", Limit: 100})
 	var pendingJobID, newToken string
 	for _, job := range jobs {
 		if job.AuthSub == "alice" && job.State == "pending" && job.Purpose == "verification" {

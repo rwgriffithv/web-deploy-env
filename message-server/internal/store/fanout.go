@@ -452,10 +452,10 @@ func RemainingFanoutSnapshot(ctx context.Context, q queryer, job *FanoutJob) (in
 // FinishFanoutIfExhausted completes a job once the snapshot is exhausted and
 // the delivered/target/delivery counts reconcile, otherwise marks it failed
 // with snapshot_mismatch.
-func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimToken string, now int64) (bool, error) {
+func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimToken string, now int64) (string, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	cas, err := tx.ExecContext(ctx,
@@ -464,25 +464,25 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 		now+FanoutLeaseSeconds, now, messageID, claimToken,
 	)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	changed, err := cas.RowsAffected()
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if changed != 1 {
-		return false, ErrClaimLost
+		return "", false, ErrClaimLost
 	}
 	job, err := getFanoutJobQ(ctx, tx, messageID)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if job == nil {
-		return false, ErrNotFound
+		return "", false, ErrNotFound
 	}
 	remaining, err := RemainingFanoutSnapshot(ctx, tx, job)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if remaining > 0 {
 		if job.DeliveredCount >= job.TargetCount {
@@ -494,23 +494,23 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 				 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
 				now, now, messageID, claimToken,
 			); err != nil {
-				return false, err
+				return "", false, err
 			}
 			if err := tx.Commit(); err != nil {
-				return false, err
+				return "", false, err
 			}
-			return true, nil
+			return FanoutStateFailed, true, nil
 		}
 		if err := tx.Commit(); err != nil {
-			return false, err
+			return "", false, err
 		}
-		return false, nil
+		return "", false, nil
 	}
 	var deliveryCount int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM deliveries WHERE message_id = ?`, messageID,
 	).Scan(&deliveryCount); err != nil {
-		return false, err
+		return "", false, err
 	}
 	if job.DeliveredCount == job.TargetCount && deliveryCount == job.TargetCount {
 		if _, err := tx.ExecContext(ctx,
@@ -520,12 +520,12 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 			 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
 			now, now, messageID, claimToken,
 		); err != nil {
-			return false, err
+			return "", false, err
 		}
 		if err := tx.Commit(); err != nil {
-			return false, err
+			return "", false, err
 		}
-		return true, nil
+		return FanoutStateComplete, true, nil
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE fanout_jobs
@@ -535,12 +535,12 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 		 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
 		now, now, messageID, claimToken,
 	); err != nil {
-		return false, err
+		return "", false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return "", false, err
 	}
-	return true, nil
+	return FanoutStateFailed, true, nil
 }
 
 // RetryOrFailFanoutJob applies a transient failure with a claim-token CAS.

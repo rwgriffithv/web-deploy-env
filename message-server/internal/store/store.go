@@ -131,6 +131,34 @@ var schemaObjects = []string{
   updated_at INTEGER NOT NULL
 ) STRICT`,
 
+	`CREATE TABLE IF NOT EXISTS gc_run_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  run_id TEXT NOT NULL UNIQUE CHECK (length(run_id) BETWEEN 1 AND 128),
+  trigger TEXT NOT NULL CHECK (trigger IN ('manual','periodic')),
+  state TEXT NOT NULL CHECK (state IN ('running','completed','failed','interrupted')),
+  started_at INTEGER NOT NULL CHECK (started_at >= 0),
+  updated_at INTEGER NOT NULL CHECK (updated_at >= started_at),
+  finished_at INTEGER,
+  last_completed_at INTEGER CHECK (last_completed_at IS NULL OR last_completed_at >= 0),
+  error_code TEXT CHECK (error_code IS NULL OR error_code IN ('gc_error','interrupted')),
+  deliveries_purged INTEGER NOT NULL DEFAULT 0 CHECK (deliveries_purged >= 0),
+  messages_purged INTEGER NOT NULL DEFAULT 0 CHECK (messages_purged >= 0),
+  email_jobs_purged INTEGER NOT NULL DEFAULT 0 CHECK (email_jobs_purged >= 0),
+  audiences_purged INTEGER NOT NULL DEFAULT 0 CHECK (audiences_purged >= 0),
+  tombstones_created INTEGER NOT NULL DEFAULT 0 CHECK (tombstones_created >= 0),
+  tombstones_purged INTEGER NOT NULL DEFAULT 0 CHECK (tombstones_purged >= 0),
+  verification_hashes_cleared INTEGER NOT NULL DEFAULT 0 CHECK (verification_hashes_cleared >= 0),
+  moderation_warnings_purged INTEGER NOT NULL DEFAULT 0 CHECK (moderation_warnings_purged >= 0),
+  moderation_events_purged INTEGER NOT NULL DEFAULT 0 CHECK (moderation_events_purged >= 0),
+  CHECK (
+    (state = 'running' AND finished_at IS NULL AND error_code IS NULL)
+    OR (state = 'completed' AND finished_at IS NOT NULL AND error_code IS NULL)
+    OR (state = 'failed' AND finished_at IS NOT NULL AND error_code = 'gc_error')
+    OR (state = 'interrupted' AND finished_at IS NOT NULL AND error_code = 'interrupted')
+  ),
+  CHECK (finished_at IS NULL OR finished_at >= started_at)
+) STRICT`,
+
 	`CREATE TABLE IF NOT EXISTS groups (
   id TEXT PRIMARY KEY,
   source_app TEXT NOT NULL CHECK (length(source_app) BETWEEN 1 AND 128),
@@ -349,6 +377,8 @@ var (
 	ErrInvalidDuration         = errors.New("invalid_duration")
 	ErrWarningNotActive        = errors.New("warning_not_active")
 	ErrUserNotBanned           = errors.New("user_not_banned")
+	ErrGcRunActive             = errors.New("gc_run_active")
+	ErrGcRunLost               = errors.New("gc_run_lost")
 )
 
 type Store struct {

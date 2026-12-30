@@ -181,13 +181,13 @@ func TestSchemaIsCurrentShape(t *testing.T) {
 		}
 		seen[name] = ddl
 	}
-	if len(seen) != 19 {
-		t.Fatalf("table count = %d, want 19: %v", len(seen), seen)
+	if len(seen) != 20 {
+		t.Fatalf("table count = %d, want 20: %v", len(seen), seen)
 	}
 	for _, table := range []string{
 		"audience_entries", "audiences", "deliveries", "email_addresses",
 		"email_jobs", "email_preferences", "fanout_jobs", "group_memberships",
-		"groups", "idempotency_tombstones", "messages", "settings",
+		"groups", "idempotency_tombstones", "gc_run_state", "messages", "settings",
 		"thread_members", "threads", "moderation_lexicon", "moderation_terms",
 		"moderation_warnings", "moderation_bans", "moderation_events",
 	} {
@@ -630,14 +630,11 @@ func TestRetentionGCAndTombstones(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := int64(2000 + 3*86400)
-	result, err := s.RunGC(ctx, GcPolicy{
+	result := runGCOnce(t, s, GcPolicy{
 		SoftDeleteRetentionDays: 1,
 		TombstoneDays:           2,
 		EmailJobRetentionDays:   1,
-	}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, now).Result
 	if result.DeliveriesPurged != 1 || result.MessagesPurged != 1 || result.TombstonesCreated != 1 {
 		t.Fatalf("gc result = %+v", result)
 	}
@@ -659,9 +656,9 @@ func TestRetentionGCAndTombstones(t *testing.T) {
 	}
 	// Tombstone expires after its window and is removed by GC.
 	after := now + 3*86400
-	result, err = s.RunGC(ctx, GcPolicy{TombstoneDays: 2}, after)
-	if err != nil || result.TombstonesPurged != 1 {
-		t.Fatalf("tombstone gc = %+v, %v", result, err)
+	result = runGCOnce(t, s, GcPolicy{TombstoneDays: 2}, after).Result
+	if result.TombstonesPurged != 1 {
+		t.Fatalf("tombstone gc = %+v", result)
 	}
 	if _, err := s.SendMessage(ctx, changed); err != nil {
 		t.Fatalf("send after tombstone expiry = %v", err)
@@ -703,14 +700,11 @@ func TestGCSkipsPendingFanoutAndClearsExpiredVerificationHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := int64(1000 + 100*86400)
-	result, err := s.RunGC(ctx, GcPolicy{
+	result := runGCOnce(t, s, GcPolicy{
 		DeliveryMaxAgeDays: 1, TombstoneDays: 1,
 		SoftDeleteRetentionDays: 1, EmailJobRetentionDays: 1,
 		GroupMembershipRetentionDays: 1, AudienceRetentionDays: 1, FanoutFailedRetentionDays: 1,
-	}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, now).Result
 	if msg, err := s.GetMessage(ctx, sent.Message.ID); err != nil || msg == nil {
 		t.Fatalf("pending fanout message purged = %+v, %v", msg, err)
 	}
@@ -814,7 +808,7 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantEmailPayload(t, job, "alice@example.com", "https://app.example/confirm?token=x")
-	claimed, err := s.ClaimNextEmailJob(ctx, 1000, EmailLimits{LeaseSeconds: 10}, true)
+	claimed, _, err := s.ClaimNextEmailJob(ctx, 1000, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.ID != job.ID || claimed.State != EmailStateSending ||
 		claimed.Attempts != 1 || claimed.ClaimToken == nil {
 		t.Fatalf("claim = %+v, %v", claimed, err)
@@ -842,7 +836,7 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantEmailPayload(t, job2, "bob@example.com", "https://app.example/confirm?token=y")
-	claimed, err = s.ClaimNextEmailJob(ctx, 2000, EmailLimits{LeaseSeconds: 10}, true)
+	claimed, _, err = s.ClaimNextEmailJob(ctx, 2000, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.ID != job2.ID {
 		t.Fatalf("claim 2 = %+v, %v", claimed, err)
 	}
@@ -855,7 +849,7 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 		t.Fatalf("reclaimed = %+v", stored)
 	}
 	wantEmailPayload(t, stored, "bob@example.com", "https://app.example/confirm?token=y")
-	claimed, err = s.ClaimNextEmailJob(ctx, 2010, EmailLimits{LeaseSeconds: 10}, true)
+	claimed, _, err = s.ClaimNextEmailJob(ctx, 2010, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.Attempts != 2 {
 		t.Fatalf("reclaim claim = %+v, %v", claimed, err)
 	}
@@ -869,7 +863,7 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 		t.Fatalf("after retry = %+v", stored)
 	}
 	wantEmailPayload(t, stored, "bob@example.com", "https://app.example/confirm?token=y")
-	claimed, err = s.ClaimNextEmailJob(ctx, 2020, EmailLimits{LeaseSeconds: 10}, true)
+	claimed, _, err = s.ClaimNextEmailJob(ctx, 2020, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.Attempts != 3 {
 		t.Fatalf("claim 3 = %+v, %v", claimed, err)
 	}
@@ -899,7 +893,7 @@ func TestEmailJobClaimCASReclaimRetryAndSkip(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantEmailPayload(t, job3, "carol@example.com", "https://app.example/confirm?token=z")
-	if claimed, err := s.ClaimNextEmailJob(ctx, 3000, EmailLimits{LeaseSeconds: 10}, false); err != nil || claimed != nil {
+	if claimed, _, err := s.ClaimNextEmailJob(ctx, 3000, EmailLimits{LeaseSeconds: 10}, false); err != nil || claimed != nil {
 		t.Fatalf("disabled claim = %+v, %v", claimed, err)
 	}
 	stored, _ = s.GetEmailJob(ctx, job2.ID)
@@ -931,14 +925,14 @@ func confirmTestAddress(t *testing.T, s *Store, authSub, address string, now int
 		t.Fatalf("confirm %s = %v, %v", authSub, ok, err)
 	}
 	// Clear the pending verification job (it is skipped as address_changed).
-	if job, err := s.ClaimNextEmailJob(ctx, now+1, EmailLimits{LeaseSeconds: 60}, true); err != nil || job != nil {
+	if job, _, err := s.ClaimNextEmailJob(ctx, now+1, EmailLimits{LeaseSeconds: 60}, true); err != nil || job != nil {
 		t.Fatalf("clear verification job %s = %+v, %v", authSub, job, err)
 	}
 }
 
 func notificationJobFor(t *testing.T, s *Store, authSub string) *EmailJob {
 	t.Helper()
-	jobs, err := s.ListEmailJobs(context.Background())
+	jobs, _, err := s.ListEmailJobs(context.Background(), EmailJobListFilter{State: "all", Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1014,7 +1008,7 @@ func TestFailedNotificationCascadeRemovesJob(t *testing.T) {
 		t.Fatalf("pending notification job = %+v", job)
 	}
 	wantEmailPayload(t, job, "alice@example.com", "")
-	claimed, err := s.ClaimNextEmailJob(ctx, 1110, EmailLimits{LeaseSeconds: 10}, true)
+	claimed, _, err := s.ClaimNextEmailJob(ctx, 1110, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.ID != job.ID || claimed.State != EmailStateSending {
 		t.Fatalf("claim = %+v, %v", claimed, err)
 	}
@@ -1035,14 +1029,11 @@ func TestFailedNotificationCascadeRemovesJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := int64(1112 + 2*86400)
-	result, err := s.RunGC(ctx, GcPolicy{
+	result := runGCOnce(t, s, GcPolicy{
 		SoftDeleteRetentionDays: 1,
 		TombstoneDays:           1,
 		EmailJobRetentionDays:   365,
-	}, now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, now).Result
 	if result.DeliveriesPurged != 1 || result.EmailJobsPurged != 1 || result.MessagesPurged != 1 {
 		t.Fatalf("gc result = %+v", result)
 	}
@@ -1067,7 +1058,7 @@ func TestFailedVerificationRetryAfterExpiryClearsPayload(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantEmailPayload(t, job, "alice@example.com", url)
-	claimed, err := s.ClaimNextEmailJob(ctx, 1000, EmailLimits{LeaseSeconds: 10}, true)
+	claimed, _, err := s.ClaimNextEmailJob(ctx, 1000, EmailLimits{LeaseSeconds: 10}, true)
 	if err != nil || claimed == nil || claimed.ID != job.ID {
 		t.Fatalf("claim = %+v, %v", claimed, err)
 	}
@@ -1089,7 +1080,7 @@ func TestFailedVerificationRetryAfterExpiryClearsPayload(t *testing.T) {
 	}
 	wantEmailPayload(t, retried, "alice@example.com", url)
 
-	if got, err := s.ClaimNextEmailJob(ctx, 1600, EmailLimits{LeaseSeconds: 10}, true); err != nil || got != nil {
+	if got, _, err := s.ClaimNextEmailJob(ctx, 1600, EmailLimits{LeaseSeconds: 10}, true); err != nil || got != nil {
 		t.Fatalf("expired retry claim = %+v, %v", got, err)
 	}
 	skipped, err := s.GetEmailJob(ctx, job.ID)
@@ -1138,18 +1129,18 @@ func TestClaimEmailRateCaps(t *testing.T) {
 		}
 	}
 	// Global cap of 1 per minute: first claim succeeds, second is deferred.
-	claimed, err := s.ClaimNextEmailJob(ctx, 1010, EmailLimits{GlobalPerMinute: 1}, true)
+	claimed, _, err := s.ClaimNextEmailJob(ctx, 1010, EmailLimits{GlobalPerMinute: 1}, true)
 	if err != nil || claimed == nil {
 		t.Fatalf("first claim = %+v, %v", claimed, err)
 	}
 	if updated, err := s.CompleteEmailJobSent(ctx, claimed.ID, *claimed.ClaimToken, 1011); err != nil || !updated {
 		t.Fatalf("complete = %v, %v", updated, err)
 	}
-	if claimed, err := s.ClaimNextEmailJob(ctx, 1012, EmailLimits{GlobalPerMinute: 1}, true); err != nil || claimed != nil {
+	if claimed, _, err := s.ClaimNextEmailJob(ctx, 1012, EmailLimits{GlobalPerMinute: 1}, true); err != nil || claimed != nil {
 		t.Fatalf("capped claim = %+v, %v", claimed, err)
 	}
 	// After the minute window, the second job is claimable.
-	claimed, err = s.ClaimNextEmailJob(ctx, 1080, EmailLimits{GlobalPerMinute: 1}, true)
+	claimed, _, err = s.ClaimNextEmailJob(ctx, 1080, EmailLimits{GlobalPerMinute: 1}, true)
 	if err != nil || claimed == nil {
 		t.Fatalf("post-window claim = %+v, %v", claimed, err)
 	}
@@ -1211,4 +1202,13 @@ func TestConcurrentDuplicateIdempotentSend(t *testing.T) {
 	if err != nil || message == nil {
 		t.Fatalf("message = %+v, %v", message, err)
 	}
+}
+
+func runGCOnce(t *testing.T, s *Store, policy GcPolicy, now int64) GcPass {
+	t.Helper()
+	pass, err := s.RunGC(context.Background(), policy, now, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pass
 }

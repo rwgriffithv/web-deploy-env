@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,34 +21,32 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/cursor"
-	"github.com/rwgriffithv/web-deploy-env/message-server/internal/email"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
-	"github.com/rwgriffithv/web-deploy-env/message-server/internal/token"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/worker"
 )
 
 const servicePrincipal = "service:api"
 
 type Server struct {
-	cfg       config.Config
-	verifier  authcap.ServiceVerifier
-	db        *store.Store
-	settings  *settings.Store
-	limiter   *ratelimit.Limiter
-	counters  *metrics.Counters
-	logger    *slog.Logger
-	mux       *http.ServeMux
-	started   time.Time
-	now       func() time.Time
-	cursors   *cursor.Codec
-	gcPoll    time.Duration
-	lifecycle sync.Mutex
-	gcCancel  context.CancelFunc
-	gcDone    chan struct{}
-	worker    *worker.Worker
-	fanout    *worker.FanoutWorker
+	cfg          config.Config
+	verifier     authcap.ServiceVerifier
+	db           *store.Store
+	settings     *settings.Store
+	limiter      *ratelimit.Limiter
+	counters     *metrics.Counters
+	logger       *slog.Logger
+	mux          *http.ServeMux
+	started      time.Time
+	now          func() time.Time
+	cursors      *cursor.Codec
+	gcPoll       time.Duration
+	gcMaxBatches int
+	gc           *gcCoordinator
+	lifecycle    sync.Mutex
+	worker       *worker.Worker
+	fanout       *worker.FanoutWorker
 }
 
 func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
@@ -77,18 +74,28 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		cfg:      cfg,
-		verifier: verifier,
-		db:       db,
-		settings: policy,
-		limiter:  ratelimit.New(),
-		counters: &metrics.Counters{},
-		logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		mux:      http.NewServeMux(),
-		started:  time.Now(),
-		now:      time.Now,
-		cursors:  codec,
-		gcPoll:   time.Minute,
+		cfg:          cfg,
+		verifier:     verifier,
+		db:           db,
+		settings:     policy,
+		limiter:      ratelimit.New(),
+		counters:     &metrics.Counters{},
+		logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		mux:          http.NewServeMux(),
+		started:      time.Now(),
+		now:          time.Now,
+		cursors:      codec,
+		gcPoll:       defaultGcPoll,
+		gcMaxBatches: defaultGcMaxBatches,
+	}
+	s.gc = newGcCoordinator(s)
+	reconciled, err := db.ReconcileGcRun(context.Background(), s.nowUnix())
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("gc run reconciliation: %w", err)
+	}
+	if reconciled != nil {
+		s.counters.GcInterrupted().Add(1)
 	}
 	s.routes()
 	return s, nil
@@ -100,11 +107,53 @@ func (s *Server) SetLogger(logger *slog.Logger) {
 	}
 }
 
+type responseStatusWriter struct {
+	http.ResponseWriter
+	counters    *metrics.Counters
+	wroteHeader bool
+	status      int
+}
+
+func (w *responseStatusWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.status = status
+	if status >= http.StatusInternalServerError && w.counters != nil {
+		w.counters.HTTPServerErrors().Add(1)
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *responseStatusWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *responseStatusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.counters.Requests().Add(1)
 		w.Header().Set("Cache-Control", "no-store")
-		s.mux.ServeHTTP(w, r)
+		sw := &responseStatusWriter{ResponseWriter: w, counters: s.counters}
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.Error("request failed", "code", "panic", "method", r.Method, "path", r.URL.Path)
+				if !sw.wroteHeader {
+					sw.Header().Set("Content-Type", "application/json; charset=utf-8")
+					sw.Header().Set("Cache-Control", "no-store")
+					sw.WriteHeader(http.StatusInternalServerError)
+					_, _ = sw.Write([]byte(`{"error":"internal_error"}`))
+				}
+			}
+		}()
+		s.mux.ServeHTTP(sw, r)
 	})
 }
 
@@ -136,6 +185,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(api+"/direct-groups", s.wrap(s.createDirectGroup))
 	s.mux.HandleFunc(api+"/admin/stats", s.wrap(s.adminStats))
 	s.mux.HandleFunc(api+"/admin/settings", s.wrap(s.adminSettings))
+	s.mux.HandleFunc(api+"/admin/email", s.wrap(s.adminEmailJobs))
 	s.mux.HandleFunc(api+"/admin/email/{job_id}/retry", s.wrap(s.adminRetryEmail))
 	s.mux.HandleFunc(api+"/admin/fanout", s.wrap(s.adminFanoutList))
 	s.mux.HandleFunc(api+"/admin/maintenance/gc", s.wrap(s.adminGC))
@@ -323,317 +373,4 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	s.logger.Error("request failed", "err", err, "method", r.Method, "path", r.URL.Path)
 	s.writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error"})
-}
-
-func (s *Server) nowTime() time.Time {
-	if s.now != nil {
-		return s.now()
-	}
-	return time.Now()
-}
-
-func (s *Server) nowUnix() int64 { return s.nowTime().Unix() }
-
-func secondsUntil(at, now time.Time) int {
-	seconds := at.Sub(now).Seconds()
-	if seconds <= 0 {
-		return 0
-	}
-	return int(math.Ceil(seconds))
-}
-
-func (s *Server) hitBucketed(key string, limit int, now time.Time) (ratelimit.Result, bool) {
-	window := time.Duration(s.settings.Get("rate_limit_window_seconds")) * time.Second
-	maxEntries := s.settings.Get("rate_limit_max_entries")
-	result := s.limiter.Hit(key, limit, window, maxEntries, now)
-	return result, result.Allowed
-}
-
-func (s *Server) rateLimited(result ratelimit.Result, now time.Time) error {
-	retry := secondsUntil(result.ResetAt, now)
-	if retry < 1 {
-		retry = 1
-	}
-	return apierr.NewRetryAfter(http.StatusTooManyRequests, "rate_limited", retry)
-}
-
-// acquire applies one class bucket keyed by verified principal.
-func (s *Server) acquire(class, principal string) error {
-	now := s.nowTime()
-	limit := s.settings.Get("rate_limit_" + class)
-	result, allowed := s.hitBucketed(class+":"+principal, limit, now)
-	if !allowed {
-		return s.rateLimited(result, now)
-	}
-	return nil
-}
-
-// acquireSend applies the per-principal send bucket and the shared global send
-// bucket.
-func (s *Server) acquireSend(principal string) error {
-	now := s.nowTime()
-	limit := s.settings.Get("rate_limit_send")
-	result, allowed := s.hitBucketed("send:"+principal, limit, now)
-	if !allowed {
-		return s.rateLimited(result, now)
-	}
-	globalLimit := s.settings.Get("rate_limit_send_global")
-	globalResult, globalAllowed := s.hitBucketed("send_global", globalLimit, now)
-	if !globalAllowed {
-		return s.rateLimited(globalResult, now)
-	}
-	return nil
-}
-
-// acquireGroupSend isolates groups/threads from direct sends with their own
-// per-principal and shared global buckets.
-func (s *Server) acquireGroupSend(principal string) error {
-	now := s.nowTime()
-	limit := s.settings.Get("rate_limit_group_send")
-	result, allowed := s.hitBucketed("group_send:"+principal, limit, now)
-	if !allowed {
-		return s.rateLimited(result, now)
-	}
-	globalLimit := s.settings.Get("rate_limit_group_send_global")
-	globalResult, globalAllowed := s.hitBucketed("group_send_global", globalLimit, now)
-	if !globalAllowed {
-		return s.rateLimited(globalResult, now)
-	}
-	return nil
-}
-
-func (s *Server) requireService(r *http.Request) error {
-	return token.RequireAPIToken(r, s.cfg.APIToken)
-}
-
-func mapCursorDecodeError(err error) error {
-	if errors.Is(err, cursor.ErrInvalid) {
-		return apierr.New(400, "invalid_cursor")
-	}
-	return err
-}
-
-func (s *Server) encodeCreatedCursor(route string, position store.Cursor) (string, error) {
-	return s.cursors.SealCreated(route, cursor.CreatedPosition{
-		CreatedAt: position.CreatedAt,
-		ID:        position.ID,
-	})
-}
-
-func (s *Server) decodeCreatedCursor(route, raw string) (*store.Cursor, error) {
-	position, err := s.cursors.OpenCreated(route, raw)
-	if err != nil {
-		return nil, mapCursorDecodeError(err)
-	}
-	return &store.Cursor{CreatedAt: position.CreatedAt, ID: position.ID}, nil
-}
-
-func (s *Server) encodeInboxCursor(seq int64) (string, error) {
-	return s.cursors.SealInbox(seq)
-}
-
-func (s *Server) decodeInboxCursor(raw string) (*store.SeqCursor, error) {
-	seq, err := s.cursors.OpenInbox(raw)
-	if err != nil {
-		return nil, mapCursorDecodeError(err)
-	}
-	return &store.SeqCursor{Seq: seq}, nil
-}
-
-func (s *Server) encodeSeqCursor(route string, seq int64) (string, error) {
-	return s.cursors.SealSeq(route, seq)
-}
-
-func (s *Server) decodeSeqCursor(route, raw string) (*store.SeqCursor, error) {
-	seq, err := s.cursors.OpenSeq(route, raw)
-	if err != nil {
-		return nil, mapCursorDecodeError(err)
-	}
-	return &store.SeqCursor{Seq: seq}, nil
-}
-
-func (s *Server) encodeAuthSubCursor(route, authSub string) (string, error) {
-	return s.cursors.SealAuthSub(route, authSub)
-}
-
-func (s *Server) decodeAuthSubCursor(route, raw string) (string, error) {
-	authSub, err := s.cursors.OpenAuthSub(route, raw)
-	if err != nil {
-		return "", mapCursorDecodeError(err)
-	}
-	return authSub, nil
-}
-
-func (s *Server) encodeOutboxCursor(route, messageID string, pos store.OutboxCursorPosition) (string, error) {
-	return s.cursors.SealOutbox(route, messageID, pos.Seq)
-}
-
-func (s *Server) decodeOutboxCursor(route, messageID, raw string) (*store.OutboxCursorPosition, error) {
-	if raw == "" {
-		return nil, nil
-	}
-	seq, err := s.cursors.OpenOutbox(route, messageID, raw)
-	if err != nil {
-		return nil, mapCursorDecodeError(err)
-	}
-	return &store.OutboxCursorPosition{Seq: seq}, nil
-}
-
-func (s *Server) encodeFanoutCursor(pos store.FanoutJobCursor) (string, error) {
-	return s.cursors.SealCreated(cursor.RouteAdminFanout, cursor.CreatedPosition{
-		CreatedAt: pos.CreatedAt,
-		ID:        pos.MessageID,
-	})
-}
-
-func (s *Server) decodeFanoutCursor(raw string) (*store.FanoutJobCursor, error) {
-	position, err := s.cursors.OpenCreated(cursor.RouteAdminFanout, raw)
-	if err != nil {
-		return nil, mapCursorDecodeError(err)
-	}
-	return &store.FanoutJobCursor{CreatedAt: position.CreatedAt, MessageID: position.ID}, nil
-}
-
-// RunGC executes one retention pass using the live settings. It is called by
-// the admin route and the periodic maintenance loop.
-func (s *Server) RunGC(ctx context.Context) (store.GcResult, error) {
-	policy := store.GcPolicy{
-		SoftDeleteRetentionDays:        s.settings.Get("soft_delete_retention_days"),
-		DeliveryMaxAgeDays:             s.settings.Get("delivery_max_age_days"),
-		TombstoneDays:                  s.settings.Get("idempotency_tombstone_days"),
-		EmailJobRetentionDays:          s.settings.Get("email_job_retention_days"),
-		GroupMembershipRetentionDays:   s.settings.Get("group_membership_retention_days"),
-		AudienceRetentionDays:          s.settings.Get("audience_retention_days"),
-		FanoutFailedRetentionDays:      s.settings.Get("fanout_failed_retention_days"),
-		ModerationHistoryRetentionDays: s.settings.Get("moderation_history_retention_days"),
-	}
-	return s.db.RunGC(ctx, policy, s.nowUnix())
-}
-
-// StartMaintenance launches the periodic GC loop. A gc_interval_hours value of
-// 0 skips periodic runs while leaving the admin GC route enabled.
-func (s *Server) StartMaintenance(ctx context.Context) {
-	s.lifecycle.Lock()
-	if s.gcCancel != nil {
-		s.lifecycle.Unlock()
-		return
-	}
-	loopCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	s.gcCancel = cancel
-	s.gcDone = done
-	s.lifecycle.Unlock()
-	go func() {
-		defer close(done)
-		poll := s.gcPoll
-		if poll <= 0 {
-			poll = time.Minute
-		}
-		ticker := time.NewTicker(poll)
-		defer ticker.Stop()
-		var lastRun time.Time
-		for {
-			interval := time.Duration(s.settings.Get("gc_interval_hours")) * time.Hour
-			now := s.nowTime()
-			if interval > 0 && (lastRun.IsZero() || now.Sub(lastRun) >= interval) {
-				if _, err := s.RunGC(loopCtx); err != nil && !errors.Is(err, context.Canceled) {
-					s.logger.Warn("periodic gc failed", "code", "gc_error")
-				}
-				lastRun = now
-			}
-			if interval <= 0 {
-				lastRun = time.Time{}
-			}
-			select {
-			case <-loopCtx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-}
-
-func (s *Server) ShutdownMaintenance(ctx context.Context) error {
-	s.lifecycle.Lock()
-	cancel := s.gcCancel
-	done := s.gcDone
-	s.gcCancel = nil
-	s.gcDone = nil
-	s.lifecycle.Unlock()
-	if cancel == nil {
-		return nil
-	}
-	cancel()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// StartWorkers launches the durable email worker with the given sender (nil
-// when SMTP is not configured, in which case pending jobs become skipped).
-func (s *Server) StartWorkers(ctx context.Context, sender email.Sender) {
-	s.lifecycle.Lock()
-	if s.worker != nil || s.fanout != nil {
-		s.lifecycle.Unlock()
-		return
-	}
-	w := worker.New(worker.Deps{
-		DB:           s.db,
-		Settings:     s.settings,
-		Sender:       sender,
-		Logger:       s.logger,
-		Now:          s.nowTime,
-		PublicOrigin: s.cfg.PublicOrigin,
-	})
-	f := worker.NewFanout(worker.FanoutDeps{
-		DB:           s.db,
-		Settings:     s.settings,
-		Logger:       s.logger,
-		Now:          s.nowTime,
-		EmailEnabled: sender != nil,
-	})
-	s.worker = w
-	s.fanout = f
-	s.lifecycle.Unlock()
-	w.Start(ctx)
-	f.Start(ctx)
-}
-
-func (s *Server) ShutdownWorkers(ctx context.Context) error {
-	s.lifecycle.Lock()
-	w := s.worker
-	f := s.fanout
-	s.lifecycle.Unlock()
-	if w == nil && f == nil {
-		return nil
-	}
-	var firstErr error
-	if w != nil {
-		if err := w.Shutdown(ctx); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if f != nil {
-		if err := f.Shutdown(ctx); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if firstErr == nil {
-		s.lifecycle.Lock()
-		if s.worker == w {
-			s.worker = nil
-		}
-		if s.fanout == f {
-			s.fanout = nil
-		}
-		s.lifecycle.Unlock()
-	}
-	return firstErr
-}
-
-func (s *Server) CloseDB() error {
-	return s.db.Close()
 }

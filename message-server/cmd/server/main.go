@@ -119,7 +119,8 @@ func run() int {
 
 	logger.Info("shutting down")
 	// Compose allows 60 s stop grace: 10 s HTTP drain, 40 s worker wait
-	// (35 s in-flight operation), and 5 s maintenance loop shut down in order.
+	// (35 s in-flight operation), and 10 s maintenance shutdown covering the
+	// bounded GC pass/cleanup in order.
 	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 10*time.Second)
 	httpErr := httpServer.Shutdown(httpCtx)
 	cancelHTTP()
@@ -136,19 +137,34 @@ func run() int {
 	}
 	cancelWorker()
 
-	maintCtx, cancelMaint := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := api.ShutdownMaintenance(maintCtx); err != nil {
-		logger.Error("maintenance shutdown failed", "err", err)
-		exitCode = 1
-	}
+	maintCtx, cancelMaint := context.WithTimeout(context.Background(), 10*time.Second)
+	maintErr := api.ShutdownMaintenance(maintCtx)
 	cancelMaint()
 	cancelBackground()
-
-	if err := api.CloseDB(); err != nil {
-		logger.Error("close database failed", "err", err)
-		exitCode = 1
+	if code := finishDatabaseShutdown(api, maintErr, logger); code != 0 {
+		return code
 	}
 	return exitCode
+}
+
+type databaseCloser interface {
+	CloseDB() error
+}
+
+// finishDatabaseShutdown returns nonzero without closing the database when
+// maintenance shutdown failed. A GC executor may still be writing through the
+// DB handle, so CloseDB is skipped to let Compose stop grace/process exit end
+// remaining work rather than racing in-flight GC writes.
+func finishDatabaseShutdown(database databaseCloser, maintErr error, logger *slog.Logger) int {
+	if maintErr != nil {
+		logger.Error("maintenance shutdown failed", "err", maintErr)
+		return 1
+	}
+	if err := database.CloseDB(); err != nil {
+		logger.Error("close database failed", "err", err)
+		return 1
+	}
+	return 0
 }
 
 // healthcheck probes the local /healthz endpoint and returns a process exit

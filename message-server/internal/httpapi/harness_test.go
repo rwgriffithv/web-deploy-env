@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/authcaptest"
 	"github.com/rwgriffithv/web-deploy-env/message-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/message-server/internal/store"
 )
 
 const testAPIToken = "test-message-api-token"
@@ -328,4 +330,46 @@ func (e *env) sendGroup(t *testing.T, token, groupID string, payload []byte) map
 
 func jsonMarshal(value any) ([]byte, error) {
 	return json.Marshal(value)
+}
+
+func (e *env) listAllEmailJobs(t *testing.T) []store.EmailJob {
+	t.Helper()
+	jobs, _, err := e.server.db.ListEmailJobs(context.Background(), store.EmailJobListFilter{State: "all", Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return jobs
+}
+
+// triggerGCWait posts a manual GC trigger and polls status until the run is
+// terminal, returning the terminal run object.
+func (e *env) triggerGCWait(t *testing.T) map[string]any {
+	t.Helper()
+	response, payload := e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
+	if response.StatusCode != http.StatusAccepted {
+		t.Fatalf("gc trigger = %d %s", response.StatusCode, payload)
+	}
+	triggered := decodeJSON(t, payload)
+	wantKeys(t, "gcTrigger", triggered, "run")
+	run := triggered["run"].(map[string]any)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if run["state"] != "running" {
+			return run
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("gc run did not finish: %v", run)
+		}
+		time.Sleep(time.Millisecond)
+		response, payload = e.service(t, http.MethodGet, "/message/api/v1/admin/maintenance/gc", nil)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("gc status = %d %s", response.StatusCode, payload)
+		}
+		status := decodeJSON(t, payload)
+		wantKeys(t, "gcStatus", status, "run")
+		if status["run"] == nil {
+			t.Fatalf("gc status missing run: %s", payload)
+		}
+		run = status["run"].(map[string]any)
+	}
 }

@@ -542,10 +542,7 @@ func TestStandaloneThreadsRootPurgeDerivationAndParticipants(t *testing.T) {
 		t.Fatalf("configure retention = %d %s", response.StatusCode, payload)
 	}
 	e.clock = e.clock.Add(2 * 24 * time.Hour)
-	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("gc root = %d %s", response.StatusCode, payload)
-	}
+	e.triggerGCWait(t)
 	// Root message is purged; thread still exists with original rootMessageId
 	// and protection derived from earliest surviving reply.
 	response, payload = e.capability(t, http.MethodGet, "/message/api/v1/threads/"+threadID, aliceRead, nil)
@@ -603,10 +600,7 @@ func TestStandaloneThreadsRootPurgeDerivationAndParticipants(t *testing.T) {
 		}
 	}
 	e.clock = e.clock.Add(2 * 24 * time.Hour)
-	response, payload = e.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("gc replies = %d %s", response.StatusCode, payload)
-	}
+	e.triggerGCWait(t)
 	response, payload = e.capability(t, http.MethodPost,
 		"/message/api/v1/threads/"+threadID+"/messages", aliceSend,
 		envelopeFields("standalone-after-empty-gc-key"))

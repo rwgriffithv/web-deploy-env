@@ -115,10 +115,7 @@ func TestRateLimitsPerPrincipalGlobalAndRetryAfter(t *testing.T) {
 	response, payload = s.service(t, http.MethodPatch, "/message/api/v1/admin/settings",
 		[]byte(`{"rate_limit_read":101}`))
 	wantError(t, response, payload, 429, "rate_limited")
-	response, payload = s.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("first gc = %d %s", response.StatusCode, payload)
-	}
+	s.triggerGCWait(t)
 	response, payload = s.service(t, http.MethodPost, "/message/api/v1/admin/maintenance/gc", nil)
 	wantError(t, response, payload, 429, "rate_limited")
 }
