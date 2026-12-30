@@ -121,8 +121,18 @@ func secondsEnv(env Env, name string, fallback, minValue, maxValue int) (time.Du
 	return time.Duration(value) * time.Second, nil
 }
 
+func canonicalOrigin(scheme, host string) string {
+	scheme = strings.ToLower(scheme)
+	host = strings.ToLower(host)
+	if (scheme == "http" && strings.HasSuffix(host, ":80")) ||
+		(scheme == "https" && strings.HasSuffix(host, ":443")) {
+		host = host[:strings.LastIndex(host, ":")]
+	}
+	return scheme + "://" + host
+}
+
 // originEnv validates an absolute HTTP(S) origin with no path, query, or
-// fragment. Trailing slashes are removed so derived URLs stay canonical.
+// fragment and returns its canonical URL.origin form.
 func originEnv(name, raw string) (string, error) {
 	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
 	if raw == "" {
@@ -134,7 +144,7 @@ func originEnv(name, raw string) (string, error) {
 		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
 		return "", fmt.Errorf("%s must be an absolute http(s) origin with no path, query, or fragment", name)
 	}
-	return raw, nil
+	return canonicalOrigin(parsed.Scheme, parsed.Host), nil
 }
 
 // absoluteURLEnv validates an absolute HTTP(S) URL with no query, fragment, or

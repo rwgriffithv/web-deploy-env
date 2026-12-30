@@ -96,6 +96,25 @@ func TestOriginValidation(t *testing.T) {
 	if cfg.PublicOrigin != "https://example.test" {
 		t.Fatalf("origin = %q", cfg.PublicOrigin)
 	}
+
+	for name, testCase := range map[string]struct {
+		input string
+		want  string
+	}{
+		"uppercase host and scheme": {"HTTPS://Example.TEST:443/", "https://example.test"},
+		"default http port":         {"http://Example.TEST:80", "http://example.test"},
+		"non-default port kept":     {"HTTPS://Example.TEST:8443/", "https://example.test:8443"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Load(env(map[string]string{"PUBLIC_ORIGIN": testCase.input}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.PublicOrigin != testCase.want {
+				t.Fatalf("origin = %q, want %q", cfg.PublicOrigin, testCase.want)
+			}
+		})
+	}
 }
 
 func TestJWKSDerivationAndOverride(t *testing.T) {
