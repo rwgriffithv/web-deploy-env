@@ -43,6 +43,11 @@ func TestNormalizeTagName(t *testing.T) {
 		{name: "line separator rejected", raw: "a\u2028b", wantErr: ErrDisallowedRune},
 		{name: "paragraph separator rejected", raw: "a\u2029b", wantErr: ErrDisallowedRune},
 		{name: "nul rejected", raw: "a\x00b", wantErr: ErrDisallowedRune},
+		{name: "comma rejected", raw: "a,b", wantErr: ErrDisallowedRune},
+		{name: "semicolon rejected", raw: "a;b", wantErr: ErrDisallowedRune},
+		{name: "comma rejected at 64 runes", raw: strings.Repeat("a", 63) + ",", wantErr: ErrDisallowedRune},
+		{name: "colon allowed", raw: "Topic: Media", display: "Topic: Media", key: "topic: media"},
+		{name: "fullwidth punctuation allowed", raw: "a\uff0cb\uff1bc", display: "a\uff0cb\uff1bc", key: "a\uff0cb\uff1bc"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,6 +79,8 @@ func TestNormalizeQuery(t *testing.T) {
 			normalized: "caf\u00e9 strasse", active: true},
 		{name: "literal wildcard characters kept", raw: "%_\\.*",
 			normalized: "%_\\.*", active: true},
+		{name: "comma and semicolon kept in query", raw: "a,b;c",
+			normalized: "a,b;c", active: true},
 		{name: "128 runes allowed", raw: strings.Repeat("a", 128),
 			normalized: strings.Repeat("a", 128), active: true},
 		{name: "129 raw runes rejected", raw: strings.Repeat("a", 129),
@@ -110,6 +117,7 @@ func TestFilenameSearchKey(t *testing.T) {
 			want: "caf\u00e9 strasse.pdf"},
 		{name: "nbsp collapsed", raw: "a\u00a0b", want: "a b"},
 		{name: "wildcards preserved", raw: "100%_a\\b", want: "100%_a\\b"},
+		{name: "comma and semicolon preserved", raw: "a,b;c.pdf", want: "a,b;c.pdf"},
 		{name: "astral kept", raw: "img \U0001F600.png", want: "img \U0001F600.png"},
 		{name: "empty", raw: " \t\n ", want: ""},
 	}
