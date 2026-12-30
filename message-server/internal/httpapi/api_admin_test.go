@@ -97,6 +97,9 @@ func TestAdminStatsSettingsAndEmailRetry(t *testing.T) {
 		response, payload = e.service(t, http.MethodPatch, "/message/api/v1/admin/settings", []byte(body))
 		wantError(t, response, payload, 400, "invalid_json_body")
 	}
+	response, payload = e.service(t, http.MethodPatch, "/message/api/v1/admin/settings",
+		[]byte(`{"rate_limit_send":40,"rate_limit_send":45}`))
+	wantError(t, response, payload, 400, "invalid_request")
 	response, payload = e.do(t, http.MethodPatch, "/message/api/v1/admin/settings",
 		map[string]string{"Authorization": "Bearer " + testAPIToken, "Content-Type": "text/plain"},
 		[]byte(`{"rate_limit_send":50}`))

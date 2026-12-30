@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -54,29 +53,25 @@ func requireEmptyBody(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// decodeObjectMap decodes one JSON object into a map. Keys are validated by
-// the domain layer (admin settings), while syntax and trailing data stay
-// strict.
+// decodeObjectMap decodes one strict JSON object into a map. Syntax, trailing
+// data, and duplicate keys are rejected; setting keys and values are validated
+// by the domain layer (admin settings).
 func decodeObjectMap(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
 	body, err := readBody(w, r)
 	if err != nil {
 		return nil, err
 	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil, apierr.New(400, "invalid_json_body")
+	fields, err := parseStrictFields(body)
+	if err != nil {
+		return nil, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(trimmed))
-	var target map[string]any
-	if err := decoder.Decode(&target); err != nil {
-		return nil, apierr.New(400, "invalid_json_body")
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, apierr.New(400, "invalid_json_body")
-	}
-	if target == nil {
-		target = map[string]any{}
+	target := make(map[string]any, len(fields))
+	for key, raw := range fields {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, apierr.New(400, "invalid_json_body")
+		}
+		target[key] = value
 	}
 	return target, nil
 }
