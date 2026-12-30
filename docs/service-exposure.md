@@ -40,7 +40,7 @@ credential.
 | Term | Meaning |
 |---|---|
 | **Edge-public** | Reachable from a browser through Caddy and the Cloudflare Tunnel. Edge-public does not mean anonymous. |
-| **Anonymous-public** | Edge-public with no credential. Limited to immutable public media and revalidated versioned client assets. |
+| **Anonymous-public** | Edge-public with no credential. Limited to immutable public media (per-asset URLs) and revalidated versioned client assets. |
 | **Capability-gated** | Edge-public with a short-lived auth-issued JWT bound to audience, purpose, scope, and operation. The service verifies it. |
 | **Backend-only** | No Caddy route; reachable only from the internal `backend` network. Not the same as unauthenticated. |
 | **Service-authenticated** | Backend-only route protected by a service/management token or an internal service identity. |
@@ -51,7 +51,7 @@ credential.
 
 | Class | Typical routes | Credential | Caching | Examples |
 |---|---|---|---|---|
-| `edge-anonymous` | Public reads, versioned assets | None | Immutable (content-addressed) or revalidated public cache | `/media/public/*`, `/speech/client/v1/*` |
+| `edge-anonymous` | Public reads, versioned assets | None | Immutable per-URL (public media, content-addressed assets) or revalidated public cache | `/media/public/*`, `/speech/client/v1/*` |
 | `edge-capability` | Real-time media, private reads/uploads | Short-lived capability | `no-store` for private data; streaming flush | `/speech/recognition`, `/speech/synthesis`, `/media/private/*`, `/media/uploads*` |
 | `edge-public-key` | Verification keys only | None | Short public cache | `/.well-known/jwks.json` |
 | `backend-only` | Management, settings, health, refs, message inbox/admin APIs | Service/management token and/or verified capability | No public cache | `/auth/api/*`, `/media/api/*`, `/speech/api/*`, `/message/api/*`, service `/healthz` |
@@ -116,15 +116,20 @@ service-side token check, origin policy, and abuse limits.
 - Caddy is the sole ingress; no service publishes a host port.
 - Management, settings, metrics, and health routes are backend-only.
 - Credentialed edge-public routes validate their own credential; anonymous
-  routes are limited to immutable public data and versioned assets with safe
-  revalidation. No service trusts client-supplied identity headers. Follow
+  routes are limited to immutable public data and revalidated client assets.
+  No service trusts client-supplied identity headers. Follow
   [`client-ip.md`](client-ip.md).
 - Capabilities are auth-issued, short-lived, audience/purpose-scoped, and
   operation-scoped. The app/BFF mints; the browser never holds a management or
   auth-session token.
-- Public assets are versioned, same-origin, and served without auth or CORS
-  headers. Cache immutably only when the URL changes with the bytes;
-  otherwise send validators and revalidate.
+- Public assets are same-origin and served without auth or CORS headers. A
+  public URL is immutable for the bytes it serves: either the URL changes with
+  the content (content-addressed or versioned static assets) or the service
+  assigns a new URL when content changes (public media creates a new asset id
+  and repoints references; asset visibility is fixed at ingest). Cache
+  immutably only when the URL changes with the bytes; otherwise send
+  validators and revalidate. See
+  [media-server.md](media-server.md#visibility-and-public-media-updates).
 - Public immutable reads may be cached; private and user-specific responses use
   `no-store`.
 - Streaming routes get explicit edge flushing, compression exclusion,
@@ -141,7 +146,7 @@ service-side token check, origin policy, and abuse limits.
 | Service | Class | Why | Trade-off |
 |---|---|---|---|
 | **auth** | `backend-only` control plane, plus `edge-public-key` for JWKS | Owns credentials, sessions, management, and signing keys; browsers must never call it directly. Verifiers need public keys for local JWT validation. | The app is the only path for login/session actions, adding an app hop and coupling to app availability; in exchange auth has no public API or CORS surface. |
-| **media** | `edge-anonymous` public reads; `edge-capability` private reads/uploads; `backend-only` management | Public media needs CDN caching, `Range`, `HEAD`, and immutable URLs. Private media needs scoped access without the app proxying bytes. Management, references, and settings stay internal. | The public namespace is inherently public and larger than an app-only route; private access relies on capability TTL/scope and `no-store`. The app stays out of the byte path; auth remains the only signer. |
+| **media** | `edge-anonymous` public reads; `edge-capability` private reads/uploads; `backend-only` management | Public media needs CDN caching, `Range`, `HEAD`, and immutable per-asset URLs. Private media needs scoped access without the app proxying bytes. Management, references, and settings stay internal. | The public namespace is inherently public and larger than an app-only route; asset visibility is fixed at ingest, so public-content changes upload a new asset and repoint references. Private access relies on capability TTL/scope and `no-store`. The app stays out of the byte path; auth remains the only signer. |
 | **speech** | `edge-capability` recognition/synthesis; `edge-anonymous` versioned client assets; `backend-only` management/health | Browser WebCodecs/WebSocket audio needs a direct, low-latency data path; the service owns the shared browser client. Management and health must stay internal. | Public WebSocket/POST and static assets broaden the edge surface; short-lived session-bound capabilities, origin checks, size/duration/rate caps, no content retention, and hidden management routes bound it. This is not a multi-tenant public API. |
 | **message** | `backend-only` capability-gated user routes and service-token admin/system routes; `/message/*` edge block returns 404 | Opaque message envelopes, inbox/outbox deliveries, durable groups/threads, send-time explicit audiences, notification addresses/preferences, fan-out jobs, and email jobs are private user data with no browser-native transport need. The service stores no content key and never renders content; app-layer E2EE/managed/plaintext codecs stay in the parent app. The app BFF calls message over the backend network and mints narrow `message_box` (`box` + optional `group_scope` `member`/`all`), unified `message_send` (`max_recipients`; immediate, group/thread, and staged explicit-audience preparation/send), `message_notifications` (`action: "manage"`), `message_moderation` (`action: "status"`/`"acknowledge"`; self-only warnings/ban status and acknowledgement), and `message_group_manage` (`scope: "owned"` + `max_members`) capabilities. Service-token routes cover admin settings/stats/GC/email list+retry, read-only fan-out discovery, and moderation lexicon/directory/user summaries/detail/warnings/bans/audit events; failed-fanout retry is sender-only under `message_box`. No CORS or browser client exists. A message-only non-internal `egress` network with no published ports provides outbound SMTP connectivity without exposing any route. | The app is the only browser path, adding an app hop for inbox/admin actions. In exchange the service has no edge surface; capabilities bound user operations per subject and source app, the service token is admin-only and required at startup, auth outage fails closed, and fixed-window principal rate limits, body limits, backlog admission, delivery-filtered reads, and sealed route-bound cursors bound abuse. A future edge route requires a new exposure review. |
 | **app** | `app/BFF` | Owns roles, session cookies, CSRF, and capability minting; it is the browser's trusted origin and the only place that should hold service tokens. | A control-plane hop for login and capability minting; the app is not in media/audio byte paths. Availability matters for those control actions. |

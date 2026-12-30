@@ -257,6 +257,15 @@ References are generic, not background-specific. The service validates the names
 
 Reads and mutations address the **asset id**. A public read requires a live reference and that asset's `visibility=public`; a private read requires a live reference and a valid media capability whose scope covers the requested asset. Deleting an unreferenced asset never deletes a blob another asset still uses. GC reclaims a blob (and its derivative rows and files) only when no asset rows remain.
 
+### Visibility and public-media updates
+
+Visibility is an immutable property of an asset, fixed at ingest by `X-Visibility` or the tus upload capability/metadata. There is no management API or store path to change it. The public route checks `visibility=public`, and the private route requires a capability and does not re-check visibility. The metadata API can list/filter by visibility, but it only reflects the stored value.
+
+- **Same bytes, independent assets.** Identical bytes deduplicate to one blob and derivative set, but each upload still creates a distinct random-id asset row with its own visibility and lifecycle. The same clip or image can therefore exist as both a public asset and a private asset without copying bytes. Asset ids are random, not hashes of the content.
+- **References do not carry visibility.** A reference is only an app-owned usage key. One asset may have many references across namespaces, and all of them inherit the asset's visibility. A public asset referenced by a private-context key such as `admin_background` is still anonymously readable at `/media/public/<assetId>/...` for as long as any reference keeps it live. Private delivery of that asset through `/media/private/...` uses a short-lived capability and `no-store`, but does not make the asset private. Use a private asset (and repoint the reference) when the content must not be public.
+- **Updating public media creates a new asset.** There is no in-place content or visibility overwrite. Upload a new asset (with the desired visibility), then atomically move each reference to the new asset id with `PUT /refs/:namespace/:key`. The new asset gets a new URL, so public caching remains valid. The old asset becomes unreferenced and immediately unreadable at the origin when its last reference moves or is deleted; its bytes are retained for the retention window and then reclaimed by GC unless another reference or asset still uses them.
+- **Cached copies outlive reference changes.** Removing a public reference or asset stops the origin from serving that URL, but copies already cached by Cloudflare or a browser can continue to be served until the cache entry expires or is purged. A Cloudflare purge clears Cloudflare's edge cache only; it cannot clear browser caches that stored a response under the one-year immutable `Cache-Control` header. See [Cloudflare setup](cloudflare-setup.md#browser-cache-ttl) and [Service Exposure](service-exposure.md#non-negotiable-rules) for edge and exposure policy.
+
 ## Processing model
 
 ### Ingest (synchronous, before storage commit)

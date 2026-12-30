@@ -133,7 +133,7 @@ The origin policy is intentional:
 
 - `/speech/client/*`: `public, no-cache` plus `ETag`; browsers revalidate.
 - App and remote-dev HTML/APIs: `private`/`no-store`.
-- Content-addressed static assets (for example `/assets/*` from a Vite SPA) and public media: immutable.
+- Content-addressed static assets (for example `/assets/*` from a Vite SPA) and public media URLs (immutable per asset id): immutable.
 
 This setting is zone-wide. If another hostname in the zone needs Cloudflare's
 default, add a scoped Cache Rule instead: match the speech client and
@@ -166,7 +166,8 @@ published caching, limits, and refusals.
 ### Cache Rule (optional)
 
 - **Rule:** `URI Path starts with /media/public/` → **Cache eligibility: Eligible for cache**, Edge TTL e.g. 30 days.
-- Public media is immutable and already sends long-lived cache headers, so this only matters for forcing caching of extensionless paths or overriding the TTL. Never include `/media/private/` or `/media/uploads`.
+- Public media URLs are immutable per asset id and the origin already sends long-lived cache headers, so this only matters for forcing caching of extensionless paths or setting an edge TTL. Never include `/media/private/` or `/media/uploads`.
+- Updating public media means uploading a new asset and repointing the app reference; the new asset gets a new URL, while the old URL can remain at the edge until its TTL expires or it is purged. Deleting or unreferencing the old asset makes the origin return 404, but cached edge copies can still be served until expiry or purge. Purging Cloudflare's cache does not clear browsers that already cached the old response with its one-year immutable header. Do not rely on an old public URL changing content.
 - Verify the default first: `curl -sI https://<domain>/media/public/<mediaId>/<file> | grep -i cf-cache-status`.
 
 ### Never Cache Everything
