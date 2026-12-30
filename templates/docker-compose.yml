@@ -85,6 +85,9 @@ services:
       - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
       # App-managed message content key (server-only; app container only).
       - MESSAGE_CONTENT_KEY=${MESSAGE_CONTENT_KEY:-}
+      # Optional operator-triggered managed-content key ring (app only).
+      - MESSAGE_CONTENT_PREVIOUS_KEYS=${MESSAGE_CONTENT_PREVIOUS_KEYS:-}
+      - MESSAGE_CONTENT_MAX_KEYS=${MESSAGE_CONTENT_MAX_KEYS:-}
     networks:
       - backend
     # deploy.sh runs the seed job after the backend services are healthy and

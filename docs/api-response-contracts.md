@@ -1,6 +1,6 @@
 # API Response Contracts
 
-- **Date:** 2026-12-23
+- **Date:** 2026-12-30
 - **Status:** Active.
 - **Scope:** `auth-server/internal/httpapi`, `media-server/internal/httpapi`,
   and `message-server/internal/httpapi`.
@@ -180,14 +180,16 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 | `getSettings` | `settingsListResponse` (`settings` map, `definitions` — 38 definitions) |
 | `patchSettings` | `settingsUpdateResponse` (`settings` map) |
 | `stats` | `statsResponse` (`uptimeSeconds`, `counters` `metrics.CounterSnapshot`, `storage` `messageStorageStats` with `messages`/`deliveries`/`unread`/`read`/`archived`/`softDeleted`/`addresses`/`tombstones`/`preferences`, `emailJobs` `store.EmailJobStats`) |
-| `retryEmail` | `retryEmailResponse` (`success`, `emailJob`) |
-| `maintenanceGC` | `gcResponse` (`result` of `store.GcResult`, including `moderationWarningsPurged`/`moderationEventsPurged`) |
+| `listAdminEmailJobs` (`GET /admin/email`) | `adminEmailJobsResponse` (`jobs` of `adminEmailJob`, `nextCursor` always present string\|null); fixed row keys `id`, `purpose`, `state`, `attempts`, `nextAttemptAt` (int\|null), `createdAt`, `updatedAt`, `skipReason` (string\|null), `lastError` (string\|null), `sentAt` (int\|null); no `authSub`, `deliveryId`, address, token, or verification URL; empty list is `[]` |
+| `retryEmail` (`POST /admin/email/{job_id}/retry`) | `successResponse` (fixed `200 {"success":true}`, no job/object payload); `404 not_found`, `409 invalid_email_state` |
+| `triggerMaintenanceGC` (`POST /admin/maintenance/gc`) | `gcStatusResponse` (`run` of `gcRunResponse`); status `202` with current running or newly begun run, or an already-terminal run if it completed before serialization |
+| `getMaintenanceGCRun` (`GET /admin/maintenance/gc`) | `gcStatusResponse` (`run` nullable); status `200`, `{"run":null}` before any run, no rate-limit bucket |
 
-`store.EmailJob` serializes `id`, `purpose`, `authSub`, optional `deliveryId`,
-`state`, optional `skipReason`, `attempts`, optional `nextAttemptAt`,
-`leasedUntil`, optional `sentAt`, optional `lastError`, `createdAt`, and
-`updatedAt`; `toAddress`, `verificationUrl`, and `claimToken` are internal
-(`json:"-"`). The admin email retry UI display-allowlists `purpose`, `state`,
+`store.EmailJob` is the internal durable domain record and is never serialized
+directly on the admin email list; `adminEmailJob` is the fixed allowlist
+projection with always-present keys listed above. `store.EmailJobStats` is
+queue depth derived from DB state (`pending`, `sending`, `sent`, `failed`,
+`skipped`). The admin email retry UI display-allowlists `purpose`, `state`,
 `attempts`, and optional `skipReason`, `lastError`, `nextAttemptAt`, `sentAt`,
 `createdAt`, and `updatedAt`. Sender outbox responses never include email jobs,
 skip reasons, or recipient preferences. `store.Message` serializes `sourceApp`,
@@ -197,6 +199,31 @@ included), optional `notificationPath`, `idempotencyKey`, `createdAt`, and
 optional `groupId`/`threadId`/`replyToMessageId`; `seq`, `senderDisplayName`,
 `requestHash`, and `recipientLimit` are internal (`json:"-"`).
 `store.Delivery` and `store.EmailAddress` internal fields are likewise omitted.
+
+GC run/status wire contract:
+
+- `gcStatusResponse` always has one key: `run` is `null` or a `gcRunResponse`.
+- `gcRunResponse` fixed keys are `runId` (string), `trigger`
+  (`manual`/`periodic`), `state`
+  (`running`/`completed`/`failed`/`interrupted`), `startedAt` and `updatedAt`
+  (non-negative integers), `finishedAt` (non-negative integer or `null`),
+  `errorCode` (`gc_error`/`interrupted` or `null`), and `result` with all nine
+  non-negative integer `store.GcResult` keys: `deliveriesPurged`,
+  `messagesPurged`, `emailJobsPurged`, `audiencesPurged`, `tombstonesCreated`,
+  `tombstonesPurged`, `verificationHashesCleared`,
+  `moderationWarningsPurged`, and `moderationEventsPurged`. State pair
+  consistency is `running` => `finishedAt`/`errorCode` null, `completed` =>
+  `finishedAt` non-null and `errorCode` null, `failed` => `finishedAt`
+  non-null and `errorCode:"gc_error"`, `interrupted` => `finishedAt` non-null
+  and `errorCode:"interrupted"`. No `hasMore` field exists; the internal pass
+  continuation flag never serializes. The old bare `{result}` GC response is
+  removed (breaking).
+- Stats `counters` is the exact closed flat 15-key object owned by
+  `message-server/internal/metrics`: `requests`, `rateLimited`,
+  `httpServerErrors`, `emailSent`, `emailRetried`, `emailFailed`,
+  `emailSkipped`, `emailReclaimed`, `fanoutBatches`, `fanoutCompleted`,
+  `fanoutFailed`, `gcStarted`, `gcCompleted`, `gcFailed`, and `gcInterrupted`
+  (all non-negative integers; no missing, unknown, or nested keys).
 Moderation responses never echo `moderationText`, message envelopes, lexicon
 internal actor fields, or service tokens: warnings expose bounded manual
 reason, issuer, and timestamps; directory rows expose only auth subject, active
@@ -206,9 +233,11 @@ auth subject, actor label, bounded detail, and time. Event kinds are
 `lexicon_replaced`. Optional `acknowledgedAt`, `revokedAt`, and `revokedBy`
 are omitted when absent; nullable `lastWarningAt`/`lastBannedAt` are explicit
 `null`. Empty lists (inbox/outbox/group/thread messages, deliveries, groups,
-members, participants, admin fan-out jobs, moderation warnings/users/directory
-users/events/terms) marshal as `[]`, and optional
-`nextCursor`/`nextDeliveriesCursor` keys are omitted on the last page.
+members, participants, admin fan-out jobs, admin email jobs, moderation
+warnings/users/directory users/events/terms) marshal as `[]`; optional
+`nextCursor`/`nextDeliveriesCursor` keys are omitted on the last page, except
+`adminEmailJobsResponse.nextCursor` is always present and explicit `null` on
+the last page.
 
 Outbox detail pagination/summaries:
 
@@ -226,8 +255,11 @@ Outbox detail pagination/summaries:
   covers inbox (`{route:"inbox", seq}`), group/thread message seq routes
   (`group_messages`/`thread_messages`), directory cursors (`group_members`/
   `thread_participants`, `{route, authSub}`, encrypted so no readable
-  `auth_sub` reaches a browser link), and created-at keyset list cursors
-  (`outbox`, `groups`, `admin_fanout`, `{route, createdAt, id}`); there is no
+  `auth_sub` reaches a browser link), created-at keyset list cursors
+  (`outbox`, `groups`, `admin_fanout`, `{route, createdAt, id}`), and the
+  admin email list updated-at cursor (`admin_email_jobs`, payload
+  `{route, state, updatedAt, id}` bound to both the route and state filter;
+  cross-route or cross-state replay returns `400 invalid_cursor`); there is no
   envelope version or key-id header. Rotating
   `MESSAGE_CURSOR_KEY` invalidates all outstanding cursors while leaving
   service-token clients working; rotating `MESSAGE_API_TOKEN` rejects service
@@ -316,8 +348,8 @@ derivative counters, and error codes. Tag/reference contract changes are
 breaking: update every runtime-guard consumer together with the media service;
 mixed versions are unsupported. Message feature APIs validate message
 list/detail/send/address/preferences/groups/members/threads/participants/
-conversation/outbox-pagination/admin-fanout/settings/stats/GC/audience/moderation
-envelopes and display-allowlist rows through view models, with distinct
+conversation/outbox-pagination/admin-fanout/admin-email/settings/stats/GC
+run+status/audience/moderation envelopes and display-allowlist rows through view models, with distinct
 immediate/group-snapshot/selected-subset/staged-audience operations and
 presence/absence checks for `fanout`; the response normalizers validate the
 five-purpose version-3 capability contract and expose typed view models. Add a

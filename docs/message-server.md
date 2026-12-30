@@ -153,6 +153,16 @@ Tables:
   message content, lexicon terms, or `moderationText`.
 - No table, projection, response, error body, or log stores `moderationText`.
 - `idempotency_tombstones`, `settings`.
+- `gc_run_state` — single-row durable GC run record (`id=1`, bounded unique
+  `run_id`, `trigger` `manual`/`periodic`, `state`
+  `running`/`completed`/`failed`/`interrupted`, timestamps, nullable
+  `finished_at`, nullable `last_completed_at`, nullable `error_code`
+  `gc_error`/`interrupted`, and the nine non-negative `GcResult` counters).
+  It holds the current running run or the most recent terminal run when idle;
+  there is no run history table. Schema checks enforce exact state/error pairs
+  and timestamp ordering/clamping. `last_completed_at` is carried forward on
+  begin/fail/interrupt/reconcile and updated only when a run reaches
+  `completed`.
 - `groups` — durable roster metadata: `id`, `source_app`, `label` (lowercase
   token; direct groups use the reserved `direct` label), **required non-null
   `display_name`** (1–80 Unicode code points, ≤320 UTF-8
@@ -185,7 +195,7 @@ Class: **backend-only** per [service-exposure.md](service-exposure.md).
 | Credential | Header | Routes | Behavior |
 |---|---|---|---|
 | None | — | `GET /healthz` | Liveness and SQLite check; exempt from rate limits |
-| Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC/email retry/fan-out list, moderation lexicon/directory/user summaries/detail/warnings/bans/audit events | Required at startup; missing/blank fails startup. Shared `httpauth` Bearer parsing (single header, ASCII OWS, case-insensitive scheme) and constant-time comparison. Never accepted by sender-retry route (404). |
+| Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC status+trigger/email list+retry/fan-out list, moderation lexicon/directory/user summaries/detail/warnings/bans/audit events | Required at startup; missing/blank fails startup. Shared `httpauth` Bearer parsing (single header, ASCII OWS, case-insensitive scheme) and constant-time comparison. Never accepted by sender-retry route (404). GC status `GET` is not rate limited; POST consumes `rate_limit_gc` only when starting a new run. |
 | `message_box` capability | `Authorization: Capability <jwt>` | inbox/outbox read/state/delete, sender fan-out retry, group/thread reads and message lists, directories | Required `box`: `inbox`/`outbox`/`both`/`none`; optional `group_scope`: `member`/`all`. Sender retry requires `box` covering outbox and no body. Admin scope `all` reads all groups including direct/deleted; group-less messages are excluded from scope-all reads. |
 | `message_send` capability | `Authorization: Capability <jwt>` | `/direct-groups`, group/thread sends, `/audiences` create/get/entries/seal/messages/delete | Required `max_recipients` 1–1,000,000; enforced as total delivery budget at entry add/seal/send and bounded by runtime limits. Audience operations are creator-only (`(source_app, created_by_auth_sub)`); non-owner gets 404. |
 | `message_notifications` capability | `Authorization: Capability <jwt>` | `/addresses`, `/addresses/confirm`, `/preferences` | Required `action: "manage"` (exact schema). Caller-only. |
@@ -296,10 +306,11 @@ shapes and error mapping.
 | POST | `/audiences/{id}/seal` | `message_send` | Seal explicit audience (empty seals allowed but cannot send) |
 | POST | `/audiences/{id}/messages` | `message_send` | Send one plaintext envelope to the sealed audience |
 | GET/PATCH | `/admin/settings` | service | Read definitions/settings or update validated settings |
-| GET | `/admin/stats` | service | Counters and storage/email-job stats |
-| POST | `/admin/email/{job_id}/retry` | service | Retry a failed email job |
+| GET | `/admin/stats` | service | Counters (exact 15-key flat set), storage, and email-job depth stats |
+| GET | `/admin/email` | service | Bounded admin email job page (`state` `failed\|skipped\|pending\|sending\|sent\|all` default `failed`, strict `limit` 1–100 default 20, sealed cursor bound to state); fixed allowlist row fields without address/URL/token/`authSub`/`deliveryId` |
+| POST | `/admin/email/{job_id}/retry` | service | Retry a failed email job; fixed `200 {"success":true}` (no job payload); `404 not_found` missing, `409 invalid_email_state` other states |
 | GET | `/admin/fanout` | service | Read-only failed/all fan-out discovery including direct/expanded/service rows |
-| POST | `/admin/maintenance/gc` | service | Run one retention/GC pass |
+| GET/POST | `/admin/maintenance/gc` | service | `GET` current/last durable GC run (`200 {"run":<gcRun>\|null}`, no rate limit) / `POST` start or return active async run (`202 {"run":<gcRun>}`, no body/query; new runs consume `rate_limit_gc`, active-run responses do not) |
 | GET/PUT | `/admin/moderation/lexicon` | service | Read block-term list revision/terms (`terms` is `string[]`) or replace the whole list with `expectedRevision` CAS |
 | POST | `/admin/moderation/directory` | service | Filtered/sorted/paginated moderated-user directory (`authSubs` optional ≤100 unique, `banStatus`/`warningStatus` `any\|active\|none`, `minWarnings`, `sort`, `direction`, `limit` 1–100 default 20, `offset` ≤1,000,000) |
 | POST | `/admin/moderation/users/summaries` | service | Active-ban/warning summaries for ≤100 unique auth subjects |
@@ -512,6 +523,14 @@ Notification semantics are recipient-controlled (P9) and metadata-only
   verified address/SMTP disabled produce internal skipped reasons. These
   suppressions are visible only to the service/workers and are never exposed to
   senders or in outbox views.
+- Claim is a two-phase head-of-line-aware transaction: a first skip sweep
+  inspects up to 100 due pending jobs in `(next_attempt_at, created_at, id)`
+  order and skips any job with a skip reason before applying caps (returning
+  the skipped count for metrics); a global per-minute cap is evaluated once
+  after the sweep; the recipient-cap candidate query excludes recipients
+  already at their per-hour cap in SQL so capped recipients remain pending
+  without blocking unrelated recipients, with a bounded candidate loop of 100.
+  `0` caps mean unlimited; lease/claim-token CAS semantics are unchanged.
 - Email-job payload follows terminal lifecycle minimization: pending,
   sending, reclaimed, and failed verification/notification rows retain
   `to_address` (and `verification_url` for verification jobs); every
@@ -521,9 +540,15 @@ Notification semantics are recipient-controlled (P9) and metadata-only
   its stored token expired (skipped at claim). Failed notification jobs retain
   their address until retry, delivery-cascade deletion, or GC. Admin retry is
   service-token only at `POST /message/api/v1/admin/email/{job_id}/retry`: it
-  requeues only a failed job (missing or cascade-deleted job returns
-  `404 not_found`, other states return `409 invalid_email_state`). Email-job
-  JSON excludes `toAddress`/`verificationUrl` and logs remain metadata-only.
+  returns the fixed `200 {"success":true}` response and requeues only a failed
+  job (missing or cascade-deleted job returns `404 not_found`, other states
+  return `409 invalid_email_state`). Admin visibility is service-token only at
+  `GET /message/api/v1/admin/email` with fixed `{jobs,nextCursor}` rows
+  (`id`, `purpose`, `state`, `attempts`, nullable `nextAttemptAt`,
+  `createdAt`, `updatedAt`, nullable `skipReason`, nullable `lastError`,
+  nullable `sentAt`), ordered `updated_at DESC, id DESC`; no `authSub`,
+  `deliveryId`, address, verification URL, or token is exposed, and logs remain
+  metadata-only.
 - The rendered email contains only the sender display snapshot (sanitized and
   truncated), bounded group display name, thread catalog label only (never root
   subject/title), and a safe link. It never includes content, `actionUrl`,
@@ -571,8 +596,9 @@ only by changing the key, which invalidates all outstanding cursors as
 `400 invalid_cursor`). There is no readable route/principal data in links.
 
 - Inbox and group/thread message pages use `seq` positions; outbox, deliveries,
-  directories, and admin fan-out use created/keyset positions bound to the
-  route (outbox delivery cursors also bind the message id).
+  directories, admin fan-out, and admin email jobs use created/keyset positions
+  bound to the route (outbox delivery cursors also bind the message id; admin
+  email cursors bind the state filter as well as `updatedAt`/`id`).
 - Cursors are validated strictly (canonical base64url, length, route match);
   malformed, cross-route, tampered, or expired-key cursors return `400
   invalid_cursor`. The app recovers by restarting the page.
@@ -585,6 +611,9 @@ only by changing the key, which invalidates all outstanding cursors as
 - Durable workers claim due jobs with leases and claim tokens, apply bounded
   attempts/backoff/retry, and release/expire leases on shutdown. Verification
   resend cooldown is enforced with `429 rate_limited` plus `Retry-After`.
+  Email claim runs the two-phase skip sweep/cap candidate logic above and
+  returns the skipped count for metrics; email/fan-out metrics increment only
+  after a committed CAS transition.
 - Fan-out jobs snapshot the audience at send and insert deliveries in bounded
   batches, honoring the pending-delivery and per-principal pending-job
   admission settings plus `max_sync_recipients`. Admission distinguishes
@@ -593,34 +622,74 @@ only by changing the key, which invalidates all outstanding cursors as
   fanout_capacity_exhausted`, shared capacity); neither response carries
   `Retry-After`. Async fan-out failures remain durable through failure
   retention and are visible read-only to admins/senders as described above.
-- GC (`POST /admin/maintenance/gc` and the periodic loop, disabled when
-  `gc_interval_hours=0`) purges soft-deleted deliveries after
-  `soft_delete_retention_days`, optionally delivery rows older than
-  `delivery_max_age_days`, idle tombstones after `idempotency_tombstone_days`,
-  terminal email jobs after `email_job_retention_days`, expired group-membership
-  intervals, unreferenced audiences, old failed fan-out jobs, and
-  acknowledged/revoked moderation warnings plus moderation audit events older
-  than `moderation_history_retention_days` (active warnings, expired/active
-  bans, and the lexicon are preserved). Soft-delete of a group keeps its
-  message history; GC hard-purges a soft-deleted group row only after its
-  messages, threads, and audiences are gone. GC results include
-  `moderationWarningsPurged` and `moderationEventsPurged`. No content is
-  written to logs.
+- GC is asynchronous and coordinator-owned. `POST /admin/maintenance/gc`
+  snapshots policy/now, commits the durable `running` row before publishing
+  active state or returning `202 {run}`, and executes bounded passes in the
+  background without any HTTP deadline; an active trigger returns the current
+  run without consuming `rate_limit_gc`. `GET /admin/maintenance/gc` returns
+  the current/last durable run as `{run:<gcRun>|null}` without rate limiting
+  and lazily reconciles a stale `running` row left by a dead process.
+  `gc_run_state` state transitions use `run_id`/`state='running'` CAS;
+  completion sets `last_completed_at`, failures record `gc_error`, shutdown
+  cancellation persists committed counters and records `interrupted`, and
+  panics attempt a failed terminal write while terminal CAS failures log a
+  safe event and leave the row for startup/lazy reconciliation. The periodic
+  loop (`gc_interval_hours=0` disables automatic triggers; manual triggers
+  still work) polls the durable `last_completed_at` (`NULL` means due) and
+  does not duplicate completed manual runs; failed/interrupted runs remain
+  eligible on the next poll.
+- Each GC pass walks the fixed 11-stage order with one bounded transactional
+  step per stage, hard limit 100 rows, and deterministic ordering: expired
+  failed fan-out → delivery/message purge → unreferenced audiences → group
+  membership intervals → empty-thread cleanup → soft-deleted empty group purge
+  → terminal email-job purge → tombstone purge → expired verification-hash
+  clearing → moderation warnings → moderation events. The coordinator repeats
+  bounded passes (25 stage steps per pass) until no stage reports more work;
+  `HasMore` is internal and never serialized. Retention purges soft-deleted
+  deliveries after `soft_delete_retention_days`, optionally delivery rows older
+  than `delivery_max_age_days`, idle tombstones after
+  `idempotency_tombstone_days`, terminal email jobs after
+  `email_job_retention_days`, expired group-membership intervals,
+  unreferenced audiences, old failed fan-out jobs, and acknowledged/revoked
+  moderation warnings plus moderation audit events older than
+  `moderation_history_retention_days` (active warnings, expired/active bans,
+  and the lexicon are preserved). Soft-delete of a group keeps its message
+  history; GC hard-purges up to 100 soft-deleted empty groups per step only
+  after their messages, threads, and audiences are gone. GC results include all
+  nine counters (`deliveriesPurged`, `messagesPurged`, `emailJobsPurged`,
+  `audiencesPurged`, `tombstonesCreated`, `tombstonesPurged`,
+  `verificationHashesCleared`, `moderationWarningsPurged`,
+  `moderationEventsPurged`). No content is written to logs.
+- `/admin/stats` publishes the exact closed 15-key counter set owned by
+  [api-response-contracts.md](api-response-contracts.md): `requests`,
+  `rateLimited`, `httpServerErrors`, `emailSent`, `emailRetried`,
+  `emailFailed`, `emailSkipped`, `emailReclaimed`, `fanoutBatches`,
+  `fanoutCompleted`, `fanoutFailed`, `gcStarted`, `gcCompleted`, `gcFailed`,
+  and `gcInterrupted`. GC counters increment only when the durable begin or
+  terminal CAS commits; startup/lazy reconciliation increments
+  `gcInterrupted` once per reconciled run. Message log event names/fields are
+  owned by [service-logging.md](service-logging.md).
 
 ## App-owned crypto rows and GC orphans
 
 The parent app owns `message_crypto_identities`, `message_crypto_backups`,
 `message_crypto_group_wraps`, and `message_prepared_sends`; the message service
 never reads or writes those tables and its GC does not cascade across the
-service/app boundary. Soft-deleting or hard-purging a group or delivery keeps
-the app's wraps and message history: the service returns no per-group purge
-signal to the parent, so wraps for removed groups remain inert rows until the
-operator resets/wipes the auth-sub-keyed app data (or removes them manually).
-Auth/message resets remove all `auth_sub`-keyed app rows as part of the
-operator runbook. Prepared-send cache rows are cleaned by the parent admin GC
-action, which calls `purgeExpiredPreparedSends()` after the service GC succeeds
-and deletes rows past their 31-day TTL plus 60-day post-expiry grace; the
-service GC never touches them.
+service/app boundary. E2EE conversation deletion is parent-owned: after the
+message service soft-deletes the group, the parent synchronously deletes all
+`message_crypto_group_wraps` rows for that group. Deleted E2EE history is
+intentionally and permanently unrecoverable; the service emits no per-group
+purge signal and its bounded group hard-purge stage only removes eligible
+empty soft-deleted groups. Non-E2EE deleted groups retain readable history in
+the parent. Soft-delete or GC hard-purge of a legacy group does not create a
+retroactive wrap cleanup hook: pre-change orphan wrap rows are not migrated or
+backfilled and require manual cleanup or the destructive auth-sub-keyed app
+data reset/wipe documented in the operator runbook. Auth/message resets remove
+all `auth_sub`-keyed app rows as part of that runbook. Prepared-send cache rows
+are cleaned by the parent-owned bounded maintenance loop
+(`PurgeExpiredPreparedSendsBatch`) past their 31-day TTL plus 60-day
+post-expiry grace; the message service GC never touches them and parent admin
+GC no longer performs synchronous prepared-send cleanup.
 
 ## Settings and retention
 
@@ -652,20 +721,22 @@ verification resend cooldown uses auth_sub.
 ## Reset and deletion limitations
 
 - Breaking schema/contract reset: the current schema includes the nullable
-  email-job columns, the block-list/manual-warning `moderation_*` shape
+  email-job columns, the single-row `gc_run_state` durable GC run table,
+  the block-list/manual-warning `moderation_*` shape
   (`moderation_terms` has no action column; `moderation_warnings` has no
   source/matched-term/message columns; `idx_moderation_events_auth_kind`
   exists), a `groups` table without `kind` (direct groups are identified by
   reserved `label='direct'`), and the capability contract is revision 3 with
   five purposes. Existing data directories from an older schema or contract
   shape (including the earlier warn/block lexicon, automatic-warning moderation
-  schema, or group `kind` schema) are unsupported; there is no migration or
-  backfill. Remove and recreate
+  schema, group `kind` schema, or pre-async-GC schema without `gc_run_state`)
+  are unsupported; there is no migration or backfill. Remove and recreate
   `HOST_MESSAGE_DATA_DIR` (destructive) and re-seed; this discards all message
   data — messages, deliveries, groups, memberships, threads, audiences,
   addresses, preferences, email/fan-out jobs, tombstones, moderation
-  lexicon/warnings/bans/events, and settings — with no preservation or
-  backfill. Never restore an older-shape message backup into the new schema.
+  lexicon/warnings/bans/events, durable GC run state, and settings — with no
+  preservation or backfill. Never restore an older-shape message backup into
+  the new schema.
 - Wiping `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR` is the destructive
   reset for breaking message/auth contract or data changes; there is no
   backup/restore path from old message rows. Also delete every `auth_sub`-keyed
@@ -683,10 +754,13 @@ verification resend cooldown uses auth_sub.
 - P21 (parent crypto tables): explicit E2EE identity reset deletes only wraps
   where the caller is recipient, keeps caller-created wraps for others, blocks
   repairing wraps into groups predating the caller's current identity, and does
-  not revoke old keys. The service treats wraps as opaque app data and keeps
-  group history; the reset caller needs a new group. Soft-deleted and
-  hard-purged groups retain app wraps until auth-sub-keyed app data wipe or
-  manual cleanup; the service has no per-group app-wrap cleanup hook.
+  not revoke old keys. The service treats parent crypto rows as opaque app data
+  outside its database and keeps group history; the reset caller needs a new
+  group. Parent deletion of an E2EE conversation synchronously removes its
+  wraps, making deleted encrypted history permanently unrecoverable; the
+  service has no per-group app-wrap cleanup hook or purge signal. Pre-change
+  orphan wraps require manual cleanup or the documented auth-sub-keyed app
+  data wipe/reset.
 - The service has no content key, no message decryption, no admin escrow, and
   no key rotation for managed/E2EE content. Plaintext envelopes remain readable
   by anyone with DB/app access and are used only where appropriate (public
@@ -713,7 +787,7 @@ Run on a host with the updated submodule and deployment files:
    auth capability purposes (contract revision 3 with five purposes) and the
    message contract registration, `/healthz` OK, and the current message schema
    (initialized with `IF NOT EXISTS`, including the `moderation_*` tables,
-   `groups` without `kind`, and the current settings definitions linked above). If upgrading app data
+   `gc_run_state`, `groups` without `kind`, and the current settings definitions linked above). If upgrading app data
    without resetting `site_config`, explicitly re-save the message label
    catalog (old catalogs containing group `kind` fail validation and fall back
    to defaults with an admin warning until re-saved).
@@ -748,7 +822,9 @@ Run on a host with the updated submodule and deployment files:
    `email_preferences` categories/mute arrays; optional `notification_path`
    SQL NULL or valid relative path; `email_jobs.to_address` and
    `verification_url` nullable with `sent`/`skipped` rows storing NULL for both
-   and pending/sending/failed rows retaining required payload. For E2EE/managed
+   and pending/sending/failed rows retaining required payload; `gc_run_state`
+   is the single `id=1` row with exact state/error/timestamp checks and
+   preserved `last_completed_at`. For E2EE/managed
    flows, unique test plaintext/`actionUrl` must not appear in message DB/email
    payloads; logs must not contain content, lexicon terms, or moderation
    context; never claim plaintext mode is secret.
