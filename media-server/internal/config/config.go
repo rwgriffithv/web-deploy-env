@@ -103,16 +103,16 @@ func intRangeEnv(getenv func(string) string, name string, fallback, minValue, ma
 	return value, nil
 }
 
-func boolEnv(getenv func(string) string, name string, fallback bool) bool {
+func boolEnv(getenv func(string) string, name string, fallback bool) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(getenv(name))) {
 	case "":
-		return fallback
+		return fallback, nil
 	case "true", "1":
-		return true
+		return true, nil
 	case "false", "0":
-		return false
+		return false, nil
 	default:
-		return fallback
+		return false, fmt.Errorf("%s must be true, false, 1, or 0", name)
 	}
 }
 
@@ -249,6 +249,10 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	stripMetadata, err := boolEnv(getenv, "MEDIA_STRIP_METADATA", true)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		Host:                     stringEnv(getenv, "MEDIA_HOST", "0.0.0.0"),
 		Port:                     port,
@@ -266,13 +270,17 @@ func Load(getenv func(string) string) (Config, error) {
 		PosterWidth:              posterWidth,
 		PosterSeek:               time.Duration(posterSeekMS) * time.Millisecond,
 		AllowedMime:              allowed,
-		StripMetadata:            boolEnv(getenv, "MEDIA_STRIP_METADATA", true),
+		StripMetadata:            stripMetadata,
 		LogLevel:                 logLevel,
 		SettingsSeeds: map[string]string{
 			"rate_limit_public":              trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PUBLIC"),
 			"rate_limit_private":             trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PRIVATE"),
 			"rate_limit_upload":              trimmedEnv(getenv, "MEDIA_RATE_LIMIT_UPLOAD"),
 			"rate_limit_api":                 trimmedEnv(getenv, "MEDIA_RATE_LIMIT_API"),
+			"rate_limit_gc":                  trimmedEnv(getenv, "MEDIA_RATE_LIMIT_GC"),
+			"rate_limit_settings_write":      trimmedEnv(getenv, "MEDIA_RATE_LIMIT_SETTINGS_WRITE"),
+			"rate_limit_window_seconds":      trimmedEnv(getenv, "MEDIA_RATE_LIMIT_WINDOW_SECONDS"),
+			"rate_limit_max_entries":         trimmedEnv(getenv, "MEDIA_RATE_LIMIT_MAX_ENTRIES"),
 			"max_upload_mb":                  trimmedEnv(getenv, "MEDIA_MAX_UPLOAD_MB"),
 			"max_total_gb":                   trimmedEnv(getenv, "MEDIA_MAX_TOTAL_GB"),
 			"private_url_ttl":                trimmedEnv(getenv, "MEDIA_PRIVATE_URL_TTL"),

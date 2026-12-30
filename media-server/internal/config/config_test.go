@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/rwgriffithv/web-deploy-env/media-server/internal/settings"
 )
 
 func getenv(values map[string]string) func(string) string {
@@ -125,6 +127,7 @@ func TestInvalidValues(t *testing.T) {
 		"jwks-with-credentials": {"AUTH_JWKS_URL": "http://user:pass@auth:8082/jwks.json"},
 		"skew-negative":         {"MEDIA_AUTH_CLOCK_SKEW_SECONDS": "-1"},
 		"skew-too-large":        {"MEDIA_AUTH_CLOCK_SKEW_SECONDS": "301"},
+		"strip-metadata":        {"MEDIA_STRIP_METADATA": "yes"},
 		"log-level-invalid":     {"LOG_LEVEL": "verbose"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -195,15 +198,32 @@ func TestWhitespaceAndBoolNormalization(t *testing.T) {
 	if cfg.StripMetadata {
 		t.Fatal("expected strip metadata to be false")
 	}
+}
 
-	// Unknown boolean values fall back to the default rather than silently
-	// becoming false.
-	cfg, err = Load(getenv(map[string]string{"MEDIA_STRIP_METADATA": "yes"}))
+func TestSettingsSeedCoverage(t *testing.T) {
+	cfg, err := Load(getenv(map[string]string{
+		"MEDIA_RATE_LIMIT_GC":             "5",
+		"MEDIA_RATE_LIMIT_SETTINGS_WRITE": "7",
+		"MEDIA_RATE_LIMIT_WINDOW_SECONDS": "90",
+		"MEDIA_RATE_LIMIT_MAX_ENTRIES":    "2000",
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.StripMetadata {
-		t.Fatal("expected unknown boolean to fall back to the default")
+	for _, def := range (&settings.Store{}).Definitions() {
+		if _, ok := cfg.SettingsSeeds[def.Key]; !ok {
+			t.Fatalf("missing settings seed %q", def.Key)
+		}
+	}
+	for key, want := range map[string]string{
+		"rate_limit_gc":             "5",
+		"rate_limit_settings_write": "7",
+		"rate_limit_window_seconds": "90",
+		"rate_limit_max_entries":    "2000",
+	} {
+		if got := cfg.SettingsSeeds[key]; got != want {
+			t.Fatalf("seed %s = %q, want %q", key, got, want)
+		}
 	}
 }
 
