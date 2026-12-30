@@ -9,7 +9,8 @@ type putReferenceRequest struct {
 }
 
 type referenceTagsRequest struct {
-	TagIDs field[[]json.RawMessage] `json:"tagIds"`
+	TagIDs   field[[]json.RawMessage] `json:"tagIds"`
+	TagNames field[[]json.RawMessage] `json:"tagNames"`
 }
 
 type createTagRequest struct {

@@ -86,7 +86,7 @@ func TestTagsCRUDListAndCounts(t *testing.T) {
 	if _, err := db.CreateTag(ctx, "other", "STRASSE"); err != nil {
 		t.Fatalf("same name in another namespace: %v", err)
 	}
-	for _, raw := range []string{"", " \u00a0 ", strings.Repeat("a", 65), "a\tb", "a\u2028b"} {
+	for _, raw := range []string{"", " \u00a0 ", strings.Repeat("a", 65), "a\tb", "a\u2028b", "a,b", "a;b"} {
 		if _, err := db.CreateTag(ctx, "app", raw); !errors.Is(err, ErrInvalidTagName) {
 			t.Fatalf("create %q error = %v", raw, err)
 		}
@@ -129,6 +129,12 @@ func TestTagsCRUDListAndCounts(t *testing.T) {
 	}
 	if _, err := db.RenameTag(ctx, alpha.ID, "zeta"); !errors.Is(err, ErrTagNameConflict) {
 		t.Fatalf("rename conflict = %v", err)
+	}
+	if _, err := db.RenameTag(ctx, alpha.ID, "alpha,beta"); !errors.Is(err, ErrInvalidTagName) {
+		t.Fatalf("rename comma = %v", err)
+	}
+	if _, err := db.RenameTag(ctx, alpha.ID, "alpha;beta"); !errors.Is(err, ErrInvalidTagName) {
+		t.Fatalf("rename semicolon = %v", err)
 	}
 	if _, err := db.RenameTag(ctx, testHashID(999), "missing"); !errors.Is(err, ErrTagNotFound) {
 		t.Fatalf("rename missing = %v", err)

@@ -95,7 +95,7 @@ func (s *Server) putReference(w http.ResponseWriter, r *http.Request) error {
 		if !request.Tags.Valid() {
 			return apierr.New(400, "invalid_tags")
 		}
-		tags, err = decodeTagIDList(request.Tags.Value())
+		tags, err = decodeStringList(request.Tags.Value())
 		if err != nil {
 			return err
 		}
@@ -123,14 +123,30 @@ func (s *Server) replaceReferenceTags(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	if !request.TagIDs.Valid() {
+	if !request.TagIDs.Present() && !request.TagNames.Present() {
 		return apierr.New(400, "invalid_tags")
 	}
-	tagIDs, err := decodeTagIDList(request.TagIDs.Value())
-	if err != nil {
-		return err
+	var tagIDs []string
+	if request.TagIDs.Present() {
+		if !request.TagIDs.Valid() {
+			return apierr.New(400, "invalid_tags")
+		}
+		tagIDs, err = decodeStringList(request.TagIDs.Value())
+		if err != nil {
+			return err
+		}
 	}
-	ref, asset, err := s.db.ReplaceReferenceTags(r.Context(), namespace, key, tagIDs)
+	var tagNames []string
+	if request.TagNames.Present() {
+		if !request.TagNames.Valid() {
+			return apierr.New(400, "invalid_tags")
+		}
+		tagNames, err = decodeStringList(request.TagNames.Value())
+		if err != nil {
+			return err
+		}
+	}
+	ref, asset, err := s.db.ReplaceReferenceTags(r.Context(), namespace, key, tagIDs, tagNames)
 	if err != nil {
 		return referenceStoreError(err)
 	}

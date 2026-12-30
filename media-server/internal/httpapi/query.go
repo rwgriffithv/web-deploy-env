@@ -45,10 +45,10 @@ func normalizedSearchQuery(values url.Values) (string, error) {
 	return normalized, nil
 }
 
-// decodeTagIDList decodes an already-validated JSON array of strings while
+// decodeStringList decodes an already-validated JSON array of strings while
 // rejecting non-string elements such as null that encoding/json would
 // otherwise coerce into an empty string.
-func decodeTagIDList(raws []json.RawMessage) ([]string, error) {
+func decodeStringList(raws []json.RawMessage) ([]string, error) {
 	values := make([]string, 0, len(raws))
 	for _, raw := range raws {
 		trimmed := bytes.TrimSpace(raw)

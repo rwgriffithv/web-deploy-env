@@ -140,6 +140,56 @@ func (s *Store) ListTags(
 	return items, total, nil
 }
 
+// ensureTagTx resolves a namespace tag by normalized name or creates it with a
+// stable random id. It returns whether a new definition was inserted. The
+// caller must hold a transaction; PK collisions retry with fresh ids and a
+// normalized-name unique collision rereads the winning definition.
+func ensureTagTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	namespace, display, normalized string,
+) (string, bool, error) {
+	var existing string
+	err := tx.QueryRowContext(ctx,
+		`SELECT id FROM tags WHERE namespace = ? AND normalized_name = ?`,
+		namespace, normalized,
+	).Scan(&existing)
+	if err == nil {
+		return existing, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", false, err
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		id, idErr := newTagID()
+		if idErr != nil {
+			return "", false, idErr
+		}
+		_, insertErr := tx.ExecContext(ctx,
+			`INSERT INTO tags (id, namespace, name, normalized_name)
+			 VALUES (?, ?, ?, ?)`,
+			id, namespace, display, normalized,
+		)
+		if insertErr == nil {
+			return id, true, nil
+		}
+		if !isUniqueConstraint(insertErr) {
+			return "", false, insertErr
+		}
+		var conflict string
+		if checkErr := tx.QueryRowContext(ctx,
+			`SELECT id FROM tags WHERE namespace = ? AND normalized_name = ?`,
+			namespace, normalized,
+		).Scan(&conflict); checkErr == nil {
+			return conflict, false, nil
+		} else if !errors.Is(checkErr, sql.ErrNoRows) {
+			return "", false, checkErr
+		}
+		// Primary-key collision: retry with a fresh random id.
+	}
+	return "", false, errors.New("allocate tag id: exhausted retries")
+}
+
 // CreateTag creates a namespace-scoped tag with a stable random id.
 func (s *Store) CreateTag(ctx context.Context, namespace, rawName string) (*Tag, error) {
 	display, normalized, err := textnorm.NormalizeTagName(rawName)
@@ -148,46 +198,15 @@ func (s *Store) CreateTag(ctx context.Context, namespace, rawName string) (*Tag,
 	}
 	var created *Tag
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		var existing string
-		err := tx.QueryRowContext(ctx,
-			`SELECT id FROM tags WHERE namespace = ? AND normalized_name = ?`,
-			namespace, normalized,
-		).Scan(&existing)
-		if err == nil {
-			return ErrTagNameConflict
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		id, inserted, err := ensureTagTx(ctx, tx, namespace, display, normalized)
+		if err != nil {
 			return err
 		}
-		for attempt := 0; attempt < 5; attempt++ {
-			id, idErr := newTagID()
-			if idErr != nil {
-				return idErr
-			}
-			_, insertErr := tx.ExecContext(ctx,
-				`INSERT INTO tags (id, namespace, name, normalized_name)
-				 VALUES (?, ?, ?, ?)`,
-				id, namespace, display, normalized,
-			)
-			if insertErr == nil {
-				created, err = getTagByID(ctx, tx, id)
-				return err
-			}
-			if !isUniqueConstraint(insertErr) {
-				return insertErr
-			}
-			var conflict string
-			if checkErr := tx.QueryRowContext(ctx,
-				`SELECT id FROM tags WHERE namespace = ? AND normalized_name = ?`,
-				namespace, normalized,
-			).Scan(&conflict); checkErr == nil {
-				return ErrTagNameConflict
-			} else if !errors.Is(checkErr, sql.ErrNoRows) {
-				return checkErr
-			}
-			// Primary-key collision: retry with a fresh random id.
+		if !inserted {
+			return ErrTagNameConflict
 		}
-		return errors.New("allocate tag id: exhausted retries")
+		created, err = getTagByID(ctx, tx, id)
+		return err
 	})
 	if err != nil {
 		return nil, err
