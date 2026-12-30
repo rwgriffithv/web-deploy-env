@@ -249,7 +249,7 @@ func TestReferenceTagNamesReplacementAndAtomicity(t *testing.T) {
 	// tag definitions created and memberships unchanged.
 	before := tagNames(ref.Tags)
 	beforeCount := countTags("app")
-	for _, name := range []string{"a,b", "a;b", " \u00a0 ", "a\tb", strings.Repeat("x", 65)} {
+	for _, name := range []string{" \u00a0 ", "a\tb", strings.Repeat("x", 65)} {
 		if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", nil, []string{"Valid", name}); !errors.Is(err, ErrInvalidTagName) {
 			t.Fatalf("name %q error = %v", name, err)
 		}

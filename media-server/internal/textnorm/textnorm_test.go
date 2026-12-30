@@ -43,9 +43,10 @@ func TestNormalizeTagName(t *testing.T) {
 		{name: "line separator rejected", raw: "a\u2028b", wantErr: ErrDisallowedRune},
 		{name: "paragraph separator rejected", raw: "a\u2029b", wantErr: ErrDisallowedRune},
 		{name: "nul rejected", raw: "a\x00b", wantErr: ErrDisallowedRune},
-		{name: "comma rejected", raw: "a,b", wantErr: ErrDisallowedRune},
-		{name: "semicolon rejected", raw: "a;b", wantErr: ErrDisallowedRune},
-		{name: "comma rejected at 64 runes", raw: strings.Repeat("a", 63) + ",", wantErr: ErrDisallowedRune},
+		{name: "comma and semicolon allowed", raw: " Smith, John; Team ",
+			display: "Smith, John; Team", key: "smith, john; team"},
+		{name: "comma allowed at 64 runes", raw: strings.Repeat("a", 63) + ",",
+			display: strings.Repeat("a", 63) + ",", key: strings.Repeat("a", 63) + ","},
 		{name: "colon allowed", raw: "Topic: Media", display: "Topic: Media", key: "topic: media"},
 		{name: "fullwidth punctuation allowed", raw: "a\uff0cb\uff1bc", display: "a\uff0cb\uff1bc", key: "a\uff0cb\uff1bc"},
 	}

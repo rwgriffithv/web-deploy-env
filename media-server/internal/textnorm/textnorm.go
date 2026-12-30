@@ -34,13 +34,6 @@ func rejected(r rune) bool {
 	return unicode.Is(unicode.Cc, r) || unicode.Is(line, r) || unicode.Is(para, r)
 }
 
-// reservedTagNameRune reports runes reserved as separators in tag-entry UIs.
-// It is tag-name-only; queries and filename search keys keep ordinary
-// punctuation.
-func reservedTagNameRune(r rune) bool {
-	return r == ',' || r == ';'
-}
-
 func collapseWhitespace(value string) string {
 	var builder strings.Builder
 	started := false
@@ -66,7 +59,7 @@ func collapseWhitespace(value string) string {
 // text (case preserved) and the full Unicode case-folded uniqueness key.
 func NormalizeTagName(raw string) (display, key string, err error) {
 	for _, r := range raw {
-		if rejected(r) || reservedTagNameRune(r) {
+		if rejected(r) {
 			return "", "", ErrDisallowedRune
 		}
 	}

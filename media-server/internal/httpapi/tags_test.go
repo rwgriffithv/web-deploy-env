@@ -125,8 +125,6 @@ func TestTagCRUDContractAndValidation(t *testing.T) {
 		{"too long name", `{"namespace":"test","name":"` + strings.Repeat("a", 65) + `"}`, "invalid_tag_name"},
 		{"tab name", `{"namespace":"test","name":"a\tb"}`, "invalid_tag_name"},
 		{"line separator name", `{"namespace":"test","name":"a\u2028b"}`, "invalid_tag_name"},
-		{"comma name", `{"namespace":"test","name":"a,b"}`, "invalid_tag_name"},
-		{"semicolon name", `{"namespace":"test","name":"a;b"}`, "invalid_tag_name"},
 	}
 	for _, tc := range createCases {
 		t.Run("create "+tc.name, func(t *testing.T) {
@@ -508,17 +506,19 @@ func TestReferenceTagNamesAPI(t *testing.T) {
 	totalBefore := tagTotal("test")
 
 	// Names-only replacement creates missing definitions and reuses folded
-	// duplicates; other punctuation stays legal.
+	// duplicates; punctuation such as comma, semicolon, and colon stays legal.
 	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:names",
-		mustJSON(t, map[string]any{"tagNames": []string{"Hero", "HERO", "  New Tag  ", "Topic: Media"}}))
+		mustJSON(t, map[string]any{"tagNames": []string{
+			"Hero", "HERO", "  New Tag  ", "Topic: Media", "Smith, John", "Team; Alpha",
+		}}))
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("names replacement = %d %s", response.StatusCode, payload)
 	}
-	if got := tagNamesAtRef(); strings.Join(got, "|") != "Hero|New Tag|Topic: Media" {
+	if got := tagNamesAtRef(); strings.Join(got, "|") != "Hero|New Tag|Smith, John|Team; Alpha|Topic: Media" {
 		t.Fatalf("names replacement tags = %v", got)
 	}
-	if got := tagTotal("test"); got != totalBefore+3 {
-		t.Fatalf("names replacement created = %v, want %v", got, totalBefore+3)
+	if got := tagTotal("test"); got != totalBefore+5 {
+		t.Fatalf("names replacement created = %v, want %v", got, totalBefore+5)
 	}
 
 	// Mixed IDs + names collapses overlap and reuses existing definitions.
@@ -531,12 +531,12 @@ func TestReferenceTagNamesAPI(t *testing.T) {
 		t.Fatalf("mixed replacement tags = %v", got)
 	}
 	afterMixedTotal := tagTotal("test")
-	if afterMixedTotal != totalBefore+4 {
-		t.Fatalf("mixed replacement total = %v, want %v", afterMixedTotal, totalBefore+4)
+	if afterMixedTotal != totalBefore+6 {
+		t.Fatalf("mixed replacement total = %v, want %v", afterMixedTotal, totalBefore+6)
 	}
 
-	// Reserved punctuation and invalid names reject without side effects.
-	for _, name := range []string{"a,b", "a;b", "   ", "a\tb", strings.Repeat("x", 65)} {
+	// Invalid names reject without side effects.
+	for _, name := range []string{"   ", "a\tb", strings.Repeat("x", 65)} {
 		response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:names",
 			mustJSON(t, map[string]any{"tagNames": []string{"Should Not Exist", name}}))
 		assertErrorCode(t, "invalid tagName "+name, response, payload, 400, "invalid_tag_name")
@@ -553,7 +553,7 @@ func TestReferenceTagNamesAPI(t *testing.T) {
 		mustJSON(t, map[string]any{"tagNames": []string{"Missing Ref Tag"}}))
 	assertErrorCode(t, "missing ref names", response, payload, 404, "reference_not_found")
 	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:missing",
-		mustJSON(t, map[string]any{"tagNames": []string{"a,b"}}))
+		mustJSON(t, map[string]any{"tagNames": []string{"   "}}))
 	assertErrorCode(t, "missing ref invalid name", response, payload, 404, "reference_not_found")
 	if tagTotal("test") != afterMixedTotal {
 		t.Fatalf("missing ref created tags: %v", tagTotal("test"))
@@ -581,11 +581,19 @@ func TestReferenceTagNamesAPI(t *testing.T) {
 		t.Fatalf("clear by both empty = %d %s", response.StatusCode, payload)
 	}
 
-	// Rename rejects reserved punctuation.
-	response, payload = e.api(t, http.MethodPatch, "/media/api/v1/tags/"+alphaID, []byte(`{"name":"Alpha,Beta"}`))
-	assertErrorCode(t, "rename comma", response, payload, 400, "invalid_tag_name")
-	response, payload = e.api(t, http.MethodPatch, "/media/api/v1/tags/"+alphaID, []byte(`{"name":"Alpha;Beta"}`))
-	assertErrorCode(t, "rename semicolon", response, payload, 400, "invalid_tag_name")
+	// Comma, semicolon, and other punctuation remain legal literal tag names.
+	for _, name := range []string{"Alpha,Beta", "Alpha;Beta"} {
+		response, payload = e.api(t, http.MethodPatch, "/media/api/v1/tags/"+alphaID,
+			mustJSON(t, map[string]any{"name": name}))
+		if response.StatusCode != http.StatusOK || decode(t, payload)["name"] != name {
+			t.Fatalf("rename punctuation %q = %d %s", name, response.StatusCode, payload)
+		}
+	}
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/tags",
+		[]byte(`{"namespace":"test","name":"Create, Team; Tag"}`))
+	if response.StatusCode != http.StatusCreated || decode(t, payload)["name"] != "Create, Team; Tag" {
+		t.Fatalf("create punctuation = %d %s", response.StatusCode, payload)
+	}
 }
 
 func TestReferenceListFiltersAndStrictQuery(t *testing.T) {
