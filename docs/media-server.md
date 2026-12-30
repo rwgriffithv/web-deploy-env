@@ -20,10 +20,15 @@ flows. No migration, backfill, or old-backup conversion path exists.
 
 The media service is shared by parent projects. Every consumer with runtime
 response guards must update its reference guard (`ref.tags` is now required)
-and fixtures together with the media service; mixed-version operation is
-unsupported. In this workspace, deploy `web-deploy-env` first and then the
-parent app (and document the same consumer-with-service sequencing for other
-deployments).
+and fixtures together with the media service; tag/reference request shapes and
+status behavior also change in the current shape (`POST /tags` is idempotent
+get-or-create with `200` existing/`201` new; both reference tag writes accept
+ID-only `tagIds`; `tagNames` is no longer accepted/resolved). Mixed-version
+operation is unsupported. In this workspace, deploy `web-deploy-env` first and
+then the parent app as a coordinated cutover with no concurrent old-app
+writes (and document the same consumer-with-service sequencing for other
+deployments); roll back parent first, then media-server, with the same
+no-overlap condition.
 
 ## Quick start
 
@@ -386,11 +391,11 @@ Tags are flat, namespace-scoped definitions attached to reference keys. All tag/
 
 ```
 GET    /media/api/v1/tags?namespace=&q=&limit=&offset=  -> { items, total, limit, offset }
-POST   /media/api/v1/tags                              -> store.Tag   { "namespace": "...", "name": "..." }
+POST   /media/api/v1/tags                              -> store.Tag   { "namespace": "...", "name": "..." } (get-or-create: 201 new, 200 existing)
 GET    /media/api/v1/tags/:tagId                       -> store.Tag
 PATCH  /media/api/v1/tags/:tagId                       -> store.Tag   { "name": "..." }
 DELETE /media/api/v1/tags/:tagId                       -> { "success": true }
-PUT    /media/api/v1/refs/:namespace/:key/tags         -> { ref, asset }   { "tagIds": [...], "tagNames": [...] } (at least one)
+PUT    /media/api/v1/refs/:namespace/:key/tags         -> { ref, asset }   { "tagIds": [...] } (required)
 ```
 
 Every tag response uses one wire shape (create, get, rename, and list items):
@@ -406,7 +411,7 @@ Every tag response uses one wire shape (create, get, rename, and list items):
 }
 ```
 
-- Tag ids are generated with `crypto/rand` as 64 lowercase hex characters and stay stable across rename. Malformed ids in paths or inputs return `400 invalid_tag_id`; `GET`/`PATCH` on a well-formed missing id return `404 tag_not_found`; `DELETE` on a well-formed existing or missing id is idempotent `{ "success": true }`. `POST` creates with `201` and `referenceCount: 0`; a duplicate normalized name in the same namespace returns `409 tag_name_conflict`.
+- Tag ids are generated with `crypto/rand` as 64 lowercase hex characters and stay stable across rename. Malformed ids in paths or inputs return `400 invalid_tag_id`; `GET`/`PATCH` on a well-formed missing id return `404 tag_not_found`; `DELETE` on a well-formed existing or missing id is idempotent `{ "success": true }`. `POST` is an idempotent get-or-create by `(namespace, normalized_name)`: a new definition returns `201` with `referenceCount: 0`; an existing normalized match returns `200` with the existing definition unchanged (same id, canonical display name, timestamps, and current `referenceCount`). Concurrent creates converge on one row; `POST /tags` does not return `tag_name_conflict`.
 - `referenceCount` counts live tagged references namespace-wide using the reference-list liveness predicate (asset `unreferenced_at IS NULL` and the reference exists), regardless of asset visibility. It is computed set-wise for each page and changes immediately on tag assignment/deletion; it is not an active-tab/result count.
 - `PATCH` accepts case-only renames and a rename to the tag's own normalized name (excluding self from conflict checks); an identical display name is a `200` no-op. Another tag's normalized name returns `409 tag_name_conflict`.
 
@@ -421,19 +426,18 @@ Tag names and search queries use one normalization owner (`internal/textnorm`):
 ```
 GET    /media/api/v1/refs?namespace=...&prefix=...&tag=...&q=...&visibility=...&kind=...&limit=&offset=  -> { items, total, limit, offset }
 GET    /media/api/v1/refs/:namespace/:key       -> { ref, asset }
-PUT    /media/api/v1/refs/:namespace/:key       -> { ref, asset }   { "assetId": "...", "payload": {...}, "tags": [...] }
-PUT    /media/api/v1/refs/:namespace/:key/tags  -> { ref, asset }   { "tagIds": [...], "tagNames": [...] } (at least one)
+PUT    /media/api/v1/refs/:namespace/:key       -> { ref, asset }   { "assetId": "...", "payload": {...}, "tagIds": [...] }
+PUT    /media/api/v1/refs/:namespace/:key/tags  -> { ref, asset }   { "tagIds": [...] } (required)
 DELETE /media/api/v1/refs/:namespace/:key       -> { "success": true }
 ```
 
 - `namespace` matches `^[a-z0-9][a-z0-9_-]{0,63}$`; `key` matches `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`. The colon supports app-owned library keys such as `library:<assetId>`.
 - `prefix` is optional and matches `^[A-Za-z0-9._:-]{0,127}$`; it is an exact string prefix, never a `LIKE` pattern. Without filters the list is ordered by `ref_key ASC` and returns live references only.
 - `assetId` is required and must be an existing asset id. `payload` is optional opaque JSON up to 4 KiB and defaults to `{}`; app reference payloads store no file/kind/MIME selection.
-- `PUT /refs/:namespace/:key` is an atomic create-or-move. It never leaves the key absent mid-replacement, and the previous asset becomes unreferenced only when no other reference uses it. `tags` is optional: missing preserves the key's existing memberships (empty for a new reference); `[]` replaces them with none; a supplied array replaces them atomically in the same transaction. `tags: null`, a non-array, or a non-string element returns `400 invalid_tags`. `PUT /refs/:namespace/:key` remains tag-ID-only (no `tagNames`).
-- `PUT /refs/:namespace/:key/tags` replaces one existing reference's membership set atomically without changing payload, asset, `asset_refs.updated_at`, or asset liveness timestamps; retained memberships keep `created_at`, an identical set is a no-op, and last committed write wins. The request object must contain `tagIds` and/or `tagNames`: missing both (including `{}`/empty/non-object) → `400 invalid_tags`; present `null`/non-array or non-string element for either field → `400 invalid_tags`. On this replacement endpoint absent means empty list (not preserve), present empty array means empty list, and both empty clear all tags.
-- `tagIds` keeps existing behavior: 64-hex namespace tag ids, deduplicated preserving first occurrence before the 32-distinct limit (`400 too_many_tags`); malformed, unknown, or cross-namespace ids return `400 invalid_tag_id`.
-- `tagNames` are optional raw names validated/normalized by `textnorm.NormalizeTagName` (including literal commas, semicolons, and other punctuation); invalid names → `400 invalid_tag_name`. Normalized names deduplicate in memory and the per-set distinct count is checked before any DB write. Existing tag definitions matching normalized name in the target namespace are reused unchanged; missing definitions are created with generated ids/first display name in the same transaction; names matching another namespace resolve/create locally in the target namespace. Overlap between `tagIds` and `tagNames` collapses to one tag, and the combined distinct final set is capped at 32 (`400 too_many_tags`) before any tag INSERT.
-- Ordered validation/error precedence for `PUT .../tags`: path params → JSON/body presence/type checks → existing reference (`404 reference_not_found`) → `tagIds` format/dedupe/cap/existence → `tagNames` normalization/dedupe/cap → read-only existing-name merge and final union cap (no INSERT yet) → create missing tags and replace memberships in one `BEGIN IMMEDIATE` transaction. Any failure rolls back tag creation and membership changes (no orphan definitions, memberships unchanged).
+- `PUT /refs/:namespace/:key` is an atomic create-or-move. It never leaves the key absent mid-replacement, and the previous asset becomes unreferenced only when no other reference uses it. `tagIds` is optional: missing preserves the key's existing memberships (empty for a new reference); `[]` replaces them with none; a supplied array replaces them atomically in the same transaction. Present `tagIds: null`, a non-array, or a non-string element returns `400 invalid_tags`. Unknown request fields are ignored as elsewhere; `tagNames` is not read or resolved and creates no tags (`{ "tagIds": [], "tagNames": ["x"] }` succeeds; a `tagNames`-only body follows the absent/preserve behavior).
+- `PUT /refs/:namespace/:key/tags` replaces one existing reference's membership set atomically without changing payload, asset, `asset_refs.updated_at`, or asset liveness timestamps; retained memberships keep `created_at`, an identical set is a no-op, and last committed write wins. The request object must contain `tagIds`: missing (including `{}`/empty/non-object) → `400 invalid_tags`; present `null`/non-array or non-string element → `400 invalid_tags`. Present empty `[]` clears all tags. Unknown `tagNames` is ignored; a `tagNames`-only body is missing `tagIds` and returns `400 invalid_tags`.
+- `tagIds` accepts only 64-lowercase-hex namespace tag ids: deduplicated preserving first occurrence before the 32-distinct limit (`400 too_many_tags`); malformed, unknown, or cross-namespace ids return `400 invalid_tag_id`. Neither reference-write route normalizes tag names, creates tag definitions, or resolves names; tag definitions are created or reused only through `POST /tags`.
+- Ordered validation/error precedence for `PUT /refs`: path params → JSON/body shape (`invalid_reference_body`, `invalid_asset_id`, payload/`tagIds` shape errors) → asset existence (`404 asset_not_found`) → tag-id format/dedupe/cap/existence → atomic write. For `PUT .../tags`: path params → JSON/body presence/type checks → existing reference (`404 reference_not_found`) → `tagIds` format/dedupe/cap/existence → atomic membership replacement. Any failure rolls back reference/membership changes and never creates tags.
 - Reference responses always include `ref.tags` as an array of `{ "id", "name" }` ordered by `normalized_name ASC, id ASC` (no normalized name/timestamps on the leaf), and every tagged, untagged, new, get, put, tag-replace, and list response serializes an empty array as `[]`, never `null`.
 - `GET /refs` filters: `tag` selects one tag id (present-empty/malformed → `400 invalid_tag_id`; well-formed unknown or cross-namespace tag yields empty results, not 404); `q` searches the folded filename key; `visibility` is `public` or `private` (present-empty/invalid → `400 invalid_visibility`); repeatable `kind` values are `image`, `video`, `audio`, or `document` (empty/unknown → `400 invalid_kind`, duplicates deduplicated; multiple values OR within kind). All filter types AND together; `total` reflects all filters. Loaded page tags are fetched in one batch so multi-tag references never duplicate rows or skew totals. Offset pagination is deterministic for a static dataset, not snapshot-consistent under concurrent mutation.
 - Strict query parsing applies to `GET /refs` and `GET /tags`: malformed percent-encoding or repeated scalar parameters (`namespace`, `prefix`, `q`, `tag`, `visibility`, `limit`, `offset`) return `400 invalid_query`; unknown parameters are ignored. `limit`/`offset` follow the existing `intQuery` bounds (limit default 50, clamped 1–200; offset default 0, clamped 0–`MaxInt32`, fractions floor, invalid values fall back). The existing `/media` list filter parsing remains lenient and unchanged.
@@ -463,12 +467,12 @@ New tag/reference error codes (existing asset/upload/auth/rate-limit/JSON/refere
 | `400 invalid_namespace` / `invalid_prefix` | Missing/invalid namespace or reference prefix. |
 | `400 invalid_tag_name` | Tag name missing/non-string/empty/whitespace-only, over 64 runes, or containing Cc/Zl/Zp. |
 | `400 invalid_tag_id` | Malformed id in path/query/input, or unknown/cross-namespace id on reference tag input. |
-| `400 invalid_tags` | Missing both `tagIds` and `tagNames` for tag replace; null/non-array `tagIds`/`tagNames`/`tags`; or non-string element. |
-| `400 too_many_tags` | More than 32 distinct resolved tags after deduplication (ids, names, or their union). |
+| `400 invalid_tags` | Missing `tagIds` for tag replace; null/non-array `tagIds` on reference writes; or non-string element. |
+| `400 too_many_tags` | More than 32 distinct tag ids after deduplication. |
 | `400 invalid_query` | Malformed query encoding, repeated scalar params, bad `q` length/chars. |
 | `400 invalid_visibility` / `invalid_kind` | Present visibility not public/private, or empty/unknown kind. |
 | `404 tag_not_found` / `reference_not_found` | GET/PATCH well-formed absent tag id; tag replace on missing reference. |
-| `409 tag_name_conflict` | Duplicate normalized tag name in namespace (excluding self on rename). |
+| `409 tag_name_conflict` | Rename conflict with another tag's normalized name in namespace (excluding self on rename); `POST /tags` does not return this code. |
 
 Constraint failures are mapped to these stable errors before logging; user-supplied tag names, searches, ids, and query strings are never logged as content (only method/path/identifiers/counts/status), and expected validation/rate-limit failures are not logged as server failures.
 
@@ -482,13 +486,13 @@ GET    /media/api/v1/manifests/:assetId        plan-derived manifest for one ass
 POST   /media/api/v1/manifests                 plan-derived manifests for a bounded asset id batch
 GET    /media/api/v1/capability-contract       versioned media capability contract (no-store)
 GET    /media/api/v1/tags                      list/search tags in a namespace
-POST   /media/api/v1/tags                      create a tag definition
+POST   /media/api/v1/tags                      get-or-create a tag definition by normalized name
 GET    /media/api/v1/tags/:tagId               read a tag and its namespace-wide reference count
 PATCH  /media/api/v1/tags/:tagId               rename a tag preserving id/memberships
 DELETE /media/api/v1/tags/:tagId               delete a tag (idempotent; cascades memberships only)
 GET    /media/api/v1/refs                      list/search/filter references by namespace/prefix/tag/q/visibility/kind
 GET    /media/api/v1/refs/:namespace/:key      read a reference and its live asset
-PUT    /media/api/v1/refs/:namespace/:key      atomically create or move a reference (optional tags)
+PUT    /media/api/v1/refs/:namespace/:key      atomically create or move a reference (optional ID-only tagIds)
 PUT    /media/api/v1/refs/:namespace/:key/tags replace one reference's tag set only
 DELETE /media/api/v1/refs/:namespace/:key      remove a reference (idempotent)
 GET    /media/api/v1/settings                  effective settings + definitions + configured variants
@@ -747,15 +751,15 @@ modern image policy).
 
 ## Host verification
 
-Run on the operator/CI host after deploying the updated `web-deploy-env` submodule, then the parent app (wrapper apps must update runtime response guards together; mixed versions are unsupported):
+Run on the operator/CI host after a coordinated cutover with no concurrent old-app writes: deploy the updated `web-deploy-env` submodule first, then the parent app (wrapper apps must update runtime request/response shapes and guards together; mixed versions are unsupported). Under the old-parent + new-media-server overlap, old `tags` and `tagNames` fields are ignored (requested tags/clears can be dropped); under new-parent + old-media-server overlap, new `tagIds` on `PUT /refs` is ignored and duplicate `POST /tags` still returns `409`. Roll back parent first, then media-server, with the same no-overlap condition; no compatibility shim exists.
 
 1. **Current-shape reset:** stop the deployment, reset/recreate `HOST_MEDIA_DATA_DIR` (destructive: wipes `media.db` references, tags, and blobs), redeploy, and re-upload media/re-establish library and background references through app flows. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh media schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), and `reference_tags` (cascading composite FKs and `idx_reference_tags_tag`), and the tag tables start empty. No migration/backfill/legacy detection runs.
-2. **Tags:** through the admin UI/app-server API (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding conflict (`straße`/`STRASSE`), duplicate/conflict responses, stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, stable error codes, and that literal punctuation such as commas, semicolons, and colons are accepted in tag create/rename/`tagNames`; verify names-only/mixed `PUT .../tags` create/reuse/dedupe/atomic rollback and the 32-tag union cap.
+2. **Tags:** through the admin UI/app-server API (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding reuse (`straße`/`STRASSE` returns the same tag with `200`, stable id/name/timestamps), stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, rename conflicts still `409 tag_name_conflict`, stable error codes, and that literal punctuation such as commas, semicolons, and colons are accepted in tag create/rename. Verify reference writes use ID-only `tagIds` (`PUT /refs` absent preserves, `[]` clears, array replaces; `PUT .../tags` requires `tagIds` and rejects missing/null/non-array; invalid/cross-namespace IDs → `invalid_tag_id`; >32 distinct → `too_many_tags`; `tagNames` is ignored/no tag creation when mixed and missing `tagIds` fails on `/tags`); verify atomic rollback and no tag creation on reference routes.
 3. **Reference search/filter:** tag a `library:` reference; search by folded/NFC filename (`assets.search_name`) and tag; filter by visibility and repeated `kind`; paginate with totals; verify display `originalName` is unchanged, strict malformed/repeated-parameter errors, present-empty rules, deterministic order, namespace-wide counts, and literal `instr` behavior for `%`, `_`, and `\`.
-4. **Uploads/picker:** upload public/private backgrounds and both library tabs through app flows; verify both asset insert paths derive `search_name`, strict same-visibility browse/upload, target reference writes clear tags (`tags: []`), picker uploads create untagged library entries (tagging happens later from library cards), target selection/replacement, idempotent finalize/reconciliation, rollback/cleanup/orphan behavior, Public/Private tab isolation, and no cross-visibility exposure.
+4. **Uploads/picker:** upload public/private backgrounds and both library tabs through app flows; verify both asset insert paths derive `search_name`, strict same-visibility browse/upload, app-owned target reference writes clear tags (`tagIds: []`), picker uploads apply optional freeform `tagIds` to the new library entry while the target reference remains untagged, tag draft clears on success and remains on error, target selection/replacement, idempotent finalize/reconciliation with exact tag IDs (including timeout readback), rollback/cleanup/orphan behavior, Public/Private tab isolation, and no cross-visibility exposure.
 5. **Liveness:** delete a tag membership, delete a tag, and delete a library reference; verify references/assets/liveness follow reference rules only, tag-only replacements leave reference/asset timestamps unchanged, other references keep assets live, and retention/GC behavior is unchanged.
 6. **Privacy and exposure:** trigger success, expected validation failure, and forced failure; verify captured/operational logs contain no tag names, search text, or query strings, no service token reaches browser responses, no new public route exists (`/media/api/*` remains hidden; only existing media routes are exposed), and new app-server upload/finalize handlers enforce admin, same-origin, and bounded inputs.
-7. **Backup/restore and rollback:** verify backups include the current-shape `media.db`, restore a same-shape backup and smoke-test tags/search (same-shape disaster recovery only, never an old-shape migration path), and confirm the rollback procedure is commit revert plus operator current-shape media reset/re-upload/re-establishment (no old-shape restore path).
+7. **Backup/restore and rollback:** verify backups include the current-shape `media.db`, restore a same-shape backup and smoke-test tags/search (same-shape disaster recovery only, never an old-shape migration path), and confirm the rollback procedure is commit revert (parent app first, then media-server, no mixed-version overlap) plus operator current-shape media reset/re-upload/re-establishment where a pre-tag shape requires it (no old-shape restore path). This change requires no schema/data rollback; existing tag definitions and ID memberships remain valid.
 
 ## Development
 
