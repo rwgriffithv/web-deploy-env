@@ -5,12 +5,11 @@ import "encoding/json"
 type putReferenceRequest struct {
 	AssetID field[string]            `json:"assetId"`
 	Payload field[any]               `json:"payload"`
-	Tags    field[[]json.RawMessage] `json:"tags"`
+	TagIDs  field[[]json.RawMessage] `json:"tagIds"`
 }
 
 type referenceTagsRequest struct {
-	TagIDs   field[[]json.RawMessage] `json:"tagIds"`
-	TagNames field[[]json.RawMessage] `json:"tagNames"`
+	TagIDs field[[]json.RawMessage] `json:"tagIds"`
 }
 
 type createTagRequest struct {

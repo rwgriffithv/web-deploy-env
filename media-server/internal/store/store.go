@@ -153,9 +153,9 @@ type NewReference struct {
 	Key       string
 	AssetID   string
 	Payload   []byte
-	// Tags nil preserves existing memberships (none for a new reference);
+	// TagIDs nil preserves existing memberships (none for a new reference);
 	// a non-nil slice replaces the whole tag set atomically.
-	Tags []string
+	TagIDs []string
 }
 
 // Tag is a namespace-scoped tag definition with the namespace-wide count of

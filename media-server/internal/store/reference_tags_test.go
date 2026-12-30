@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -42,7 +41,7 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 	}
 
 	// Replace with first retained and third added.
-	ref, returnedAsset, err := db.ReplaceReferenceTags(ctx, "app", "key", []string{third.ID, first.ID}, nil)
+	ref, returnedAsset, err := db.ReplaceReferenceTags(ctx, "app", "key", []string{third.ID, first.ID})
 	if err != nil || ref == nil || returnedAsset == nil {
 		t.Fatalf("replace tags = %+v %+v %v", ref, returnedAsset, err)
 	}
@@ -71,17 +70,17 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 	}
 
 	// Identical set is a no-op.
-	noop, _, err := db.ReplaceReferenceTags(ctx, "app", "key", []string{first.ID, third.ID}, nil)
+	noop, _, err := db.ReplaceReferenceTags(ctx, "app", "key", []string{first.ID, third.ID})
 	if err != nil || !reflect.DeepEqual(tagNames(noop.Tags), []string{"first", "third"}) {
 		t.Fatalf("identical replace = %+v err=%v", noop, err)
 	}
 	// Empty set clears memberships only.
-	cleared, _, err := db.ReplaceReferenceTags(ctx, "app", "key", []string{}, nil)
+	cleared, _, err := db.ReplaceReferenceTags(ctx, "app", "key", []string{})
 	if err != nil || cleared == nil || len(cleared.Tags) != 0 || cleared.Tags == nil {
 		t.Fatalf("clear tags = %#v err=%v", cleared, err)
 	}
 	// Missing reference and invalid inputs fail atomically.
-	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "missing", []string{}, nil); !errors.Is(err, ErrReferenceMissing) {
+	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "missing", []string{}); !errors.Is(err, ErrReferenceMissing) {
 		t.Fatalf("missing ref error = %v", err)
 	}
 	for _, tc := range []struct {
@@ -94,7 +93,7 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 		{"cross namespace", []string{otherNamespace.ID}, ErrInvalidTagID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", tc.tags, nil); !errors.Is(err, tc.want) {
+			if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", tc.tags); !errors.Is(err, tc.want) {
 				t.Fatalf("error = %v, want %v", err, tc.want)
 			}
 		})
@@ -105,11 +104,11 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 		many = append(many, mustCreateTag(t, db, "app", "bulk-"+string(rune('a'+index%26))+string(rune('a'+index/26))).ID)
 	}
 	withDuplicate := append(append([]string{}, many...), many[0])
-	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", withDuplicate, nil); err != nil {
+	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", withDuplicate); err != nil {
 		t.Fatalf("32 distinct with duplicate = %v", err)
 	}
 	tooMany := append(append([]string{}, many...), mustCreateTag(t, db, "app", "bulk-z-extra").ID)
-	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", tooMany, nil); !errors.Is(err, ErrTooManyTags) {
+	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", tooMany); !errors.Is(err, ErrTooManyTags) {
 		t.Fatalf("too many error = %v", err)
 	}
 
@@ -131,7 +130,7 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 	beforeAsset := insertNamedAsset(t, db, testHashID(2), "next.pdf", KindDocument, VisibilityPrivate)
 	_, _, err = db.PutReference(ctx, NewReference{
 		Namespace: "app", Key: "key", AssetID: beforeAsset.ID, Payload: []byte(`{"x":1}`),
-		Tags: []string{"bad"},
+		TagIDs: []string{"bad"},
 	})
 	if !errors.Is(err, ErrInvalidTagID) {
 		t.Fatalf("invalid put tags error = %v", err)
@@ -172,150 +171,35 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 	}
 }
 
-func TestReferenceTagNamesReplacementAndAtomicity(t *testing.T) {
+func TestEnsureTagNormalizedReuseAndPunctuation(t *testing.T) {
 	db := openTestStore(t)
 	ctx := context.Background()
-	asset := insertNamedAsset(t, db, testHashID(1), "names.pdf", KindDocument, VisibilityPublic)
-	hero := mustCreateTag(t, db, "app", "Hero")
-	kept := mustCreateTag(t, db, "app", "Kept")
-	foreign := mustCreateTag(t, db, "other", "Foreign")
-	mustPutReference(t, db, "app", "key", asset.ID, []string{kept.ID})
 
-	countTags := func(namespace string) int {
-		t.Helper()
-		var count int
-		if err := db.db.QueryRow(`SELECT COUNT(*) FROM tags WHERE namespace = ?`, namespace).Scan(&count); err != nil {
-			t.Fatal(err)
-		}
-		return count
+	first, created, err := db.EnsureTag(ctx, "app", "  Stra\u00dfe  ")
+	if err != nil || !created || first == nil || first.Name != "Stra\u00dfe" {
+		t.Fatalf("first ensure = %+v created=%v err=%v", first, created, err)
 	}
-	appTagsBefore := countTags("app")
-	otherTagsBefore := countTags("other")
-
-	// Mixed IDs + names resolves existing normalized names, creates missing
-	// ones, collapses overlap/duplicates, and preserves reused definitions.
-	ref, _, err := db.ReplaceReferenceTags(ctx, "app", "key",
-		[]string{hero.ID},
-		[]string{"hero", "  STRASSE ", "Stra\u00dfe", "New Tag", "Foreign"},
-	)
-	if err != nil {
-		t.Fatalf("mixed replace = %v", err)
+	reused, created, err := db.EnsureTag(ctx, "app", "STRASSE")
+	if err != nil || created || reused == nil || reused.ID != first.ID || reused.Name != first.Name ||
+		reused.CreatedAt != first.CreatedAt || reused.UpdatedAt != first.UpdatedAt {
+		t.Fatalf("normalized reuse = %+v created=%v err=%v", reused, created, err)
 	}
-	if got := tagNames(ref.Tags); !reflect.DeepEqual(got, []string{"Foreign", "Hero", "New Tag", "STRASSE"}) {
-		t.Fatalf("mixed replacement tags = %v", got)
+	punct, created, err := db.EnsureTag(ctx, "app", "Topic: Media, Team; Alpha")
+	if err != nil || !created || punct == nil || punct.Name != "Topic: Media, Team; Alpha" {
+		t.Fatalf("punctuation ensure = %+v created=%v err=%v", punct, created, err)
 	}
-	if countTags("app") != appTagsBefore+3 {
-		t.Fatalf("app tags = %d, want %d", countTags("app"), appTagsBefore+3)
+	other, created, err := db.EnsureTag(ctx, "other", "STRASSE")
+	if err != nil || !created || other == nil || other.ID == first.ID || other.Namespace != "other" {
+		t.Fatalf("cross-namespace ensure = %+v created=%v err=%v", other, created, err)
 	}
-	if countTags("other") != otherTagsBefore {
-		t.Fatalf("other namespace tags changed: %d", countTags("other"))
-	}
-	reusedHero, err := db.CreateTag(ctx, "app", "HERO")
-	if !errors.Is(err, ErrTagNameConflict) || reusedHero != nil {
-		t.Fatalf("normalized reuse conflict = %+v %v", reusedHero, err)
-	}
-	var heroID string
-	if err := db.db.QueryRow(`SELECT id FROM tags WHERE namespace = 'app' AND normalized_name = 'hero'`).Scan(&heroID); err != nil {
-		t.Fatal(err)
-	}
-	if heroID != hero.ID {
-		t.Fatalf("hero id = %s, want %s", heroID, hero.ID)
-	}
-	var foreignAppID, foreignOtherID string
-	if err := db.db.QueryRow(`SELECT id FROM tags WHERE namespace = 'app' AND normalized_name = 'foreign'`).Scan(&foreignAppID); err != nil {
-		t.Fatal(err)
-	}
-	if foreignAppID == foreign.ID || foreignAppID == "" || foreign.ReferenceCount != 0 {
-		t.Fatalf("foreign tag namespace isolation = %s / %s", foreignAppID, foreign.ID)
-	}
-	if err := db.db.QueryRow(`SELECT id FROM tags WHERE namespace = 'other' AND normalized_name = 'foreign'`).Scan(&foreignOtherID); err != nil || foreignOtherID != foreign.ID {
-		t.Fatalf("foreign existing id = %s err=%v", foreignOtherID, err)
-	}
-
-	// Names-only replacement with duplicates that collapse under 32 succeeds.
-	dupes := make([]string, 0, 40)
-	for i := 0; i < 40; i++ {
-		dupes = append(dupes, "Duplicate")
-	}
-	ref, _, err = db.ReplaceReferenceTags(ctx, "app", "key", nil, append(dupes, "Second"))
-	if err != nil {
-		t.Fatalf("duplicate collapse = %v", err)
-	}
-	if got := tagNames(ref.Tags); !reflect.DeepEqual(got, []string{"Duplicate", "Second"}) {
-		t.Fatalf("names-only tags = %v", got)
-	}
-
-	// Present nil/empty clears; invalid names and over-cap lists fail with no
-	// tag definitions created and memberships unchanged.
-	before := tagNames(ref.Tags)
-	beforeCount := countTags("app")
-	for _, name := range []string{" \u00a0 ", "a\tb", strings.Repeat("x", 65)} {
-		if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", nil, []string{"Valid", name}); !errors.Is(err, ErrInvalidTagName) {
-			t.Fatalf("name %q error = %v", name, err)
+	for _, raw := range []string{"", " \u00a0 ", "a\tb", strings.Repeat("x", 65), "a\u2028b"} {
+		if _, _, err := db.EnsureTag(ctx, "app", raw); !errors.Is(err, ErrInvalidTagName) {
+			t.Fatalf("invalid name %q error = %v", raw, err)
 		}
 	}
-	if countTags("app") != beforeCount {
-		t.Fatalf("invalid names created tags: %d -> %d", beforeCount, countTags("app"))
-	}
-	overCap := make([]string, 0, MaxReferenceTags+1)
-	for i := 0; i < MaxReferenceTags+1; i++ {
-		overCap = append(overCap, fmt.Sprintf("over-%02d", i))
-	}
-	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", nil, overCap); !errors.Is(err, ErrTooManyTags) {
-		t.Fatalf("over-cap names err = %v", err)
-	}
-	if countTags("app") != beforeCount {
-		t.Fatalf("over-cap created tags: %d -> %d", beforeCount, countTags("app"))
-	}
-	current, _, err := db.GetReference(ctx, "app", "key")
-	if err != nil || current == nil || !reflect.DeepEqual(tagNames(current.Tags), before) {
-		t.Fatalf("failed replacements changed memberships: %+v err=%v", current, err)
-	}
-	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "missing", nil, []string{"Orphan"}); !errors.Is(err, ErrReferenceMissing) {
-		t.Fatalf("missing ref err = %v", err)
-	}
-	if countTags("app") != beforeCount {
-		t.Fatalf("missing ref created tags: %d -> %d", beforeCount, countTags("app"))
-	}
-	cleared, _, err := db.ReplaceReferenceTags(ctx, "app", "key", nil, []string{})
-	if err != nil || cleared == nil || len(cleared.Tags) != 0 || cleared.Tags == nil {
-		t.Fatalf("clear by empty name list = %+v err=%v", cleared, err)
-	}
-
-	// 32 ids plus an overlapping existing name succeeds; 32 ids plus a new name
-	// fails before creating the new definition.
-	many := make([]string, 0, MaxReferenceTags)
-	for i := 0; i < MaxReferenceTags; i++ {
-		many = append(many, mustCreateTag(t, db, "app", fmt.Sprintf("many-%02d", i)).ID)
-	}
-	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", many, []string{"Many-00"}); err != nil {
-		t.Fatalf("32 ids + overlap = %v", err)
-	}
-	countWith31 := countTags("app")
-	if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", many, []string{"Brand New"}); !errors.Is(err, ErrTooManyTags) {
-		t.Fatalf("32 ids + new name err = %v", err)
-	}
-	if countTags("app") != countWith31 {
-		t.Fatalf("32 ids + new name created tags: %d -> %d", countWith31, countTags("app"))
-	}
-
-	// Concurrent same-new-name replacements through the store create one definition.
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		key := fmt.Sprintf("race-%d", i)
-		mustPutReference(t, db, "app", key, asset.ID, nil)
-		wg.Add(1)
-		go func(key string) {
-			defer wg.Done()
-			if _, _, err := db.ReplaceReferenceTags(ctx, "app", key, nil, []string{"Race Tag"}); err != nil {
-				t.Errorf("race replace %s: %v", key, err)
-			}
-		}(key)
-	}
-	wg.Wait()
-	var raceCount int
-	if err := db.db.QueryRow(`SELECT COUNT(*) FROM tags WHERE namespace = 'app' AND normalized_name = 'race tag'`).Scan(&raceCount); err != nil || raceCount != 1 {
-		t.Fatalf("race tag definitions = %d err=%v", raceCount, err)
+	tags, total, err := db.ListTags(ctx, "app", "", 50, 0)
+	if err != nil || total != 2 || len(tags) != 2 {
+		t.Fatalf("app tags = %+v total=%d err=%v", tags, total, err)
 	}
 }
 
@@ -335,7 +219,7 @@ func TestReferenceTagConcurrentReplacementIsAtomic(t *testing.T) {
 			if index%2 == 1 {
 				desired = []string{tagB.ID}
 			}
-			if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", desired, nil); err != nil {
+			if _, _, err := db.ReplaceReferenceTags(ctx, "app", "key", desired); err != nil {
 				t.Errorf("replace %d: %v", index, err)
 			}
 		}(index)

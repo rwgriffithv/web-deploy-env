@@ -35,20 +35,12 @@ func referenceStoreError(err error) error {
 	switch {
 	case errors.Is(err, store.ErrAssetNotFound):
 		return apierr.New(404, "asset_not_found")
-	case errors.Is(err, store.ErrAssetReferenced):
-		return apierr.New(409, "asset_referenced")
 	case errors.Is(err, store.ErrReferenceMissing):
 		return apierr.New(404, "reference_not_found")
 	case errors.Is(err, store.ErrInvalidTagID):
 		return apierr.New(400, "invalid_tag_id")
 	case errors.Is(err, store.ErrTooManyTags):
 		return apierr.New(400, "too_many_tags")
-	case errors.Is(err, store.ErrInvalidTagName):
-		return apierr.New(400, "invalid_tag_name")
-	case errors.Is(err, store.ErrTagNameConflict):
-		return apierr.New(409, "tag_name_conflict")
-	case errors.Is(err, store.ErrTagNotFound):
-		return apierr.New(404, "tag_not_found")
 	default:
 		return err
 	}
@@ -90,12 +82,12 @@ func (s *Server) putReference(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var tags []string
-	if request.Tags.Present() {
-		if !request.Tags.Valid() {
+	var tagIDs []string
+	if request.TagIDs.Present() {
+		if !request.TagIDs.Valid() {
 			return apierr.New(400, "invalid_tags")
 		}
-		tags, err = decodeStringList(request.Tags.Value())
+		tagIDs, err = decodeStringList(request.TagIDs.Value())
 		if err != nil {
 			return err
 		}
@@ -105,7 +97,7 @@ func (s *Server) putReference(w http.ResponseWriter, r *http.Request) error {
 		Key:       key,
 		AssetID:   assetID,
 		Payload:   payload,
-		Tags:      tags,
+		TagIDs:    tagIDs,
 	})
 	if err != nil {
 		return referenceStoreError(err)
@@ -123,30 +115,17 @@ func (s *Server) replaceReferenceTags(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	if !request.TagIDs.Present() && !request.TagNames.Present() {
+	if !request.TagIDs.Present() {
 		return apierr.New(400, "invalid_tags")
 	}
-	var tagIDs []string
-	if request.TagIDs.Present() {
-		if !request.TagIDs.Valid() {
-			return apierr.New(400, "invalid_tags")
-		}
-		tagIDs, err = decodeStringList(request.TagIDs.Value())
-		if err != nil {
-			return err
-		}
+	if !request.TagIDs.Valid() {
+		return apierr.New(400, "invalid_tags")
 	}
-	var tagNames []string
-	if request.TagNames.Present() {
-		if !request.TagNames.Valid() {
-			return apierr.New(400, "invalid_tags")
-		}
-		tagNames, err = decodeStringList(request.TagNames.Value())
-		if err != nil {
-			return err
-		}
+	tagIDs, err := decodeStringList(request.TagIDs.Value())
+	if err != nil {
+		return err
 	}
-	ref, asset, err := s.db.ReplaceReferenceTags(r.Context(), namespace, key, tagIDs, tagNames)
+	ref, asset, err := s.db.ReplaceReferenceTags(r.Context(), namespace, key, tagIDs)
 	if err != nil {
 		return referenceStoreError(err)
 	}

@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-
-	"github.com/rwgriffithv/web-deploy-env/media-server/internal/textnorm"
 )
 
 var (
@@ -195,69 +193,6 @@ func resolveReferenceTagIDsTx(
 	return distinct, nil
 }
 
-type normalizedTagName struct {
-	display    string
-	normalized string
-}
-
-func normalizeReferenceTagNames(tagNames []string) ([]normalizedTagName, error) {
-	distinct := make([]normalizedTagName, 0, len(tagNames))
-	seen := make(map[string]struct{}, len(tagNames))
-	for _, raw := range tagNames {
-		display, normalized, err := textnorm.NormalizeTagName(raw)
-		if err != nil {
-			return nil, ErrInvalidTagName
-		}
-		if _, exists := seen[normalized]; exists {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		distinct = append(distinct, normalizedTagName{display: display, normalized: normalized})
-	}
-	if len(distinct) > MaxReferenceTags {
-		return nil, ErrTooManyTags
-	}
-	return distinct, nil
-}
-
-func existingTagsByNormalizedNameTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	namespace string,
-	names []normalizedTagName,
-) (map[string]string, error) {
-	found := make(map[string]string, len(names))
-	if len(names) == 0 {
-		return found, nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")
-	args := make([]any, 0, len(names)+1)
-	args = append(args, namespace)
-	for _, name := range names {
-		args = append(args, name.normalized)
-	}
-	rows, err := tx.QueryContext(ctx,
-		`SELECT id, normalized_name FROM tags
-		 WHERE namespace = ? AND normalized_name IN (`+placeholders+`)`,
-		args...,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var id, normalized string
-		if err := rows.Scan(&id, &normalized); err != nil {
-			return nil, err
-		}
-		found[normalized] = id
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return found, nil
-}
-
 func replaceReferenceTagsTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -334,13 +269,12 @@ func replaceReferenceTagsTx(
 
 // ReplaceReferenceTags replaces one existing reference's tag set atomically
 // without changing the reference, asset, payload, or liveness timestamps.
-// Existing ids are validated first; tagNames are normalized/deduped, matched
-// or created in the target namespace, then all memberships are replaced in the
-// same transaction. Nothing is inserted until validation and union caps pass.
+// Tag ids are validated/deduped and all memberships are replaced in the same
+// transaction. Nothing changes until validation and the 32-tag cap pass.
 func (s *Store) ReplaceReferenceTags(
 	ctx context.Context,
 	namespace, key string,
-	tagIDs, tagNames []string,
+	tagIDs []string,
 ) (*Reference, *MediaRow, error) {
 	var ref *Reference
 	var asset *MediaRow
@@ -352,55 +286,9 @@ func (s *Store) ReplaceReferenceTags(
 		if existing == nil {
 			return ErrReferenceMissing
 		}
-		desiredIDs, err := normalizeReferenceTagIDs(tagIDs)
+		desired, err := resolveReferenceTagIDsTx(ctx, tx, namespace, tagIDs)
 		if err != nil {
 			return err
-		}
-		if err := validateReferenceTagIDsExistTx(ctx, tx, namespace, desiredIDs); err != nil {
-			return err
-		}
-		names, err := normalizeReferenceTagNames(tagNames)
-		if err != nil {
-			return err
-		}
-		existingNames, err := existingTagsByNormalizedNameTx(ctx, tx, namespace, names)
-		if err != nil {
-			return err
-		}
-		seen := make(map[string]struct{}, len(desiredIDs)+len(names))
-		for _, id := range desiredIDs {
-			seen[id] = struct{}{}
-		}
-		newNames := make([]normalizedTagName, 0, len(names))
-		for _, name := range names {
-			if id, ok := existingNames[name.normalized]; ok {
-				seen[id] = struct{}{}
-				continue
-			}
-			newNames = append(newNames, name)
-		}
-		if len(seen)+len(newNames) > MaxReferenceTags {
-			return ErrTooManyTags
-		}
-		desired := append(make([]string, 0, len(desiredIDs)+len(names)), desiredIDs...)
-		finalSeen := make(map[string]struct{}, len(desiredIDs)+len(names))
-		for _, id := range desiredIDs {
-			finalSeen[id] = struct{}{}
-		}
-		for _, name := range names {
-			id, ok := existingNames[name.normalized]
-			if !ok {
-				createdID, _, err := ensureTagTx(ctx, tx, namespace, name.display, name.normalized)
-				if err != nil {
-					return err
-				}
-				id = createdID
-			}
-			if _, duplicate := finalSeen[id]; duplicate {
-				continue
-			}
-			finalSeen[id] = struct{}{}
-			desired = append(desired, id)
 		}
 		if err := replaceReferenceTagsTx(ctx, tx, namespace, key, desired); err != nil {
 			return err
@@ -427,7 +315,7 @@ func (s *Store) ReplaceReferenceTags(
 // PutReference atomically creates or moves a reference. The target asset may
 // currently be unreferenced (an explicit restore), but it must still exist.
 // The previous asset becomes unreferenced only when no other reference uses
-// it; the reference is never absent mid-replacement. A non-nil Tags slice
+// it; the reference is never absent mid-replacement. A non-nil TagIDs slice
 // replaces the reference tag set in the same transaction; nil preserves
 // existing memberships (empty for a new reference).
 func (s *Store) PutReference(ctx context.Context, value NewReference) (*Reference, *MediaRow, error) {
@@ -450,9 +338,9 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 			return err
 		}
 		var desired []string
-		replaceTags := value.Tags != nil
+		replaceTags := value.TagIDs != nil
 		if replaceTags {
-			desired, err = resolveReferenceTagIDsTx(ctx, tx, value.Namespace, value.Tags)
+			desired, err = resolveReferenceTagIDsTx(ctx, tx, value.Namespace, value.TagIDs)
 			if err != nil {
 				return err
 			}

@@ -71,11 +71,15 @@ func (s *Server) createTag(w http.ResponseWriter, r *http.Request) error {
 	if !request.Name.Valid() {
 		return apierr.New(400, "invalid_tag_name")
 	}
-	tag, err := s.db.CreateTag(r.Context(), request.Namespace.Value(), request.Name.Value())
+	tag, created, err := s.db.EnsureTag(r.Context(), request.Namespace.Value(), request.Name.Value())
 	if err != nil {
 		return tagStoreError(err)
 	}
-	s.writeJSON(w, http.StatusCreated, tag)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	s.writeJSON(w, status, tag)
 	return nil
 }
 

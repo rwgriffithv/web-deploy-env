@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -86,7 +87,16 @@ func TestTagCRUDContractAndValidation(t *testing.T) {
 	}
 
 	response, payload := e.api(t, http.MethodPost, "/media/api/v1/tags", []byte(`{"namespace":"test","name":"STRASSE"}`))
-	assertErrorCode(t, "duplicate folded name", response, payload, 409, "tag_name_conflict")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("duplicate folded name = %d %s", response.StatusCode, payload)
+	}
+	reused := decode(t, payload)
+	if reused["id"] != id || reused["namespace"] != "test" || reused["name"] != "Stra\u00dfe" ||
+		reused["createdAt"] != created["createdAt"] || reused["updatedAt"] != created["updatedAt"] {
+		t.Fatalf("reused tag = %v, want %v", reused, created)
+	}
+	wantKeys(t, "reused tag", decodeObjectRaw(t, payload),
+		"id", "namespace", "name", "referenceCount", "createdAt", "updatedAt")
 
 	response, payload = e.api(t, http.MethodPost, "/media/api/v1/tags", []byte(`{"namespace":"other","name":"STRASSE"}`))
 	if response.StatusCode != http.StatusCreated {
@@ -134,6 +144,8 @@ func TestTagCRUDContractAndValidation(t *testing.T) {
 	}
 	response, payload = e.api(t, http.MethodPost, "/media/api/v1/tags", []byte(`{`))
 	assertErrorCode(t, "malformed create body", response, payload, 400, "invalid_json_body")
+	response, payload = e.api(t, http.MethodPost, "/media/api/v1/tags", nil)
+	assertErrorCode(t, "empty create body", response, payload, 400, "invalid_namespace")
 
 	// Rename preserves id and createdAt, allows case-only renames, and rejects
 	// conflicts and malformed/missing ids.
@@ -248,7 +260,7 @@ func TestReferenceTagsAPIAndLiveness(t *testing.T) {
 
 	// Create with tags atomically. Tags are ordered by normalized name.
 	response, payload := putReferenceWithTags(t, e, "test", "library:one", publicAsset, map[string]any{
-		"tags": []string{tagBID, tagAID},
+		"tagIds": []string{tagBID, tagAID},
 	})
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("put with tags = %d %s", response.StatusCode, payload)
@@ -270,7 +282,7 @@ func TestReferenceTagsAPIAndLiveness(t *testing.T) {
 		t.Fatalf("tag A count = %d %s", response.StatusCode, payload)
 	}
 	response, payload = putReferenceWithTags(t, e, "test", "private:taged", privateAsset, map[string]any{
-		"tags": []string{tagAID},
+		"tagIds": []string{tagAID},
 	})
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("put private tagged ref = %d %s", response.StatusCode, payload)
@@ -328,22 +340,22 @@ func TestReferenceTagsAPIAndLiveness(t *testing.T) {
 	if got := tagIDSet(t, decode(t, payload)["ref"].(map[string]any)["tags"]); len(got) != 1 || got[tagBID] != "Beta" {
 		t.Fatalf("omitted tags did not preserve: %v", got)
 	}
-	response, payload = putReferenceWithTags(t, e, "test", "library:one", publicAsset, map[string]any{"tags": []string{}})
+	response, payload = putReferenceWithTags(t, e, "test", "library:one", publicAsset, map[string]any{"tagIds": []string{}})
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"tags":[]`) {
 		t.Fatalf("put clear = %d %s", response.StatusCode, payload)
 	}
-	response, payload = putReferenceWithTags(t, e, "test", "library:one", publicAsset, map[string]any{"tags": []string{tagAID}})
+	response, payload = putReferenceWithTags(t, e, "test", "library:one", publicAsset, map[string]any{"tagIds": []string{tagAID}})
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("put replace = %d %s", response.StatusCode, payload)
 	}
 
 	// Input matrix for tags on PUT /refs and PUT /refs/{ns}/{key}/tags.
 	invalidTagsBodies := []string{
-		`{"assetId":"` + publicAsset + `","tags":null}`,
-		`{"assetId":"` + publicAsset + `","tags":"x"}`,
-		`{"assetId":"` + publicAsset + `","tags":{}}`,
-		`{"assetId":"` + publicAsset + `","tags":[1]}`,
-		`{"assetId":"` + publicAsset + `","tags":[null]}`,
+		`{"assetId":"` + publicAsset + `","tagIds":null}`,
+		`{"assetId":"` + publicAsset + `","tagIds":"x"}`,
+		`{"assetId":"` + publicAsset + `","tagIds":{}}`,
+		`{"assetId":"` + publicAsset + `","tagIds":[1]}`,
+		`{"assetId":"` + publicAsset + `","tagIds":[null]}`,
 	}
 	for _, body := range invalidTagsBodies {
 		response, payload = e.api(t, http.MethodPut, "/media/api/v1/refs/test/library:one", []byte(body))
@@ -351,9 +363,6 @@ func TestReferenceTagsAPIAndLiveness(t *testing.T) {
 	}
 	for _, body := range []string{
 		``, `{}`, `[]`, `{"tagIds":null}`, `{"tagIds":"x"}`, `{"tagIds":[1]}`, `{"tagIds":[null]}`, `{"tagIds":[[]]}`,
-		`{"tagIds":null,"tagNames":["x"]}`, `{"tagIds":"x","tagNames":["x"]}`, `{"tagIds":[1],"tagNames":["x"]}`,
-		`{"tagIds":[],"tagNames":null}`, `{"tagIds":[],"tagNames":"x"}`, `{"tagIds":[],"tagNames":[1]}`,
-		`{"tagIds":[],"tagNames":[null]}`, `{"tagIds":[],"tagNames":[[]]}`,
 	} {
 		response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:one", []byte(body))
 		assertErrorCode(t, "replace ref tags "+body, response, payload, 400, "invalid_tags")
@@ -361,15 +370,56 @@ func TestReferenceTagsAPIAndLiveness(t *testing.T) {
 	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:one", []byte(`{`))
 	assertErrorCode(t, "replace malformed json", response, payload, 400, "invalid_json_body")
 
+	// Unknown tagNames is ignored: combined tagIds apply and create no tag;
+	// tagNames-only on /tags is missing tagIds; tagNames-only on PUT /refs
+	// follows absent/preserve behavior and creates no tag.
+	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:one",
+		mustJSON(t, map[string]any{"tagIds": []string{tagAID}, "tagNames": []string{"Ignored Name"}}))
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("replace with ignored tagNames = %d %s", response.StatusCode, payload)
+	}
+	if got := tagIDSet(t, decode(t, payload)["ref"].(map[string]any)["tags"]); len(got) != 1 || got[tagAID] != "Alpha" {
+		t.Fatalf("ignored tagNames changed tags = %v", got)
+	}
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/tags?namespace=test&q=Ignored", nil)
+	if response.StatusCode != http.StatusOK || decode(t, payload)["total"] != float64(0) {
+		t.Fatalf("ignored tagNames created tag = %d %s", response.StatusCode, payload)
+	}
+	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:one", []byte(`{"tagNames":["Ignored"]}`))
+	assertErrorCode(t, "tagNames-only replace", response, payload, 400, "invalid_tags")
+	response, payload = putReferenceWithTags(t, e, "test", "library:one", publicAsset,
+		map[string]any{"tagNames": []string{"Ignored Name"}})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("put refs with tagNames only = %d %s", response.StatusCode, payload)
+	}
+	if got := tagIDSet(t, decode(t, payload)["ref"].(map[string]any)["tags"]); len(got) != 1 || got[tagAID] != "Alpha" {
+		t.Fatalf("put refs tagNames-only changed tags = %v", got)
+	}
+	response, payload = putReferenceWithTags(t, e, "test", "library:one", publicAsset,
+		map[string]any{"tagIds": []string{tagAID}, "tagNames": []string{"Ignored Name"}})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("put refs with ignored tagNames = %d %s", response.StatusCode, payload)
+	}
+	if got := tagIDSet(t, decode(t, payload)["ref"].(map[string]any)["tags"]); len(got) != 1 || got[tagAID] != "Alpha" {
+		t.Fatalf("put refs ignored tagNames changed tags = %v", got)
+	}
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/tags?namespace=test&q=Ignored", nil)
+	if response.StatusCode != http.StatusOK || decode(t, payload)["total"] != float64(0) {
+		t.Fatalf("put refs tagNames-only created tag = %d %s", response.StatusCode, payload)
+	}
+
 	invalidTagIDBodies := []string{
-		`{"assetId":"` + publicAsset + `","tags":["bad"]}`,
-		`{"assetId":"` + publicAsset + `","tags":["` + strings.Repeat("d", 64) + `"]}`,
-		`{"assetId":"` + publicAsset + `","tags":["` + foreignTag["id"].(string) + `"]}`,
+		`{"assetId":"` + publicAsset + `","tagIds":["bad"]}`,
+		`{"assetId":"` + publicAsset + `","tagIds":["` + strings.Repeat("d", 64) + `"]}`,
+		`{"assetId":"` + publicAsset + `","tagIds":["` + foreignTag["id"].(string) + `"]}`,
 	}
 	for _, body := range invalidTagIDBodies {
 		response, payload = e.api(t, http.MethodPut, "/media/api/v1/refs/test/library:one", []byte(body))
 		assertErrorCode(t, "put refs id "+body, response, payload, 400, "invalid_tag_id")
 	}
+	response, payload = e.api(t, http.MethodPut, "/media/api/v1/refs/test/library:one",
+		[]byte(`{"assetId":"`+strings.Repeat("a", 64)+`","tagIds":["bad"]}`))
+	assertErrorCode(t, "put refs missing asset precedes invalid tag", response, payload, 404, "asset_not_found")
 	for _, body := range []string{
 		`{"tagIds":["bad"]}`,
 		`{"tagIds":["` + strings.Repeat("d", 64) + `"]}`,
@@ -388,7 +438,7 @@ func TestReferenceTagsAPIAndLiveness(t *testing.T) {
 	// Atomicity: a failed PUT with invalid tags does not change asset/payload/tags.
 	response, payload = putReferenceWithTags(t, e, "test", "library:one", privateAsset, map[string]any{
 		"payload": map[string]any{"changed": true},
-		"tags":    []string{"bad"},
+		"tagIds":  []string{"bad"},
 	})
 	assertErrorCode(t, "atomic put failure", response, payload, 400, "invalid_tag_id")
 	response, payload = e.api(t, http.MethodGet, "/media/api/v1/refs/test/library:one", nil)
@@ -407,7 +457,7 @@ func TestReferenceTagsAPIAndLiveness(t *testing.T) {
 	// Dedupe happens before the 32-tag distinct limit.
 	extraIDs := make([]string, 0, 33)
 	for index := 0; index < 32; index++ {
-		tag, err := e.server.db.CreateTag(ctx, "test", fmt.Sprintf("bulk-%02d", index))
+		tag, _, err := e.server.db.EnsureTag(ctx, "test", fmt.Sprintf("bulk-%02d", index))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -443,7 +493,7 @@ func TestReferenceTagsAPIAndLiveness(t *testing.T) {
 	// Deleting a reference removes memberships and updates tag counts; another
 	// reference keeps the asset live.
 	response, payload = putReferenceWithTags(t, e, "test", "library:other", publicAsset, map[string]any{
-		"tags": []string{tagAID},
+		"tagIds": []string{tagAID},
 	})
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("second ref = %d %s", response.StatusCode, payload)
@@ -472,127 +522,100 @@ func uploadPrivateAsset(t *testing.T, e *env, filename string) string {
 	return decode(t, payload)["id"].(string)
 }
 
-func TestReferenceTagNamesAPI(t *testing.T) {
+func TestTagCreateConcurrentHTTP(t *testing.T) {
 	e := newEnv(t)
-	asset := uploadAsset(t, e, "tag-names.pdf")
-	response, payload := putReferenceWithTags(t, e, "test", "library:names", asset, nil)
+	names := []string{"Concurrent Tag", "concurrent tag", "  CONCURRENT TAG  ", "Concurrent\u00a0Tag"}
+	type result struct {
+		status int
+		id     string
+		err    error
+	}
+	results := make([]result, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			body, err := json.Marshal(map[string]any{"namespace": "test", "name": name})
+			if err != nil {
+				results[i].err = err
+				return
+			}
+			request, err := http.NewRequest(http.MethodPost, e.http.URL+"/media/api/v1/tags", bytes.NewReader(body))
+			if err != nil {
+				results[i].err = err
+				return
+			}
+			request.Header.Set("Authorization", "Bearer "+apiToken)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := e.http.Client().Do(request)
+			if err != nil {
+				results[i].err = err
+				return
+			}
+			defer func() { _ = response.Body.Close() }()
+			payload, err := io.ReadAll(response.Body)
+			if err != nil {
+				results[i].err = err
+				return
+			}
+			results[i].status = response.StatusCode
+			if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated {
+				results[i].err = fmt.Errorf("status %d: %s", response.StatusCode, payload)
+				return
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(payload, &decoded); err != nil {
+				results[i].err = err
+				return
+			}
+			results[i].id, _ = decoded["id"].(string)
+		}(i, name)
+	}
+	wg.Wait()
+	created := 0
+	for i, result := range results {
+		if result.err != nil {
+			t.Fatalf("concurrent create %q: %v", names[i], result.err)
+		}
+		if result.id == "" || result.id != results[0].id {
+			t.Fatalf("concurrent create %q id = %q, want %q", names[i], result.id, results[0].id)
+		}
+		if result.status == http.StatusCreated {
+			created++
+		} else if result.status != http.StatusOK {
+			t.Fatalf("concurrent create %q status = %d", names[i], result.status)
+		}
+	}
+	if created != 1 {
+		t.Fatalf("created count = %d, want 1", created)
+	}
+	response, payload := e.api(t, http.MethodGet, "/media/api/v1/tags?namespace=test", nil)
+	if response.StatusCode != http.StatusOK || decode(t, payload)["total"] != float64(1) {
+		t.Fatalf("concurrent tag list = %d %s", response.StatusCode, payload)
+	}
+}
+
+func TestTagCreatePunctuationAndReuse(t *testing.T) {
+	e := newEnv(t)
+	first := createTagHTTP(t, e, "test", "Create, Team; Tag")
+	id := first["id"].(string)
+	response, payload := e.api(t, http.MethodPost, "/media/api/v1/tags",
+		[]byte(`{"namespace":"test","name":"  CREATE, TEAM; TAG  "}`))
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("create ref = %d %s", response.StatusCode, payload)
+		t.Fatalf("reuse punctuation tag = %d %s", response.StatusCode, payload)
 	}
-	alpha := createTagHTTP(t, e, "test", "Alpha")
-	alphaID := alpha["id"].(string)
-
-	tagTotal := func(namespace string) float64 {
-		t.Helper()
-		response, payload := e.api(t, http.MethodGet, "/media/api/v1/tags?namespace="+namespace+"&limit=200", nil)
-		if response.StatusCode != http.StatusOK {
-			t.Fatalf("list tags = %d %s", response.StatusCode, payload)
-		}
-		return decode(t, payload)["total"].(float64)
+	reused := decode(t, payload)
+	if reused["id"] != id || reused["name"] != "Create, Team; Tag" {
+		t.Fatalf("reused punctuation tag = %v", reused)
 	}
-	tagNamesAtRef := func() []string {
-		t.Helper()
-		response, payload := e.api(t, http.MethodGet, "/media/api/v1/refs/test/library:names", nil)
-		if response.StatusCode != http.StatusOK {
-			t.Fatalf("get ref = %d %s", response.StatusCode, payload)
-		}
-		entries := decode(t, payload)["ref"].(map[string]any)["tags"].([]any)
-		names := make([]string, 0, len(entries))
-		for _, entry := range entries {
-			names = append(names, entry.(map[string]any)["name"].(string))
-		}
-		return names
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/tags?namespace=test&limit=200", nil)
+	if response.StatusCode != http.StatusOK || decode(t, payload)["total"] != float64(1) {
+		t.Fatalf("punctuation tag count = %d %s", response.StatusCode, payload)
 	}
-	totalBefore := tagTotal("test")
-
-	// Names-only replacement creates missing definitions and reuses folded
-	// duplicates; punctuation such as comma, semicolon, and colon stays legal.
-	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:names",
-		mustJSON(t, map[string]any{"tagNames": []string{
-			"Hero", "HERO", "  New Tag  ", "Topic: Media", "Smith, John", "Team; Alpha",
-		}}))
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("names replacement = %d %s", response.StatusCode, payload)
-	}
-	if got := tagNamesAtRef(); strings.Join(got, "|") != "Hero|New Tag|Smith, John|Team; Alpha|Topic: Media" {
-		t.Fatalf("names replacement tags = %v", got)
-	}
-	if got := tagTotal("test"); got != totalBefore+5 {
-		t.Fatalf("names replacement created = %v, want %v", got, totalBefore+5)
-	}
-
-	// Mixed IDs + names collapses overlap and reuses existing definitions.
-	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:names",
-		mustJSON(t, map[string]any{"tagIds": []string{alphaID}, "tagNames": []string{"ALPHA", "Beta"}}))
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("mixed replacement = %d %s", response.StatusCode, payload)
-	}
-	if got := tagNamesAtRef(); strings.Join(got, "|") != "Alpha|Beta" {
-		t.Fatalf("mixed replacement tags = %v", got)
-	}
-	afterMixedTotal := tagTotal("test")
-	if afterMixedTotal != totalBefore+6 {
-		t.Fatalf("mixed replacement total = %v, want %v", afterMixedTotal, totalBefore+6)
-	}
-
-	// Invalid names reject without side effects.
-	for _, name := range []string{"   ", "a\tb", strings.Repeat("x", 65)} {
-		response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:names",
-			mustJSON(t, map[string]any{"tagNames": []string{"Should Not Exist", name}}))
-		assertErrorCode(t, "invalid tagName "+name, response, payload, 400, "invalid_tag_name")
-	}
-	if tagTotal("test") != afterMixedTotal {
-		t.Fatalf("invalid names created tags: %v", tagTotal("test"))
-	}
-	if got := tagNamesAtRef(); strings.Join(got, "|") != "Alpha|Beta" {
-		t.Fatalf("invalid names changed memberships = %v", got)
-	}
-
-	// Missing reference fails before name validation/creation.
-	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:missing",
-		mustJSON(t, map[string]any{"tagNames": []string{"Missing Ref Tag"}}))
-	assertErrorCode(t, "missing ref names", response, payload, 404, "reference_not_found")
-	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:missing",
-		mustJSON(t, map[string]any{"tagNames": []string{"   "}}))
-	assertErrorCode(t, "missing ref invalid name", response, payload, 404, "reference_not_found")
-	if tagTotal("test") != afterMixedTotal {
-		t.Fatalf("missing ref created tags: %v", tagTotal("test"))
-	}
-
-	// Over-cap distinct names are rejected with no tag creation.
-	overCap := make([]string, 0, 33)
-	for i := 0; i < 33; i++ {
-		overCap = append(overCap, fmt.Sprintf("over-%02d", i))
-	}
-	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:names",
-		mustJSON(t, map[string]any{"tagNames": overCap}))
-	assertErrorCode(t, "too many names", response, payload, 400, "too_many_tags")
-	if tagTotal("test") != afterMixedTotal {
-		t.Fatalf("over-cap names created tags: %v", tagTotal("test"))
-	}
-
-	// Present empty arrays clear all tags; names-only request clears too.
-	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:names", []byte(`{"tagNames":[]}`))
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"tags":[]`) {
-		t.Fatalf("clear by empty tagNames = %d %s", response.StatusCode, payload)
-	}
-	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:names", []byte(`{"tagIds":[],"tagNames":[]}`))
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"tags":[]`) {
-		t.Fatalf("clear by both empty = %d %s", response.StatusCode, payload)
-	}
-
-	// Comma, semicolon, and other punctuation remain legal literal tag names.
-	for _, name := range []string{"Alpha,Beta", "Alpha;Beta"} {
-		response, payload = e.api(t, http.MethodPatch, "/media/api/v1/tags/"+alphaID,
-			mustJSON(t, map[string]any{"name": name}))
-		if response.StatusCode != http.StatusOK || decode(t, payload)["name"] != name {
-			t.Fatalf("rename punctuation %q = %d %s", name, response.StatusCode, payload)
-		}
-	}
-	response, payload = e.api(t, http.MethodPost, "/media/api/v1/tags",
-		[]byte(`{"namespace":"test","name":"Create, Team; Tag"}`))
-	if response.StatusCode != http.StatusCreated || decode(t, payload)["name"] != "Create, Team; Tag" {
-		t.Fatalf("create punctuation = %d %s", response.StatusCode, payload)
+	response, payload = e.api(t, http.MethodGet, "/media/api/v1/refs?namespace=test", nil)
+	if response.StatusCode != http.StatusOK || decode(t, payload)["total"] != float64(0) {
+		t.Fatalf("refs list after tag create = %d %s", response.StatusCode, payload)
 	}
 }
 
@@ -634,7 +657,7 @@ func TestReferenceListFiltersAndStrictQuery(t *testing.T) {
 		{"other:1", publicPNG, []string{tagA}},
 	}
 	for _, ref := range refs {
-		response, payload := putReferenceWithTags(t, e, "test", ref.key, ref.asset, map[string]any{"tags": ref.tags})
+		response, payload := putReferenceWithTags(t, e, "test", ref.key, ref.asset, map[string]any{"tagIds": ref.tags})
 		if response.StatusCode != http.StatusOK {
 			t.Fatalf("seed ref %s = %d %s", ref.key, response.StatusCode, payload)
 		}
@@ -791,7 +814,7 @@ func TestTagAndSearchLoggingPrivacy(t *testing.T) {
 		t.Fatalf("put privacy ref = %d %s", response.StatusCode, payload)
 	}
 	response, payload = replaceReferenceTagsHTTP(t, e, "test", "library:privacy",
-		mustJSON(t, map[string]any{"tagNames": []string{nameMarker + "-replace"}}))
+		mustJSON(t, map[string]any{"tagIds": []string{created["id"].(string)}}))
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("replace privacy ref = %d %s", response.StatusCode, payload)
 	}

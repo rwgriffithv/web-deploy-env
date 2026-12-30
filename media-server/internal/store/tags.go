@@ -190,28 +190,35 @@ func ensureTagTx(
 	return "", false, errors.New("allocate tag id: exhausted retries")
 }
 
-// CreateTag creates a namespace-scoped tag with a stable random id.
-func (s *Store) CreateTag(ctx context.Context, namespace, rawName string) (*Tag, error) {
+// EnsureTag returns the namespace-scoped tag matching rawName's normalized
+// name, creating it with a stable random id when absent. created reports
+// whether a new definition was inserted.
+func (s *Store) EnsureTag(ctx context.Context, namespace, rawName string) (*Tag, bool, error) {
 	display, normalized, err := textnorm.NormalizeTagName(rawName)
 	if err != nil {
-		return nil, ErrInvalidTagName
+		return nil, false, ErrInvalidTagName
 	}
-	var created *Tag
+	var tag *Tag
+	var created bool
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		id, inserted, err := ensureTagTx(ctx, tx, namespace, display, normalized)
 		if err != nil {
 			return err
 		}
-		if !inserted {
-			return ErrTagNameConflict
+		created = inserted
+		tag, err = getTagByID(ctx, tx, id)
+		if err != nil {
+			return err
 		}
-		created, err = getTagByID(ctx, tx, id)
-		return err
+		if tag == nil {
+			return ErrTagNotFound
+		}
+		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return created, nil
+	return tag, created, nil
 }
 
 // RenameTag changes a tag's display name while preserving its id and

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -37,9 +38,9 @@ func insertNamedAsset(
 
 func mustCreateTag(t *testing.T, db *Store, namespace, name string) *Tag {
 	t.Helper()
-	tag, err := db.CreateTag(context.Background(), namespace, name)
+	tag, _, err := db.EnsureTag(context.Background(), namespace, name)
 	if err != nil {
-		t.Fatalf("create tag %q: %v", name, err)
+		t.Fatalf("ensure tag %q: %v", name, err)
 	}
 	return tag
 }
@@ -54,7 +55,7 @@ func mustPutReference(t *testing.T, db *Store, namespace, key, assetID string, t
 		})
 	} else {
 		ref, _, err = db.PutReference(context.Background(), NewReference{
-			Namespace: namespace, Key: key, AssetID: assetID, Payload: []byte(`{}`), Tags: tags,
+			Namespace: namespace, Key: key, AssetID: assetID, Payload: []byte(`{}`), TagIDs: tags,
 		})
 	}
 	if err != nil {
@@ -80,15 +81,17 @@ func TestTagsCRUDListAndCounts(t *testing.T) {
 		strasse.ReferenceCount != 0 || !IsValidTagID(strasse.ID) {
 		t.Fatalf("created tag = %+v", strasse)
 	}
-	if _, err := db.CreateTag(ctx, "app", "STRASSE"); !errors.Is(err, ErrTagNameConflict) {
-		t.Fatalf("duplicate normalized name error = %v", err)
+	reused, created, err := db.EnsureTag(ctx, "app", "STRASSE")
+	if err != nil || created || reused == nil || reused.ID != strasse.ID || reused.Name != "Stra\u00dfe" {
+		t.Fatalf("normalized reuse = %+v created=%v err=%v", reused, created, err)
 	}
-	if _, err := db.CreateTag(ctx, "other", "STRASSE"); err != nil {
-		t.Fatalf("same name in another namespace: %v", err)
+	other, created, err := db.EnsureTag(ctx, "other", "STRASSE")
+	if err != nil || !created || other == nil || other.ID == strasse.ID {
+		t.Fatalf("same name in another namespace = %+v created=%v err=%v", other, created, err)
 	}
 	for _, raw := range []string{"", " \u00a0 ", strings.Repeat("a", 65), "a\tb", "a\u2028b"} {
-		if _, err := db.CreateTag(ctx, "app", raw); !errors.Is(err, ErrInvalidTagName) {
-			t.Fatalf("create %q error = %v", raw, err)
+		if _, _, err := db.EnsureTag(ctx, "app", raw); !errors.Is(err, ErrInvalidTagName) {
+			t.Fatalf("ensure %q error = %v", raw, err)
 		}
 	}
 	alpha := mustCreateTag(t, db, "app", "alpha")
@@ -161,6 +164,12 @@ func TestTagsCRUDListAndCounts(t *testing.T) {
 	if err != nil || updatedAlpha.ReferenceCount != 2 {
 		t.Fatalf("alpha count = %+v err=%v", updatedAlpha, err)
 	}
+	ensuredAlpha, created, err := db.EnsureTag(ctx, "app", "  alpha ")
+	if err != nil || created || ensuredAlpha == nil || ensuredAlpha.ID != alpha.ID ||
+		ensuredAlpha.Name != "ALPHA" || ensuredAlpha.ReferenceCount != 2 ||
+		ensuredAlpha.UpdatedAt != updatedAlpha.UpdatedAt {
+		t.Fatalf("ensure existing = %+v created=%v err=%v", ensuredAlpha, created, err)
+	}
 	updatedZeta, err := db.GetTag(ctx, zeta.ID)
 	if err != nil || updatedZeta.ReferenceCount != 1 {
 		t.Fatalf("zeta count = %+v err=%v", updatedZeta, err)
@@ -197,5 +206,52 @@ func TestTagsCRUDListAndCounts(t *testing.T) {
 	}
 	if !asset.Referenced {
 		t.Fatal("deleting a tag must not unref the asset")
+	}
+}
+
+func TestEnsureTagConcurrentCreatesOneDefinition(t *testing.T) {
+	db := openTestStore(t)
+	ctx := context.Background()
+	names := []string{"Concurrent Tag", "concurrent tag", "  CONCURRENT TAG  ", "Concurrent\u00a0Tag"}
+	ids := make([]string, len(names))
+	returnedNames := make([]string, len(names))
+	createdFlags := make([]bool, len(names))
+	errs := make([]error, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			tag, created, err := db.EnsureTag(ctx, "app", name)
+			if tag != nil {
+				ids[i] = tag.ID
+				returnedNames[i] = tag.Name
+			}
+			createdFlags[i] = created
+			errs[i] = err
+		}(i, name)
+	}
+	wg.Wait()
+	createdCount := 0
+	for i := range names {
+		if errs[i] != nil {
+			t.Fatalf("ensure %q error: %v", names[i], errs[i])
+		}
+		if ids[i] != ids[0] {
+			t.Fatalf("ensure %q id = %s, want %s", names[i], ids[i], ids[0])
+		}
+		if returnedNames[i] != returnedNames[0] {
+			t.Fatalf("ensure %q name = %q, want %q", names[i], returnedNames[i], returnedNames[0])
+		}
+		if createdFlags[i] {
+			createdCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("created count = %d, want 1", createdCount)
+	}
+	tags, total, err := db.ListTags(ctx, "app", "", 50, 0)
+	if err != nil || total != 1 || len(tags) != 1 || tags[0].ID != ids[0] || tags[0].Name != returnedNames[0] {
+		t.Fatalf("list concurrent tags = %+v total=%d err=%v", tags, total, err)
 	}
 }
