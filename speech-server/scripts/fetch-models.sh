@@ -14,6 +14,9 @@ SPEECH_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 LOCK_FILE="${SPEECH_DIR}/models.lock"
 MODELS_DIR="${SPEECH_MODELS_DIR:-${SPEECH_DIR}/models}"
 
+# Documented scripting-standards §8.1 exception: this script runs in the speech
+# image build and operator tooling outside the toolkit logging library, so it
+# keeps a prefixed local logger.
 log() {
     printf '[fetch-models] %s\n' "$*"
 }
