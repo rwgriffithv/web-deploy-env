@@ -222,7 +222,7 @@ k3s_render_template "${SUBMODULE_DIR}/deploy/k3s/postgres/pgbackrest-repo.yaml" 
 # through one-shot probe Pods that have no service-account token.
 probe_image="${K3S_PROBE_IMAGE:-}"
 if [[ ! "$probe_image" =~ @sha256:[0-9a-f]{64}$ ]]; then
-    fail "K3S_PROBE_IMAGE must be a digest-pinned image reference (for example registry.example/probe@sha256:...); unpinned external images are not allowed in bootstrap probe Pods."
+    fail "K3S_PROBE_IMAGE must be a digest-pinned image reference (for example registry.example/probe@sha256:...); unpinned external images are not allowed in bootstrap probe Pods. The image must include sh, bash, timeout, stat, date, sync, touch, and rm."
 fi
 probe_node() {
     local node="$1" role="$2"

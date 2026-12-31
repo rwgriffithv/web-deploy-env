@@ -57,7 +57,9 @@ bootstrap, runtime pulls use only the local registry. The approved pinned PGO
 and pgBackRest deployment (CRD and images) must be installed before bootstrap;
 bootstrap fails closed if the PGO CRD is absent. `K3S_PROBE_IMAGE` must be a
 digest-pinned image used by the short-lived storage/registry/key host probe
-Pods (no service-account token).
+Pods (no service-account token); the image must include `sh`, `bash`,
+`timeout`, `stat`, `date`, `sync`, `touch`, and `rm` because the registry probe
+uses bash `/dev/tcp` and the storage/key probes use GNU `stat -c`.
 
 `k3s-bootstrap.sh` folds all former preflight checks into bootstrap: NFS
 export/mount/fsync/ownership/UID/NTP checks from every declared node through
