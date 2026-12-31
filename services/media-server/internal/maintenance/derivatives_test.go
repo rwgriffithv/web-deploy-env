@@ -64,6 +64,7 @@ func TestPurgeEnqueuesAndDrainsOriginalAndDerivativeDeletion(t *testing.T) {
 	if _, err := deps.DB.DeleteUnreferencedAsset(context.Background(), assetID); err != nil {
 		t.Fatal(err)
 	}
+	ageFileDeletions(t, deps)
 	items, err := deps.DB.ListDueFileDeletions(context.Background(), 10)
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +79,6 @@ func TestPurgeEnqueuesAndDrainsOriginalAndDerivativeDeletion(t *testing.T) {
 	if !kinds["original"] || !kinds["derivative"] {
 		t.Fatalf("outbox kinds = %+v", kinds)
 	}
-	ageFileDeletions(t, deps)
 	removed, failed, err := DrainFileDeletions(context.Background(), deps, "")
 	if err != nil || removed != 2 || failed != 0 {
 		t.Fatalf("drain = %d/%d, %v", removed, failed, err)

@@ -555,8 +555,8 @@ func (s *Store) ListTerminalUploadSessionsForCleanup(
 // ListUploadChunks returns committed chunks in offset order.
 func (s *Store) ListUploadChunks(ctx context.Context, uploadID string) ([]UploadChunk, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT upload_id, offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
-		 FROM upload_chunks WHERE upload_id = $1 ORDER BY offset ASC`, uploadID,
+		`SELECT upload_id, chunk_offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
+		 FROM upload_chunks WHERE upload_id = $1 ORDER BY chunk_offset ASC`, uploadID,
 	)
 	if err != nil {
 		return nil, err
@@ -578,8 +578,8 @@ func (s *Store) ListUploadChunks(ctx context.Context, uploadID string) ([]Upload
 func (s *Store) GetUploadChunk(ctx context.Context, uploadID string, offset int64) (*UploadChunk, error) {
 	var item UploadChunk
 	err := s.db.QueryRowContext(ctx,
-		`SELECT upload_id, offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
-		 FROM upload_chunks WHERE upload_id = $1 AND offset = $2`, uploadID, offset,
+		`SELECT upload_id, chunk_offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
+		 FROM upload_chunks WHERE upload_id = $1 AND chunk_offset = $2`, uploadID, offset,
 	).Scan(&item.UploadID, &item.Offset, &item.Length, &item.SHA256,
 		&item.FileName, &item.ClaimToken, &item.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -639,8 +639,8 @@ func (s *Store) ClearUploadChunksUnderLease(ctx context.Context, uploadID string
 			return ErrUploadLeaseLost
 		}
 		rows, err := tx.QueryContext(ctx,
-			`SELECT upload_id, offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
-			 FROM upload_chunks WHERE upload_id = $1 ORDER BY offset`, uploadID,
+			`SELECT upload_id, chunk_offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
+			 FROM upload_chunks WHERE upload_id = $1 ORDER BY chunk_offset`, uploadID,
 		)
 		if err != nil {
 			return err

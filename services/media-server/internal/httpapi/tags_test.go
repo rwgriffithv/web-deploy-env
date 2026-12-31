@@ -797,10 +797,39 @@ func TestReferenceListFiltersAndStrictQuery(t *testing.T) {
 	}
 }
 
+type syncedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncedLogBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *syncedLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
 func TestTagAndSearchLoggingPrivacy(t *testing.T) {
 	e := newEnv(t)
-	var logs bytes.Buffer
-	e.server.SetLogger(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	logs := &syncedLogBuffer{}
+	e.server.SetLogger(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
 	nameMarker := "secret-tag-marker-9f3a"
 	queryMarker := "secret-query-marker-7b2c"
@@ -809,6 +838,14 @@ func TestTagAndSearchLoggingPrivacy(t *testing.T) {
 		t.Fatalf("successful create logged: %q", logs.String())
 	}
 	asset := uploadAsset(t, e, "privacy.pdf")
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "upload completed") {
+		if time.Now().After(deadline) {
+			t.Fatalf("upload completion was not logged: %q", logs.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	logs.Reset()
 	response, payload := putReferenceWithTags(t, e, "test", "library:privacy", asset, nil)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("put privacy ref = %d %s", response.StatusCode, payload)
@@ -847,8 +884,10 @@ func TestTagAndSearchLoggingPrivacy(t *testing.T) {
 	}
 
 	// Forced internal failure logs only identifiers/method/path and never the
-	// request content or query string.
-	if err := e.server.db.Close(); err != nil {
+	// request content or query string. Rename only the tag table so the rate
+	// limiter's table still serves requests and the handler itself fails.
+	if _, err := e.server.db.DB().ExecContext(context.Background(),
+		`ALTER TABLE tags RENAME TO tags_unavailable`); err != nil {
 		t.Fatal(err)
 	}
 	response, payload = e.api(t, http.MethodPost, "/media/api/v1/tags",

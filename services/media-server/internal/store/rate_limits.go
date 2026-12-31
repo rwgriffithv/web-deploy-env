@@ -27,8 +27,8 @@ func (s *Store) HitRateLimit(ctx context.Context, scope, key, limitSetting strin
 	const query = `
 WITH cfg AS (
   SELECT
-    GREATEST(1, COALESCE((SELECT NULLIF(btrim(value), '')::int FROM settings WHERE key = $3), $5)) AS lim,
-    GREATEST(1, COALESCE((SELECT NULLIF(btrim(value), '')::int FROM settings WHERE key = 'rate_limit_window_seconds'), $6)) AS win
+    GREATEST(1, COALESCE((SELECT NULLIF(btrim(value), '')::int FROM settings WHERE key = $3), $4)) AS lim,
+    GREATEST(1, COALESCE((SELECT NULLIF(btrim(value), '')::int FROM settings WHERE key = 'rate_limit_window_seconds'), $5)) AS win
 ), params AS (
   SELECT clock_timestamp() AS now_ts, cfg.lim, cfg.win,
          to_timestamp(floor(extract(epoch FROM clock_timestamp()) / cfg.win::double precision) * cfg.win::double precision) AS win_start
@@ -59,7 +59,7 @@ SELECT EXISTS(SELECT 1 FROM attempt) AS admitted,
        GREATEST(1, COALESCE(CEIL(EXTRACT(EPOCH FROM (reset_at - now_ts))), 1)::int) AS retry_after
 FROM result`
 	var result RateLimitResult
-	if err := s.db.QueryRowContext(ctx, query, scope, key, limitSetting, "", fallbackLimit, fallbackWindowSeconds).
+	if err := s.db.QueryRowContext(ctx, query, scope, key, limitSetting, fallbackLimit, fallbackWindowSeconds).
 		Scan(&result.Allowed, &result.ResetAt, &result.RetryAfterSeconds); err != nil {
 		if err == sql.ErrNoRows {
 			return RateLimitResult{}, err

@@ -141,8 +141,10 @@ func NewWithOptions(ctx context.Context, db *store.Store, caps map[string]int, s
 			}
 			value = parsed
 		}
-		// Deployment caps apply to effective values; seed stores the raw value.
-		seedValues[def.Key] = strconv.Itoa(value)
+		// First-boot seeds store the deployment-capped value so a fresh
+		// deployment never persists a value above its runtime cap. Existing
+		// stored rows are only clamped on read.
+		seedValues[def.Key] = strconv.Itoa(s.clamp(def, value))
 	}
 	if _, _, err := db.UpdateSettings(ctx, func(current map[string]string) (map[string]string, error) {
 		updates := map[string]string{}

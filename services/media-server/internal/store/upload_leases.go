@@ -372,7 +372,7 @@ func (s *Store) RecordUploadChunk(
 		}
 		_, err = tx.ExecContext(ctx,
 			`INSERT INTO upload_chunks
-			   (upload_id, offset, length, sha256, file_name, claim_token)
+			   (upload_id, chunk_offset, length, sha256, file_name, claim_token)
 			 VALUES ($1, $2, $3, $4, $5, $6)`,
 			uploadID, offset, length, sha256Hex, fileName, claimToken,
 		)
@@ -521,17 +521,20 @@ func (s *Store) StartUploadFinishing(
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx,
+		var finishingAt sql.NullString
+		err = tx.QueryRowContext(ctx,
 			`UPDATE upload_sessions
 			 SET state = 'finishing', finishing_at = COALESCE(finishing_at, clock_timestamp()),
 			     updated_at = clock_timestamp()
-			 WHERE upload_id = $1 AND state = 'active'`, uploadID,
-		)
+			 WHERE upload_id = $1 AND state = 'active'
+			 RETURNING `+tsNullCol("finishing_at"), uploadID,
+		).Scan(&finishingAt)
 		if err != nil {
 			return err
 		}
 		current.State = UploadFinishing
 		current.Lapsed = false
+		current.FinishingAt = stringPtrFromNull(finishingAt)
 		session = current
 		return nil
 	})
@@ -555,6 +558,7 @@ func (s *Store) ClaimFinishLease(
 	}
 	var session *UploadSession
 	token := ""
+	finishBudgetExceeded := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		current, err := scanUploadSession(tx.QueryRowContext(ctx,
 			"SELECT "+uploadSessionColumns+` FROM upload_sessions WHERE upload_id = $1 FOR UPDATE`,
@@ -590,7 +594,11 @@ func (s *Store) ClaimFinishLease(
 			}
 			_, _ = tx.ExecContext(ctx, `DELETE FROM upload_leases WHERE upload_id = $1`, uploadID)
 			session.State = UploadFailed
-			return ErrFinishBudgetExceeded
+			reason := "finish_timeout"
+			session.FailureReason = &reason
+			session.FinishingAt = nil
+			finishBudgetExceeded = true
+			return nil
 		}
 		var operation, existingToken string
 		var leaseExpired, hasLease bool
@@ -640,7 +648,13 @@ func (s *Store) ClaimFinishLease(
 		}
 		return err
 	})
-	return session, token, err
+	if err != nil {
+		return session, token, err
+	}
+	if finishBudgetExceeded {
+		return session, "", ErrFinishBudgetExceeded
+	}
+	return session, token, nil
 }
 
 // AbortUploadSession applies DELETE semantics under the upload lock. Active

@@ -37,7 +37,7 @@ var derivativeColumns = `id, blob_id, variant, format, role, status, mime,
 	video_codec, audio_codec, width, height, duration_ms, size, sha256, attempts,
 	last_error, ` + tsNullCol("failed_at") + `, ` + tsNullCol("claimed_at") + `,
 	claim_token, claim_owner, ` + tsNullCol("lease_expires_at") + `,
-	` + tsNullCol("published_path") + `, staged_path, ` + tsCol("created_at") + `,
+	published_path, staged_path, ` + tsCol("created_at") + `,
 	` + tsCol("updated_at")
 
 func scanDerivative(row rowScanner) (*DerivativeRow, error) {

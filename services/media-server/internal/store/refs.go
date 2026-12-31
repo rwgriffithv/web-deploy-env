@@ -46,6 +46,20 @@ func getReferenceTx(ctx context.Context, tx *sql.Tx, namespace, key string) (*Re
 	))
 }
 
+// lockReferenceTx serializes tag-set replacement, moves, and deletes on one
+// reference row. Missing references are not locked.
+func lockReferenceTx(ctx context.Context, tx *sql.Tx, namespace, key string) error {
+	var one int
+	err := tx.QueryRowContext(ctx,
+		`SELECT 1 FROM asset_refs WHERE namespace = $1 AND ref_key = $2 FOR UPDATE`,
+		namespace, key,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
 // loadReferenceTags loads memberships for the given references in one query
 // and returns a non-nil empty slice for every requested key.
 func loadReferenceTags(
@@ -277,6 +291,9 @@ func (s *Store) ReplaceReferenceTags(
 	var ref *Reference
 	var asset *MediaRow
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := lockReferenceTx(ctx, tx, namespace, key); err != nil {
+			return err
+		}
 		existing, err := getReferenceTx(ctx, tx, namespace, key)
 		if err != nil {
 			return err
@@ -327,6 +344,9 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 			return ErrAssetNotFound
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, ContentLockKey(target.BlobID)); err != nil {
+			return err
+		}
+		if err := lockReferenceTx(ctx, tx, value.Namespace, value.Key); err != nil {
 			return err
 		}
 		old, err := getReferenceTx(ctx, tx, value.Namespace, value.Key)
@@ -398,6 +418,9 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 func (s *Store) DeleteReference(ctx context.Context, namespace, key string) (bool, error) {
 	var removed bool
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := lockReferenceTx(ctx, tx, namespace, key); err != nil {
+			return err
+		}
 		old, err := getReferenceTx(ctx, tx, namespace, key)
 		if err != nil {
 			return err

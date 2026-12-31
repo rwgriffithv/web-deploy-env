@@ -51,22 +51,26 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 	if ref.UpdatedAt != "2000-01-01T00:00:00.000Z" {
 		t.Fatalf("tag-only replace changed reference updatedAt: %q", ref.UpdatedAt)
 	}
-	var retainedCreated string
+	var retainedCreated bool
 	if err := db.db.QueryRow(
-		`SELECT created_at FROM reference_tags WHERE namespace = 'app' AND ref_key = 'key' AND tag_id = $1`,
+		`SELECT created_at = '2000-01-01T00:00:00.000Z'::timestamptz
+		 FROM reference_tags WHERE namespace = 'app' AND ref_key = 'key' AND tag_id = $1`,
 		first.ID,
 	).Scan(&retainedCreated); err != nil {
 		t.Fatal(err)
 	}
-	if retainedCreated != "2000-01-01T00:00:00.000Z" {
-		t.Fatalf("retained membership created_at = %q", retainedCreated)
+	if !retainedCreated {
+		t.Fatal("tag replace changed retained membership created_at")
 	}
-	var assetReferencedAt string
-	if err := db.db.QueryRow(`SELECT referenced_at FROM assets WHERE id = $1`, asset.ID).Scan(&assetReferencedAt); err != nil {
+	var assetReferencedAt bool
+	if err := db.db.QueryRow(
+		`SELECT referenced_at = '2000-01-01T00:00:00.000Z'::timestamptz FROM assets WHERE id = $1`,
+		asset.ID,
+	).Scan(&assetReferencedAt); err != nil {
 		t.Fatal(err)
 	}
-	if assetReferencedAt != "2000-01-01T00:00:00.000Z" {
-		t.Fatalf("tag replace changed asset referenced_at = %q", assetReferencedAt)
+	if !assetReferencedAt {
+		t.Fatal("tag replace changed asset referenced_at")
 	}
 
 	// Identical set is a no-op.

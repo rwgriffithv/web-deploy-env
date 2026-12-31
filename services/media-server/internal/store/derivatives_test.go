@@ -296,7 +296,7 @@ func TestDerivativeClaimLeaseReclaimAndAttemptCap(t *testing.T) {
 	ctx := context.Background()
 	hash := "4747474747474747474747474747474747474747474747474747474747474747"
 	asset := "4848484848484848484848484848484848484848484848484848484848484848"
-	if _, err := admitVideo(t, db, hash, asset, 8, pendingVideoPlans()[:1]); err != nil {
+	if _, err := admitVideo(t, db, hash, asset, 8, pendingVideoPlans()[1:]); err != nil {
 		t.Fatal(err)
 	}
 	first, err := db.ClaimDerivativeForOwner(ctx, "video", 2, "worker-a", time.Minute, testPathFn)
@@ -350,7 +350,7 @@ func TestFailDerivativeClaimReturnsToPendingUntilCap(t *testing.T) {
 	ctx := context.Background()
 	hash := "4949494949494949494949494949494949494949494949494949494949494949"
 	asset := "5050505050505050505050505050505050505050505050505050505050505050"
-	if _, err := admitVideo(t, db, hash, asset, 8, pendingVideoPlans()[:1]); err != nil {
+	if _, err := admitVideo(t, db, hash, asset, 8, pendingVideoPlans()[1:]); err != nil {
 		t.Fatal(err)
 	}
 	first, err := db.ClaimDerivativeForOwner(ctx, "video", 2, "worker", time.Minute, testPathFn)

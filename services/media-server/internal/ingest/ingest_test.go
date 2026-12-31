@@ -755,6 +755,7 @@ func TestQueueFullRejectsBeforePublishingFiles(t *testing.T) {
 			if err != nil {
 				t.Fatalf("first ingest: %v", err)
 			}
+			storedBefore := countStoredFiles(t, f.storage)
 			source := f.writeBytes(t, testCase.name2, testCase.second)
 			hash, err := storage.HashFile(source)
 			if err != nil {
@@ -770,7 +771,7 @@ func TestQueueFullRejectsBeforePublishingFiles(t *testing.T) {
 			if blob, _ := f.db.GetBlob(context.Background(), hash); blob != nil {
 				t.Fatal("rejected upload must not record blob metadata")
 			}
-			if countStoredFiles(t, f.storage) != 0 {
+			if countStoredFiles(t, f.storage) != storedBefore {
 				t.Fatal("rejected upload must not publish durable files")
 			}
 			rows, _ := f.db.ListDerivatives(context.Background(), first.BlobID)

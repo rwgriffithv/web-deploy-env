@@ -480,7 +480,7 @@ func TestSweepTempProtectsLiveUploadAndCommittedChunks(t *testing.T) {
 	old := time.Now().Add(-48 * time.Hour)
 
 	admitUploadSession(t, deps, "upload-live", "idem-live")
-	liveRel, err := deps.Storage.UploadTempRel("upload-live", "pending")
+	liveRel, err := deps.Storage.UploadTempRel("upload-live", pathToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,14 +489,14 @@ func TestSweepTempProtectsLiveUploadAndCommittedChunks(t *testing.T) {
 
 	admitUploadSession(t, deps, "upload-terminal", "idem-terminal")
 	updateSessionTiming(t, deps, "upload-terminal", store.UploadCompleted, 0, 0)
-	chunkRel, err := deps.Storage.UploadScratchRel("upload-terminal", "chunktoken")
+	chunkRel, err := deps.Storage.UploadScratchRel("upload-terminal", posterPathToken)
 	if err != nil {
 		t.Fatal(err)
 	}
 	chunkAbs := absTmpPath(t, deps, chunkRel)
 	writeStoredFile(t, deps, chunkAbs, old)
 	if _, err := deps.DB.DB().ExecContext(context.Background(),
-		`INSERT INTO upload_chunks (upload_id, offset, length, sha256, file_name, claim_token)
+		`INSERT INTO upload_chunks (upload_id, chunk_offset, length, sha256, file_name, claim_token)
 		 VALUES ($1, 0, 4, $2, $3, $4)`,
 		"upload-terminal", hash, chunkRel, "claim-token"); err != nil {
 		t.Fatal(err)
@@ -542,7 +542,7 @@ func TestDiagnoseMissingFilesDoesNotDeleteMetadata(t *testing.T) {
 	if result.MissingFiles != 1 {
 		t.Fatalf("missing = %d, result = %+v", result.MissingFiles, result)
 	}
-	if row, _ := deps.DB.GetReferencedMedia(context.Background(), missingID); row != nil {
+	if row, _ := deps.DB.GetReferencedMedia(context.Background(), missingID); row == nil {
 		t.Fatal("diagnostic must never delete metadata")
 	}
 }

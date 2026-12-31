@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/authcaptest"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/config"
@@ -34,6 +35,26 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	return newEnvWith(t, nil)
+}
+
+// waitForMaintenanceIdle waits for the startup deletion drain to finish so
+// tests that trigger GC or backdate expiries do not race the background loop.
+func waitForMaintenanceIdle(t *testing.T, server *Server) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, err := server.db.GetMaintenanceStatus(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status != nil && status.LastRunAt != nil && status.ClaimToken == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("maintenance startup drain did not finish: %+v", status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func newEnvWith(t *testing.T, overrides map[string]string) *env {
@@ -65,6 +86,7 @@ func newEnvWith(t *testing.T, overrides map[string]string) *env {
 	}
 	server.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	server.StartMaintenance(context.Background())
+	waitForMaintenanceIdle(t, server)
 	httpServer := httptest.NewServer(server.Handler())
 	t.Cleanup(func() {
 		httpServer.Close()

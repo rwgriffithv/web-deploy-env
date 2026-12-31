@@ -172,13 +172,13 @@ CREATE INDEX IF NOT EXISTS idx_upload_leases_expires ON upload_leases(lease_expi
 
 CREATE TABLE IF NOT EXISTS upload_chunks (
   upload_id TEXT NOT NULL REFERENCES upload_sessions(upload_id) ON DELETE CASCADE,
-  offset BIGINT NOT NULL CHECK (offset >= 0),
+  chunk_offset BIGINT NOT NULL CHECK (chunk_offset >= 0),
   length BIGINT NOT NULL CHECK (length > 0),
   sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
   file_name TEXT NOT NULL UNIQUE,
   claim_token TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (upload_id, offset)
+  PRIMARY KEY (upload_id, chunk_offset)
 );
 
 CREATE TABLE IF NOT EXISTS upload_byte_rates (
