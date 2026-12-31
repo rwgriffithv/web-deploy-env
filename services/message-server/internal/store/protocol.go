@@ -188,12 +188,8 @@ func parseMuteList(raw string) ([]string, error) {
 	if err := ensureJSONEOF(decoder); err != nil {
 		return nil, ErrInvalidRequest
 	}
-	canonical, err := NormalizeMuteList(values)
-	if err != nil {
+	if _, err := NormalizeMuteList(values); err != nil {
 		return nil, err
-	}
-	if canonical != raw {
-		return nil, ErrInvalidRequest
 	}
 	return values, nil
 }

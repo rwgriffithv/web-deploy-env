@@ -13,6 +13,7 @@ import (
 	"fmt"
 	rand "math/rand/v2"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -482,7 +483,7 @@ func (s *Store) seedOrUpdateSettingsTx(ctx context.Context, tx *sql.Tx, values m
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx,
-		`SELECT pg_notify('settings_changed', $1::text)`, version,
+		`SELECT pg_notify('settings_changed', $1)`, strconv.FormatInt(version, 10),
 	); err != nil {
 		return err
 	}
@@ -539,7 +540,7 @@ func SeedSettingsTx(ctx context.Context, tx *sql.Tx, values map[string]string) e
 		return err
 	}
 	_, err := tx.ExecContext(ctx,
-		`SELECT pg_notify('settings_changed', $1::text)`, version,
+		`SELECT pg_notify('settings_changed', $1)`, strconv.FormatInt(version, 10),
 	)
 	return err
 }
@@ -608,7 +609,7 @@ func (s *Store) UpdateSettingsTx(ctx context.Context, validate func(current map[
 			return 0, nil, err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`SELECT pg_notify('settings_changed', $1::text)`, version,
+			`SELECT pg_notify('settings_changed', $1)`, strconv.FormatInt(version, 10),
 		); err != nil {
 			return 0, nil, err
 		}

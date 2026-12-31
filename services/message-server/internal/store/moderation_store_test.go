@@ -9,7 +9,8 @@ import (
 )
 
 func TestStoreLexiconReplaceCASAndPersist(t *testing.T) {
-	s, err := Open(context.Background(), Options{DatabaseURL: testdb.DSN(t)})
+	dsn := testdb.DSN(t)
+	s, err := Open(context.Background(), Options{DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -70,7 +71,7 @@ func TestStoreLexiconReplaceCASAndPersist(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	reopened, err := Open(context.Background(), Options{DatabaseURL: testdb.DSN(t)})
+	reopened, err := Open(context.Background(), Options{DatabaseURL: dsn})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}

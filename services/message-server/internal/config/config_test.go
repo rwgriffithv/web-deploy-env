@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 
@@ -41,6 +42,31 @@ func TestLoadDefaults(t *testing.T) {
 	defs := (&settings.Store{}).Definitions()
 	if len(cfg.SettingsSeeds) != len(defs) {
 		t.Fatalf("setting seeds = %d, definitions = %d", len(cfg.SettingsSeeds), len(defs))
+	}
+}
+
+func TestURLOrigin(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://app.example/verify?source=profile", "https://app.example"},
+		{"HTTPS://App.Example:443/confirm", "https://app.example"},
+		{"http://127.0.0.1:3100/messages/settings/confirm", "http://127.0.0.1:3100"},
+		{"https://user@app.example/verify", ""},
+		{"ftp://app.example/verify", ""},
+	}
+	for _, tc := range cases {
+		parsed, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.raw, err)
+		}
+		if got := config.URLOrigin(parsed); got != tc.want {
+			t.Errorf("URLOrigin(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	if got := config.URLOrigin(nil); got != "" {
+		t.Errorf("URLOrigin(nil) = %q, want empty", got)
 	}
 }
 

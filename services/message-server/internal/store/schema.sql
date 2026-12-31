@@ -192,7 +192,7 @@ CREATE TABLE IF NOT EXISTS rate_limit_buckets (
 );
 CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_window_end ON rate_limit_buckets(window_end);
 
-CREATE TABLE IF NOT EXISTS gc_runs (
+CREATE TABLE IF NOT EXISTS gc_run_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   run_id TEXT NOT NULL UNIQUE CHECK (length(run_id) BETWEEN 1 AND 128),
   trigger TEXT NOT NULL CHECK (trigger IN ('manual','periodic')),

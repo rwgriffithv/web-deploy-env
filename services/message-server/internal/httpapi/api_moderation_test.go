@@ -1578,7 +1578,11 @@ func TestModerationDirectoryHTTP(t *testing.T) {
 func TestModerationAdminWriteRateLimit(t *testing.T) {
 	e := newEnvWith(t, map[string]string{
 		"MESSAGE_RATE_LIMIT_MODERATION_WRITE": "1",
+		"MESSAGE_RATE_LIMIT_WINDOW_SECONDS":   "1",
 	})
+	// Start just after a fixed-window boundary so both immediate writes share
+	// the same PostgreSQL-derived bucket window.
+	time.Sleep(time.Until(time.Unix(time.Now().Unix()+1, 0)))
 	base := "/message/api/v1/admin/moderation/users/alice"
 	response, payload := e.service(t, http.MethodPost, base+"/warnings", []byte(`{"reason":"first"}`))
 	if response.StatusCode != http.StatusCreated {
@@ -1595,8 +1599,8 @@ func TestModerationAdminWriteRateLimit(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("settings write after moderation limit = %d %s", response.StatusCode, payload)
 	}
-	// A new rate-limit window allows moderation writes again.
-	e.clock = e.clock.Add(61 * time.Second)
+	// A new PostgreSQL rate-limit window allows moderation writes again.
+	time.Sleep(1100 * time.Millisecond)
 	response, payload = e.service(t, http.MethodPost, base+"/warnings", []byte(`{"reason":"third"}`))
 	if response.StatusCode != http.StatusCreated {
 		t.Fatalf("moderation write after window = %d %s", response.StatusCode, payload)

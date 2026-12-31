@@ -396,7 +396,7 @@ func (s *Store) SendMessage(ctx context.Context, input SendInput) (*SendResult, 
 		  last_error, created_at, updated_at, failed_at, completed_at)
 		 VALUES ($1, $2, NULL, $3, 'complete', 0, NULL, NULL, NULL, NULL, $4, $5, NULL, $6)`,
 		input.ID, audienceID, len(input.Recipients), unixTimestamp(input.Now),
-		unixTimestamp(input.Now), unixTimestamp(input.Now), unixTimestamp(input.Now),
+		unixTimestamp(input.Now), unixTimestamp(input.Now),
 	); err != nil {
 		return nil, err
 	}

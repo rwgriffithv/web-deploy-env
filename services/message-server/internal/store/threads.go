@@ -233,7 +233,7 @@ func threadSummaryForRoot(ctx context.Context, q queryer, sourceApp, rootMessage
 }
 
 func threadHasVisibleMessage(ctx context.Context, q queryer, threadID, actor string) (bool, error) {
-	var exists int
+	var exists bool
 	err := q.QueryRowContext(ctx,
 		`SELECT EXISTS (
 			SELECT 1 FROM messages m
@@ -245,14 +245,14 @@ func threadHasVisibleMessage(ctx context.Context, q queryer, threadID, actor str
 			)
 		)`, threadID, actor, actor,
 	).Scan(&exists)
-	return exists == 1, err
+	return exists, err
 }
 
 func threadBaseAccess(ctx context.Context, q queryer, thread *Thread, actor string) (bool, error) {
 	if thread.GroupID != nil {
 		return groupActiveMember(ctx, q, *thread.GroupID, actor)
 	}
-	var participant int
+	var participant bool
 	if err := q.QueryRowContext(ctx,
 		`SELECT EXISTS (
 			SELECT 1 FROM thread_members WHERE thread_id = $1 AND auth_sub = $2
@@ -260,7 +260,7 @@ func threadBaseAccess(ctx context.Context, q queryer, thread *Thread, actor stri
 	).Scan(&participant); err != nil {
 		return false, err
 	}
-	if participant == 1 {
+	if participant {
 		return true, nil
 	}
 	return threadHasVisibleMessage(ctx, q, thread.ID, actor)
@@ -296,13 +296,13 @@ func (s *Store) GetThread(ctx context.Context, sourceApp, threadID, actor, scope
 // IsThreadParticipant reports whether authSub is in a standalone thread's
 // participant set. Group-bound threads have no participant rows.
 func (s *Store) IsThreadParticipant(ctx context.Context, threadID, authSub string) (bool, error) {
-	var exists int
+	var exists bool
 	err := s.db.QueryRowContext(ctx,
 		`SELECT EXISTS (
 			SELECT 1 FROM thread_members WHERE thread_id = $1 AND auth_sub = $2
 		)`, threadID, authSub,
 	).Scan(&exists)
-	return exists == 1, err
+	return exists, err
 }
 
 func deliveryProjectionFor(ctx context.Context, q queryer, messageID, actor string) (*DeliveryProjection, error) {

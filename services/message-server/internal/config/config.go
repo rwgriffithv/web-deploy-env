@@ -112,7 +112,10 @@ func originEnv(name, raw string) (string, error) {
 
 // URLOrigin returns the canonical origin for an absolute HTTP(S) URL.
 func URLOrigin(parsed *url.URL) string {
-	normalized, err := origin.FromURL(parsed)
+	if parsed == nil || parsed.User != nil {
+		return ""
+	}
+	normalized, err := origin.FromURL(&url.URL{Scheme: parsed.Scheme, Host: parsed.Host})
 	if err != nil {
 		return ""
 	}

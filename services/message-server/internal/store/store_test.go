@@ -357,12 +357,14 @@ func TestPreferencesDefaultsStrictCanonicalAndAddressIndependence(t *testing.T) 
 		len(stored.MutedThread) != 1 || stored.MutedThread[0] != "carol" {
 		t.Fatalf("stored prefs = %+v", stored)
 	}
-	var rawDirect string
-	if err := s.db.QueryRow(`SELECT muted_direct FROM email_preferences WHERE auth_sub = 'alice'`).Scan(&rawDirect); err != nil {
+	var canonicalDirect bool
+	if err := s.db.QueryRow(
+		`SELECT muted_direct = '["alice","bob","zoe"]'::jsonb FROM email_preferences WHERE auth_sub = 'alice'`,
+	).Scan(&canonicalDirect); err != nil {
 		t.Fatal(err)
 	}
-	if rawDirect != `["alice","bob","zoe"]` {
-		t.Fatalf("stored canonical JSON = %q", rawDirect)
+	if !canonicalDirect {
+		t.Fatal("stored mute list is not canonical")
 	}
 	// Full replacement writes all six fields; last write wins.
 	stored, err = s.PutNotificationPreferences(ctx, "alice", NotificationPreferences{
@@ -774,15 +776,15 @@ func TestSkippedAtInsertNotificationHasNoPayload(t *testing.T) {
 		t.Fatalf("skipped-at-insert job = %+v", disabledJob)
 	}
 	wantNoEmailPayload(t, disabledJob)
-	var toNull, urlNull int
+	var toNull, urlNull bool
 	if err := s.db.QueryRow(
 		`SELECT to_address IS NULL, verification_url IS NULL FROM email_jobs WHERE id = $1`,
 		disabledJob.ID,
 	).Scan(&toNull, &urlNull); err != nil {
 		t.Fatal(err)
 	}
-	if toNull != 1 || urlNull != 1 {
-		t.Fatalf("skipped-at-insert stored columns = (%d, %d), want NULL", toNull, urlNull)
+	if !toNull || !urlNull {
+		t.Fatalf("skipped-at-insert stored columns null flags = (%v, %v), want NULL", toNull, urlNull)
 	}
 
 	enabledJob := notificationJobFor(t, s, "bob")

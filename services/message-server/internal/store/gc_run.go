@@ -180,7 +180,7 @@ func (s *Store) UpdateGcRunProgress(ctx context.Context, runID string, result Gc
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx,
 		`UPDATE gc_run_state
-		 SET updated_at = max($1, started_at),
+		 SET updated_at = GREATEST($1, started_at),
 		     deliveries_purged = $2, messages_purged = $3, email_jobs_purged = $4,
 		     audiences_purged = $5, tombstones_created = $6, tombstones_purged = $7,
 		     verification_hashes_cleared = $8, moderation_warnings_purged = $9,
@@ -205,12 +205,12 @@ func terminalGcRun(ctx context.Context, s *Store, runID, state string, errorCode
 	args := []any{state, unixTimestamp(now), unixTimestamp(now)}
 	query := `UPDATE gc_run_state
 		SET state = $1,
-		    updated_at = max($2, started_at),
-		    finished_at = max($3, started_at)`
+		    updated_at = GREATEST($2, started_at),
+		    finished_at = GREATEST($3, started_at)`
 	if state == GcStateCompleted {
 		args = append(args, unixTimestamp(now))
 		query += fmt.Sprintf(`,
-		    last_completed_at = max($%d, started_at)`, len(args))
+		    last_completed_at = GREATEST($%d, started_at)`, len(args))
 	}
 	args = append(args, errorCode)
 	errorIdx := len(args)
@@ -289,8 +289,8 @@ func (s *Store) ReconcileGcRun(ctx context.Context, now int64) (*GcRun, error) {
 		`UPDATE gc_run_state
 		 SET state = 'interrupted',
 		     error_code = 'interrupted',
-		     updated_at = max($1, started_at),
-		     finished_at = max($2, started_at)
+		     updated_at = GREATEST($1, started_at),
+		     finished_at = GREATEST($2, started_at)
 		 WHERE id = 1 AND state = 'running'`,
 		unixTimestamp(now), unixTimestamp(now),
 	)
