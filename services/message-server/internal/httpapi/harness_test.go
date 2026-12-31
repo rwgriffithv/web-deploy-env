@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/authcaptest"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/store"
+	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/testdb"
 )
 
 const testAPIToken = "test-message-api-token"
@@ -40,10 +40,8 @@ func newEnv(t *testing.T) *env {
 
 func newEnvWith(t *testing.T, overrides map[string]string) *env {
 	t.Helper()
-	dir := t.TempDir()
 	values := map[string]string{
-		"MESSAGE_DATA_DIR":   filepath.Join(dir, "message"),
-		"MESSAGE_DB_PATH":    filepath.Join(dir, "message", "db", "message.db"),
+		"DATABASE_URL":       testdb.DSN(t),
 		"MESSAGE_API_TOKEN":  testAPIToken,
 		"MESSAGE_CURSOR_KEY": testCursorKey,
 		"PUBLIC_ORIGIN":      "https://app.example",

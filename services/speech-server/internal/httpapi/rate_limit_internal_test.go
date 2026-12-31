@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +16,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/tts"
+
+	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/testdb"
 )
 
 type internalTestSynth struct{}
@@ -33,7 +34,7 @@ func newInternalServer(
 ) *Server {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(filepath.Join(t.TempDir(), "db", "speech.db"))
+	db, err := store.Open(context.Background(), store.Options{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

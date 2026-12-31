@@ -41,6 +41,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		os.Exit(healthcheck(cfg.Port))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "keys" {
+		os.Exit(runKeysCLI(cfg, os.Args[2:]))
+	}
 	syscall.Umask(0o007)
 	if cfg.APIToken == "" {
 		fmt.Fprintln(os.Stderr, "auth-server: AUTH_API_TOKEN is not set; management API is disabled")
@@ -81,6 +84,7 @@ func main() {
 	<-ctx.Done()
 
 	logger.Info("shutting down")
+	server.BeginDrain()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {

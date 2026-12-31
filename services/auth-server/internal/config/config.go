@@ -17,12 +17,15 @@ const JSONBodyLimit = 1024 * 1024
 type Config struct {
 	Host     string
 	Port     int
-	DataDir  string
-	DBPath   string
 	KeyDir   string
 	APIToken string
 	Issuer   string
 	LogLevel string
+
+	DatabaseURL          string
+	DatabaseMaxOpenConns int
+	DatabaseMaxIdleConns int
+	DatabaseLockMaxConns int
 	// SettingsSeeds holds raw env values for first-boot settings seeding.
 	SettingsSeeds map[string]string
 }
@@ -78,15 +81,27 @@ func Load(getenv Getenv) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	dataDir, err := filepath.Abs(stringEnv(getenv, "AUTH_DATA_DIR", "./data/auth"))
+	databaseURL := strings.TrimSpace(getenv("DATABASE_URL"))
+	if databaseURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL is required")
+	}
+	maxOpen, err := intEnv(getenv, "DATABASE_MAX_OPEN_CONNS", 8)
 	if err != nil {
 		return Config{}, err
 	}
-	dbPath, err := filepath.Abs(stringEnv(getenv, "AUTH_DB_PATH", "./data/auth/db/auth.db"))
+	maxIdle, err := intEnv(getenv, "DATABASE_MAX_IDLE_CONNS", 2)
 	if err != nil {
 		return Config{}, err
 	}
-	keyDir, err := filepath.Abs(stringEnv(getenv, "AUTH_KEY_DIR", filepath.Join(dataDir, "keys")))
+	lockMax, err := intEnv(getenv, "DATABASE_LOCK_MAX_CONNS", 8)
+	if err != nil {
+		return Config{}, err
+	}
+	rawKeyDir := strings.TrimSpace(getenv("AUTH_KEY_DIR"))
+	if rawKeyDir == "" {
+		return Config{}, fmt.Errorf("AUTH_KEY_DIR is required")
+	}
+	keyDir, err := filepath.Abs(rawKeyDir)
 	if err != nil {
 		return Config{}, err
 	}
@@ -102,14 +117,16 @@ func Load(getenv Getenv) (Config, error) {
 		return Config{}, err
 	}
 	return Config{
-		Host:     stringEnv(getenv, "AUTH_HOST", "0.0.0.0"),
-		Port:     port,
-		DataDir:  dataDir,
-		DBPath:   dbPath,
-		KeyDir:   keyDir,
-		APIToken: strings.TrimSpace(getenv("AUTH_API_TOKEN")),
-		Issuer:   issuer,
-		LogLevel: logLevel,
+		Host:                 stringEnv(getenv, "AUTH_HOST", "0.0.0.0"),
+		Port:                 port,
+		KeyDir:               keyDir,
+		APIToken:             strings.TrimSpace(getenv("AUTH_API_TOKEN")),
+		Issuer:               issuer,
+		LogLevel:             logLevel,
+		DatabaseURL:          databaseURL,
+		DatabaseMaxOpenConns: maxOpen,
+		DatabaseMaxIdleConns: maxIdle,
+		DatabaseLockMaxConns: lockMax,
 		SettingsSeeds: map[string]string{
 			"session_idle_ttl_seconds":                    trimmedEnv(getenv, "AUTH_SESSION_IDLE_TTL_SECONDS"),
 			"session_absolute_ttl_seconds":                trimmedEnv(getenv, "AUTH_SESSION_ABSOLUTE_TTL_SECONDS"),

@@ -75,16 +75,25 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	db, err := store.Open(cfg.DBPath)
+	db, err := store.Open(ctx, store.Options{
+		URL:               cfg.DatabaseURL,
+		MaxOpenConns:      cfg.DatabaseMaxOpenConns,
+		MaxIdleConns:      cfg.DatabaseMaxIdleConns,
+		LockMaxConns:      cfg.DatabaseLockMaxConns,
+		ConnMaxLifetime:   cfg.DatabaseConnMaxLifetime,
+		ConnMaxIdleTime:   cfg.DatabaseConnMaxIdleTime,
+		HealthCheckPeriod: cfg.DatabaseHealthCheckPeriod,
+	})
 	if err != nil {
 		return fmt.Errorf("open config database: %w", err)
 	}
 	defer func() { _ = db.Close() }()
 
-	policy, err := settings.New(ctx, db, cfg)
+	policy, err := settings.NewWithOptions(ctx, db, cfg, settings.Options{Logger: logger})
 	if err != nil {
 		return fmt.Errorf("load settings: %w", err)
 	}
+	defer policy.Close()
 
 	asrModels, err := models.ValidateASR(cfg.ASRModelDir)
 	if err != nil {
@@ -95,7 +104,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	if err := profileService.Load(ctx); err != nil {
+	if err := policy.SetProfileApplier(profileService.ApplyStored); err != nil {
 		var loadErr *profiles.LoadError
 		if errors.As(err, &loadErr) {
 			logger.Error("phrase profile is invalid",
@@ -159,6 +168,7 @@ func run(cfg config.Config, logger *slog.Logger) error {
 		Engine:   engine,
 		Manager:  manager,
 		Registry: registry,
+		Claims:   db,
 		TTS:      ttsEngine,
 	})
 	if err != nil {

@@ -55,7 +55,7 @@ func (s *Server) moderationStatus(w http.ResponseWriter, r *http.Request) error 
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
-	if err := s.acquire("read", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 		return err
 	}
 	now := s.nowUnix()
@@ -98,7 +98,7 @@ func (s *Server) moderationAcknowledgeWarning(w http.ResponseWriter, r *http.Req
 	if err := requireEmptyBody(w, r); err != nil {
 		return err
 	}
-	if err := s.acquire("read", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 		return err
 	}
 	if err := s.db.AcknowledgeWarning(r.Context(), grant.AuthSub, id, s.nowUnix()); err != nil {

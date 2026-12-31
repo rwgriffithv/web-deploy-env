@@ -118,6 +118,7 @@ func run() int {
 	}
 
 	logger.Info("shutting down")
+	api.BeginDrain()
 	// Compose allows 60 s stop grace: 10 s HTTP drain, 40 s worker wait
 	// (35 s in-flight operation), and 10 s maintenance shutdown covering the
 	// bounded GC pass/cleanup in order.

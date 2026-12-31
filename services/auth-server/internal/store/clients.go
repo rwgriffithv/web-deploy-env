@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 type Client struct {
@@ -39,21 +40,17 @@ type ClientSecret struct {
 func scanClient(row rowScanner) (*Client, error) {
 	var (
 		c       Client
-		enabled int
-		intro   int
-		created int64
-		updated int64
+		created time.Time
+		updated time.Time
 	)
-	if err := row.Scan(&c.ClientID, &c.Name, &c.Kind, &enabled, &intro, &created, &updated); err != nil {
+	if err := row.Scan(&c.ClientID, &c.Name, &c.Kind, &c.Enabled, &c.CanIntrospect, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	c.Enabled = enabled == 1
-	c.CanIntrospect = intro == 1
-	c.CreatedAt = formatTimestamp(created)
-	c.UpdatedAt = formatTimestamp(updated)
+	c.CreatedAt = formatTime(created)
+	c.UpdatedAt = formatTime(updated)
 	c.Audiences = []string{}
 	c.Scopes = map[string][]string{}
 	return &c, nil
@@ -62,7 +59,7 @@ func scanClient(row rowScanner) (*Client, error) {
 func (s *Store) GetClient(ctx context.Context, clientID string) (*Client, error) {
 	client, err := scanClient(s.db.QueryRowContext(ctx,
 		`SELECT client_id, name, kind, enabled, can_introspect, created_at, updated_at
-		 FROM clients WHERE client_id = ?`, clientID,
+		 FROM clients WHERE client_id = $1`, clientID,
 	))
 	if err != nil || client == nil {
 		return client, err
@@ -75,7 +72,7 @@ func (s *Store) GetClient(ctx context.Context, clientID string) (*Client, error)
 
 func (s *Store) loadClientPolicy(ctx context.Context, client *Client) error {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT audience FROM client_audiences WHERE client_id = ? ORDER BY audience`,
+		`SELECT audience FROM client_audiences WHERE client_id = $1 ORDER BY audience`,
 		client.ClientID,
 	)
 	if err != nil {
@@ -96,7 +93,7 @@ func (s *Store) loadClientPolicy(ctx context.Context, client *Client) error {
 	_ = rows.Close()
 
 	scopeRows, err := s.db.QueryContext(ctx,
-		`SELECT audience, scope FROM client_scopes WHERE client_id = ? ORDER BY audience, scope`,
+		`SELECT audience, scope FROM client_scopes WHERE client_id = $1 ORDER BY audience, scope`,
 		client.ClientID,
 	)
 	if err != nil {
@@ -121,11 +118,11 @@ func (s *Store) ListClients(ctx context.Context) ([]Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
 	clients := []Client{}
 	for rows.Next() {
 		client, err := scanClient(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		clients = append(clients, *client)
@@ -145,44 +142,38 @@ func (s *Store) ListClients(ctx context.Context) ([]Client, error) {
 
 // UpsertClient replaces the client row and its audience/scope policy in one
 // transaction. It is idempotent for seed jobs.
-func (s *Store) UpsertClient(ctx context.Context, input UpsertClient, now int64) (*Client, error) {
+func (s *Store) UpsertClient(ctx context.Context, input UpsertClient) (*Client, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	enabled := 0
-	if input.Enabled {
-		enabled = 1
-	}
-	intro := 0
-	if input.CanIntrospect {
-		intro = 1
+	if err := setTxTimeouts(ctx, tx, false); err != nil {
+		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO clients (client_id, name, kind, enabled, can_introspect, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 VALUES ($1, $2, $3, $4, $5, date_trunc('second', now()), date_trunc('second', now()))
 		 ON CONFLICT(client_id) DO UPDATE SET
 		   name = excluded.name, kind = excluded.kind, enabled = excluded.enabled,
-		   can_introspect = excluded.can_introspect, updated_at = excluded.updated_at`,
-		input.ClientID, input.Name, input.Kind, enabled, intro, now, now,
+		   can_introspect = excluded.can_introspect, updated_at = date_trunc('second', now())`,
+		input.ClientID, input.Name, input.Kind, input.Enabled, input.CanIntrospect,
 	); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM client_audiences WHERE client_id = ?`, input.ClientID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM client_audiences WHERE client_id = $1`, input.ClientID); err != nil {
 		return nil, err
 	}
 	for _, audience := range input.Audiences {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO client_audiences (client_id, audience) VALUES (?, ?)`,
+			`INSERT INTO client_audiences (client_id, audience) VALUES ($1, $2)`,
 			input.ClientID, audience,
 		); err != nil {
 			return nil, err
 		}
-		scopes := input.Scopes[audience]
-		for _, scope := range scopes {
+		for _, scope := range input.Scopes[audience] {
 			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO client_scopes (client_id, audience, scope) VALUES (?, ?, ?)`,
+				`INSERT INTO client_scopes (client_id, audience, scope) VALUES ($1, $2, $3)`,
 				input.ClientID, audience, scope,
 			); err != nil {
 				return nil, err
@@ -198,7 +189,7 @@ func (s *Store) UpsertClient(ctx context.Context, input UpsertClient, now int64)
 func (s *Store) ClientAllows(ctx context.Context, clientID, audience, scope string) (bool, error) {
 	var one int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT 1 FROM client_scopes WHERE client_id = ? AND audience = ? AND scope = ? LIMIT 1`,
+		`SELECT 1 FROM client_scopes WHERE client_id = $1 AND audience = $2 AND scope = $3 LIMIT 1`,
 		clientID, audience, scope,
 	).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -207,25 +198,30 @@ func (s *Store) ClientAllows(ctx context.Context, clientID, audience, scope stri
 	return err == nil, err
 }
 
-func (s *Store) CreateClientSecret(ctx context.Context, id, clientID, hash string, now int64, expiresAt *int64) error {
+func (s *Store) CreateClientSecret(ctx context.Context, id, clientID, hash string, expiresAt *int64) error {
+	var expires any
+	if expiresAt != nil {
+		expires = time.Unix(*expiresAt, 0).UTC()
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO client_secrets (id, client_id, secret_hash, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		id, clientID, hash, now, expiresAt,
+		 VALUES ($1, $2, $3, date_trunc('second', now()), $4)`,
+		id, clientID, hash, expires,
 	)
 	return err
 }
 
-// ResolveClientSecret returns the enabled client for a live secret hash.
-func (s *Store) ResolveClientSecret(ctx context.Context, hash string, now int64) (*Client, error) {
+// ResolveClientSecret returns the enabled client for a live secret hash, using
+// database time for expiry admission.
+func (s *Store) ResolveClientSecret(ctx context.Context, hash string) (*Client, error) {
 	client, err := scanClient(s.db.QueryRowContext(ctx,
 		`SELECT c.client_id, c.name, c.kind, c.enabled, c.can_introspect, c.created_at, c.updated_at
 		 FROM client_secrets s
 		 JOIN clients c ON c.client_id = s.client_id
-		 WHERE s.secret_hash = ? AND s.revoked_at IS NULL
-		   AND (s.expires_at IS NULL OR s.expires_at > ?)
-		   AND c.enabled = 1`,
-		hash, now,
+		 WHERE s.secret_hash = $1 AND s.revoked_at IS NULL
+		   AND (s.expires_at IS NULL OR s.expires_at > now())
+		   AND c.enabled = TRUE`,
+		hash,
 	))
 	if err != nil || client == nil {
 		return client, err
@@ -236,7 +232,7 @@ func (s *Store) ResolveClientSecret(ctx context.Context, hash string, now int64)
 func (s *Store) ListClientSecrets(ctx context.Context, clientID string) ([]ClientSecret, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, client_id, created_at, expires_at, revoked_at
-		 FROM client_secrets WHERE client_id = ? ORDER BY created_at DESC, id DESC`,
+		 FROM client_secrets WHERE client_id = $1 ORDER BY created_at DESC, id DESC`,
 		clientID,
 	)
 	if err != nil {
@@ -247,29 +243,26 @@ func (s *Store) ListClientSecrets(ctx context.Context, clientID string) ([]Clien
 	for rows.Next() {
 		var (
 			item    ClientSecret
-			created int64
-			expires sql.NullInt64
-			revoked sql.NullInt64
+			created time.Time
+			expires sql.NullTime
+			revoked sql.NullTime
 		)
 		if err := rows.Scan(&item.ID, &item.ClientID, &created, &expires, &revoked); err != nil {
 			return nil, err
 		}
-		item.CreatedAt = formatTimestamp(created)
-		item.ExpiresAt = nullableInt(expires)
-		if revoked.Valid {
-			value := formatTimestamp(revoked.Int64)
-			item.RevokedAt = &value
-		}
+		item.CreatedAt = formatTime(created)
+		item.ExpiresAt = nullableTimeEpoch(expires)
+		item.RevokedAt = nullableTimeString(revoked)
 		items = append(items, item)
 	}
 	return items, rows.Err()
 }
 
-func (s *Store) RevokeClientSecret(ctx context.Context, clientID, id string, now int64) (bool, error) {
+func (s *Store) RevokeClientSecret(ctx context.Context, clientID, id string) (bool, error) {
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE client_secrets SET revoked_at = ?
-		 WHERE id = ? AND client_id = ? AND revoked_at IS NULL`,
-		now, id, clientID,
+		`UPDATE client_secrets SET revoked_at = now()
+		 WHERE id = $1 AND client_id = $2 AND revoked_at IS NULL`,
+		id, clientID,
 	)
 	if err != nil {
 		return false, err
@@ -282,6 +275,6 @@ func (s *Store) CountClients(ctx context.Context) (total, enabled int, err error
 	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM clients").Scan(&total); err != nil {
 		return 0, 0, err
 	}
-	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM clients WHERE enabled = 1").Scan(&enabled)
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM clients WHERE enabled = TRUE").Scan(&enabled)
 	return total, enabled, err
 }

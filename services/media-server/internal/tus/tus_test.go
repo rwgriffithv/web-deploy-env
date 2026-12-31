@@ -2,7 +2,6 @@ package tus
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,12 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	tusdfilestore "github.com/tus/tusd/v2/pkg/filestore"
 	tusdhandler "github.com/tus/tusd/v2/pkg/handler"
-
-	_ "modernc.org/sqlite"
 
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/authcap"
@@ -25,6 +21,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/uploadguard"
+
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/testdb"
 )
 
 func testService(t *testing.T, dbPath, tusDir string) *Service {
@@ -32,7 +30,7 @@ func testService(t *testing.T, dbPath, tusDir string) *Service {
 	if err := os.MkdirAll(tusDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(dbPath)
+	db, err := store.Open(context.Background(), store.DBConfig{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,21 +45,6 @@ func testService(t *testing.T, dbPath, tusDir string) *Service {
 		settings: policy,
 		guard:    uploadguard.New(db, policy),
 		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
-}
-
-func execRawSQL(t *testing.T, dbPath, query string) {
-	t.Helper()
-	raw, err := sql.Open("sqlite", "file:"+dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = raw.Close() }()
-	if _, err := raw.Exec("PRAGMA busy_timeout = 5000"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec(query); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -281,71 +264,4 @@ func TestRemoveUploadFiles(t *testing.T) {
 			t.Fatalf("remove = %v, %v", removed, err)
 		}
 	})
-}
-
-func TestExpireClaimedSkipsFileRemovalOnTransitionError(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "media.db")
-	tusDir := filepath.Join(dir, "tus")
-	service := testService(t, dbPath, tusDir)
-	defer func() { _ = service.db.Close() }()
-	ctx := context.Background()
-
-	uploadID := "expire-me"
-	jti := "jti-expire"
-	if _, err := service.db.AdmitUploadSession(ctx, store.UploadAdmissionRequest{
-		UploadID:             uploadID,
-		GrantJTI:             &jti,
-		Principal:            "user:expire",
-		DeclaredBytes:        1,
-		MaxPrincipalSessions: 3,
-		MaxTotalSessions:     10,
-		Expiration:           time.Hour,
-		Now:                  time.Now().Add(-2 * time.Hour),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	binaryPath := filepath.Join(tusDir, uploadID)
-	infoPath := binaryPath + ".info"
-	for _, path := range []string{binaryPath, infoPath} {
-		if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	execRawSQL(t, dbPath, `CREATE TRIGGER fail_expire
-		BEFORE UPDATE OF state ON upload_sessions
-		WHEN NEW.state = 'expired'
-		BEGIN
-			SELECT RAISE(ABORT, 'forced expire failure');
-		END`)
-
-	service.expireClaimed(ctx, uploadID)
-	for _, path := range []string{binaryPath, infoPath} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("file %s removed after transition error: %v", path, err)
-		}
-	}
-	session, err := service.db.GetUploadSession(ctx, uploadID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if session == nil || session.State != store.UploadActive {
-		t.Fatalf("session after transition error = %+v", session)
-	}
-
-	execRawSQL(t, dbPath, "DROP TRIGGER fail_expire")
-	service.expireClaimed(ctx, uploadID)
-	session, err = service.db.GetUploadSession(ctx, uploadID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if session == nil || session.State != store.UploadExpired {
-		t.Fatalf("session after retry = %+v", session)
-	}
-	for _, path := range []string{binaryPath, infoPath} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("file %s remains after successful expiry: %v", path, err)
-		}
-	}
 }

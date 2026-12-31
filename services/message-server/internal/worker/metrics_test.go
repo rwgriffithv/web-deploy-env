@@ -4,13 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"net/textproto"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/email"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/metrics"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/testdb"
 )
 
 func TestWorkerMetricIncrementsAfterCommittedTransitions(t *testing.T) {
@@ -219,8 +220,8 @@ func TestFanoutWorkerMetricIncrementsAfterCommittedTransitions(t *testing.T) {
 	})
 
 	t.Run("failed terminal transition", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "message.db")
-		db, err := store.Open(path)
+		dsn := testdb.DSN(t)
+		db, err := store.Open(context.Background(), store.Options{DatabaseURL: dsn})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,11 +234,11 @@ func TestFanoutWorkerMetricIncrementsAfterCommittedTransitions(t *testing.T) {
 			ContentEnvelope:   envelope(`{"body":"metrics-fail"}`),
 		}
 		sent := sendGroupMessage(t, db, group.ID, "alice", content, "metrics-fanout-fail", clock+1, true)
-		raw, err := sql.Open("sqlite", "file:"+path)
+		raw, err := sql.Open("pgx", dsn)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := raw.Exec(`DELETE FROM group_memberships WHERE group_id = ?`, group.ID); err != nil {
+		if _, err := raw.Exec(`DELETE FROM group_memberships WHERE group_id = $1`, group.ID); err != nil {
 			_ = raw.Close()
 			t.Fatal(err)
 		}

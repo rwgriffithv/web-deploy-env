@@ -45,12 +45,9 @@ func newTagID() (string, error) {
 }
 
 func isUniqueConstraint(err error) bool {
-	return strings.Contains(strings.ToLower(err.Error()), "unique constraint failed")
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "unique constraint")
 }
 
-// The reference-count subquery uses the same live-reference predicate as the
-// reference listing and counts references namespace-wide regardless of asset
-// visibility.
 const tagReferenceCountSQL = `(
 	SELECT COUNT(*)
 	FROM reference_tags rt
@@ -61,7 +58,8 @@ const tagReferenceCountSQL = `(
 	  AND EXISTS (SELECT 1 FROM asset_refs x WHERE x.asset_id = a.id)
 )`
 
-const tagColumns = `t.id, t.namespace, t.name, ` + tagReferenceCountSQL + `, t.created_at, t.updated_at`
+var tagColumns = `t.id, t.namespace, t.name, ` + tagReferenceCountSQL + `, ` +
+	tsCol("t.created_at") + `, ` + tsCol("t.updated_at")
 
 type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -83,7 +81,7 @@ func scanTag(row rowScanner) (*Tag, error) {
 
 func getTagByID(ctx context.Context, q rowQuerier, id string) (*Tag, error) {
 	return scanTag(q.QueryRowContext(ctx,
-		`SELECT `+tagColumns+` FROM tags t WHERE t.id = ?`, id,
+		`SELECT `+tagColumns+` FROM tags t WHERE t.id = $1`, id,
 	))
 }
 
@@ -96,17 +94,16 @@ func (s *Store) GetTag(ctx context.Context, id string) (*Tag, error) {
 }
 
 // ListTags returns namespace-scoped tags ordered by normalized name and id.
-// Query must already be normalized/folded; empty means no text filter.
 func (s *Store) ListTags(
 	ctx context.Context,
 	namespace, query string,
 	limit, offset int,
 ) ([]Tag, int, error) {
-	filter := ` WHERE t.namespace = ?`
+	filter := ` WHERE t.namespace = $1`
 	args := []any{namespace}
 	if query != "" {
-		filter += ` AND instr(t.normalized_name, ?) > 0`
 		args = append(args, query)
+		filter += ` AND position($2 in t.normalized_name) > 0`
 	}
 	var total int
 	if err := s.db.QueryRowContext(ctx,
@@ -119,7 +116,7 @@ func (s *Store) ListTags(
 	listArgs = append(listArgs, limit, offset)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+tagColumns+` FROM tags t`+filter+`
-		 ORDER BY t.normalized_name ASC, t.id ASC LIMIT ? OFFSET ?`,
+		 ORDER BY t.normalized_name ASC, t.id ASC LIMIT $`+itoa(len(listArgs)-1)+` OFFSET $`+itoa(len(listArgs)),
 		listArgs...,
 	)
 	if err != nil {
@@ -140,10 +137,6 @@ func (s *Store) ListTags(
 	return items, total, nil
 }
 
-// ensureTagTx resolves a namespace tag by normalized name or creates it with a
-// stable random id. It returns whether a new definition was inserted. The
-// caller must hold a transaction; PK collisions retry with fresh ids and a
-// normalized-name unique collision rereads the winning definition.
 func ensureTagTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -151,7 +144,7 @@ func ensureTagTx(
 ) (string, bool, error) {
 	var existing string
 	err := tx.QueryRowContext(ctx,
-		`SELECT id FROM tags WHERE namespace = ? AND normalized_name = ?`,
+		`SELECT id FROM tags WHERE namespace = $1 AND normalized_name = $2`,
 		namespace, normalized,
 	).Scan(&existing)
 	if err == nil {
@@ -165,34 +158,37 @@ func ensureTagTx(
 		if idErr != nil {
 			return "", false, idErr
 		}
-		_, insertErr := tx.ExecContext(ctx,
+		var insertedID string
+		insertErr := tx.QueryRowContext(ctx,
 			`INSERT INTO tags (id, namespace, name, normalized_name)
-			 VALUES (?, ?, ?, ?)`,
+			 VALUES ($1, $2, $3, $4)
+			 ON CONFLICT (namespace, normalized_name) DO NOTHING
+			 RETURNING id`,
 			id, namespace, display, normalized,
-		)
+		).Scan(&insertedID)
 		if insertErr == nil {
-			return id, true, nil
+			return insertedID, true, nil
 		}
-		if !isUniqueConstraint(insertErr) {
-			return "", false, insertErr
+		if !errors.Is(insertErr, sql.ErrNoRows) {
+			if !isUniqueConstraint(insertErr) {
+				return "", false, insertErr
+			}
 		}
 		var conflict string
 		if checkErr := tx.QueryRowContext(ctx,
-			`SELECT id FROM tags WHERE namespace = ? AND normalized_name = ?`,
+			`SELECT id FROM tags WHERE namespace = $1 AND normalized_name = $2`,
 			namespace, normalized,
 		).Scan(&conflict); checkErr == nil {
 			return conflict, false, nil
 		} else if !errors.Is(checkErr, sql.ErrNoRows) {
 			return "", false, checkErr
 		}
-		// Primary-key collision: retry with a fresh random id.
 	}
 	return "", false, errors.New("allocate tag id: exhausted retries")
 }
 
 // EnsureTag returns the namespace-scoped tag matching rawName's normalized
-// name, creating it with a stable random id when absent. created reports
-// whether a new definition was inserted.
+// name, creating it with a stable random id when absent.
 func (s *Store) EnsureTag(ctx context.Context, namespace, rawName string) (*Tag, bool, error) {
 	display, normalized, err := textnorm.NormalizeTagName(rawName)
 	if err != nil {
@@ -222,8 +218,7 @@ func (s *Store) EnsureTag(ctx context.Context, namespace, rawName string) (*Tag,
 }
 
 // RenameTag changes a tag's display name while preserving its id and
-// memberships. Case-only renames are allowed; identical display names are a
-// no-op.
+// memberships.
 func (s *Store) RenameTag(ctx context.Context, id, rawName string) (*Tag, error) {
 	if !IsValidTagID(id) {
 		return nil, ErrInvalidTagID
@@ -243,7 +238,7 @@ func (s *Store) RenameTag(ctx context.Context, id, rawName string) (*Tag, error)
 		}
 		var currentNormalized string
 		if err := tx.QueryRowContext(ctx,
-			`SELECT normalized_name FROM tags WHERE id = ?`, id,
+			`SELECT normalized_name FROM tags WHERE id = $1 FOR UPDATE`, id,
 		).Scan(&currentNormalized); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrTagNotFound
@@ -253,7 +248,7 @@ func (s *Store) RenameTag(ctx context.Context, id, rawName string) (*Tag, error)
 		if normalized != currentNormalized {
 			var other string
 			err := tx.QueryRowContext(ctx,
-				`SELECT id FROM tags WHERE namespace = ? AND normalized_name = ? AND id <> ?`,
+				`SELECT id FROM tags WHERE namespace = $1 AND normalized_name = $2 AND id <> $3`,
 				current.Namespace, normalized, id,
 			).Scan(&other)
 			if err == nil {
@@ -266,9 +261,8 @@ func (s *Store) RenameTag(ctx context.Context, id, rawName string) (*Tag, error)
 		if current.Name != display || currentNormalized != normalized {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE tags
-				 SET name = ?, normalized_name = ?,
-				     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-				 WHERE id = ?`,
+				 SET name = $1, normalized_name = $2, updated_at = now()
+				 WHERE id = $3`,
 				display, normalized, id,
 			); err != nil {
 				if isUniqueConstraint(err) {
@@ -286,15 +280,14 @@ func (s *Store) RenameTag(ctx context.Context, id, rawName string) (*Tag, error)
 	return renamed, nil
 }
 
-// DeleteTag deletes a tag definition and cascades membership rows. Existing
-// references and assets are untouched.
+// DeleteTag deletes a tag definition and cascades membership rows.
 func (s *Store) DeleteTag(ctx context.Context, id string) (bool, error) {
 	if !IsValidTagID(id) {
 		return false, ErrInvalidTagID
 	}
 	removed := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE id = ?`, id)
+		result, err := tx.ExecContext(ctx, `DELETE FROM tags WHERE id = $1`, id)
 		if err != nil {
 			return err
 		}

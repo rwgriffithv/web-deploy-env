@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -190,57 +189,5 @@ func TestListReferencesFiltersSearchAndTags(t *testing.T) {
 	}
 	if search != "admit strasse clip.mp4" {
 		t.Fatalf("admit search_name = %q", search)
-	}
-}
-
-func TestReferenceListQueryPlansUseIndexes(t *testing.T) {
-	db := openTestStore(t)
-	cases := []struct {
-		name  string
-		query string
-		args  []any
-		want  string
-	}{
-		{
-			name: "tag count membership index",
-			query: `EXPLAIN QUERY PLAN
-				SELECT ref_key FROM reference_tags rt
-				WHERE rt.namespace = ? AND rt.tag_id = ?`,
-			args: []any{"app", testHashID(1)},
-			want: "idx_reference_tags_tag",
-		},
-		{
-			name: "tag list name order index",
-			query: `EXPLAIN QUERY PLAN
-				SELECT t.id FROM tags t WHERE t.namespace = ?
-				ORDER BY t.normalized_name ASC, t.id ASC LIMIT 50 OFFSET 0`,
-			args: []any{"app"},
-			want: "sqlite_autoindex_tags_2",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rows, err := db.db.Query(tc.query, tc.args...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = rows.Close() }()
-			var details []string
-			for rows.Next() {
-				var id, parent, notused int
-				var detail string
-				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-					t.Fatal(err)
-				}
-				details = append(details, detail)
-			}
-			if err := rows.Err(); err != nil {
-				t.Fatal(err)
-			}
-			joined := fmt.Sprint(details)
-			if !strings.Contains(joined, tc.want) {
-				t.Fatalf("query plan = %v, want %s", details, tc.want)
-			}
-		})
 	}
 }

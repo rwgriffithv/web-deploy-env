@@ -16,12 +16,12 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 
 	authkitcontract "github.com/rwgriffithv/web-deploy-env/services/go-authkit/contract"
-	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/profiles"
@@ -52,6 +52,7 @@ type Deps struct {
 	Engine   *recognizer.Engine
 	Manager  *session.Manager
 	Registry *authcap.Registry
+	Claims   *store.Store
 
 	// Contract is the one exposed capability contract computed after engine
 	// loading. The contract endpoint serves this value, and the verifier is
@@ -72,7 +73,6 @@ type Server struct {
 	profiles *profiles.Service
 	logger   *slog.Logger
 	mux      *http.ServeMux
-	limiter  *ratelimit.Limiter
 	now      func() time.Time
 	contract authkitcontract.Contract
 
@@ -80,6 +80,7 @@ type Server struct {
 	engine   *recognizer.Engine
 	manager  *session.Manager
 	registry *authcap.Registry
+	claims   *store.Store
 	tts      Synthesizer
 
 	synthesisGate *synthesisGate
@@ -87,6 +88,7 @@ type Server struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 	closeOnce  sync.Once
+	draining   atomic.Bool
 	connMu     sync.Mutex
 	conns      map[*websocket.Conn]struct{}
 }
@@ -117,13 +119,13 @@ func New(deps Deps) (*Server, error) {
 		profiles:   deps.Profiles,
 		logger:     logger,
 		mux:        http.NewServeMux(),
-		limiter:    ratelimit.New(),
 		now:        time.Now,
 		contract:   deps.Contract,
 		verifier:   deps.Verifier,
 		engine:     deps.Engine,
 		manager:    deps.Manager,
 		registry:   deps.Registry,
+		claims:     deps.Claims,
 		tts:        deps.TTS,
 		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
@@ -139,6 +141,7 @@ func New(deps Deps) (*Server, error) {
 // long-lived WebSocket handlers cannot pin the process.
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
+		s.draining.Store(true)
 		s.baseCancel()
 		s.connMu.Lock()
 		for conn := range s.conns {
@@ -169,6 +172,14 @@ func (s *Server) untrackConn(conn *websocket.Conn) {
 // Handler returns the fully wrapped HTTP handler.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() {
+			if r.Header.Get("Upgrade") != "" || r.URL.Path == "/speech/synthesis" {
+				s.writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "shutting_down"})
+				return
+			}
+			s.writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "shutting_down"})
+			return
+		}
 		if class := edgeRouteClass(r.URL.Path); class != "" {
 			if !s.admitEdgeRequest(w, r, class) {
 				return

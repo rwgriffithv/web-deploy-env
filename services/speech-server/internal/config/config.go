@@ -32,8 +32,13 @@ type Config struct {
 
 	APIToken string
 
-	DataDir string
-	DBPath  string
+	DatabaseURL               string
+	DatabaseMaxOpenConns      int
+	DatabaseMaxIdleConns      int
+	DatabaseLockMaxConns      int
+	DatabaseConnMaxLifetime   time.Duration
+	DatabaseConnMaxIdleTime   time.Duration
+	DatabaseHealthCheckPeriod time.Duration
 
 	ASRModelDir string
 	TTSModelDir string
@@ -64,6 +69,31 @@ type ProfileSeed struct {
 }
 
 var audiencePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+
+func envValue(env Env, name string) string {
+	if v, ok := env(name); ok {
+		return v
+	}
+	return ""
+}
+
+func durationEnv(env Env, name string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(envValue(env, name))
+	if raw == "" {
+		return fallback, nil
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil {
+		if seconds <= 0 {
+			return 0, fmt.Errorf("%s must be a positive duration", name)
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration such as 30s or 5m", name)
+	}
+	return value, nil
+}
 
 func stringEnv(env Env, name, fallback string) string {
 	if raw, ok := env(name); ok {
@@ -204,16 +234,36 @@ func Load(env Env) (Config, error) {
 		return Config{}, fmt.Errorf("SPEECH_AUTH_AUDIENCE must match %s", audiencePattern)
 	}
 
-	dataDir, err := filepath.Abs(stringEnv(env, "SPEECH_DATA_DIR", "/app/data/speech"))
+	databaseURL := strings.TrimSpace(envValue(env, "DATABASE_URL"))
+	if databaseURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL is required")
+	}
+	dbMaxOpen, err := intRangeEnv(env, "DATABASE_MAX_OPEN_CONNS", 8, 1, 1000)
 	if err != nil {
 		return Config{}, err
 	}
-	dbPath, err := filepath.Abs(stringEnv(env, "SPEECH_DB_PATH", "/app/data/speech/db/speech.db"))
+	dbMaxIdle, err := intRangeEnv(env, "DATABASE_MAX_IDLE_CONNS", 2, 1, 1000)
 	if err != nil {
 		return Config{}, err
 	}
-	if !insideDir(dataDir, dbPath) {
-		return Config{}, fmt.Errorf("SPEECH_DB_PATH %q must be inside SPEECH_DATA_DIR %q", dbPath, dataDir)
+	if dbMaxIdle > dbMaxOpen {
+		return Config{}, fmt.Errorf("DATABASE_MAX_IDLE_CONNS must not exceed DATABASE_MAX_OPEN_CONNS")
+	}
+	dbLockMax, err := intRangeEnv(env, "DATABASE_LOCK_MAX_CONNS", 8, 2, 8)
+	if err != nil {
+		return Config{}, err
+	}
+	dbMaxLifetime, err := durationEnv(env, "DATABASE_CONN_MAX_LIFETIME", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	dbMaxIdleTime, err := durationEnv(env, "DATABASE_CONN_MAX_IDLE_TIME", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	dbHealthPeriod, err := durationEnv(env, "DATABASE_HEALTH_CHECK_PERIOD", 15*time.Second)
+	if err != nil {
+		return Config{}, err
 	}
 
 	ttsMaxConcurrency, err := intEnv(env, "SPEECH_TTS_MAX_CONCURRENCY", 1)
@@ -277,30 +327,35 @@ func Load(env Env) (Config, error) {
 	apiToken, _ := env("SPEECH_API_TOKEN")
 
 	return Config{
-		Host:                stringEnv(env, "SPEECH_HOST", "0.0.0.0"),
-		Port:                port,
-		PublicOrigin:        publicOrigin,
-		AuthServiceURL:      authServiceURL,
-		AuthJWKSURL:         authJWKSURL,
-		AuthAudience:        authAudience,
-		APIToken:            strings.TrimSpace(apiToken),
-		DataDir:             dataDir,
-		DBPath:              dbPath,
-		ASRModelDir:         filepath.Clean(stringEnv(env, "SPEECH_ASR_MODEL_DIR", "/app/models/asr")),
-		TTSModelDir:         filepath.Clean(stringEnv(env, "SPEECH_TTS_MODEL_DIR", "/app/models/tts")),
-		TTSVoiceID:          stringEnv(env, "SPEECH_TTS_VOICE_ID", "en_US-ljspeech-medium"),
-		TTSThreads:          ttsThreads,
-		TTSMaxConcurrency:   ttsMaxConcurrency,
-		TTSQueueDepth:       ttsQueueDepth,
-		TTSSentenceMaxChars: ttsSentenceMaxChars,
-		TTSRequestTimeout:   ttsRequestTimeout,
-		TTSWriteIdleTimeout: ttsWriteIdleTimeout,
-		TTSMaxBodyBytes:     ttsMaxBodyBytes,
-		ASREndpointRule1:    time.Duration(asrRule1) * time.Millisecond,
-		ASREndpointRule2:    time.Duration(asrRule2) * time.Millisecond,
-		ASREndpointRule3:    time.Duration(asrRule3) * time.Second,
-		ModelThreads:        modelThreads,
-		LogLevel:            logLevel,
+		Host:                      stringEnv(env, "SPEECH_HOST", "0.0.0.0"),
+		Port:                      port,
+		PublicOrigin:              publicOrigin,
+		AuthServiceURL:            authServiceURL,
+		AuthJWKSURL:               authJWKSURL,
+		AuthAudience:              authAudience,
+		APIToken:                  strings.TrimSpace(apiToken),
+		DatabaseURL:               databaseURL,
+		DatabaseMaxOpenConns:      dbMaxOpen,
+		DatabaseMaxIdleConns:      dbMaxIdle,
+		DatabaseLockMaxConns:      dbLockMax,
+		DatabaseConnMaxLifetime:   dbMaxLifetime,
+		DatabaseConnMaxIdleTime:   dbMaxIdleTime,
+		DatabaseHealthCheckPeriod: dbHealthPeriod,
+		ASRModelDir:               filepath.Clean(stringEnv(env, "SPEECH_ASR_MODEL_DIR", "/app/models/asr")),
+		TTSModelDir:               filepath.Clean(stringEnv(env, "SPEECH_TTS_MODEL_DIR", "/app/models/tts")),
+		TTSVoiceID:                stringEnv(env, "SPEECH_TTS_VOICE_ID", "en_US-ljspeech-medium"),
+		TTSThreads:                ttsThreads,
+		TTSMaxConcurrency:         ttsMaxConcurrency,
+		TTSQueueDepth:             ttsQueueDepth,
+		TTSSentenceMaxChars:       ttsSentenceMaxChars,
+		TTSRequestTimeout:         ttsRequestTimeout,
+		TTSWriteIdleTimeout:       ttsWriteIdleTimeout,
+		TTSMaxBodyBytes:           ttsMaxBodyBytes,
+		ASREndpointRule1:          time.Duration(asrRule1) * time.Millisecond,
+		ASREndpointRule2:          time.Duration(asrRule2) * time.Millisecond,
+		ASREndpointRule3:          time.Duration(asrRule3) * time.Second,
+		ModelThreads:              modelThreads,
+		LogLevel:                  logLevel,
 		SettingsSeeds: map[string]string{
 			"interrupt_confirm_timeout_ms":        trimmedEnv(env, "SPEECH_INTERRUPT_CONFIRM_TIMEOUT_MS"),
 			"interrupt_confirm_window_ms":         trimmedEnv(env, "SPEECH_INTERRUPT_CONFIRM_WINDOW_MS"),

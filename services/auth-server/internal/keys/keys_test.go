@@ -14,9 +14,18 @@ import (
 	"time"
 )
 
-func openTest(t *testing.T) (*Manager, string) {
+func keyTestDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func openTest(t *testing.T) (*Manager, string) {
+	t.Helper()
+	dir := keyTestDir(t)
 	manager, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +199,7 @@ func TestRotateKeepsOldKeyVerifiable(t *testing.T) {
 
 func TestOpenAcceptsFileStateMatrix(t *testing.T) {
 	t.Run("retired and expired retiring files are optional", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := keyTestDir(t)
 		now := time.Now().Unix()
 		kidActive, keyActive := testKID(t)
 		kidRetiring, keyRetiring := testKID(t)
@@ -238,7 +247,7 @@ func TestOpenAcceptsFileStateMatrix(t *testing.T) {
 	})
 
 	t.Run("optional files present are mode-checked but not trusted", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := keyTestDir(t)
 		now := time.Now().Unix()
 		kidActive, keyActive := testKID(t)
 		kidExpired, _ := testKID(t)
@@ -364,7 +373,7 @@ func TestOpenRejectsMetadataMatrix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := keyTestDir(t)
 			writeTestKey(t, dir, kidA, keyA)
 			meta := base()
 			tc.mutate(&meta)
@@ -390,7 +399,7 @@ func TestOpenRejectsMetadataMatrix(t *testing.T) {
 		}
 		for name, bad := range badKIDs {
 			t.Run(name, func(t *testing.T) {
-				dir := t.TempDir()
+				dir := keyTestDir(t)
 				writeTestKey(t, dir, kidA, keyA)
 				meta := base()
 				meta.ActiveKID = bad
@@ -615,7 +624,7 @@ func TestOpenRejectsFileStateMatrix(t *testing.T) {
 	})
 
 	t.Run("unexpired retiring key required", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := keyTestDir(t)
 		now := time.Now().Unix()
 		kidActive, keyActive := testKID(t)
 		kidRetiring, _ := testKID(t)
@@ -642,7 +651,7 @@ func TestOpenRejectsFileStateMatrix(t *testing.T) {
 	})
 
 	t.Run("optional retired file still validates permissions", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := keyTestDir(t)
 		now := time.Now().Unix()
 		kidActive, keyActive := testKID(t)
 		kidRetired, _ := testKID(t)
@@ -686,7 +695,7 @@ func TestOpenRejectsFileStateMatrix(t *testing.T) {
 	})
 
 	t.Run("key file without metadata", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := keyTestDir(t)
 		if err := os.WriteFile(filepath.Join(dir, "orphan.pem"), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -696,7 +705,7 @@ func TestOpenRejectsFileStateMatrix(t *testing.T) {
 	})
 
 	t.Run("temp file without metadata", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := keyTestDir(t)
 		if err := os.WriteFile(filepath.Join(dir, "partial.tmp"), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -802,7 +811,7 @@ func TestEmergencyRotationEvictsAndCleansFiles(t *testing.T) {
 }
 
 func TestEmergencyCleanupIncludesPreviouslyRetiredLeftovers(t *testing.T) {
-	dir := t.TempDir()
+	dir := keyTestDir(t)
 	now := time.Now().Unix()
 	kidActive, keyActive := testKID(t)
 	kidRetired, keyRetired := testKID(t)

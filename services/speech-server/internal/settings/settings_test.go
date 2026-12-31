@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/phrases"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/testdb"
 )
 
 func testConfig(t *testing.T, overrides map[string]string) config.Config {
@@ -31,7 +32,7 @@ func testConfig(t *testing.T, overrides map[string]string) config.Config {
 
 func openDB(t *testing.T) *store.Store {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "speech.db"))
+	db, err := store.Open(context.Background(), store.Options{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

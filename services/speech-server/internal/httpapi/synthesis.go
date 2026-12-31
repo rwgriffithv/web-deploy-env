@@ -105,24 +105,32 @@ func (s *Server) synthesize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	effectiveMax := grant.MaxRequests
-	if live := s.settings.Int("tts_max_requests"); live < effectiveMax {
-		effectiveMax = live
+	charged, chargeErr := s.store.ChargeSynthesis(r.Context(), grant.JTI, grant.Subject, grant.MaxRequests, expiresAt)
+	if chargeErr != nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "database_unavailable"})
+		return
 	}
-	code, resetAt := s.synthesisGate.charge(
-		grant.JTI, grant.Subject, effectiveMax,
-		s.settings.Int("tts_requests_per_minute_per_subject"),
-		expiresAt, now, s.settings.Int("rate_limit_max_entries"),
-	)
-	switch code {
+	switch charged.Code {
 	case "rate_limited":
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(now, resetAt)))
-		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: code})
+		retry := charged.RetryAfterSeconds
+		if retry < 1 {
+			retry = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: charged.Code})
 		return
 	case "tts_request_limit":
-		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: code})
+		s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: charged.Code})
+		return
+	case "expired":
+		s.writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "unauthorized"})
+		return
+	case "":
+	default:
+		s.writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "database_unavailable"})
 		return
 	}
+	_ = now
 
 	timeout := s.cfg.TTSRequestTimeout
 	if timeout <= 0 {

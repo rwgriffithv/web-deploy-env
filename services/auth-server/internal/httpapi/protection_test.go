@@ -3,22 +3,22 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/settings"
+	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/store"
 )
 
-func TestRateLimitedRoundsRetryAfterUp(t *testing.T) {
+func TestRateLimitedWritesRetryAfter(t *testing.T) {
 	server := &Server{}
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest("POST", "/auth/api/v1/sessions", nil)
-	resetAt := time.Now().Add(5*time.Second + 500*time.Millisecond)
-	server.writeError(recorder, request, server.rateLimited(resetAt))
+	server.writeError(recorder, request, server.rateLimited(store.RateLimitResult{
+		Allowed: false, ResetAt: time.Now().Add(5 * time.Second), RetryAfter: 6,
+	}))
 	if recorder.Code != 429 {
 		t.Fatalf("status = %d, want 429", recorder.Code)
 	}
@@ -28,13 +28,8 @@ func TestRateLimitedRoundsRetryAfterUp(t *testing.T) {
 	if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
-	got := recorder.Header().Get("Retry-After")
-	value, err := strconv.Atoi(got)
-	if err != nil {
-		t.Fatalf("Retry-After = %q, want an integer", got)
-	}
-	if value != 6 {
-		t.Fatalf("Retry-After = %d, want 6 (ceil with a 500ms margin)", value)
+	if got := recorder.Header().Get("Retry-After"); got != "6" {
+		t.Fatalf("Retry-After = %q, want 6", got)
 	}
 	if server.metrics.rateLimited.Load() != 1 {
 		t.Fatalf("rateLimited counter = %d, want 1", server.metrics.rateLimited.Load())
@@ -57,7 +52,6 @@ func TestWriteErrorOmitsRetryAfterForNonCapacityErrors(t *testing.T) {
 func TestRateLimitMaxEntriesSettingIsLive(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
-
 	raw := func(value int) json.RawMessage {
 		encoded, err := json.Marshal(value)
 		if err != nil {
@@ -65,36 +59,23 @@ func TestRateLimitMaxEntriesSettingIsLive(t *testing.T) {
 		}
 		return encoded
 	}
-	if _, err := env.server.settings.Update(ctx, settings.Patch{
-		"rate_limit_max_entries": raw(100),
-	}); err != nil {
+	if _, err := env.server.settings.Update(ctx, settings.Patch{"rate_limit_max_entries": raw(100)}); err != nil {
 		t.Fatal(err)
 	}
-
 	now := time.Now()
-	for i := 0; i < 100; i++ {
-		key := fmt.Sprintf("key-%d", i)
-		if result := env.server.hit(key, 1, time.Minute, now); !result.Allowed {
-			t.Fatalf("initial hit %q rejected: %+v", key, result)
-		}
+	key := "key-live"
+	result, err := env.server.hit(ctx, key, "login_rate_limit_per_ip", 1, time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
 	}
-	const current = "key-100"
-	if result := env.server.hit(current, 1, time.Minute, now); !result.Allowed {
-		t.Fatalf("new key rejected: %+v", result)
+	if !result.Allowed {
+		t.Fatalf("first hit rejected: %+v", result)
 	}
-	if result := env.server.hit(current, 1, time.Minute, now); result.Allowed {
-		t.Fatalf("current key was evicted and reset: %+v", result)
+	result, err = env.server.hit(ctx, key, "login_rate_limit_per_ip", 1, time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	evicted := false
-	for i := 0; i < 100; i++ {
-		key := fmt.Sprintf("key-%d", i)
-		if env.server.hit(key, 1, time.Minute, now).Allowed {
-			evicted = true
-			break
-		}
-	}
-	if !evicted {
-		t.Fatal("no old bucket was evicted; live max-entries setting was not applied")
+	if result.Allowed {
+		t.Fatalf("second hit should be rate limited: %+v", result)
 	}
 }

@@ -3,10 +3,11 @@ package settings
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/testdb"
 )
 
 func raw(value string) json.RawMessage {
@@ -15,7 +16,7 @@ func raw(value string) json.RawMessage {
 
 func makeStore(t *testing.T) (*store.Store, *Store) {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "auth.db"))
+	db, err := store.Open(context.Background(), store.Options{DSN: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +29,7 @@ func makeStore(t *testing.T) (*store.Store, *Store) {
 }
 
 func TestSeedsFirstBootOnly(t *testing.T) {
-	db, err := store.Open(filepath.Join(t.TempDir(), "auth.db"))
+	db, err := store.Open(context.Background(), store.Options{DSN: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +97,7 @@ func TestInvalidSeedsFailStartup(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			db, err := store.Open(filepath.Join(t.TempDir(), "auth.db"))
+			db, err := store.Open(context.Background(), store.Options{DSN: testdb.DSN(t)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -113,7 +114,7 @@ func TestInvalidSeedsFailStartup(t *testing.T) {
 }
 
 func TestInvalidStoredSettingFails(t *testing.T) {
-	db, err := store.Open(filepath.Join(t.TempDir(), "auth.db"))
+	db, err := store.Open(context.Background(), store.Options{DSN: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +122,7 @@ func TestInvalidStoredSettingFails(t *testing.T) {
 
 	if err := db.SetSettings(context.Background(), map[string]string{
 		"access_ttl_seconds": "not-a-number",
-	}, 1); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := New(context.Background(), db, nil); err == nil {

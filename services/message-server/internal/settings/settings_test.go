@@ -4,17 +4,18 @@ import (
 	"context"
 	"errors"
 	"math"
-	"path/filepath"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/testdb"
 )
 
 func openStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open(filepath.Join(t.TempDir(), "message.db"))
+	s, err := store.Open(context.Background(), store.Options{DatabaseURL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -15,6 +15,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/transcode"
+
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/testdb"
 )
 
 type fakeEngine struct {
@@ -142,11 +144,11 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	fileStorage := storage.New(filepath.Join(dir, "media"))
+	fileStorage := storage.New(filepath.Join(dir, "media", "data"), filepath.Join(dir, "media", "tmp"))
 	if err := fileStorage.Init(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(filepath.Join(dir, "media.db"))
+	db, err := store.Open(context.Background(), store.DBConfig{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

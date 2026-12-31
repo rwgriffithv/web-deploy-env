@@ -1,16 +1,28 @@
-// Package settings owns the runtime policy stored in SQLite. Environment
-// values only seed the first boot; afterwards the database is authoritative.
+// Package settings owns the auth service's runtime policy stored in
+// PostgreSQL. Environment values seed the first boot only; afterwards the
+// database is authoritative. Replicas keep an immutable snapshot and use
+// LISTEN/NOTIFY invalidation plus a 60 s content-digest fallback resync.
 package settings
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"math"
+	"math/rand/v2"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/store"
@@ -63,75 +75,165 @@ func definition(key string) (Definition, bool) {
 	return Definition{}, false
 }
 
-type Store struct {
-	mu     sync.RWMutex
-	db     *store.Store
-	values map[string]int
+type snapshot struct {
+	version int64
+	digest  string
+	values  map[string]int
 }
 
-// New seeds absent rows from `seeds` (raw env values) and loads the stored
-// values. A row that already exists is never rewritten. Invalid seeds or
-// stored values fail startup instead of silently falling back or clamping.
+// Options tunes listener and fallback timing; zero values use the production
+// defaults.
+type Options struct {
+	Logger           *slog.Logger
+	FallbackInterval time.Duration
+	ListenerBackoff  time.Duration
+}
+
+const (
+	defaultFallbackInterval = 60 * time.Second
+	defaultListenerBackoff  = 250 * time.Millisecond
+	maxListenerBackoff      = 5 * time.Second
+)
+
+type Store struct {
+	db   *store.Store
+	opts Options
+
+	current atomicPointer
+
+	listenerMu     sync.Mutex
+	listenerCancel context.CancelFunc
+	listenerWG     sync.WaitGroup
+	kick           chan struct{}
+	fetchCh        chan struct{}
+	closeOnce      sync.Once
+	runCtx         context.Context
+	cancel         context.CancelFunc
+}
+
+// atomicPointer stores an immutable *snapshot.
+type atomicPointer struct {
+	mu  sync.RWMutex
+	cur *snapshot
+}
+
+func (a *atomicPointer) Load() *snapshot {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cur
+}
+
+func (a *atomicPointer) Store(v *snapshot) {
+	a.mu.Lock()
+	a.cur = v
+	a.mu.Unlock()
+}
+
+// New initializes schema if needed, seeds absent rows from raw env values, and
+// loads the committed snapshot. The settings listener/fallback loops start
+// immediately.
 func New(ctx context.Context, db *store.Store, seeds map[string]string) (*Store, error) {
-	values := make(map[string]int, len(definitions))
-	missing := make(map[string]string, len(definitions))
+	return NewWithOptions(ctx, db, seeds, Options{})
+}
+
+func NewWithOptions(ctx context.Context, db *store.Store, seeds map[string]string, opts Options) (*Store, error) {
+	if db == nil {
+		return nil, errors.New("settings store is required")
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if opts.FallbackInterval <= 0 {
+		opts.FallbackInterval = defaultFallbackInterval
+	}
+	if opts.ListenerBackoff <= 0 {
+		opts.ListenerBackoff = defaultListenerBackoff
+	}
+	if err := db.Startup(ctx, nil); err != nil {
+		return nil, err
+	}
+	// Validate seeds and insert only absent keys under the version lock.
+	seedUpdates := map[string]string{}
 	for _, def := range definitions {
-		existing, err := db.GetSetting(ctx, def.Key)
-		if err != nil {
-			return nil, err
-		}
-		if existing != nil {
-			value, err := parseStored(def, *existing)
-			if err != nil {
-				return nil, err
-			}
-			values[def.Key] = value
-			continue
-		}
+		raw := strings.TrimSpace(seeds[def.Key])
 		value := def.Default
-		if raw, ok := seeds[def.Key]; ok && raw != "" {
-			parsed, err := parseSeed(def, raw)
-			if err != nil {
-				return nil, err
+		if raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil || parsed < def.Min || parsed > def.Max {
+				return nil, fmt.Errorf("invalid seed for %s: must be an integer within %d-%d", def.Key, def.Min, def.Max)
 			}
 			value = parsed
 		}
-		values[def.Key] = value
-		missing[def.Key] = strconv.Itoa(value)
+		seedUpdates[def.Key] = strconv.Itoa(value)
+	}
+	if _, _, err := db.UpdateSettings(ctx, func(current map[string]string) (map[string]string, error) {
+		updates := map[string]string{}
+		for _, def := range definitions {
+			value, ok := current[def.Key]
+			if !ok {
+				updates[def.Key] = seedUpdates[def.Key]
+				continue
+			}
+			if _, err := parseStored(def, value); err != nil {
+				return nil, err
+			}
+		}
+		return updates, nil
+	}); err != nil {
+		return nil, err
+	}
+	version, raw, err := db.LoadSettingsSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	values, err := parseSnapshot(raw)
+	if err != nil {
+		return nil, err
 	}
 	if err := validateValues(values); err != nil {
 		return nil, err
 	}
-	if len(missing) > 0 {
-		if err := db.SetSettings(ctx, missing, time.Now().Unix()); err != nil {
-			return nil, err
-		}
+	runCtx, cancel := context.WithCancel(ctx)
+	s := &Store{
+		db:      db,
+		opts:    opts,
+		kick:    make(chan struct{}, 1),
+		fetchCh: make(chan struct{}, 1),
+		runCtx:  runCtx,
+		cancel:  cancel,
 	}
-	return &Store{db: db, values: values}, nil
-}
-
-func parseSeed(def Definition, raw string) (int, error) {
-	value, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0, errors.New("invalid seed for " + def.Key + ": must be an integer")
-	}
-	if value < def.Min || value > def.Max {
-		return 0, errors.New("invalid seed for " + def.Key + ": must be within " +
-			strconv.Itoa(def.Min) + "-" + strconv.Itoa(def.Max))
-	}
-	return value, nil
+	s.current.Store(&snapshot{version: version, digest: digestRaw(raw), values: values})
+	s.listenerWG.Add(2)
+	go s.listenerLoop()
+	go s.fallbackLoop()
+	return s, nil
 }
 
 func parseStored(def Definition, raw string) (int, error) {
 	value, err := strconv.Atoi(raw)
 	if err != nil {
-		return 0, errors.New("stored setting " + def.Key + " is not an integer")
+		return 0, fmt.Errorf("stored setting %s is not an integer", def.Key)
 	}
 	if value < def.Min || value > def.Max {
-		return 0, errors.New("stored setting " + def.Key + " is outside " +
-			strconv.Itoa(def.Min) + "-" + strconv.Itoa(def.Max))
+		return 0, fmt.Errorf("stored setting %s is outside %d-%d", def.Key, def.Min, def.Max)
 	}
 	return value, nil
+}
+
+func parseSnapshot(raw map[string]string) (map[string]int, error) {
+	values := make(map[string]int, len(definitions))
+	for _, def := range definitions {
+		stored, ok := raw[def.Key]
+		if !ok {
+			return nil, fmt.Errorf("stored setting %s is missing", def.Key)
+		}
+		value, err := parseStored(def, stored)
+		if err != nil {
+			return nil, err
+		}
+		values[def.Key] = value
+	}
+	return values, nil
 }
 
 func validateValues(values map[string]int) error {
@@ -147,10 +249,34 @@ func validateValues(values map[string]int) error {
 	return nil
 }
 
+func digestRaw(raw map[string]string) string {
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, key := range keys {
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(raw[key])
+		b.WriteByte('\n')
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// Close stops the listener/fallback goroutines.
+func (s *Store) Close() {
+	s.closeOnce.Do(func() {
+		s.cancel()
+		s.listenerWG.Wait()
+	})
+}
+
 func (s *Store) Get(key string) int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	value, ok := s.values[key]
+	snap := s.current.Load()
+	value, ok := snap.values[key]
 	if !ok {
 		panic("unknown setting: " + key)
 	}
@@ -158,21 +284,19 @@ func (s *Store) Get(key string) int {
 }
 
 func (s *Store) All() map[string]int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	copyValues := make(map[string]int, len(s.values))
-	for key, value := range s.values {
-		copyValues[key] = value
+	snap := s.current.Load()
+	out := make(map[string]int, len(snap.values))
+	for key, value := range snap.values {
+		out[key] = value
 	}
-	return copyValues
+	return out
 }
 
 func (s *Store) Definitions() []Definition {
 	return append([]Definition(nil), definitions...)
 }
 
-// Maximum returns the largest value the settings table permits for key. It is
-// used where a conservative bound must outlive a later downward setting change.
+// Maximum returns the largest value the settings table permits for key.
 func Maximum(key string) int {
 	def, ok := definition(key)
 	if !ok {
@@ -181,16 +305,14 @@ func Maximum(key string) int {
 	return def.Max
 }
 
-// Patch is a dynamic settings update: setting names mapped to their raw JSON
-// values. Update validates every key against the definition table.
 type Patch map[string]json.RawMessage
 
 func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error) {
-	type update struct {
+	type change struct {
 		key   string
 		value int
 	}
-	updates := []update{}
+	changes := make([]change, 0, len(patch))
 	for key, raw := range patch {
 		def, ok := definition(key)
 		if !ok {
@@ -201,36 +323,159 @@ func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error)
 			number < float64(def.Min) || number > float64(def.Max) {
 			return nil, apierr.New(400, "invalid_setting: "+key+" ("+strconv.Itoa(def.Min)+"-"+strconv.Itoa(def.Max)+")")
 		}
-		updates = append(updates, update{key: key, value: int(number)})
+		changes = append(changes, change{key: key, value: int(number)})
 	}
-	if len(updates) == 0 {
+	if len(changes) == 0 {
 		return nil, apierr.New(400, "no_settings_provided")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next := make(map[string]int, len(s.values))
-	for key, value := range s.values {
-		next[key] = value
-	}
-	for _, item := range updates {
-		next[item.key] = item.value
-	}
-	if err := validateValues(next); err != nil {
-		return nil, apierr.New(400, err.Error())
-	}
-	values := make(map[string]string, len(updates))
-	for _, item := range updates {
-		values[item.key] = strconv.Itoa(item.value)
-	}
-	if err := s.db.SetSettings(ctx, values, time.Now().Unix()); err != nil {
+	_, fresh, err := s.db.UpdateSettings(ctx, func(current map[string]string) (map[string]string, error) {
+		values := make(map[string]int, len(definitions))
+		for _, def := range definitions {
+			if raw, ok := current[def.Key]; ok {
+				parsed, err := parseStored(def, raw)
+				if err != nil {
+					return nil, err
+				}
+				values[def.Key] = parsed
+			}
+		}
+		for _, item := range changes {
+			values[item.key] = item.value
+		}
+		if err := validateValues(values); err != nil {
+			return nil, apierr.New(400, err.Error())
+		}
+		updates := make(map[string]string, len(changes))
+		for _, item := range changes {
+			updates[item.key] = strconv.Itoa(item.value)
+		}
+		return updates, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	s.values = next
-	copyValues := make(map[string]int, len(s.values))
-	for key, value := range s.values {
-		copyValues[key] = value
+	values, err := parseSnapshot(fresh)
+	if err != nil {
+		return nil, err
 	}
-	return copyValues, nil
+	s.swap(fresh, values)
+	out := make(map[string]int, len(values))
+	for key, value := range values {
+		out[key] = value
+	}
+	return out, nil
+}
+
+func (s *Store) swap(raw map[string]string, values map[string]int) {
+	digest := digestRaw(raw)
+	if cur := s.current.Load(); cur != nil && cur.digest == digest {
+		return
+	}
+	s.current.Store(&snapshot{digest: digest, values: values})
+}
+
+func (s *Store) reload(ctx context.Context) error {
+	ver, raw, err := s.db.LoadSettingsSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	values, err := parseSnapshot(raw)
+	if err != nil {
+		return err
+	}
+	if err := validateValues(values); err != nil {
+		return err
+	}
+	s.current.Store(&snapshot{version: ver, digest: digestRaw(raw), values: values})
+	return nil
+}
+
+func (s *Store) listenerLoop() {
+	defer s.listenerWG.Done()
+	for {
+		if s.runCtx.Err() != nil {
+			return
+		}
+		conn, err := s.db.ConnectListener(s.runCtx)
+		if err != nil {
+			if !sleepCtx(s.runCtx, s.opts.ListenerBackoff) {
+				return
+			}
+			continue
+		}
+		if _, err := conn.Exec(s.runCtx, "LISTEN settings_changed"); err != nil {
+			_ = conn.Close(context.Background())
+			if !sleepCtx(s.runCtx, s.opts.ListenerBackoff) {
+				return
+			}
+			continue
+		}
+		if err := s.reload(s.runCtx); err != nil {
+			_ = conn.Close(context.Background())
+			if !sleepCtx(s.runCtx, s.opts.ListenerBackoff) {
+				return
+			}
+			continue
+		}
+		for s.runCtx.Err() == nil {
+			notifCtx, cancel := context.WithTimeout(s.runCtx, 30*time.Second)
+			_, err := conn.WaitForNotification(notifCtx)
+			cancel()
+			if err == nil {
+				select {
+				case s.fetchCh <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			if notifCtx.Err() != nil && s.runCtx.Err() == nil {
+				continue
+			}
+			break
+		}
+		_ = conn.Close(context.Background())
+		if !sleepCtx(s.runCtx, s.opts.ListenerBackoff) {
+			return
+		}
+	}
+}
+
+func (s *Store) fallbackLoop() {
+	defer s.listenerWG.Done()
+	ticker := time.NewTicker(s.opts.FallbackInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.runCtx.Done():
+			return
+		case <-s.fetchCh:
+			if err := s.reload(s.runCtx); err != nil {
+				s.opts.Logger.Warn("settings reload failed", "err", err)
+			}
+		case <-ticker.C:
+			jitter := time.Duration(rand.Int64N(int64(5 * time.Second)))
+			if !sleepCtx(s.runCtx, jitter) {
+				return
+			}
+			if err := s.reload(s.runCtx); err != nil {
+				s.opts.Logger.Warn("settings fallback resync failed", "err", err)
+			}
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func toFloat(raw json.RawMessage) (float64, bool) {
@@ -245,3 +490,6 @@ func toFloat(raw json.RawMessage) (float64, bool) {
 	parsed, err := strconv.ParseFloat(number.String(), 64)
 	return parsed, err == nil
 }
+
+// Keep pgx import if listener code is trimmed by build tags.
+var _ = pgx.ErrNoRows

@@ -2,7 +2,6 @@ package session
 
 import (
 	"context"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -14,17 +13,20 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/protocol"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/testdb"
 )
 
 // testSettings builds a real settings store in a temporary SQLite database.
 func testSettings(t *testing.T, overrides map[string]string) *settings.Store {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "speech.db"))
+	dsn := testdb.DSN(t)
+	db, err := store.Open(context.Background(), store.Options{URL: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	values := map[string]string{"PUBLIC_ORIGIN": "https://example.test"}
+	values := map[string]string{"PUBLIC_ORIGIN": "https://example.test", "DATABASE_URL": dsn}
 	for key, value := range overrides {
 		values[key] = value
 	}

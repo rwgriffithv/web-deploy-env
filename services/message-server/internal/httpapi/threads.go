@@ -112,7 +112,7 @@ func (s *Server) createThreads(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.acquireGroupSend(grant.Principal); err != nil {
+	if err := s.acquireGroupSend(r.Context(), grant.Principal); err != nil {
 		return err
 	}
 	result, err := s.db.CreateThread(r.Context(), store.CreateThreadInput{
@@ -152,7 +152,7 @@ func (s *Server) threadItem(w http.ResponseWriter, r *http.Request) error {
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
-	if err := s.acquire("read", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 		return err
 	}
 	thread, err := s.db.GetThread(r.Context(), grant.SourceApp, id, grant.AuthSub, grant.GroupScope)
@@ -213,7 +213,7 @@ func (s *Server) listThreadMessages(w http.ResponseWriter, r *http.Request, id s
 			return err
 		}
 	}
-	if err := s.acquire("read", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 		return err
 	}
 	rows, next, err := s.db.ListThreadMessages(r.Context(), grant.SourceApp, id,
@@ -276,7 +276,7 @@ func (s *Server) sendThreadMessage(w http.ResponseWriter, r *http.Request, id st
 	if err != nil {
 		return err
 	}
-	if err := s.acquireGroupSend(grant.Principal); err != nil {
+	if err := s.acquireGroupSend(r.Context(), grant.Principal); err != nil {
 		return err
 	}
 	result, err := s.db.SendThreadMessage(r.Context(), store.ThreadMessageInput{
@@ -329,7 +329,7 @@ func (s *Server) threadParticipants(w http.ResponseWriter, r *http.Request) erro
 		}
 		cursorAuthSub = &value
 	}
-	if err := s.acquire("read", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 		return err
 	}
 	items, next, err := s.db.ListThreadParticipants(r.Context(), grant.SourceApp, id,

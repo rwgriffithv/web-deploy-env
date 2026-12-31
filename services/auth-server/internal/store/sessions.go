@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 type SessionRecord struct {
@@ -19,6 +20,8 @@ type SessionRecord struct {
 	ClientID          string
 	UserAgent         *string
 	ClientIP          *string
+	// ServerNow is PostgreSQL now() captured in the same statement.
+	ServerNow int64 `json:"-"`
 }
 
 // SessionSummary is the wire shape for session lists. Human-facing timestamps
@@ -38,37 +41,43 @@ type SessionSummary struct {
 }
 
 type NewSession struct {
-	ID                string
-	Sub               string
-	TokenHash         string `json:"-"`
-	CreatedAt         int64
-	LastSeenAt        int64
-	IdleExpiresAt     int64
-	AbsoluteExpiresAt int64
-	ClientID          string
-	UserAgent         *string
-	ClientIP          *string
+	ID                 string
+	Sub                string
+	TokenHash          string `json:"-"`
+	IdleTTLSeconds     int64
+	AbsoluteTTLSeconds int64
+	ClientID           string
+	UserAgent          *string
+	ClientIP           *string
 }
 
 func scanSession(row rowScanner) (*SessionRecord, error) {
 	var (
 		s       SessionRecord
-		revoked sql.NullInt64
+		created time.Time
+		last    time.Time
+		idle    time.Time
+		abs     time.Time
+		revoked sql.NullTime
 		reason  sql.NullString
 		agent   sql.NullString
 		ip      sql.NullString
 	)
 	if err := row.Scan(
-		&s.ID, &s.Sub, &s.TokenHash, &s.CreatedAt, &s.LastSeenAt,
-		&s.IdleExpiresAt, &s.AbsoluteExpiresAt, &revoked, &reason,
-		&s.ClientID, &agent, &ip,
+		&s.ID, &s.Sub, &s.TokenHash, &created, &last,
+		&idle, &abs, &revoked, &reason,
+		&s.ClientID, &agent, &ip, &s.ServerNow,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	s.RevokedAt = nullableInt(revoked)
+	s.CreatedAt = created.Unix()
+	s.LastSeenAt = last.Unix()
+	s.IdleExpiresAt = idle.Unix()
+	s.AbsoluteExpiresAt = abs.Unix()
+	s.RevokedAt = nullableTimeEpoch(revoked)
 	s.RevokeReason = nullableString(reason)
 	s.UserAgent = nullableString(agent)
 	s.ClientIP = nullableString(ip)
@@ -79,56 +88,69 @@ const sessionColumns = `id, sub, token_hash, created_at, last_seen_at,
 	idle_expires_at, absolute_expires_at, revoked_at, revoke_reason,
 	client_id, user_agent, client_ip`
 
-func (s *Store) CreateSession(ctx context.Context, row NewSession) error {
+const sessionSelectColumns = sessionColumns + `, EXTRACT(EPOCH FROM now())::bigint`
+
+func (s *Store) CreateSession(ctx context.Context, row NewSession) (*SessionRecord, error) {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO sessions (
 		   id, sub, token_hash, created_at, last_seen_at,
 		   idle_expires_at, absolute_expires_at, client_id, user_agent, client_ip
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		row.ID, row.Sub, row.TokenHash, row.CreatedAt, row.LastSeenAt,
-		row.IdleExpiresAt, row.AbsoluteExpiresAt, row.ClientID, row.UserAgent, row.ClientIP,
+		 )
+		 SELECT $1, $2, $3, base, base,
+		   LEAST(base + make_interval(secs => $4::bigint), base + make_interval(secs => $5::bigint)),
+		   base + make_interval(secs => $5::bigint), $6, $7, $8
+		 FROM (SELECT date_trunc('second', now()) AS base) times`,
+		row.ID, row.Sub, row.TokenHash, row.IdleTTLSeconds, row.AbsoluteTTLSeconds,
+		row.ClientID, row.UserAgent, row.ClientIP,
 	)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return s.GetSessionByID(ctx, row.ID)
 }
 
 func (s *Store) GetSessionByTokenHash(ctx context.Context, tokenHash string) (*SessionRecord, error) {
 	return scanSession(s.db.QueryRowContext(ctx,
-		`SELECT `+sessionColumns+` FROM sessions WHERE token_hash = ?`, tokenHash,
+		`SELECT `+sessionSelectColumns+` FROM sessions WHERE token_hash = $1`, tokenHash,
 	))
 }
 
 func (s *Store) GetSessionByID(ctx context.Context, id string) (*SessionRecord, error) {
 	return scanSession(s.db.QueryRowContext(ctx,
-		`SELECT `+sessionColumns+` FROM sessions WHERE id = ?`, id,
+		`SELECT `+sessionSelectColumns+` FROM sessions WHERE id = $1`, id,
 	))
 }
 
-// TouchSession extends the idle expiry at most once per interval and never
-// beyond the absolute expiry.
-func (s *Store) TouchSession(ctx context.Context, id string, now, idleTTL, touchInterval int64) error {
+// TouchSession extends the idle expiry at most once per interval using
+// PostgreSQL time and never beyond the absolute expiry.
+func (s *Store) TouchSession(ctx context.Context, id string, idleTTL, touchInterval int64) (*SessionRecord, error) {
 	if touchInterval <= 0 {
-		return nil
+		return nil, nil
 	}
-	_, err := s.db.ExecContext(ctx,
+	record, err := scanSession(s.db.QueryRowContext(ctx,
 		`UPDATE sessions
-		 SET last_seen_at = ?, idle_expires_at = MIN(?, absolute_expires_at)
-		 WHERE id = ? AND revoked_at IS NULL
-		   AND absolute_expires_at > ? AND idle_expires_at > ?
-		   AND last_seen_at <= ?`,
-		now, now+idleTTL, id, now, now, now-touchInterval,
-	)
-	return err
+		 SET last_seen_at = now(),
+		     idle_expires_at = LEAST(now() + make_interval(secs => $2::bigint), absolute_expires_at)
+		 WHERE id = $1 AND revoked_at IS NULL
+		   AND absolute_expires_at > now() AND idle_expires_at > now()
+		   AND last_seen_at <= now() - make_interval(secs => $3::bigint)
+		 RETURNING `+sessionSelectColumns,
+		id, idleTTL, touchInterval,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return record, err
 }
 
-func (s *Store) ListSessions(ctx context.Context, sub string, now int64, includeRevoked bool, limit, offset int) ([]SessionSummary, error) {
-	query := `SELECT ` + sessionColumns + ` FROM sessions WHERE sub = ?`
+func (s *Store) ListSessions(ctx context.Context, sub string, includeRevoked bool, limit, offset int) ([]SessionSummary, error) {
+	query := `SELECT ` + sessionSelectColumns + ` FROM sessions WHERE sub = $1`
 	args := []any{sub}
 	if !includeRevoked {
-		query += ` AND revoked_at IS NULL AND absolute_expires_at > ? AND idle_expires_at > ?`
-		args = append(args, now, now)
+		query += ` AND revoked_at IS NULL AND absolute_expires_at > now() AND idle_expires_at > now()`
 	}
-	query += ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
+	query += ` ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3`
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -158,15 +180,13 @@ func (s *Store) ListSessions(ctx context.Context, sub string, now int64, include
 
 // CountSessionsForUser returns the number of rows the matching list call can
 // page through.
-func (s *Store) CountSessionsForUser(ctx context.Context, sub string, now int64, includeRevoked bool) (int, error) {
-	query := `SELECT COUNT(*) FROM sessions WHERE sub = ?`
-	args := []any{sub}
+func (s *Store) CountSessionsForUser(ctx context.Context, sub string, includeRevoked bool) (int, error) {
+	query := `SELECT COUNT(*) FROM sessions WHERE sub = $1`
 	if !includeRevoked {
-		query += ` AND revoked_at IS NULL AND absolute_expires_at > ? AND idle_expires_at > ?`
-		args = append(args, now, now)
+		query += ` AND revoked_at IS NULL AND absolute_expires_at > now() AND idle_expires_at > now()`
 	}
 	var total int
-	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
+	if err := s.db.QueryRowContext(ctx, query, sub).Scan(&total); err != nil {
 		return 0, err
 	}
 	return total, nil
@@ -180,11 +200,11 @@ func timestampPointer(value *int64) *string {
 	return &formatted
 }
 
-func (s *Store) RevokeSession(ctx context.Context, sub, id, reason string, now int64) (bool, error) {
+func (s *Store) RevokeSession(ctx context.Context, sub, id, reason string) (bool, error) {
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE sessions SET revoked_at = ?, revoke_reason = ?
-		 WHERE id = ? AND sub = ? AND revoked_at IS NULL`,
-		now, reason, id, sub,
+		`UPDATE sessions SET revoked_at = now(), revoke_reason = $1
+		 WHERE id = $2 AND sub = $3 AND revoked_at IS NULL`,
+		reason, id, sub,
 	)
 	if err != nil {
 		return false, err
@@ -193,19 +213,19 @@ func (s *Store) RevokeSession(ctx context.Context, sub, id, reason string, now i
 	return changed > 0, err
 }
 
-func (s *Store) RevokeAllSessions(ctx context.Context, sub, reason string, now int64) (int64, error) {
-	return revokeAllSessions(ctx, s.db, sub, reason, now)
+func (s *Store) RevokeAllSessions(ctx context.Context, sub, reason string) (int64, error) {
+	return revokeAllSessions(ctx, s.db, sub, reason)
 }
 
 type executor interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func revokeAllSessions(ctx context.Context, db executor, sub, reason string, now int64) (int64, error) {
+func revokeAllSessions(ctx context.Context, db executor, sub, reason string) (int64, error) {
 	result, err := db.ExecContext(ctx,
-		`UPDATE sessions SET revoked_at = ?, revoke_reason = ?
-		 WHERE sub = ? AND revoked_at IS NULL`,
-		now, reason, sub,
+		`UPDATE sessions SET revoked_at = now(), revoke_reason = $1
+		 WHERE sub = $2 AND revoked_at IS NULL`,
+		reason, sub,
 	)
 	if err != nil {
 		return 0, err
@@ -213,12 +233,12 @@ func revokeAllSessions(ctx context.Context, db executor, sub, reason string, now
 	return result.RowsAffected()
 }
 
-// RevokeAllSessionsGlobal is used by emergency key rotation.
-func (s *Store) RevokeAllSessionsGlobal(ctx context.Context, reason string, now int64) (int64, error) {
+// RevokeAllSessionsGlobal revokes every active session using database time.
+func (s *Store) RevokeAllSessionsGlobal(ctx context.Context, reason string) (int64, error) {
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE sessions SET revoked_at = ?, revoke_reason = ?
+		`UPDATE sessions SET revoked_at = now(), revoke_reason = $1
 		 WHERE revoked_at IS NULL`,
-		now, reason,
+		reason,
 	)
 	if err != nil {
 		return 0, err
@@ -226,11 +246,11 @@ func (s *Store) RevokeAllSessionsGlobal(ctx context.Context, reason string, now 
 	return result.RowsAffected()
 }
 
-func (s *Store) RevokeOtherSessions(ctx context.Context, sub, currentID, reason string, now int64) (int64, error) {
+func (s *Store) RevokeOtherSessions(ctx context.Context, sub, currentID, reason string) (int64, error) {
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE sessions SET revoked_at = ?, revoke_reason = ?
-		 WHERE sub = ? AND id <> ? AND revoked_at IS NULL`,
-		now, reason, sub, currentID,
+		`UPDATE sessions SET revoked_at = now(), revoke_reason = $1
+		 WHERE sub = $2 AND id <> $3 AND revoked_at IS NULL`,
+		reason, sub, currentID,
 	)
 	if err != nil {
 		return 0, err
@@ -238,27 +258,29 @@ func (s *Store) RevokeOtherSessions(ctx context.Context, sub, currentID, reason 
 	return result.RowsAffected()
 }
 
-func (s *Store) PruneSessions(ctx context.Context, now int64) (int64, error) {
+// DeleteExpiredSessionsBatch deletes up to limit expired sessions using
+// database time and returns the deleted count.
+func (s *Store) DeleteExpiredSessionsBatch(ctx context.Context, limit int) (int64, error) {
 	result, err := s.db.ExecContext(ctx,
-		`DELETE FROM sessions
-		 WHERE absolute_expires_at <= ?
-		    OR (revoked_at IS NULL AND idle_expires_at <= ?)`,
-		now, now,
-	)
+		`DELETE FROM sessions WHERE id IN (
+		   SELECT id FROM sessions
+		   WHERE absolute_expires_at <= now()
+		      OR (revoked_at IS NULL AND idle_expires_at <= now())
+		   ORDER BY id LIMIT $1
+		 )`, limit)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
 }
 
-func (s *Store) CountSessions(ctx context.Context, now int64) (total, active int, err error) {
+func (s *Store) CountSessions(ctx context.Context) (total, active int, err error) {
 	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions").Scan(&total); err != nil {
 		return 0, 0, err
 	}
 	err = s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM sessions
-		 WHERE revoked_at IS NULL AND absolute_expires_at > ? AND idle_expires_at > ?`,
-		now, now,
+		 WHERE revoked_at IS NULL AND absolute_expires_at > now() AND idle_expires_at > now()`,
 	).Scan(&active)
 	return total, active, err
 }

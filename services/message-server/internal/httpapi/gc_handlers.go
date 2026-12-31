@@ -47,7 +47,7 @@ func (s *Server) adminGC(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	run, err := s.gc.beginOrGet(r.Context(), store.GcTriggerManual, func() error {
-		return s.acquire("gc", servicePrincipal)
+		return s.acquire(r.Context(), "gc", servicePrincipal)
 	})
 	if err != nil {
 		return err

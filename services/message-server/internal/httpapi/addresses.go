@@ -36,7 +36,7 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if r.Method == http.MethodGet {
-		if err := s.acquire("read", grant.Principal); err != nil {
+		if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 			return err
 		}
 		address, err := s.db.GetAddress(r.Context(), grant.AuthSub)
@@ -52,7 +52,7 @@ func (s *Server) addresses(w http.ResponseWriter, r *http.Request) error {
 		s.writeJSON(w, http.StatusOK, response)
 		return nil
 	}
-	if err := s.acquire("address", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "address", grant.Principal); err != nil {
 		return err
 	}
 	if r.Method == http.MethodDelete {
@@ -142,7 +142,7 @@ func (s *Server) confirmAddress(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || tokenValue == "" || len(tokenValue) > 1024 {
 		return apierr.New(400, "invalid_request")
 	}
-	if err := s.acquire("address", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "address", grant.Principal); err != nil {
 		return err
 	}
 	sum := sha256.Sum256([]byte(tokenValue))
@@ -179,7 +179,7 @@ func (s *Server) preferences(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if r.Method == http.MethodGet {
-		if err := s.acquire("read", grant.Principal); err != nil {
+		if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 			return err
 		}
 		prefs, err := s.db.GetNotificationPreferences(r.Context(), grant.AuthSub)
@@ -221,7 +221,7 @@ func (s *Server) preferences(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.acquire("address", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "address", grant.Principal); err != nil {
 		return err
 	}
 	stored, err := s.db.PutNotificationPreferences(r.Context(), grant.AuthSub, store.NotificationPreferences{

@@ -13,6 +13,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/keys"
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/testdb"
 )
 
 type deps struct {
@@ -26,7 +28,7 @@ type deps struct {
 func testDeps(t *testing.T) *deps {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := store.Open(filepath.Join(dir, "auth.db"))
+	db, err := store.Open(context.Background(), store.Options{DSN: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +44,7 @@ func testDeps(t *testing.T) *deps {
 	client, err := db.UpsertClient(context.Background(), store.UpsertClient{
 		ClientID: "app", Name: "App", Kind: "first_party", Enabled: true,
 		Audiences: []string{"app"}, Scopes: map[string][]string{"app": {"profile:read", "profile:write"}},
-	}, 1_000)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +113,7 @@ func TestSessionLifecycle(t *testing.T) {
 		t.Fatalf("expired session = %v", err)
 	}
 
-	if _, err := d.db.RevokeSession(ctx, d.user.Sub, record.ID, "logout", now.Unix()+30); err != nil {
+	if _, err := d.db.RevokeSession(ctx, d.user.Sub, record.ID, "logout"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ResolveSession(ctx, d.db, d.policy, raw, now.Add(time.Minute)); !errors.Is(err, ErrInvalidSession) {
@@ -130,13 +132,13 @@ func TestSessionHonorsAccountAndClientState(t *testing.T) {
 	}
 
 	// Banning the account invalidates the session.
-	if _, err := d.db.BanUser(ctx, d.user.Sub, now.Unix()+3_600, nil, now.Unix()); err != nil {
+	if _, err := d.db.BanUser(ctx, d.user.Sub, 3600, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ResolveSession(ctx, d.db, d.policy, raw, now.Add(time.Minute)); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("banned account = %v", err)
 	}
-	if _, err := d.db.UnbanUser(ctx, d.user.Sub, now.Unix()+10); err != nil {
+	if _, err := d.db.UnbanUser(ctx, d.user.Sub); err != nil {
 		t.Fatal(err)
 	}
 
@@ -144,7 +146,7 @@ func TestSessionHonorsAccountAndClientState(t *testing.T) {
 	disabled, err := d.db.UpsertClient(ctx, store.UpsertClient{
 		ClientID: "app", Name: "App", Kind: "first_party", Enabled: false,
 		Audiences: []string{"app"}, Scopes: map[string][]string{"app": {"profile:read"}},
-	}, now.Unix())
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +165,7 @@ func TestSessionHonorsAccountAndClientState(t *testing.T) {
 	if _, err := d.db.UpsertClient(ctx, store.UpsertClient{
 		ClientID: "app", Name: "App", Kind: "service", Enabled: true,
 		Audiences: []string{"app"}, Scopes: map[string][]string{"app": {"profile:read"}},
-	}, now.Unix()); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ResolveSession(ctx, d.db, d.policy, raw, now.Add(time.Minute)); !errors.Is(err, ErrInvalidSession) {
@@ -301,7 +303,7 @@ func TestAccountTokens(t *testing.T) {
 	} else {
 		t.Fatal("a token must not resolve for another purpose")
 	}
-	if consumed, err := d.db.ConsumeAccountToken(ctx, jti, now.Unix()); err != nil || !consumed {
+	if consumed, err := d.db.ConsumeAccountToken(ctx, jti); err != nil || !consumed {
 		t.Fatalf("consume: %v %v", consumed, err)
 	}
 	if _, _, err := ResolveAccountToken(ctx, d.db, raw, "password_reset", now); err != nil {

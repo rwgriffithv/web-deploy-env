@@ -18,6 +18,9 @@ type queryContext interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
+var referenceColumns = `r.namespace, r.ref_key, r.asset_id, r.payload::text, ` +
+	tsCol("r.created_at") + `, ` + tsCol("r.updated_at")
+
 func scanReference(row rowScanner) (*Reference, error) {
 	var ref Reference
 	var payload string
@@ -37,8 +40,8 @@ func scanReference(row rowScanner) (*Reference, error) {
 
 func getReferenceTx(ctx context.Context, tx *sql.Tx, namespace, key string) (*Reference, error) {
 	return scanReference(tx.QueryRowContext(ctx,
-		`SELECT namespace, ref_key, asset_id, payload, created_at, updated_at
-		 FROM asset_refs WHERE namespace = ? AND ref_key = ?`,
+		`SELECT `+referenceColumns+`
+		 FROM asset_refs r WHERE r.namespace = $1 AND r.ref_key = $2`,
 		namespace, key,
 	))
 }
@@ -58,7 +61,6 @@ func loadReferenceTags(
 	if len(keys) == 0 {
 		return out, nil
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")
 	args := make([]any, 0, len(keys)+1)
 	args = append(args, namespace)
 	for _, key := range keys {
@@ -68,7 +70,7 @@ func loadReferenceTags(
 		`SELECT rt.ref_key, t.id, t.name
 		 FROM reference_tags rt
 		 JOIN tags t ON t.id = rt.tag_id AND t.namespace = rt.namespace
-		 WHERE rt.namespace = ? AND rt.ref_key IN (`+placeholders+`)
+		 WHERE rt.namespace = $1 AND rt.ref_key IN (`+placeholders(2, len(keys))+`)
 		 ORDER BY rt.ref_key ASC, t.normalized_name ASC, t.id ASC`,
 		args...,
 	)
@@ -106,10 +108,10 @@ func attachReferenceTags(ctx context.Context, q queryContext, namespace string, 
 // asset is no longer live is treated as missing.
 func (s *Store) GetReference(ctx context.Context, namespace, key string) (*Reference, *MediaRow, error) {
 	ref, err := scanReference(s.db.QueryRowContext(ctx,
-		`SELECT r.namespace, r.ref_key, r.asset_id, r.payload, r.created_at, r.updated_at
+		`SELECT `+referenceColumns+`
 		 FROM asset_refs r
 		 JOIN assets a ON a.id = r.asset_id
-		 WHERE r.namespace = ? AND r.ref_key = ?
+		 WHERE r.namespace = $1 AND r.ref_key = $2
 		   AND a.unreferenced_at IS NULL
 		   AND EXISTS (SELECT 1 FROM asset_refs x WHERE x.asset_id = a.id)`,
 		namespace, key,
@@ -158,7 +160,6 @@ func validateReferenceTagIDsExistTx(
 	if len(distinct) == 0 {
 		return nil
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(distinct)), ",")
 	args := make([]any, 0, len(distinct)+1)
 	args = append(args, namespace)
 	for _, id := range distinct {
@@ -166,7 +167,7 @@ func validateReferenceTagIDsExistTx(
 	}
 	var count int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM tags WHERE namespace = ? AND id IN (`+placeholders+`)`,
+		`SELECT COUNT(*) FROM tags WHERE namespace = $1 AND id IN (`+placeholders(2, len(distinct))+`)`,
 		args...,
 	).Scan(&count); err != nil {
 		return err
@@ -200,7 +201,7 @@ func replaceReferenceTagsTx(
 	desired []string,
 ) error {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT tag_id FROM reference_tags WHERE namespace = ? AND ref_key = ?`,
+		`SELECT tag_id FROM reference_tags WHERE namespace = $1 AND ref_key = $2`,
 		namespace, key,
 	)
 	if err != nil {
@@ -242,7 +243,6 @@ func replaceReferenceTagsTx(
 		}
 	}
 	if len(toRemove) > 0 {
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(toRemove)), ",")
 		args := make([]any, 0, len(toRemove)+2)
 		args = append(args, namespace, key)
 		for _, id := range toRemove {
@@ -250,7 +250,7 @@ func replaceReferenceTagsTx(
 		}
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM reference_tags
-			 WHERE namespace = ? AND ref_key = ? AND tag_id IN (`+placeholders+`)`,
+			 WHERE namespace = $1 AND ref_key = $2 AND tag_id IN (`+placeholders(3, len(toRemove))+`)`,
 			args...,
 		); err != nil {
 			return err
@@ -258,7 +258,7 @@ func replaceReferenceTagsTx(
 	}
 	for _, id := range toAdd {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO reference_tags (namespace, ref_key, tag_id) VALUES (?, ?, ?)`,
+			`INSERT INTO reference_tags (namespace, ref_key, tag_id) VALUES ($1, $2, $3)`,
 			namespace, key, id,
 		); err != nil {
 			return err
@@ -269,8 +269,6 @@ func replaceReferenceTagsTx(
 
 // ReplaceReferenceTags replaces one existing reference's tag set atomically
 // without changing the reference, asset, payload, or liveness timestamps.
-// Tag ids are validated/deduped and all memberships are replaced in the same
-// transaction. Nothing changes until validation and the 32-tag cap pass.
 func (s *Store) ReplaceReferenceTags(
 	ctx context.Context,
 	namespace, key string,
@@ -312,12 +310,7 @@ func (s *Store) ReplaceReferenceTags(
 	return ref, asset, nil
 }
 
-// PutReference atomically creates or moves a reference. The target asset may
-// currently be unreferenced (an explicit restore), but it must still exist.
-// The previous asset becomes unreferenced only when no other reference uses
-// it; the reference is never absent mid-replacement. A non-nil TagIDs slice
-// replaces the reference tag set in the same transaction; nil preserves
-// existing memberships (empty for a new reference).
+// PutReference atomically creates or moves a reference.
 func (s *Store) PutReference(ctx context.Context, value NewReference) (*Reference, *MediaRow, error) {
 	payload := string(value.Payload)
 	if payload == "" {
@@ -333,6 +326,9 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 		if target == nil {
 			return ErrAssetNotFound
 		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, ContentLockKey(target.BlobID)); err != nil {
+			return err
+		}
 		old, err := getReferenceTx(ctx, tx, value.Namespace, value.Key)
 		if err != nil {
 			return err
@@ -347,20 +343,20 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO asset_refs (namespace, ref_key, asset_id, payload)
-			 VALUES (?, ?, ?, ?)
+			 VALUES ($1, $2, $3, $4::jsonb)
 			 ON CONFLICT(namespace, ref_key) DO UPDATE SET
 			   asset_id = excluded.asset_id,
 			   payload = excluded.payload,
-			   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+			   updated_at = now()`,
 			value.Namespace, value.Key, value.AssetID, payload,
 		); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE assets
-			 SET referenced_at = COALESCE(referenced_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+			 SET referenced_at = COALESCE(referenced_at, now()),
 			     unreferenced_at = NULL
-			 WHERE id = ?`,
+			 WHERE id = $1`,
 			value.AssetID,
 		); err != nil {
 			return err
@@ -368,10 +364,10 @@ func (s *Store) PutReference(ctx context.Context, value NewReference) (*Referenc
 		if old != nil && old.AssetID != value.AssetID {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE assets
-				 SET unreferenced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-				 WHERE id = ?
-				   AND NOT EXISTS (SELECT 1 FROM asset_refs WHERE asset_id = ?)`,
-				old.AssetID, old.AssetID,
+				 SET unreferenced_at = now()
+				 WHERE id = $1
+				   AND NOT EXISTS (SELECT 1 FROM asset_refs WHERE asset_id = $1)`,
+				old.AssetID,
 			); err != nil {
 				return err
 			}
@@ -410,17 +406,17 @@ func (s *Store) DeleteReference(ctx context.Context, namespace, key string) (boo
 			return nil
 		}
 		if _, err := tx.ExecContext(ctx,
-			"DELETE FROM asset_refs WHERE namespace = ? AND ref_key = ?",
+			"DELETE FROM asset_refs WHERE namespace = $1 AND ref_key = $2",
 			namespace, key,
 		); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE assets
-			 SET unreferenced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-			 WHERE id = ?
-			   AND NOT EXISTS (SELECT 1 FROM asset_refs WHERE asset_id = ?)`,
-			old.AssetID, old.AssetID,
+			 SET unreferenced_at = now()
+			 WHERE id = $1
+			   AND NOT EXISTS (SELECT 1 FROM asset_refs WHERE asset_id = $1)`,
+			old.AssetID,
 		); err != nil {
 			return err
 		}
@@ -433,7 +429,7 @@ func (s *Store) DeleteReference(ctx context.Context, namespace, key string) (boo
 func referencedCountTx(ctx context.Context, tx *sql.Tx, assetID string) (int, error) {
 	var count int
 	err := tx.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM asset_refs WHERE asset_id = ?", assetID,
+		"SELECT COUNT(*) FROM asset_refs WHERE asset_id = $1", assetID,
 	).Scan(&count)
 	return count, err
 }
@@ -445,24 +441,24 @@ func (s *Store) CountReferences(ctx context.Context) (int, error) {
 }
 
 // AssetHasReference reports whether a live asset has a reference in namespace
-// whose key starts with prefix. Prefix matching uses substr, not LIKE, so
+// whose key starts with prefix. Prefix matching uses left(..., length), so
 // wildcard characters in a key are literal.
 func (s *Store) AssetHasReference(ctx context.Context, assetID, namespace, prefix string) (bool, error) {
 	query := `SELECT EXISTS(
 		SELECT 1 FROM asset_refs r
 		JOIN assets a ON a.id = r.asset_id
-		WHERE r.asset_id = ? AND r.namespace = ? AND a.unreferenced_at IS NULL`
+		WHERE r.asset_id = $1 AND r.namespace = $2 AND a.unreferenced_at IS NULL`
 	args := []any{assetID, namespace}
 	if prefix != "" {
-		query += ` AND substr(r.ref_key, 1, ?) = ?`
+		query += ` AND left(r.ref_key, $3) = $4`
 		args = append(args, len(prefix), prefix)
 	}
 	query += `)`
-	var exists int
+	var exists bool
 	if err := s.db.QueryRowContext(ctx, query, args...).Scan(&exists); err != nil {
 		return false, err
 	}
-	return exists == 1, nil
+	return exists, nil
 }
 
 // ReferenceAsset is one reference and its live asset, matching the management
@@ -473,34 +469,35 @@ type ReferenceAsset struct {
 }
 
 func referenceFilter(options ReferenceListOptions) (string, []any) {
-	query := ` WHERE r.namespace = ? AND a.unreferenced_at IS NULL
+	query := ` WHERE r.namespace = $1 AND a.unreferenced_at IS NULL
 		AND EXISTS (SELECT 1 FROM asset_refs x WHERE x.asset_id = a.id)`
 	args := []any{options.Namespace}
 	if options.Prefix != "" {
-		query += ` AND substr(r.ref_key, 1, ?) = ?`
-		args = append(args, len(options.Prefix), options.Prefix)
+		args = append(args, len(options.Prefix))
+		query += ` AND left(r.ref_key, $` + itoa(len(args)) + `) = $` + itoa(len(args)+1)
+		args = append(args, options.Prefix)
 	}
 	if options.TagID != "" {
+		args = append(args, options.TagID)
 		query += ` AND EXISTS (
 			SELECT 1 FROM reference_tags rt
-			WHERE rt.namespace = r.namespace AND rt.ref_key = r.ref_key AND rt.tag_id = ?
+			WHERE rt.namespace = r.namespace AND rt.ref_key = r.ref_key AND rt.tag_id = $` + itoa(len(args)) + `
 		)`
-		args = append(args, options.TagID)
 	}
 	if options.Query != "" {
-		query += ` AND instr(a.search_name, ?) > 0`
 		args = append(args, options.Query)
+		query += ` AND position($` + itoa(len(args)) + ` in a.search_name) > 0`
 	}
 	if options.Visibility != "" {
-		query += ` AND a.visibility = ?`
 		args = append(args, options.Visibility)
+		query += ` AND a.visibility = $` + itoa(len(args))
 	}
 	if len(options.Kinds) > 0 {
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(options.Kinds)), ",")
-		query += ` AND b.kind IN (` + placeholders + `)`
+		start := len(args) + 1
 		for _, kind := range options.Kinds {
 			args = append(args, kind)
 		}
+		query += ` AND b.kind IN (` + placeholders(start, len(options.Kinds)) + `)`
 	}
 	return query, args
 }
@@ -525,13 +522,14 @@ func (s *Store) ListReferences(
 	listArgs := make([]any, 0, len(args)+2)
 	listArgs = append(listArgs, args...)
 	listArgs = append(listArgs, options.Limit, options.Offset)
-	query := `SELECT r.namespace, r.ref_key, r.asset_id, r.payload, r.created_at, r.updated_at,
+	query := `SELECT r.namespace, r.ref_key, r.asset_id, r.payload::text, ` +
+		tsCol("r.created_at") + `, ` + tsCol("r.updated_at") + `,
 		a.id, a.blob_id, a.original_name, b.mime, b.ext, b.size, b.width, b.height, b.duration_ms,
-		b.kind, a.visibility, a.created_at, a.referenced_at, a.unreferenced_at
+		b.kind, a.visibility, ` + tsCol("a.created_at") + `, ` + tsNullCol("a.referenced_at") + `, ` + tsNullCol("a.unreferenced_at") + `
 		FROM asset_refs r
 		JOIN assets a ON a.id = r.asset_id
 		JOIN blobs b ON b.id = a.blob_id` + filter + `
-		ORDER BY r.ref_key ASC LIMIT ? OFFSET ?`
+		ORDER BY r.ref_key ASC LIMIT $` + itoa(len(listArgs)-1) + ` OFFSET $` + itoa(len(listArgs))
 	rows, err := s.db.QueryContext(ctx, query, listArgs...)
 	if err != nil {
 		return nil, 0, err
@@ -622,3 +620,27 @@ func scanReferenceAsset(row rowScanner) (*ReferenceAsset, error) {
 	media.Referenced = !unreferencedAt.Valid
 	return &ReferenceAsset{Ref: &ref, Asset: &media}, nil
 }
+
+func itoa(value int) string {
+	if value == 0 {
+		return "0"
+	}
+	negative := value < 0
+	if negative {
+		value = -value
+	}
+	var digits [20]byte
+	index := len(digits)
+	for value > 0 {
+		index--
+		digits[index] = byte('0' + value%10)
+		value /= 10
+	}
+	if negative {
+		index--
+		digits[index] = '-'
+	}
+	return string(digits[index:])
+}
+
+var _ = strings.TrimSpace

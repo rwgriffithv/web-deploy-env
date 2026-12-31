@@ -325,7 +325,7 @@ func TestPasswordBusyContractForAllPasswordRoutes(t *testing.T) {
 		if got := env.eventCount(t); got != events {
 			t.Fatalf("busy login audited events: %d -> %d", events, got)
 		}
-		sessions, err := env.server.db.CountSessionsForUser(context.Background(), sub, time.Now().Unix(), true)
+		sessions, err := env.server.db.CountSessionsForUser(context.Background(), sub, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -586,7 +586,7 @@ func TestLoginRehashNonblockingSkipAndLog(t *testing.T) {
 	if !password.Verify("password123", oldHash) || !password.NeedsRehash(oldHash) {
 		t.Fatal("old-parameter test hash must verify and need rehash")
 	}
-	if err := env.server.db.UpdatePasswordHash(context.Background(), sub, oldHash, time.Now().Unix()); err != nil {
+	if err := env.server.db.UpdatePasswordHash(context.Background(), sub, oldHash); err != nil {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
@@ -657,14 +657,16 @@ func TestChangePasswordBucketResetOnlyAfterCommit(t *testing.T) {
 		t.Fatal("429 did not increment the rate-limited counter")
 	}
 
-	db, err := sql.Open("sqlite", env.dbPath)
+	db, err := sql.Open("pgx", env.dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	if _, err := db.Exec(fmt.Sprintf(
-		`CREATE TRIGGER fail_password_update BEFORE UPDATE OF password_hash ON users
-		 WHEN OLD.sub = '%s' BEGIN SELECT RAISE(ABORT, 'password update blocked'); END;`, sub)); err != nil {
+		`CREATE OR REPLACE FUNCTION block_password_update() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN IF OLD.sub = '%s' THEN RAISE EXCEPTION 'password update blocked'; END IF; RETURN NEW; END $$;
+		 CREATE TRIGGER fail_password_update BEFORE UPDATE OF password_hash ON users
+		 FOR EACH ROW EXECUTE FUNCTION block_password_update();`, sub)); err != nil {
 		t.Fatal(err)
 	}
 	valid := map[string]any{"currentPassword": "password123", "newPassword": "password456"}

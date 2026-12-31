@@ -14,7 +14,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
 	if r.Method != http.MethodGet {
 		return apierr.New(404, "not_found")
 	}
-	if !s.db.Ping(r.Context()) {
+	if !s.db.HealthPing(r.Context()) {
 		s.writeJSON(w, http.StatusServiceUnavailable, healthResponse{Status: "unavailable"})
 		return nil
 	}
@@ -103,7 +103,7 @@ func (s *Server) inboxList(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if err := s.acquire("read", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 		return err
 	}
 	rows, next, err := s.db.ListInbox(r.Context(), grant.AuthSub, state, limit, seqCursor)
@@ -152,7 +152,7 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 		if _, err := queryValues(r); err != nil {
 			return err
 		}
-		if err := s.acquire("read", grant.Principal); err != nil {
+		if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 			return err
 		}
 		row, err := s.db.GetInboxDelivery(r.Context(), grant.AuthSub, id)
@@ -186,7 +186,7 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 			target != store.DeliveryStateArchived {
 			return apierr.New(400, "invalid_request")
 		}
-		if err := s.acquire("read", grant.Principal); err != nil {
+		if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 			return err
 		}
 		delivery, err := s.db.UpdateInboxState(r.Context(), grant.AuthSub, id, target, s.nowUnix())
@@ -202,7 +202,7 @@ func (s *Server) inboxItem(w http.ResponseWriter, r *http.Request) error {
 		if err := requireEmptyBody(w, r); err != nil {
 			return err
 		}
-		if err := s.acquire("read", grant.Principal); err != nil {
+		if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 			return err
 		}
 		if err := s.db.SoftDeleteDelivery(r.Context(), grant.AuthSub, id, s.nowUnix()); err != nil {

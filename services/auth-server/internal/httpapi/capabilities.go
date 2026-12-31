@@ -129,7 +129,7 @@ func (s *Server) upsertPurpose(w http.ResponseWriter, r *http.Request) error {
 		Enabled:              enabled,
 		ServiceMinters:       request.ServiceMinters,
 		SessionMinters:       request.SessionMinters,
-	}, time.Now().Unix())
+	})
 	if err != nil {
 		return err
 	}
@@ -282,10 +282,13 @@ func (s *Server) mintCapability(w http.ResponseWriter, r *http.Request) error {
 	if global := s.settings.Get("capability_mint_rate_limit_per_client"); global < limit {
 		limit = global
 	}
-	limited := s.hit("capability-mint:"+clientID+":"+purposeName,
-		limit, s.window(), time.Now())
+	limited, err := s.hit(r.Context(), "capability-mint:"+clientID+":"+purposeName,
+		"capability_mint_rate_limit_per_client", limit, s.window(), time.Now())
+	if err != nil {
+		return err
+	}
 	if !limited.Allowed {
-		return s.rateLimited(limited.ResetAt)
+		return s.rateLimited(limited)
 	}
 	minted, err := capability.Mint(capability.MintInput{
 		Purpose: purpose, ClientID: clientID, Subject: subject,
@@ -314,7 +317,7 @@ func (s *Server) capabilityPrincipal(r *http.Request, purpose string) (clientID,
 		return "", "", "", false, apierr.New(401, "unauthorized")
 	}
 	now := time.Now()
-	client, lookupErr := s.db.ResolveClientSecret(r.Context(), token.HashOpaque(raw), now.Unix())
+	client, lookupErr := s.db.ResolveClientSecret(r.Context(), token.HashOpaque(raw))
 	if lookupErr != nil {
 		return "", "", "", false, lookupErr
 	}
@@ -347,10 +350,14 @@ func (s *Server) introspectCapability(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	limited := s.hit("capability-introspect:"+client.ClientID,
+	limited, err := s.hit(r.Context(), "capability-introspect:"+client.ClientID,
+		"capability_introspect_rate_limit_per_client",
 		s.settings.Get("capability_introspect_rate_limit_per_client"), s.window(), time.Now())
+	if err != nil {
+		return err
+	}
 	if !limited.Allowed {
-		return s.rateLimited(limited.ResetAt)
+		return s.rateLimited(limited)
 	}
 	request, err := decodeObject[introspectRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
@@ -426,10 +433,14 @@ func (s *Server) introspectAccessToken(w http.ResponseWriter, r *http.Request) e
 	if err != nil {
 		return err
 	}
-	limited := s.hit("access-introspect:"+client.ClientID,
+	limited, err := s.hit(r.Context(), "access-introspect:"+client.ClientID,
+		"access_introspect_rate_limit_per_client",
 		s.settings.Get("access_introspect_rate_limit_per_client"), s.window(), time.Now())
+	if err != nil {
+		return err
+	}
 	if !limited.Allowed {
-		return s.rateLimited(limited.ResetAt)
+		return s.rateLimited(limited)
 	}
 	request, err := decodeObject[introspectRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
@@ -506,7 +517,7 @@ func (s *Server) revokeCapability(w http.ResponseWriter, r *http.Request) error 
 		}
 	}
 	if err := s.db.RevokeCapability(r.Context(), claims.JTI, claims.Purpose, claims.ClientID,
-		claims.Subject, claims.ExpiresAt, reason, time.Now().Unix()); err != nil {
+		claims.Subject, claims.ExpiresAt, reason); err != nil {
 		return err
 	}
 	access.Audit(r.Context(), s.db, nil, "capability.revoked", map[string]any{

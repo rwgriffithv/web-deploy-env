@@ -3,7 +3,6 @@ package uploadguard
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +10,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/testdb"
 )
 
 type fakeClock struct {
@@ -36,7 +37,7 @@ func (c *fakeClock) Advance(delta time.Duration) {
 
 func newGuard(t *testing.T, seeds map[string]string) *Guard {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	db, err := store.Open(context.Background(), store.DBConfig{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

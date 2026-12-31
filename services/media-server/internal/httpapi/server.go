@@ -12,10 +12,11 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/config"
@@ -46,7 +47,6 @@ type Server struct {
 	ingest   *ingest.Service
 	tus      *tus.Service
 	guard    *uploadguard.Guard
-	limiter  *ratelimit.Limiter
 	counters *metrics.Counters
 	locks    *storage.HashLocks
 	flight   *singleflight.Flight
@@ -61,31 +61,38 @@ type Server struct {
 	handlerCancel context.CancelFunc
 	handlerMu     sync.Mutex
 	handlerActive int
+	draining      atomic.Bool
 }
 
 func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	if verifier == nil {
 		return nil, errors.New("capability verifier is required")
 	}
-	fileStorage := storage.New(cfg.DataDir)
+	fileStorage := storage.New(cfg.DataDir, cfg.TmpDir)
 	if err := fileStorage.Init(); err != nil {
 		return nil, err
 	}
-	db, err := store.Open(cfg.DBPath)
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	db, err := store.Open(context.Background(), store.DBConfig{
+		URL:               cfg.DatabaseURL,
+		MaxOpenConns:      cfg.DatabaseMaxOpenConns,
+		MaxIdleConns:      cfg.DatabaseMaxIdleConns,
+		LockMaxConns:      cfg.DatabaseLockMaxConns,
+		ConnMaxLifetime:   cfg.DatabaseConnMaxLifetime,
+		ConnMaxIdleTime:   cfg.DatabaseConnMaxIdleTime,
+		HealthCheckPeriod: cfg.DatabaseHealthCheckPeriod,
+	})
 	if err != nil {
 		return nil, err
 	}
 	db.SetDeletionPlanner(fileStorage)
-	// Server construction runs before request scope exists; the store calls are
-	// local SQLite initialization, so a background context is the boundary.
-	policy, err := settings.New(context.Background(), db, map[string]int{
+	policy, err := settings.NewWithOptions(context.Background(), db, map[string]int{
 		"max_upload_mb": int(cfg.MaxUploadBytes / (1024 * 1024)),
-	}, cfg.SettingsSeeds)
+	}, cfg.SettingsSeeds, settings.Options{Logger: logger})
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	counters := &metrics.Counters{}
 	sem := semaphore.New()
 	locks := storage.NewHashLocks()
@@ -129,7 +136,6 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 		ingest:        ingestService,
 		tus:           tusService,
 		guard:         guard,
-		limiter:       ratelimit.New(),
 		counters:      counters,
 		locks:         locks,
 		flight:        &singleflight.Flight{},
@@ -231,6 +237,9 @@ func (s *Server) WaitHandlers(ctx context.Context) bool {
 
 // CloseDB closes SQLite. Callers must ensure workers and handlers are done.
 func (s *Server) CloseDB() error {
+	if s.settings != nil {
+		s.settings.Close()
+	}
 	return s.db.Close()
 }
 
@@ -251,9 +260,18 @@ func (s *Server) Close() error {
 	return s.CloseDB()
 }
 
+// BeginDrain flips readiness and new work to 503 while handlers drain.
+func (s *Server) BeginDrain() { s.draining.Store(true) }
+
 func (s *Server) Handler() http.Handler {
 	adapter := http.HandlerFunc(s.withRateLimit)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() && (r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/media/")) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"shutting_down"}`))
+			return
+		}
 		s.handlerMu.Lock()
 		s.handlerActive++
 		s.handlerMu.Unlock()
@@ -283,17 +301,15 @@ func (s *Server) withRateLimit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := s.settings.Get("rate_limit_" + class)
-	window := time.Duration(s.settings.Get("rate_limit_window_seconds")) * time.Second
-	result := s.limiter.Hit(
-		class+":"+mediarate.ClientIP(r),
-		limit,
-		window,
-		s.settings.Get("rate_limit_max_entries"),
-		time.Now(),
-	)
+	result, err := s.db.HitRateLimit(r.Context(), class, mediarate.ClientIP(r),
+		"rate_limit_"+class, limit, s.settings.Get("rate_limit_window_seconds"))
+	if err != nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "database_unavailable"})
+		return
+	}
 	if !result.Allowed {
 		s.counters.RateLimited().Add(1)
-		retry := secondsUntil(result.ResetAt)
+		retry := result.RetryAfterSeconds
 		if retry < 1 {
 			retry = 1
 		}

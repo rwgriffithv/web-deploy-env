@@ -64,7 +64,7 @@ func (s *Server) adminSettings(w http.ResponseWriter, r *http.Request) error {
 	if _, err := queryValues(r); err != nil {
 		return err
 	}
-	if err := s.acquire("settings_write", servicePrincipal); err != nil {
+	if err := s.acquire(r.Context(), "settings_write", servicePrincipal); err != nil {
 		return err
 	}
 	patch, err := decodeObjectMap(w, r)

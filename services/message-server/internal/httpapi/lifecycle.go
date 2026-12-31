@@ -80,5 +80,8 @@ func (s *Server) ShutdownWorkers(ctx context.Context) error {
 }
 
 func (s *Server) CloseDB() error {
+	if s.settings != nil {
+		_ = s.settings.Close()
+	}
 	return s.db.Close()
 }

@@ -137,7 +137,7 @@ func (s *Server) adminModerationLexicon(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		return err
 	}
-	if err := s.acquire("moderation_write", servicePrincipal); err != nil {
+	if err := s.acquire(r.Context(), "moderation_write", servicePrincipal); err != nil {
 		return err
 	}
 	lexicon, err := s.db.ReplaceLexicon(r.Context(), expectedRevision, terms, actor, s.nowUnix())
@@ -379,7 +379,7 @@ func (s *Server) adminModerationCreateWarning(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		return err
 	}
-	if err := s.acquire("moderation_write", servicePrincipal); err != nil {
+	if err := s.acquire(r.Context(), "moderation_write", servicePrincipal); err != nil {
 		return err
 	}
 	warning, err := s.db.CreateManualWarning(r.Context(), authSub, reason, actor, s.nowUnix())
@@ -421,7 +421,7 @@ func (s *Server) adminModerationRevokeWarning(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		return err
 	}
-	if err := s.acquire("moderation_write", servicePrincipal); err != nil {
+	if err := s.acquire(r.Context(), "moderation_write", servicePrincipal); err != nil {
 		return err
 	}
 	warning, err := s.db.RevokeWarning(r.Context(), authSub, warningID, actor, s.nowUnix())
@@ -467,7 +467,7 @@ func (s *Server) adminModerationBan(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	if err := s.acquire("moderation_write", servicePrincipal); err != nil {
+	if err := s.acquire(r.Context(), "moderation_write", servicePrincipal); err != nil {
 		return err
 	}
 	ban, err := s.db.BanUser(r.Context(), authSub, duration, reason, actor, s.nowUnix())
@@ -503,7 +503,7 @@ func (s *Server) adminModerationUnban(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	if err := s.acquire("moderation_write", servicePrincipal); err != nil {
+	if err := s.acquire(r.Context(), "moderation_write", servicePrincipal); err != nil {
 		return err
 	}
 	if err := s.db.UnbanUser(r.Context(), authSub, actor, s.nowUnix()); err != nil {

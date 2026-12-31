@@ -16,13 +16,18 @@ type DeleteResult struct {
 	Derivatives  []DerivativeRow
 }
 
+func getMediaForUpdateTx(ctx context.Context, tx *sql.Tx, id string) (*MediaRow, error) {
+	return scanMedia(tx.QueryRowContext(ctx,
+		`SELECT `+mediaColumns+` FROM `+mediaFrom+` WHERE a.id = $1 FOR UPDATE OF a`, id))
+}
+
 // DeleteUnreferencedAsset hard-deletes an asset only when no reference uses
 // it. Blob metadata and file-deletion intents are removed in the same
 // transaction when this was the last asset for the blob.
 func (s *Store) DeleteUnreferencedAsset(ctx context.Context, assetID string) (DeleteResult, error) {
 	var result DeleteResult
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		asset, err := getMediaTx(ctx, tx, assetID)
+		asset, err := getMediaForUpdateTx(ctx, tx, assetID)
 		if err != nil {
 			return err
 		}
@@ -36,7 +41,7 @@ func (s *Store) DeleteUnreferencedAsset(ctx context.Context, assetID string) (De
 		if count > 0 {
 			return ErrAssetReferenced
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM assets WHERE id = ?", assetID); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM assets WHERE id = $1", assetID); err != nil {
 			return err
 		}
 		result.AssetRemoved = true
@@ -79,9 +84,9 @@ func (s *Store) deleteBlobIfOrphanedTx(ctx context.Context, tx *sql.Tx, blobID s
 		return nil, nil, false, err
 	}
 	result, err := tx.ExecContext(ctx,
-		`DELETE FROM blobs WHERE id = ?
-		   AND NOT EXISTS (SELECT 1 FROM assets WHERE blob_id = ?)`,
-		blobID, blobID,
+		`DELETE FROM blobs WHERE id = $1
+		   AND NOT EXISTS (SELECT 1 FROM assets WHERE blob_id = $1)`,
+		blobID,
 	)
 	if err != nil {
 		return nil, nil, false, err
@@ -100,21 +105,20 @@ func (s *Store) deleteBlobIfOrphanedTx(ctx context.Context, tx *sql.Tx, blobID s
 }
 
 // ListPurgeableAssets returns unreferenced assets past either the abandoned
-// upload grace (never referenced) or the unreferenced retention window
-// (previously referenced).
+// upload grace or the unreferenced retention window, evaluated with DB time.
 func (s *Store) ListPurgeableAssets(ctx context.Context, orphanGrace, retention time.Duration, limit int) ([]MediaRow, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+mediaColumns+` FROM `+mediaFrom+`
 		 WHERE NOT EXISTS (SELECT 1 FROM asset_refs r WHERE r.asset_id = a.id)
 		   AND a.unreferenced_at IS NOT NULL
 		   AND (
-		     (a.referenced_at IS NULL AND a.unreferenced_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?))
+		     (a.referenced_at IS NULL AND a.unreferenced_at <= now() - make_interval(secs => $1))
 		     OR
-		     (a.referenced_at IS NOT NULL AND a.unreferenced_at <= strftime('%Y-%m-%dT%H:%M:%fZ','now', ?))
+		     (a.referenced_at IS NOT NULL AND a.unreferenced_at <= now() - make_interval(secs => $2))
 		   )
-		 ORDER BY a.unreferenced_at ASC
-		 LIMIT ?`,
-		"-"+secondsString(orphanGrace), "-"+secondsString(retention), limit,
+		 ORDER BY a.unreferenced_at ASC, a.id ASC
+		 LIMIT $3`,
+		orphanGrace.Seconds(), retention.Seconds(), limit,
 	)
 	if err != nil {
 		return nil, err

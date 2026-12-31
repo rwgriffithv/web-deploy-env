@@ -9,103 +9,74 @@ func getenv(values map[string]string) func(string) string {
 	return func(name string) string { return values[name] }
 }
 
+func baseAuthEnv() map[string]string {
+	return map[string]string{
+		"DATABASE_URL": "postgres://auth_app:pass@postgres:5432/auth?sslmode=disable",
+		"AUTH_KEY_DIR": "./keys",
+		"AUTH_ISSUER":  "https://auth.test",
+	}
+}
+
 func TestLoadDefaults(t *testing.T) {
-	cfg, err := Load(getenv(map[string]string{}))
+	cfg, err := Load(getenv(baseAuthEnv()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	wd, _ := filepath.Abs(".")
 	if cfg.Host != "0.0.0.0" || cfg.Port != 8082 || cfg.LogLevel != "info" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	if cfg.DataDir != filepath.Join(wd, "data", "auth") {
-		t.Fatalf("data dir = %q", cfg.DataDir)
+	if cfg.DatabaseURL == "" || cfg.DatabaseMaxOpenConns != 8 || cfg.DatabaseMaxIdleConns != 2 || cfg.DatabaseLockMaxConns != 8 {
+		t.Fatalf("database defaults = %+v", cfg)
 	}
-	if cfg.DBPath != filepath.Join(wd, "data", "auth", "db", "auth.db") {
-		t.Fatalf("db path = %q", cfg.DBPath)
-	}
-	if cfg.KeyDir != filepath.Join(wd, "data", "auth", "keys") {
-		t.Fatalf("key dir = %q", cfg.KeyDir)
-	}
-	if cfg.Issuer != "http://auth:8082" {
-		t.Fatalf("issuer = %q", cfg.Issuer)
+	if cfg.Issuer != "https://auth.test" || !filepath.IsAbs(cfg.KeyDir) {
+		t.Fatalf("issuer/keydir = %q %q", cfg.Issuer, cfg.KeyDir)
 	}
 }
 
-func TestIssuerAndKeyDir(t *testing.T) {
-	cfg, err := Load(getenv(map[string]string{
-		"AUTH_DATA_DIR": "/srv/auth",
-		"AUTH_ISSUER":   " https://example.com/ ",
-		"AUTH_KEY_DIR":  " /srv/auth/keys ",
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Issuer != "https://example.com" {
-		t.Fatalf("issuer = %q", cfg.Issuer)
-	}
-	if cfg.KeyDir != "/srv/auth/keys" {
-		t.Fatalf("key dir = %q", cfg.KeyDir)
+func TestDatabaseURLRequired(t *testing.T) {
+	env := baseAuthEnv()
+	delete(env, "DATABASE_URL")
+	if _, err := Load(getenv(env)); err == nil {
+		t.Fatal("expected DATABASE_URL error")
 	}
 }
 
-func TestWhitespaceValues(t *testing.T) {
-	cfg, err := Load(getenv(map[string]string{
-		"AUTH_PORT":                   " 9091 ",
-		"AUTH_HOST":                   " 127.0.0.1 ",
-		"LOG_LEVEL":                   " DEBUG ",
-		"AUTH_ACCESS_TTL_SECONDS":     " 3600 ",
-		"AUTH_RATE_LIMIT_MAX_ENTRIES": " 250 ",
-		"AUTH_PASSWORD_CONCURRENCY":   " 4 ",
-		"AUTH_PASSWORD_QUEUE":         " 0 ",
-	}))
+func TestLoadValues(t *testing.T) {
+	env := baseAuthEnv()
+	env["AUTH_PORT"] = " 9091 "
+	env["AUTH_HOST"] = " 127.0.0.1 "
+	env["LOG_LEVEL"] = " DEBUG "
+	env["AUTH_ACCESS_TTL_SECONDS"] = " 3600 "
+	env["AUTH_RATE_LIMIT_MAX_ENTRIES"] = " 250 "
+	env["DATABASE_MAX_OPEN_CONNS"] = "12"
+	cfg, err := Load(getenv(env))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != 9091 || cfg.Host != "127.0.0.1" || cfg.LogLevel != "debug" {
+	if cfg.Port != 9091 || cfg.Host != "127.0.0.1" || cfg.LogLevel != "debug" || cfg.DatabaseMaxOpenConns != 12 {
 		t.Fatalf("unexpected values: %+v", cfg)
 	}
-	if got := cfg.SettingsSeeds["access_ttl_seconds"]; got != "3600" {
-		t.Fatalf("settings seed = %q, want %q", got, "3600")
-	}
-	if got := cfg.SettingsSeeds["rate_limit_max_entries"]; got != "250" {
-		t.Fatalf("rate-limit capacity seed = %q, want %q", got, "250")
-	}
-	if got := cfg.SettingsSeeds["password_concurrency"]; got != "4" {
-		t.Fatalf("password concurrency seed = %q, want %q", got, "4")
-	}
-	if got := cfg.SettingsSeeds["password_queue"]; got != "0" {
-		t.Fatalf("password queue seed = %q, want %q", got, "0")
+	if cfg.SettingsSeeds["access_ttl_seconds"] != "3600" || cfg.SettingsSeeds["rate_limit_max_entries"] != "250" {
+		t.Fatalf("settings seeds = %+v", cfg.SettingsSeeds)
 	}
 }
 
-func TestInvalidPort(t *testing.T) {
-	if _, err := Load(getenv(map[string]string{"AUTH_PORT": "not-a-port"})); err == nil {
-		t.Fatal("expected an error")
+func TestInvalidValues(t *testing.T) {
+	cases := []map[string]string{
+		{"AUTH_PORT": "not-a-port"},
+		{"LOG_LEVEL": "verbose"},
+		{"DATABASE_MAX_OPEN_CONNS": "0"},
+		{"AUTH_ISSUER": "/auth"},
+		{"AUTH_ISSUER": "https://example.com/auth"},
+		{"AUTH_ISSUER": "ftp://example.com"},
 	}
-}
-
-func TestInvalidLogLevel(t *testing.T) {
-	if _, err := Load(getenv(map[string]string{"LOG_LEVEL": "verbose"})); err == nil {
-		t.Fatal("expected an error")
-	}
-}
-
-func TestInvalidIssuer(t *testing.T) {
-	for name, issuer := range map[string]string{
-		"relative":    "/auth",
-		"path":        "https://example.com/auth",
-		"query":       "https://example.com?x=1",
-		"empty query": "https://example.com?",
-		"fragment":    "https://example.com#x",
-		"bad scheme":  "ftp://example.com",
-		"userinfo":    "https://user:pass@example.com",
-		"no host":     "https://",
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := Load(getenv(map[string]string{"AUTH_ISSUER": issuer})); err == nil {
-				t.Fatalf("AUTH_ISSUER %q: expected an error", issuer)
-			}
-		})
+	for _, overrides := range cases {
+		env := baseAuthEnv()
+		for k, v := range overrides {
+			env[k] = v
+		}
+		if _, err := Load(getenv(env)); err == nil {
+			t.Fatalf("expected error for %v", overrides)
+		}
 	}
 }

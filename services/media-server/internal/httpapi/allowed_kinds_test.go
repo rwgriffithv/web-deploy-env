@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -13,8 +12,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	_ "modernc.org/sqlite"
 
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
 )
@@ -90,18 +87,13 @@ func (b *countingBody) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func uploadSessionCount(t *testing.T, dbPath string) int {
+func uploadSessionCount(t *testing.T, e *env) int {
 	t.Helper()
-	raw, err := sql.Open("sqlite", "file:"+dbPath)
+	sessions, err := e.server.db.ListActiveUploadSessions(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = raw.Close() }()
-	var count int
-	if err := raw.QueryRow("SELECT COUNT(*) FROM upload_sessions").Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	return count
+	return len(sessions)
 }
 
 func TestUploadMediaInvalidAllowedKindsHasNoSideEffects(t *testing.T) {
@@ -125,7 +117,7 @@ func TestUploadMediaInvalidAllowedKindsHasNoSideEffects(t *testing.T) {
 		}
 	}()
 
-	beforeRows := uploadSessionCount(t, e.cfg.DBPath)
+	beforeRows := uploadSessionCount(t, e)
 	tmpDir := e.server.storage.TmpDir()
 	beforeTmp, err := os.ReadDir(tmpDir)
 	if err != nil {
@@ -168,7 +160,7 @@ func TestUploadMediaInvalidAllowedKindsHasNoSideEffects(t *testing.T) {
 			if body.reads != 0 {
 				t.Fatalf("request body read %d times before validation", body.reads)
 			}
-			if afterRows := uploadSessionCount(t, e.cfg.DBPath); afterRows != beforeRows {
+			if afterRows := uploadSessionCount(t, e); afterRows != beforeRows {
 				t.Fatalf("upload session rows = %d, want %d", afterRows, beforeRows)
 			}
 			afterTmp, err := os.ReadDir(tmpDir)
@@ -195,7 +187,7 @@ func TestUploadAllowedKindsEarlyRejectAndRestrictIngest(t *testing.T) {
 	if response.StatusCode != http.StatusBadRequest || decode(t, payload)["error"] != "invalid_allowed_kinds" {
 		t.Fatalf("empty header = %d %s", response.StatusCode, payload)
 	}
-	if rows := uploadSessionCount(t, e.cfg.DBPath); rows != 0 {
+	if rows := uploadSessionCount(t, e); rows != 0 {
 		t.Fatalf("upload session rows = %d, want 0", rows)
 	}
 

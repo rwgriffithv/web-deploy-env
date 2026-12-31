@@ -2,8 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -219,7 +222,7 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request) error {
 	if patch.Username == nil && patch.Name == nil && patch.IsActive == nil {
 		return apierr.New(400, "no_fields_provided")
 	}
-	updated, err := s.db.UpdateProfile(r.Context(), existing.Sub, patch, time.Now().Unix())
+	updated, err := s.db.UpdateProfile(r.Context(), existing.Sub, patch)
 	if err != nil {
 		if store.IsUniqueViolation(err) {
 			return apierr.New(409, "username_taken")
@@ -273,7 +276,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	deleted, err := s.db.SoftDeleteUser(r.Context(), user.Sub, time.Now().Unix())
+	deleted, err := s.db.SoftDeleteUser(r.Context(), user.Sub)
 	if err != nil {
 		return err
 	}
@@ -296,7 +299,7 @@ func (s *Server) restoreUser(w http.ResponseWriter, r *http.Request) error {
 	if user.DeletedAt == nil {
 		return apierr.New(409, "user_not_deleted")
 	}
-	restored, err := s.db.RestoreUser(r.Context(), user.Sub, time.Now().Unix())
+	restored, err := s.db.RestoreUser(r.Context(), user.Sub)
 	if err != nil {
 		return err
 	}
@@ -330,9 +333,7 @@ func (s *Server) banUser(w http.ResponseWriter, r *http.Request) error {
 		}
 		reason = &trimmed
 	}
-	now := time.Now().Unix()
-	bannedUntil := now + duration
-	banned, err := s.db.BanUser(r.Context(), user.Sub, bannedUntil, reason, now)
+	banned, err := s.db.BanUser(r.Context(), user.Sub, duration, reason)
 	if err != nil {
 		return err
 	}
@@ -340,7 +341,7 @@ func (s *Server) banUser(w http.ResponseWriter, r *http.Request) error {
 		return apierr.New(404, "not_found")
 	}
 	access.Audit(r.Context(), s.db, &banned.Sub, "user.banned", map[string]any{
-		"bannedUntil": bannedUntil, "reason": reason,
+		"bannedUntil": banned.BannedUntil, "reason": reason,
 	}, nil)
 	s.writeJSON(w, 200, banned.IdentityUser)
 	return nil
@@ -351,10 +352,10 @@ func (s *Server) unbanUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if !user.IsBanned(time.Now().Unix()) {
+	if !user.IsBanned(user.ServerNow) {
 		return apierr.New(409, "user_not_banned")
 	}
-	unbanned, err := s.db.UnbanUser(r.Context(), user.Sub, time.Now().Unix())
+	unbanned, err := s.db.UnbanUser(r.Context(), user.Sub)
 	if err != nil {
 		return err
 	}
@@ -454,7 +455,7 @@ func (s *Server) adminResetPassword(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	release()
-	if err := s.db.SetPasswordAndRevoke(r.Context(), user.Sub, hash, time.Now().Unix()); err != nil {
+	if err := s.db.SetPasswordAndRevoke(r.Context(), user.Sub, hash); err != nil {
 		return err
 	}
 	access.Audit(r.Context(), s.db, &user.Sub, "password.reset", nil, nil)
@@ -473,16 +474,20 @@ func (s *Server) passwordResetRequest(w http.ResponseWriter, r *http.Request) er
 	}
 	identifier = strings.TrimSpace(identifier)
 	now := time.Now()
-	limited := s.hit("password-reset-request:"+strings.ToLower(identifier),
+	limited, err := s.hit(r.Context(), "password-reset-request:"+strings.ToLower(identifier),
+		"login_rate_limit_per_identifier",
 		s.settings.Get("login_rate_limit_per_identifier"), s.window(), now)
+	if err != nil {
+		return err
+	}
 	if !limited.Allowed {
-		return s.rateLimited(limited.ResetAt)
+		return s.rateLimited(limited)
 	}
 	user, err := s.db.GetUserByUsername(r.Context(), identifier)
 	if err != nil {
 		return err
 	}
-	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now.Unix()) {
+	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(user.ServerNow) {
 		s.writeJSON(w, 200, passwordResetRequestResponse{Found: false})
 		return nil
 	}
@@ -540,7 +545,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	totalSessions, activeSessions, err := s.db.CountSessions(r.Context(), now.Unix())
+	totalSessions, activeSessions, err := s.db.CountSessions(r.Context())
 	if err != nil {
 		return err
 	}
@@ -574,49 +579,104 @@ func (s *Server) maintenanceGC(w http.ResponseWriter, r *http.Request) error {
 }
 
 // runGC is the single GC path shared by the manual endpoint and the periodic
-// loop. Serializing it keeps SQLite maintenance from overlapping itself.
+// loop. It acquires the immediate maintenance advisory lock on a dedicated
+// lock-reserve connection, records a durable fenced run row, heartbeats it,
+// and commits bounded batches under a detached 120 s context. A caller that
+// cannot acquire the lock receives maintenance_in_progress (409).
 func (s *Server) runGC(ctx context.Context) (authMaintenanceGCResponse, error) {
-	s.gcMu.Lock()
-	defer s.gcMu.Unlock()
-	now := time.Now().Unix()
-	sessionsPruned, err := s.db.PruneSessions(ctx, now)
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 120*time.Second)
+	defer cancel()
+	lease, err := s.db.AcquireLock(runCtx, store.LockClassMaintenance, store.KeyMaintenanceGC, 0, true)
 	if err != nil {
+		if errors.Is(err, store.ErrLockBusy) || errors.Is(err, store.ErrLockReserveExhausted) {
+			return authMaintenanceGCResponse{}, apierr.New(409, "maintenance_in_progress")
+		}
 		return authMaintenanceGCResponse{}, err
 	}
-	accountTokens, err := s.db.PruneExpiredAccountTokens(ctx, now)
-	if err != nil {
+	defer func() { _ = lease.Release() }()
+	if _, err := s.db.ReconcileStaleMaintenanceRuns(runCtx); err != nil {
 		return authMaintenanceGCResponse{}, err
 	}
-	events := int64(0)
-	if retention := s.settings.Get("audit_retention_days"); retention > 0 {
-		events, err = s.db.PruneEventsOlderThan(ctx, retention, now)
-		if err != nil {
-			return authMaintenanceGCResponse{}, err
+	host, _ := os.Hostname()
+	owner := fmt.Sprintf("%s:%d", host, os.Getpid())
+	runID := token.NewUUID()
+	claimToken := token.NewUUID()
+	if err := s.db.BeginMaintenanceRun(runCtx, owner, runID, claimToken); err != nil {
+		return authMaintenanceGCResponse{}, err
+	}
+	stopHeartbeat := make(chan struct{})
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopHeartbeat:
+				return
+			case <-ticker.C:
+				hbCtx, hbCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = s.db.HeartbeatMaintenanceRun(hbCtx, runID, owner, claimToken)
+				hbCancel()
+			}
+		}
+	}()
+	result := authMaintenanceGCResponse{}
+	runErr := error(nil)
+	drain := func(target store.MaintenanceTarget, retentionDays int) int64 {
+		total := int64(0)
+		for {
+			deleted, owned, err := s.db.MaintenanceBatch(runCtx, runID, owner, claimToken, target, retentionDays, 1000)
+			if err != nil {
+				if runErr == nil {
+					runErr = err
+				}
+				return total
+			}
+			if !owned {
+				if runErr == nil {
+					runErr = errors.New("maintenance fencing token lost")
+				}
+				return total
+			}
+			total += deleted
+			if deleted < 1000 {
+				return total
+			}
 		}
 	}
-	revokedCapabilities, err := s.db.PruneRevokedCapabilities(ctx, now)
-	if err != nil {
-		return authMaintenanceGCResponse{}, err
+	result.SessionsPruned = drain(store.MaintenanceTargetSessions, 0)
+	result.AccountTokensPruned = drain(store.MaintenanceTargetAccountTokens, 0)
+	retention := s.settings.Get("audit_retention_days")
+	if retention > 0 {
+		result.EventsPruned = drain(store.MaintenanceTargetEvents, retention)
 	}
-	keysPruned, err := s.keys.Prune(now)
-	if err != nil {
-		return authMaintenanceGCResponse{}, err
+	result.RevokedCapabilitiesPruned = drain(store.MaintenanceTargetRevokedCapabilities, 0)
+	result.RateLimitBucketsPruned = drain(store.MaintenanceTargetRateLimitBuckets, 0)
+	close(stopHeartbeat)
+	<-heartbeatDone
+	finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer finishCancel()
+	errText := ""
+	if runErr != nil {
+		errText = runErr.Error()
 	}
-	return authMaintenanceGCResponse{
-		SessionsPruned:            sessionsPruned,
-		AccountTokensPruned:       accountTokens,
-		EventsPruned:              events,
-		RevokedCapabilitiesPruned: revokedCapabilities,
-		KeysPruned:                keysPruned,
-	}, nil
+	_, _ = s.db.FinishMaintenanceRun(finishCtx, runID, owner, claimToken, errText)
+	if runErr != nil {
+		return authMaintenanceGCResponse{}, runErr
+	}
+	return result, nil
 }
 
 func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) error {
 	now := time.Now()
 	ip := clientIP(r)
-	limited := s.hit("token-confirm-ip:"+ip, s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
+	limited, err := s.hit(r.Context(), "token-confirm-ip:"+ip, "token_confirm_rate_limit_per_ip", s.settings.Get("token_confirm_rate_limit_per_ip"), s.window(), now)
+	if err != nil {
+		return err
+	}
 	if !limited.Allowed {
-		return s.rateLimited(limited.ResetAt)
+		return s.rateLimited(limited)
 	}
 	request, err := decodeObject[confirmAccountTokenRequest](w, r, apierr.New(400, "body_required"))
 	if err != nil {
@@ -637,7 +697,7 @@ func (s *Server) confirmAccountToken(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	consumed, err := s.db.ConsumeAccountToken(r.Context(), jti, now.Unix())
+	consumed, err := s.db.ConsumeAccountToken(r.Context(), jti)
 	if err != nil {
 		return err
 	}

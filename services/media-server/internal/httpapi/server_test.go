@@ -19,6 +19,7 @@ import (
 
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/authcaptest"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/testdb"
 )
 
 const apiToken = "test-api-token"
@@ -39,8 +40,9 @@ func newEnvWith(t *testing.T, overrides map[string]string) *env {
 	t.Helper()
 	dir := t.TempDir()
 	values := map[string]string{
-		"MEDIA_DATA_DIR":          filepath.Join(dir, "media"),
-		"MEDIA_DB_PATH":           filepath.Join(dir, "sqlite", "media.db"),
+		"MEDIA_DATA_DIR":          filepath.Join(dir, "media", "data"),
+		"MEDIA_TMP_DIR":           filepath.Join(dir, "media", "tmp"),
+		"DATABASE_URL":            testdb.DSN(t),
 		"MEDIA_TUS_DIR":           filepath.Join(dir, "tus"),
 		"MEDIA_API_TOKEN":         apiToken,
 		"MEDIA_MAX_UPLOAD_MB":     "1",

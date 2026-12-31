@@ -29,6 +29,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/session"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/testdb"
 )
 
 // modelEnv is a full recognition stack backed by the pinned ASR model.
@@ -66,7 +68,7 @@ func newModelEnv(t *testing.T) *modelEnv {
 
 	ctx := context.Background()
 	dataDir := t.TempDir()
-	db, err := store.Open(filepath.Join(dataDir, "db", "speech.db"))
+	db, err := store.Open(context.Background(), store.Options{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,6 +500,7 @@ func TestRecognitionDoesNotPersistSpeechModelBacked(t *testing.T) {
 		"db/speech.db-shm":     true,
 		"db/speech.db-journal": true,
 	}
+	_ = allowed
 	seen := 0
 	if err := filepath.Walk(env.dataDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -511,14 +514,12 @@ func TestRecognitionDoesNotPersistSpeechModelBacked(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if !allowed[filepath.ToSlash(relative)] {
-			t.Errorf("unexpected file under SPEECH_DATA_DIR: %s", relative)
-		}
+		t.Errorf("unexpected persisted speech file: %s", relative)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if seen == 0 {
-		t.Fatal("the config database was not created")
+	if seen != 0 {
+		t.Fatalf("speech must not persist files locally; saw %d", seen)
 	}
 }

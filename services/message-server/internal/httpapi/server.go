@@ -14,9 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/ratelimit"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/config"
@@ -34,7 +34,6 @@ type Server struct {
 	verifier     authcap.ServiceVerifier
 	db           *store.Store
 	settings     *settings.Store
-	limiter      *ratelimit.Limiter
 	counters     *metrics.Counters
 	logger       *slog.Logger
 	mux          *http.ServeMux
@@ -47,6 +46,7 @@ type Server struct {
 	lifecycle    sync.Mutex
 	worker       *worker.Worker
 	fanout       *worker.FanoutWorker
+	draining     atomic.Bool
 }
 
 func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
@@ -64,21 +64,29 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cursor codec: %w", err)
 	}
-	db, err := store.Open(cfg.DBPath)
+	db, err := store.Open(context.Background(), store.Options{
+		DatabaseURL:       cfg.DatabaseURL,
+		MaxOpenConns:      cfg.DatabaseMaxOpenConns,
+		MaxIdleConns:      cfg.DatabaseMaxIdleConns,
+		LockMaxConns:      cfg.DatabaseLockMaxConns,
+		ConnMaxLifetime:   cfg.DatabaseConnMaxLifetime,
+		ConnMaxIdleTime:   cfg.DatabaseConnMaxIdleTime,
+		HealthCheckPeriod: cfg.DatabaseHealthCheckPeriod,
+	})
 	if err != nil {
 		return nil, err
 	}
-	policy, err := settings.New(context.Background(), db, cfg.SettingsSeeds)
+	policy, err := settings.NewWithOptions(context.Background(), db, cfg.SettingsSeeds, settings.Options{})
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	policy.StartListener(context.Background())
 	s := &Server{
 		cfg:          cfg,
 		verifier:     verifier,
 		db:           db,
 		settings:     policy,
-		limiter:      ratelimit.New(),
 		counters:     &metrics.Counters{},
 		logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		mux:          http.NewServeMux(),
@@ -100,6 +108,9 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	s.routes()
 	return s, nil
 }
+
+// BeginDrain flips readiness to 503 while in-flight requests drain.
+func (s *Server) BeginDrain() { s.draining.Store(true) }
 
 func (s *Server) SetLogger(logger *slog.Logger) {
 	if logger != nil {
@@ -141,6 +152,12 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.counters.Requests().Add(1)
 		w.Header().Set("Cache-Control", "no-store")
+		if s.draining.Load() && (r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/message/api/")) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"shutting_down"}`))
+			return
+		}
 		sw := &responseStatusWriter{ResponseWriter: w, counters: s.counters}
 		defer func() {
 			if rec := recover(); rec != nil {

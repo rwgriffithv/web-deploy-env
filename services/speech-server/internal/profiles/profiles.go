@@ -98,6 +98,26 @@ func (s *Service) Load(ctx context.Context) error {
 	return nil
 }
 
+// ApplyStored replaces the in-memory state from a settings snapshot. Every
+// enabled profile must validate; the first invalid enabled profile fails with a
+// stable reason and leaves the old state untouched.
+func (s *Service) ApplyStored(stored []store.PhraseProfile) error {
+	entries := make(map[string]phrases.Profile, len(stored))
+	for _, row := range stored {
+		profile := phraseProfile(row)
+		if profile.Enabled {
+			if err := profile.Validate(); err != nil {
+				return &LoadError{ID: profile.ID, Reason: phrases.ValidationReason(err)}
+			}
+		}
+		entries[profile.ID] = profile
+	}
+	s.mu.Lock()
+	s.entries = entries
+	s.mu.Unlock()
+	return nil
+}
+
 // List returns every stored profile ordered by ID.
 func (s *Service) List() []Profile {
 	s.mu.RLock()

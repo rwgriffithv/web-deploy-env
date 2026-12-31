@@ -147,7 +147,7 @@ func SweepSessions(ctx context.Context, deps Deps) (int64, error) {
 // SweepTemp removes abandoned non-tus temporary files.
 func SweepTemp(deps Deps) (int, int, error) {
 	grace := hours(deps.Settings.Get("temp_file_grace_hours"))
-	return deps.Storage.RemoveStaleTempFiles(grace)
+	return deps.Storage.RemoveStaleTempFiles(time.Now().Add(-grace))
 }
 
 // RunGC runs every maintenance task independently. A failure in one task is

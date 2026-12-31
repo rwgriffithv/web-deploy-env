@@ -3,12 +3,17 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -16,6 +21,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/httpapi"
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/storage"
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/variants"
 )
 
@@ -53,6 +60,14 @@ func run() int {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		return healthcheck(cfg.Port)
+	}
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "backup-hold":
+			return runBackupHold(cfg, os.Args[2:])
+		case "reconcile":
+			return runReconcile(cfg, os.Args[2:])
+		}
 	}
 	syscall.Umask(0o007)
 
@@ -134,6 +149,7 @@ func run() int {
 	}
 
 	logger.Info("shutting down")
+	api.BeginDrain()
 	// 1. Stop accepting new work and start the bounded HTTP drain concurrently
 	// with worker cancellation.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainWindow)
@@ -184,6 +200,283 @@ func run() int {
 		exitCode = 1
 	}
 	return exitCode
+}
+
+func mediaDBConfig(cfg config.Config) store.DBConfig {
+	return store.DBConfig{
+		URL:               cfg.DatabaseURL,
+		MaxOpenConns:      cfg.DatabaseMaxOpenConns,
+		MaxIdleConns:      cfg.DatabaseMaxIdleConns,
+		LockMaxConns:      cfg.DatabaseLockMaxConns,
+		ConnMaxLifetime:   cfg.DatabaseConnMaxLifetime,
+		ConnMaxIdleTime:   cfg.DatabaseConnMaxIdleTime,
+		HealthCheckPeriod: cfg.DatabaseHealthCheckPeriod,
+	}
+}
+
+func runBackupHold(cfg config.Config, args []string) int {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: media-server backup-hold {acquire|renew|release} --hold-id ID --owner OWNER [--ttl SECONDS]")
+		return 2
+	}
+	action := args[0]
+	holdID, owner, ttl := "", "", 600*time.Second
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--hold-id":
+			i++
+			if i < len(args) {
+				holdID = args[i]
+			}
+		case "--owner":
+			i++
+			if i < len(args) {
+				owner = args[i]
+			}
+		case "--ttl":
+			i++
+			if i < len(args) {
+				if secs, err := strconv.Atoi(args[i]); err == nil && secs > 0 {
+					ttl = time.Duration(secs) * time.Second
+				} else if d, err := time.ParseDuration(args[i]); err == nil && d > 0 {
+					ttl = d
+				} else {
+					fmt.Fprintln(os.Stderr, "invalid --ttl")
+					return 2
+				}
+			}
+		default:
+			fmt.Fprintf(os.Stderr, "unknown argument: %s\n", args[i])
+			return 2
+		}
+	}
+	if holdID == "" || owner == "" {
+		fmt.Fprintln(os.Stderr, "--hold-id and --owner are required")
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	// backup-hold does not run schema initialization; the serving stack owns it.
+	db, err := store.OpenReadOnly(ctx, mediaDBConfig(cfg))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() { _ = db.Close() }()
+	var expires time.Time
+	switch action {
+	case "acquire":
+		expires, err = db.AcquireBackupHold(ctx, holdID, owner, ttl)
+	case "renew":
+		expires, err = db.RenewBackupHold(ctx, holdID, owner, ttl)
+	case "release":
+		var released bool
+		released, err = db.ReleaseBackupHold(ctx, holdID, owner)
+		if err == nil && !released {
+			err = store.ErrBackupHoldLost
+		}
+		expires = time.Now()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown backup-hold action: %s\n", action)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"action": action, "holdId": holdID, "owner": owner,
+		"expiresAt": expires.UTC().Format(time.RFC3339Nano),
+	})
+	fmt.Println(string(payload))
+	return 0
+}
+
+func runReconcile(cfg config.Config, args []string) int {
+	report := false
+	for _, arg := range args {
+		if arg == "--report" {
+			report = true
+		} else {
+			fmt.Fprintf(os.Stderr, "unknown reconcile argument: %s\n", arg)
+			return 2
+		}
+	}
+	if !report {
+		fmt.Fprintln(os.Stderr, "usage: media-server reconcile --report")
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	db, err := store.OpenReadOnly(ctx, mediaDBConfig(cfg))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() { _ = db.Close() }()
+	storageRoot := storage.New(cfg.DataDir, cfg.TmpDir)
+	type expectedFile struct {
+		rel    string
+		sha    string
+		size   int64
+		haveSz bool
+	}
+	expected := map[string]expectedFile{}
+	blobs, err := db.ListAllBlobs(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	for _, blob := range blobs {
+		path, err := storageRoot.OriginalPath(blob.ID, blob.Ext)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		rel, err := storageRoot.OriginalRelPath(blob.ID, blob.Ext)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		_ = path
+		expected[rel] = expectedFile{rel: rel, sha: blob.ID, size: blob.Size, haveSz: true}
+	}
+	derivatives, err := db.ListAllDerivatives(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	for _, d := range derivatives {
+		if d.Status != "ready" {
+			continue
+		}
+		var rel string
+		if d.PublishedPath != nil && *d.PublishedPath != "" {
+			rel = *d.PublishedPath
+		} else {
+			rel, err = storageRoot.DerivativeRelPath(d.BlobID, d.Variant, d.Format)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
+		rel = strings.TrimPrefix(filepathToSlash(rel), "derivatives/")
+		rel = "derivatives/" + rel
+		ef := expectedFile{rel: rel}
+		if d.SHA256 != nil {
+			ef.sha = *d.SHA256
+		}
+		if d.Size != nil {
+			ef.size = *d.Size
+			ef.haveSz = true
+		}
+		expected[rel] = ef
+	}
+	drift := false
+	reportDrift := func(kind, path string, detail string) {
+		drift = true
+		payload, _ := json.Marshal(map[string]string{"drift": kind, "path": path, "detail": detail})
+		fmt.Println(string(payload))
+	}
+	for rel, ef := range expected {
+		full := filepathJoin(cfg.DataDir, rel)
+		info, statErr := os.Stat(full)
+		if errors.Is(statErr, os.ErrNotExist) {
+			reportDrift("missing", rel, "expected durable file is missing")
+			continue
+		}
+		if statErr != nil {
+			reportDrift("error", rel, statErr.Error())
+			continue
+		}
+		if info.Size() != ef.size && (ef.haveSz || ef.sha != "") {
+			if ef.haveSz {
+				reportDrift("size", rel, fmt.Sprintf("expected %d bytes, got %d", ef.size, info.Size()))
+			}
+		}
+		if ef.sha != "" {
+			actual, err := hashFile(full)
+			if err != nil {
+				reportDrift("error", rel, err.Error())
+			} else if actual != ef.sha {
+				reportDrift("hash", rel, "stored sha256 does not match content")
+			}
+		}
+	}
+	seen := map[string]bool{}
+	if _, err := os.Stat(cfg.DataDir); err == nil {
+		_ = walkFiles(cfg.DataDir, func(rel string, info os.FileInfo) error {
+			if strings.HasPrefix(rel, "tmp/") || strings.HasPrefix(rel, "derivatives/") && strings.HasSuffix(rel, ".staged") {
+				return nil
+			}
+			if _, ok := expected[rel]; !ok {
+				// token-unique stale published derivative or orphan original
+				reportDrift("orphan", rel, "file has no referenced database row")
+			}
+			seen[rel] = true
+			return nil
+		})
+	}
+	_ = seen
+	summary, _ := json.Marshal(map[string]any{"drift": drift, "expected": len(expected)})
+	fmt.Println(string(summary))
+	if drift {
+		return 1
+	}
+	return 0
+}
+
+func filepathToSlash(p string) string { return strings.ReplaceAll(p, "\\", "/") }
+func filepathJoin(base, rel string) string {
+	return strings.TrimSuffix(base, "/") + "/" + strings.TrimPrefix(rel, "/")
+}
+
+func walkFiles(root string, visit func(string, os.FileInfo) error) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	var walk func(prefix string, dir string) error
+	walk = func(prefix, dir string) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			full := dir + "/" + e.Name()
+			rel := e.Name()
+			if prefix != "" {
+				rel = prefix + "/" + e.Name()
+			}
+			info, err := e.Info()
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if err := walk(rel, full); err != nil {
+					return err
+				}
+			} else if err := visit(rel, info); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	_ = entries
+	return walk("", root)
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func maxInt64(a, b int64) int64 {

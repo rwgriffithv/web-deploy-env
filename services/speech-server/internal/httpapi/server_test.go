@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +20,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/testdb"
 )
 
 const (
@@ -79,7 +80,7 @@ func newTestAPIWithContract(
 ) *testAPI {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(filepath.Join(t.TempDir(), "db", "speech.db"))
+	db, err := store.Open(context.Background(), store.Options{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

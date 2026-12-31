@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/authcap"
@@ -13,11 +12,13 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/profiles"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/protocol"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/testdb"
 )
 
 func newProfileService(t *testing.T) *profiles.Service {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "speech.db"))
+	db, err := store.Open(context.Background(), store.Options{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

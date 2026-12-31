@@ -1,15 +1,25 @@
-// Package settings owns the message service's runtime policy stored in SQLite.
-// Environment values seed the first boot only; the database is authoritative
-// afterwards.
+// Package settings owns the message service's runtime policy stored in
+// PostgreSQL. Environment values seed the first boot only; the database is
+// authoritative afterwards. Replicas keep an immutable local snapshot and use
+// LISTEN/NOTIFY invalidation plus a 60 s content-digest fallback resync.
 package settings
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math"
+	"math/rand/v2"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/store"
@@ -74,50 +84,100 @@ func definition(key string) (Definition, bool) {
 	return Definition{}, false
 }
 
-type Store struct {
-	mu     sync.RWMutex
-	db     *store.Store
-	values map[string]int
+type snapshot struct {
+	version int64
+	digest  string
+	values  map[string]int
 }
 
-// New seeds absent rows from raw env values, then loads stored values.
-// Invalid seed or stored text fails startup; out-of-range values clamp to the
-// definition bounds, matching media-server. All seeds are validated before
-// any row is written so a failed startup never leaves a partial seed set.
+// Options tunes the listener/fallback loops; zero values use the production
+// contract defaults.
+type Options struct {
+	FallbackInterval time.Duration
+	FallbackJitter   func() time.Duration
+	ListenerBackoff  time.Duration
+	Logger           *slog.Logger
+}
+
+const (
+	defaultFallbackInterval  = 60 * time.Second
+	defaultFallbackMaxJitter = 5 * time.Second
+	defaultListenerBackoff   = 250 * time.Millisecond
+	maxListenerBackoff       = 5 * time.Second
+	notifyChannel            = "settings_changed"
+)
+
+type Store struct {
+	db   *store.Store
+	mu   sync.RWMutex
+	snap *snapshot
+	opts Options
+
+	listenerMu     sync.Mutex
+	listenerCancel context.CancelFunc
+	listenerWG     sync.WaitGroup
+	kick           chan struct{}
+}
+
+// New seeds absent rows from raw env values inside a version-locked
+// transaction (validating every seed before writing), then loads the committed
+// snapshot. The listener is started separately via StartListener.
 func New(ctx context.Context, db *store.Store, seeds map[string]string) (*Store, error) {
+	return NewWithOptions(ctx, db, seeds, Options{})
+}
+
+func NewWithOptions(ctx context.Context, db *store.Store, seeds map[string]string, opts Options) (*Store, error) {
+	if db == nil {
+		return nil, errors.New("settings store is required")
+	}
+	if opts.FallbackInterval <= 0 {
+		opts.FallbackInterval = defaultFallbackInterval
+	}
+	if opts.FallbackJitter == nil {
+		opts.FallbackJitter = func() time.Duration {
+			return time.Duration(rand.Int64N(int64(defaultFallbackMaxJitter) + 1))
+		}
+	}
+	if opts.ListenerBackoff <= 0 {
+		opts.ListenerBackoff = defaultListenerBackoff
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if err := seedAbsent(ctx, db, seeds); err != nil {
+		return nil, err
+	}
+	fetched, err := db.FetchSettingsSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	values, err := parseSnapshotValues(fetched.Values)
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{
+		db:   db,
+		snap: &snapshot{version: fetched.Version, digest: fetched.Digest, values: values},
+		opts: opts,
+		kick: make(chan struct{}, 1),
+	}
+	return s, nil
+}
+
+func parseSnapshotValues(raw map[string]string) (map[string]int, error) {
 	values := make(map[string]int, len(definitions))
-	pending := make(map[string]string)
 	for _, def := range definitions {
-		existing, err := db.GetSetting(ctx, def.Key)
+		stored, ok := raw[def.Key]
+		if !ok {
+			return nil, fmt.Errorf("setting %s: missing stored value", def.Key)
+		}
+		parsed, err := strconv.Atoi(stored)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("setting %s: invalid stored value %q", def.Key, stored)
 		}
-		if existing != nil {
-			parsed, err := strconv.Atoi(*existing)
-			if err != nil {
-				return nil, fmt.Errorf("setting %s: invalid stored value %q", def.Key, *existing)
-			}
-			values[def.Key] = clamp(def, parsed)
-			continue
-		}
-		value := def.Default
-		if raw := seeds[def.Key]; raw != "" {
-			parsed, err := strconv.Atoi(raw)
-			if err != nil {
-				return nil, fmt.Errorf("setting %s: invalid seed %q", def.Key, raw)
-			}
-			value = parsed
-		}
-		value = clamp(def, value)
-		values[def.Key] = value
-		pending[def.Key] = strconv.Itoa(value)
+		values[def.Key] = clamp(def, parsed)
 	}
-	if len(pending) > 0 {
-		if err := db.SetSettings(ctx, pending); err != nil {
-			return nil, err
-		}
-	}
-	return &Store{db: db, values: values}, nil
+	return values, nil
 }
 
 func clamp(def Definition, value int) int {
@@ -130,24 +190,99 @@ func clamp(def Definition, value int) int {
 	return value
 }
 
+// SeedTx validates all env seeds and inserts only absent setting rows in the
+// caller-owned startup transaction. Stored values are also validated.
+func SeedTx(ctx context.Context, tx *sql.Tx, seeds map[string]string) error {
+	pending := map[string]string{}
+	for _, def := range definitions {
+		var existing string
+		err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, def.Key).Scan(&existing)
+		switch {
+		case err == nil:
+			if _, err := strconv.Atoi(existing); err != nil {
+				return fmt.Errorf("setting %s: invalid stored value %q", def.Key, existing)
+			}
+			continue
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		value := def.Default
+		if raw := seeds[def.Key]; raw != "" {
+			parsed, err := strconv.Atoi(raw)
+			if err != nil {
+				return fmt.Errorf("setting %s: invalid seed %q", def.Key, raw)
+			}
+			value = parsed
+		}
+		value = clamp(def, value)
+		pending[def.Key] = strconv.Itoa(value)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return store.SeedSettingsTx(ctx, tx, pending)
+}
+
+func seedAbsent(ctx context.Context, db *store.Store, seeds map[string]string) error {
+	// Validate raw seeds before opening a transaction so invalid input never
+	// writes a partial seed set.
+	for key, raw := range seeds {
+		if raw == "" {
+			continue
+		}
+		if _, ok := definition(key); !ok {
+			continue
+		}
+		if _, err := strconv.Atoi(raw); err != nil {
+			return fmt.Errorf("setting %s: invalid seed %q", key, raw)
+		}
+	}
+	tx, err := db.BeginSettingsInitTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SET LOCAL statement_timeout = '15s'`); err != nil {
+		return err
+	}
+	if err := SeedTx(ctx, tx, seeds); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) Get(key string) int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	value, ok := s.values[key]
+	snap := s.current()
+	value, ok := snap.values[key]
 	if !ok {
 		panic("unknown setting: " + key)
 	}
 	return value
 }
 
-func (s *Store) All() map[string]int {
+func (s *Store) current() *snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make(map[string]int, len(s.values))
-	for key, value := range s.values {
+	return s.snap
+}
+
+func (s *Store) All() map[string]int {
+	snap := s.current()
+	out := make(map[string]int, len(snap.values))
+	for key, value := range snap.values {
 		out[key] = value
 	}
 	return out
+}
+
+// VersionAndDigest reports the active snapshot generation for diagnostics and
+// tests.
+func (s *Store) VersionAndDigest() (int64, string) {
+	snap := s.current()
+	return snap.version, snap.digest
 }
 
 func (s *Store) Definitions() []Definition {
@@ -162,11 +297,7 @@ func (s *Store) Definitions() []Definition {
 type Patch map[string]any
 
 func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error) {
-	type update struct {
-		key   string
-		value int
-	}
-	updates := []update{}
+	updates := make(map[string]string, len(patch))
 	for key, raw := range patch {
 		def, ok := definition(key)
 		if !ok {
@@ -178,28 +309,228 @@ func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error)
 			number < float64(def.Min) || number > float64(def.Max) {
 			return nil, apierr.New(400, "invalid_setting")
 		}
-		updates = append(updates, update{key: key, value: int(math.Round(number))})
+		updates[key] = strconv.Itoa(int(math.Round(number)))
 	}
 	if len(updates) == 0 {
 		return nil, apierr.New(400, "invalid_setting")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	values := make(map[string]string, len(updates))
-	for _, item := range updates {
-		values[item.key] = strconv.Itoa(item.value)
-	}
-	if err := s.db.SetSettings(ctx, values); err != nil {
+	version, current, err := s.db.UpdateSettingsTx(ctx, func(current map[string]string) (map[string]string, error) {
+		if _, err := parseSnapshotValues(current); err != nil {
+			return nil, err
+		}
+		return updates, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	for _, item := range updates {
-		s.values[item.key] = item.value
+	values, err := parseSnapshotValues(current)
+	if err != nil {
+		return nil, err
 	}
-	out := make(map[string]int, len(s.values))
-	for key, value := range s.values {
+	digest := canonicalDigest(current)
+	s.swap(&snapshot{version: version, digest: digest, values: values})
+	out := make(map[string]int, len(values))
+	for key, value := range values {
 		out[key] = value
 	}
 	return out, nil
+}
+
+func canonicalDigest(raw map[string]string) string {
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var canonical strings.Builder
+	for _, key := range keys {
+		canonical.WriteString(key)
+		canonical.WriteByte('=')
+		canonical.WriteString(raw[key])
+		canonical.WriteByte('\n')
+	}
+	sum := sha256.Sum256([]byte(canonical.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Store) swap(next *snapshot) {
+	s.mu.Lock()
+	s.snap = next
+	s.mu.Unlock()
+}
+
+// StartListener starts the dedicated LISTEN connection loop and the
+// independent 60 s fallback resync loop. Idempotent; Close stops both.
+func (s *Store) StartListener(ctx context.Context) {
+	s.listenerMu.Lock()
+	if s.listenerCancel != nil {
+		s.listenerMu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	s.listenerCancel = cancel
+	s.listenerWG.Add(2)
+	go func() {
+		defer s.listenerWG.Done()
+		s.listenerLoop(loopCtx)
+	}()
+	go func() {
+		defer s.listenerWG.Done()
+		s.fallbackLoop(loopCtx)
+	}()
+	s.listenerMu.Unlock()
+	// Always load at least once after start to pair connect/listen/fetch.
+	s.signalReload()
+}
+
+// Close stops the listener and fallback loops. It does not close the DB.
+func (s *Store) Close() error {
+	s.listenerMu.Lock()
+	cancel := s.listenerCancel
+	s.listenerCancel = nil
+	s.listenerMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.listenerWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
+	return nil
+}
+
+func (s *Store) signalReload() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) listenerLoop(ctx context.Context) {
+	backoff := s.opts.ListenerBackoff
+	for ctx.Err() == nil {
+		conn, err := s.db.ConnectListener(ctx)
+		if err != nil {
+			s.opts.Logger.Warn("settings listener connect failed", "err", err)
+			s.sleepBackoff(ctx, backoff)
+			backoff = minDuration(backoff*2, maxListenerBackoff)
+			continue
+		}
+		if _, err := conn.Exec(ctx, "LISTEN "+notifyChannel); err != nil {
+			_ = conn.Close(context.Background())
+			s.opts.Logger.Warn("settings listener LISTEN failed", "err", err)
+			s.sleepBackoff(ctx, backoff)
+			backoff = minDuration(backoff*2, maxListenerBackoff)
+			continue
+		}
+		backoff = s.opts.ListenerBackoff
+		// connect -> LISTEN -> fetch (unconditional reload on every (re)connect).
+		s.signalReload()
+		// Fetch loop is shared; start a worker to process coalesced wakes.
+		fetchDone := make(chan struct{})
+		fetchCtx, stopFetch := context.WithCancel(ctx)
+		go func() {
+			defer close(fetchDone)
+			s.fetchWorker(fetchCtx)
+		}()
+		for ctx.Err() == nil {
+			notification, err := conn.WaitForNotification(fetchCtx)
+			if err != nil {
+				if fetchCtx.Err() == nil {
+					s.opts.Logger.Warn("settings listener disconnected", "err", err)
+				}
+				break
+			}
+			if notification != nil && notification.Channel == notifyChannel {
+				s.signalReload()
+			}
+		}
+		stopFetch()
+		<-fetchDone
+		_ = conn.Close(context.Background())
+		if ctx.Err() == nil {
+			// Reconnect with exponential backoff+jitter and unconditional reload.
+			s.sleepBackoff(ctx, backoff)
+			backoff = minDuration(backoff*2, maxListenerBackoff)
+		}
+	}
+}
+
+// fetchWorker consumes coalesced wake signals for one listener generation.
+// Any wake arriving while a fetch is in flight remains buffered (or is
+// coalesced to one pending wake), so no notification can be lost.
+func (s *Store) fetchWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.kick:
+			// Initial wake after connect/reconnect forces an unconditional swap.
+			s.resync(ctx, true)
+		}
+	}
+}
+
+func (s *Store) fallbackLoop(ctx context.Context) {
+	for {
+		delay := s.opts.FallbackInterval + s.opts.FallbackJitter()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		s.resync(ctx, false)
+	}
+}
+
+func (s *Store) resync(ctx context.Context, unconditional bool) {
+	fetched, err := s.db.FetchSettingsSnapshot(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.opts.Logger.Warn("settings snapshot fetch failed", "err", err)
+		}
+		return
+	}
+	values, err := parseSnapshotValues(fetched.Values)
+	if err != nil {
+		s.opts.Logger.Warn("settings snapshot validation failed", "err", err)
+		return
+	}
+	current := s.current()
+	if !unconditional && fetched.Digest == current.digest {
+		return
+	}
+	// Dedupe is by content digest, never version ordering: version reuse
+	// after failover/PITR regression still swaps because the digest differs.
+	s.swap(&snapshot{version: fetched.Version, digest: fetched.Digest, values: values})
+}
+
+func (s *Store) sleepBackoff(ctx context.Context, delay time.Duration) {
+	if delay <= 0 {
+		delay = defaultListenerBackoff
+	}
+	jitter := time.Duration(rand.Int64N(int64(delay/2) + 1))
+	select {
+	case <-time.After(delay + jitter):
+	case <-ctx.Done():
+	}
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // toNumber accepts JSON numbers and numeric strings, mirroring the other

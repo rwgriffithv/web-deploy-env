@@ -7,7 +7,10 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +23,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/protocol"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/recognizer"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/settings"
+	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
 )
 
 const (
@@ -49,8 +53,12 @@ type Options struct {
 	Grants []*authcap.StreamGrant
 	// JTIs are the presented token identifiers. They must match the grants.
 	JTIs []string
-	// Registry is the process-wide active-session registry.
+	// Registry is the process-local active-session registry used by unit
+	// tests and single-process fallbacks.
 	Registry *authcap.Registry
+	// Claims is the shared PostgreSQL capability claim store. Production
+	// replicas must set Claims so active JTI ownership is cross-replica.
+	Claims *store.Store
 	// Settings is the live policy store.
 	Settings *settings.Store
 	// Engine is the shared recognizer. It is required unless a test injects
@@ -81,9 +89,15 @@ type Session struct {
 	subject string
 	jtis    []string
 
-	registry *authcap.Registry
-	manager  *Manager
-	factory  streamFactory
+	registry    *authcap.Registry
+	claims      *store.Store
+	claimOwner  string
+	claimToken  string
+	sessionKey  string
+	claimsJTI   []string
+	lastRenewal atomic.Int64
+	manager     *Manager
+	factory     streamFactory
 
 	sttGrant         *authcap.StreamGrant
 	interruptGrant   *authcap.StreamGrant
@@ -236,7 +250,39 @@ func New(options Options) (*Session, error) {
 	if err := options.Manager.Acquire(options.Subject); err != nil {
 		return nil, err
 	}
-	if err := options.Registry.Claim(options.JTIs); err != nil {
+	claimOwner, claimToken, err := newClaimIdentity()
+	if err != nil {
+		options.Manager.Release(options.Subject)
+		return nil, coded(protocol.ErrorCodeBadMessage, "claim identity: %w", err)
+	}
+	sessionKey := options.ID
+	if options.Claims != nil {
+		result, claimErr := options.Claims.ClaimSession(context.Background(), store.ClaimRequest{
+			JTIs:       uniqueStrings(options.JTIs),
+			Subject:    options.Subject,
+			Owner:      claimOwner,
+			ClaimToken: claimToken,
+			SessionKey: sessionKey,
+			GlobalMax:  options.Settings.Int("max_sessions"),
+			SubjectMax: options.Settings.Int("max_sessions_per_subject"),
+			LeaseTTL:   30 * time.Second,
+		})
+		if claimErr != nil {
+			options.Manager.Release(options.Subject)
+			return nil, coded(protocol.ErrorCodeBadMessage, "claim capabilities: %w", claimErr)
+		}
+		if result.InUse {
+			options.Manager.Release(options.Subject)
+			return nil, coded(protocol.ErrorCodeCapabilityInUse, "a presented capability is active in another session")
+		}
+		if result.SessionLimit {
+			options.Manager.Release(options.Subject)
+			return nil, coded(protocol.ErrorCodeSessionLimit, "active session limit reached")
+		}
+		if options.Registry != nil {
+			_ = options.Registry.Claim(options.JTIs)
+		}
+	} else if err := options.Registry.Claim(options.JTIs); err != nil {
 		options.Manager.Release(options.Subject)
 		if errors.Is(err, authcap.ErrInUse) {
 			return nil, coded(protocol.ErrorCodeCapabilityInUse, "a presented capability is active in another session")
@@ -249,6 +295,11 @@ func New(options Options) (*Session, error) {
 		subject:          options.Subject,
 		jtis:             uniqueStrings(options.JTIs),
 		registry:         options.Registry,
+		claims:           options.Claims,
+		claimOwner:       claimOwner,
+		claimToken:       claimToken,
+		sessionKey:       sessionKey,
+		claimsJTI:        uniqueStrings(options.JTIs),
 		manager:          options.Manager,
 		factory:          factory,
 		sttGrant:         streams.stt,
@@ -305,8 +356,8 @@ func (o Options) validate() error {
 	if len(o.Grants) == 0 {
 		return coded(protocol.ErrorCodePurposeNotAllowed, "at least one stream capability is required")
 	}
-	if o.Registry == nil {
-		return coded(protocol.ErrorCodeBadMessage, "active-session registry is required")
+	if o.Registry == nil && o.Claims == nil {
+		return coded(protocol.ErrorCodeBadMessage, "active-session registry or claims store is required")
 	}
 	if o.Settings == nil {
 		return coded(protocol.ErrorCodeBadMessage, "settings store is required")
@@ -644,7 +695,19 @@ func (s *Session) Run(ctx context.Context) {
 	runDone := s.runDone
 	s.mu.Unlock()
 
-	s.loop(ctx)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	s.lastRenewal.Store(time.Now().UnixNano())
+	var hbDone chan struct{}
+	if s.claims != nil {
+		hbDone = make(chan struct{})
+		go s.heartbeatClaims(runCtx, cancelRun, hbDone)
+	}
+	s.loop(runCtx)
+	if hbDone != nil {
+		cancelRun()
+		<-hbDone
+	}
+	cancelRun()
 
 	s.stop()
 	s.release()
@@ -696,7 +759,14 @@ func (s *Session) release() {
 		// closing the session unblocks it. done is closed before release on
 		// every path where a decode can exist.
 		s.confirmWG.Wait()
-		s.registry.Release(s.jtis)
+		if s.claims != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = s.claims.ReleaseClaim(ctx, s.claimsJTI, s.claimOwner, s.claimToken)
+			cancel()
+		}
+		if s.registry != nil {
+			s.registry.Release(s.jtis)
+		}
 		s.manager.Release(s.subject)
 	})
 }
@@ -1178,4 +1248,44 @@ func (s *Session) emit(event protocol.ServerEvent) bool {
 // closes; the error code is the stable part of the contract.
 func (s *Session) fail(code protocol.ErrorCode) {
 	s.emit(protocol.NewError(code, messageFor(code)))
+}
+
+func newClaimIdentity() (string, string, error) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", err
+	}
+	id := fmt.Sprintf("speech-%d-%s", time.Now().UnixNano(), hex.EncodeToString(buf))
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", err
+	}
+	return "speech:" + id, hex.EncodeToString(buf), nil
+}
+
+// heartbeatClaims renews shared JTI leases every 10 s with a 2 s timeout. A
+// lease lost or unrenewed for 20 s closes the session fail-closed before the
+// 30 s DB lease expiry so another replica cannot also own a zombie session.
+func (s *Session) heartbeatClaims(ctx context.Context, cancel context.CancelFunc, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			hbCtx, hbCancel := context.WithTimeout(ctx, 2*time.Second)
+			_, err := s.claims.HeartbeatClaim(hbCtx, s.claimsJTI, s.claimOwner, s.claimToken, 30*time.Second)
+			hbCancel()
+			if err != nil {
+				if time.Since(time.Unix(0, s.lastRenewal.Load())) >= 20*time.Second {
+					s.fail(protocol.ErrorCodeCapabilityExpired)
+					cancel()
+					return
+				}
+				continue
+			}
+			s.lastRenewal.Store(time.Now().UnixNano())
+		}
+	}
 }

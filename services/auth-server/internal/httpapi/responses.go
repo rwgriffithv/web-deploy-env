@@ -109,7 +109,7 @@ type authMaintenanceGCResponse struct {
 	AccountTokensPruned       int64 `json:"accountTokensPruned"`
 	EventsPruned              int64 `json:"eventsPruned"`
 	RevokedCapabilitiesPruned int64 `json:"revokedCapabilitiesPruned"`
-	KeysPruned                int64 `json:"keysPruned"`
+	RateLimitBucketsPruned    int64 `json:"rateLimitBucketsPruned"`
 }
 
 type meResponse struct {

@@ -22,19 +22,29 @@ type VariantConfig struct {
 }
 
 type Config struct {
-	Host                     string
-	Port                     int
-	DataDir                  string
-	DBPath                   string
-	TusDir                   string
-	APIToken                 string
-	AuthServiceURL           string
-	AuthJWKSURL              string
-	AuthClockSkewSeconds     int
-	AuthVerifierClientSecret string
-	MaxUploadBytes           int64
-	MaxPixels                int
-	Variants                 []VariantConfig
+	Host     string
+	Port     int
+	DataDir  string
+	TmpDir   string
+	TusDir   string
+	APIToken string
+	// DatabaseURL is the only PostgreSQL connection configuration. TLS/SSL and
+	// endpoint differences are deployment values carried in the DSN, never
+	// service branches.
+	DatabaseURL               string
+	DatabaseMaxOpenConns      int
+	DatabaseMaxIdleConns      int
+	DatabaseLockMaxConns      int
+	DatabaseConnMaxLifetime   time.Duration
+	DatabaseConnMaxIdleTime   time.Duration
+	DatabaseHealthCheckPeriod time.Duration
+	AuthServiceURL            string
+	AuthJWKSURL               string
+	AuthClockSkewSeconds      int
+	AuthVerifierClientSecret  string
+	MaxUploadBytes            int64
+	MaxPixels                 int
+	Variants                  []VariantConfig
 	// Poster* control the single still frame extracted from every video at
 	// ingest. Posters are not image variants; the name is reserved.
 	PosterWidth   int
@@ -43,6 +53,10 @@ type Config struct {
 	StripMetadata bool
 	LogLevel      string
 	SettingsSeeds map[string]string
+	// TusPatchStallTimeout aborts a PATCH body with no progress for this long.
+	// TusPatchMaxDuration bounds the total lifetime of one PATCH lock hold.
+	TusPatchStallTimeout time.Duration
+	TusPatchMaxDuration  time.Duration
 }
 
 var defaultVariants = []VariantConfig{
@@ -114,6 +128,25 @@ func boolEnv(getenv func(string) string, name string, fallback bool) (bool, erro
 	default:
 		return false, fmt.Errorf("%s must be true, false, 1, or 0", name)
 	}
+}
+
+func durationEnv(getenv func(string) string, name string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	// Accept Go durations ("30s", "5m") and bare integer seconds.
+	if seconds, err := strconv.Atoi(raw); err == nil {
+		if seconds <= 0 {
+			return 0, fmt.Errorf("%s must be a positive duration", name)
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration such as 30s or 5m", name)
+	}
+	return value, nil
 }
 
 // trimmedEnv normalizes a raw setting seed at the environment boundary, so the
@@ -210,15 +243,54 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	dataDir, err := filepath.Abs(stringEnv(getenv, "MEDIA_DATA_DIR", "./data/media"))
+	dataDir, err := filepath.Abs(stringEnv(getenv, "MEDIA_DATA_DIR", "./data/media/data"))
 	if err != nil {
 		return Config{}, err
 	}
-	dbPath, err := filepath.Abs(stringEnv(getenv, "MEDIA_DB_PATH", "./data/media/db/media.db"))
+	tmpDir, err := filepath.Abs(stringEnv(getenv, "MEDIA_TMP_DIR", "./data/media/tmp"))
 	if err != nil {
 		return Config{}, err
 	}
-	tusDir, err := filepath.Abs(stringEnv(getenv, "MEDIA_TUS_DIR", filepath.Join(dataDir, "tmp", "tus")))
+	tusDir, err := filepath.Abs(stringEnv(getenv, "MEDIA_TUS_DIR", filepath.Join(tmpDir, "tus")))
+	if err != nil {
+		return Config{}, err
+	}
+	databaseURL := strings.TrimSpace(getenv("DATABASE_URL"))
+	if databaseURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL is required")
+	}
+	maxOpen, err := intEnv(getenv, "DATABASE_MAX_OPEN_CONNS", 8)
+	if err != nil {
+		return Config{}, err
+	}
+	maxIdle, err := intRangeEnv(getenv, "DATABASE_MAX_IDLE_CONNS", 2, 0, 1000)
+	if err != nil {
+		return Config{}, err
+	}
+	lockMax, err := intEnv(getenv, "DATABASE_LOCK_MAX_CONNS", 8)
+	if err != nil {
+		return Config{}, err
+	}
+	if lockMax < 1 {
+		return Config{}, fmt.Errorf("DATABASE_LOCK_MAX_CONNS must be a positive integer")
+	}
+	connMaxLifetime, err := durationEnv(getenv, "DATABASE_CONN_MAX_LIFETIME", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	connMaxIdle, err := durationEnv(getenv, "DATABASE_CONN_MAX_IDLE_TIME", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	healthCheckPeriod, err := durationEnv(getenv, "DATABASE_HEALTH_CHECK_PERIOD", 15*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	stallTimeout, err := durationEnv(getenv, "MEDIA_TUS_PATCH_STALL_TIMEOUT", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	maxDuration, err := durationEnv(getenv, "MEDIA_TUS_PATCH_MAX_DURATION", 5*time.Minute)
 	if err != nil {
 		return Config{}, err
 	}
@@ -254,24 +326,33 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return Config{
-		Host:                     stringEnv(getenv, "MEDIA_HOST", "0.0.0.0"),
-		Port:                     port,
-		DataDir:                  dataDir,
-		DBPath:                   dbPath,
-		TusDir:                   tusDir,
-		APIToken:                 strings.TrimSpace(getenv("MEDIA_API_TOKEN")),
-		AuthServiceURL:           authServiceURL,
-		AuthJWKSURL:              authJWKSURL,
-		AuthClockSkewSeconds:     authClockSkew,
-		AuthVerifierClientSecret: strings.TrimSpace(getenv("AUTH_VERIFIER_CLIENT_SECRET")),
-		MaxUploadBytes:           int64(maxUploadMB) * 1024 * 1024,
-		MaxPixels:                maxPixels,
-		Variants:                 variants,
-		PosterWidth:              posterWidth,
-		PosterSeek:               time.Duration(posterSeekMS) * time.Millisecond,
-		AllowedMime:              allowed,
-		StripMetadata:            stripMetadata,
-		LogLevel:                 logLevel,
+		Host:                      stringEnv(getenv, "MEDIA_HOST", "0.0.0.0"),
+		Port:                      port,
+		DataDir:                   dataDir,
+		TmpDir:                    tmpDir,
+		TusDir:                    tusDir,
+		APIToken:                  strings.TrimSpace(getenv("MEDIA_API_TOKEN")),
+		DatabaseURL:               databaseURL,
+		DatabaseMaxOpenConns:      maxOpen,
+		DatabaseMaxIdleConns:      maxIdle,
+		DatabaseLockMaxConns:      lockMax,
+		DatabaseConnMaxLifetime:   connMaxLifetime,
+		DatabaseConnMaxIdleTime:   connMaxIdle,
+		DatabaseHealthCheckPeriod: healthCheckPeriod,
+		AuthServiceURL:            authServiceURL,
+		AuthJWKSURL:               authJWKSURL,
+		AuthClockSkewSeconds:      authClockSkew,
+		AuthVerifierClientSecret:  strings.TrimSpace(getenv("AUTH_VERIFIER_CLIENT_SECRET")),
+		MaxUploadBytes:            int64(maxUploadMB) * 1024 * 1024,
+		MaxPixels:                 maxPixels,
+		Variants:                  variants,
+		PosterWidth:               posterWidth,
+		PosterSeek:                time.Duration(posterSeekMS) * time.Millisecond,
+		AllowedMime:               allowed,
+		StripMetadata:             stripMetadata,
+		LogLevel:                  logLevel,
+		TusPatchStallTimeout:      stallTimeout,
+		TusPatchMaxDuration:       maxDuration,
 		SettingsSeeds: map[string]string{
 			"rate_limit_public":              trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PUBLIC"),
 			"rate_limit_private":             trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PRIVATE"),

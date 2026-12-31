@@ -8,9 +8,9 @@ import (
 	"net"
 	"net/mail"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // JSONBodyLimit bounds JSON request bodies (1 MiB).
@@ -28,19 +28,24 @@ type SMTPConfig struct {
 func (s SMTPConfig) Enabled() bool { return s.Host != "" }
 
 type Config struct {
-	Host                 string
-	Port                 int
-	PublicOrigin         string
-	DataDir              string
-	DBPath               string
-	APIToken             string
-	CursorKey            string
-	AuthServiceURL       string
-	AuthJWKSURL          string
-	AuthClockSkewSeconds int
-	SMTP                 SMTPConfig
-	LogLevel             string
-	SettingsSeeds        map[string]string
+	Host                      string
+	Port                      int
+	PublicOrigin              string
+	DatabaseURL               string
+	DatabaseMaxOpenConns      int
+	DatabaseMaxIdleConns      int
+	DatabaseLockMaxConns      int
+	DatabaseConnMaxLifetime   time.Duration
+	DatabaseConnMaxIdleTime   time.Duration
+	DatabaseHealthCheckPeriod time.Duration
+	APIToken                  string
+	CursorKey                 string
+	AuthServiceURL            string
+	AuthJWKSURL               string
+	AuthClockSkewSeconds      int
+	SMTP                      SMTPConfig
+	LogLevel                  string
+	SettingsSeeds             map[string]string
 }
 
 func stringEnv(getenv func(string) string, name, fallback string) string {
@@ -58,6 +63,24 @@ func logLevelEnv(getenv func(string) string) (string, error) {
 	default:
 		return "", fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, error")
 	}
+}
+
+func durationEnv(getenv func(string) string, name string, fallback time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil {
+		if seconds <= 0 {
+			return 0, fmt.Errorf("%s must be a positive duration", name)
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration such as 30s or 5m", name)
+	}
+	return value, nil
 }
 
 func intRangeEnv(getenv func(string) string, name string, fallback, minValue, maxValue int) (int, error) {
@@ -227,11 +250,34 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	dataDir, err := filepath.Abs(stringEnv(getenv, "MESSAGE_DATA_DIR", "./data/message"))
+	databaseURL := strings.TrimSpace(getenv("DATABASE_URL"))
+	if databaseURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL is required")
+	}
+	dbMaxOpen, err := intRangeEnv(getenv, "DATABASE_MAX_OPEN_CONNS", 8, 1, 1000)
 	if err != nil {
 		return Config{}, err
 	}
-	dbPath, err := filepath.Abs(stringEnv(getenv, "MESSAGE_DB_PATH", "./data/message/db/message.db"))
+	dbMaxIdle, err := intRangeEnv(getenv, "DATABASE_MAX_IDLE_CONNS", 2, 1, 1000)
+	if err != nil {
+		return Config{}, err
+	}
+	if dbMaxIdle > dbMaxOpen {
+		return Config{}, fmt.Errorf("DATABASE_MAX_IDLE_CONNS must not exceed DATABASE_MAX_OPEN_CONNS")
+	}
+	dbLockMax, err := intRangeEnv(getenv, "DATABASE_LOCK_MAX_CONNS", 8, 2, 8)
+	if err != nil {
+		return Config{}, err
+	}
+	dbMaxLifetime, err := durationEnv(getenv, "DATABASE_CONN_MAX_LIFETIME", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	dbMaxIdleTime, err := durationEnv(getenv, "DATABASE_CONN_MAX_IDLE_TIME", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	dbHealthPeriod, err := durationEnv(getenv, "DATABASE_HEALTH_CHECK_PERIOD", 15*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
@@ -270,18 +316,23 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return Config{
-		Host:                 stringEnv(getenv, "MESSAGE_HOST", "0.0.0.0"),
-		Port:                 port,
-		PublicOrigin:         publicOrigin,
-		DataDir:              dataDir,
-		DBPath:               dbPath,
-		APIToken:             apiToken,
-		CursorKey:            cursorKey,
-		AuthServiceURL:       authServiceURL,
-		AuthJWKSURL:          authJWKSURL,
-		AuthClockSkewSeconds: clockSkew,
-		SMTP:                 smtp,
-		LogLevel:             logLevel,
+		Host:                      stringEnv(getenv, "MESSAGE_HOST", "0.0.0.0"),
+		Port:                      port,
+		PublicOrigin:              publicOrigin,
+		DatabaseURL:               databaseURL,
+		DatabaseMaxOpenConns:      dbMaxOpen,
+		DatabaseMaxIdleConns:      dbMaxIdle,
+		DatabaseLockMaxConns:      dbLockMax,
+		DatabaseConnMaxLifetime:   dbMaxLifetime,
+		DatabaseConnMaxIdleTime:   dbMaxIdleTime,
+		DatabaseHealthCheckPeriod: dbHealthPeriod,
+		APIToken:                  apiToken,
+		CursorKey:                 cursorKey,
+		AuthServiceURL:            authServiceURL,
+		AuthJWKSURL:               authJWKSURL,
+		AuthClockSkewSeconds:      clockSkew,
+		SMTP:                      smtp,
+		LogLevel:                  logLevel,
 		SettingsSeeds: map[string]string{
 			"rate_limit_send":                       trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_SEND"),
 			"rate_limit_send_global":                trimmedEnv(getenv, "MESSAGE_RATE_LIMIT_SEND_GLOBAL"),

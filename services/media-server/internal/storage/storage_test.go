@@ -13,7 +13,7 @@ const sampleHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 func newStorage(t *testing.T) *FileStorage {
 	t.Helper()
 	dir := t.TempDir()
-	storage := New(dir)
+	storage := New(filepath.Join(dir, "data"), filepath.Join(dir, "tmp"))
 	if err := storage.Init(); err != nil {
 		t.Fatalf("init: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestRemoveStaleTempFilesSkipsTus(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	removed, failed, err := storage.RemoveStaleTempFiles(24 * time.Hour)
+	removed, failed, err := storage.RemoveStaleTempFiles(time.Now().Add(-24 * time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

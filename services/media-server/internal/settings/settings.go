@@ -1,15 +1,26 @@
 // Package settings owns the media service's runtime policy stored in
-// SQLite. Environment values seed the first boot only.
+// PostgreSQL. Environment values seed the first boot only; replicas keep an
+// immutable snapshot and use LISTEN/NOTIFY invalidation plus a 60 s
+// content-digest fallback resync.
 package settings
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math"
+	"math/rand/v2"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
@@ -72,89 +83,100 @@ func definition(key string) (Definition, bool) {
 	return Definition{}, false
 }
 
-type Store struct {
-	mu     sync.RWMutex
-	db     *store.Store
-	caps   map[string]int
-	values map[string]int
+type Options struct {
+	Logger           *slog.Logger
+	FallbackInterval time.Duration
+	ListenerBackoff  time.Duration
 }
 
-// New seeds absent rows from raw env values, then loads the stored values.
-// caps holds deployment-enforced upper bounds (e.g. max_upload_mb from
-// MEDIA_MAX_UPLOAD_MB). Caps apply to both seeds and loaded rows, but the
-// stored row itself is never rewritten: the effective value is bounded in
-// memory so lowering an environment cap takes effect immediately.
+const (
+	defaultFallbackInterval = 60 * time.Second
+	defaultListenerBackoff  = 250 * time.Millisecond
+)
+
+type snapshot struct {
+	version int64
+	digest  string
+	values  map[string]int
+}
+
+type Store struct {
+	db   *store.Store
+	caps map[string]int
+	opts Options
+
+	mu  sync.RWMutex
+	cur *snapshot
+
+	runCtx    context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	fetchCh   chan struct{}
+	closeOnce sync.Once
+}
+
 func New(ctx context.Context, db *store.Store, caps map[string]int, seeds map[string]string) (*Store, error) {
-	s := &Store{db: db, caps: caps, values: map[string]int{}}
+	return NewWithOptions(ctx, db, caps, seeds, Options{})
+}
+
+func NewWithOptions(ctx context.Context, db *store.Store, caps map[string]int, seeds map[string]string, opts Options) (*Store, error) {
+	if db == nil {
+		return nil, errors.New("settings store is required")
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if opts.FallbackInterval <= 0 {
+		opts.FallbackInterval = defaultFallbackInterval
+	}
+	if opts.ListenerBackoff <= 0 {
+		opts.ListenerBackoff = defaultListenerBackoff
+	}
+	s := &Store{db: db, caps: caps, opts: opts, fetchCh: make(chan struct{}, 1)}
+	// Validate seeds before writing.
+	seedValues := map[string]string{}
 	for _, def := range definitions {
-		existing, err := db.GetSetting(ctx, def.Key)
-		if err != nil {
-			return nil, err
-		}
-		if existing != nil {
-			continue
-		}
-		parsed := def.Default
-		if raw := seeds[def.Key]; raw != "" {
-			n, err := strconv.Atoi(raw)
+		value := def.Default
+		if raw := strings.TrimSpace(seeds[def.Key]); raw != "" {
+			parsed, err := strconv.Atoi(raw)
 			if err != nil {
 				return nil, fmt.Errorf("setting %s: invalid seed %q", def.Key, raw)
 			}
-			parsed = n
+			value = parsed
 		}
-		if err := db.SetSetting(ctx, def.Key, strconv.Itoa(s.clamp(def, parsed))); err != nil {
-			return nil, err
-		}
+		// Deployment caps apply to effective values; seed stores the raw value.
+		seedValues[def.Key] = strconv.Itoa(value)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, def := range definitions {
-		raw, err := db.GetSetting(ctx, def.Key)
-		if err != nil {
-			return nil, err
-		}
-		value := def.Default
-		if raw != nil {
-			n, err := strconv.Atoi(*raw)
-			if err != nil {
-				return nil, fmt.Errorf("setting %s: invalid stored value %q", def.Key, *raw)
+	if _, _, err := db.UpdateSettings(ctx, func(current map[string]string) (map[string]string, error) {
+		updates := map[string]string{}
+		for _, def := range definitions {
+			value, ok := current[def.Key]
+			if !ok {
+				updates[def.Key] = seedValues[def.Key]
+				continue
 			}
-			value = n
+			if _, err := strconv.Atoi(value); err != nil {
+				return nil, fmt.Errorf("setting %s: invalid stored value %q", def.Key, value)
+			}
 		}
-		s.values[def.Key] = s.clamp(def, value)
+		return updates, nil
+	}); err != nil {
+		return nil, err
 	}
+	ver, raw, err := db.LoadSettingsSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	values, err := s.parseSnapshot(raw)
+	if err != nil {
+		return nil, err
+	}
+	s.cur = &snapshot{version: ver, digest: digestRaw(raw), values: values}
+	s.runCtx, s.cancel = context.WithCancel(ctx)
+	s.wg.Add(2)
+	go s.listenerLoop()
+	go s.fallbackLoop()
 	return s, nil
-}
-
-func (s *Store) Get(key string) int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	value, ok := s.values[key]
-	if !ok {
-		panic("unknown setting: " + key)
-	}
-	return value
-}
-
-func (s *Store) All() map[string]int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make(map[string]int, len(s.values))
-	for key, value := range s.values {
-		out[key] = value
-	}
-	return out
-}
-
-// Definitions reports each definition with its effective (capped) maximum.
-func (s *Store) Definitions() []Definition {
-	out := make([]Definition, 0, len(definitions))
-	for _, def := range definitions {
-		capped := def
-		capped.Max = s.effectiveMax(def)
-		out = append(out, capped)
-	}
-	return out
 }
 
 func (s *Store) effectiveMax(def Definition) int {
@@ -164,9 +186,6 @@ func (s *Store) effectiveMax(def Definition) int {
 	return def.Max
 }
 
-// clamp bounds a value to the definition's range and the deployment cap.
-// The stored row is left untouched; only the effective in-memory value is
-// reduced.
 func (s *Store) clamp(def Definition, value int) int {
 	maxValue := s.effectiveMax(def)
 	if value < def.Min {
@@ -178,13 +197,78 @@ func (s *Store) clamp(def Definition, value int) int {
 	return value
 }
 
-// Patch is a dynamic settings update: setting names mapped to their raw JSON
-// values. Update validates every key against the definition table, so a struct
-// cannot model this payload.
+func (s *Store) parseSnapshot(raw map[string]string) (map[string]int, error) {
+	values := make(map[string]int, len(definitions))
+	for _, def := range definitions {
+		stored, ok := raw[def.Key]
+		if !ok {
+			return nil, fmt.Errorf("stored setting %s is missing", def.Key)
+		}
+		parsed, err := strconv.Atoi(stored)
+		if err != nil {
+			return nil, fmt.Errorf("setting %s: invalid stored value %q", def.Key, stored)
+		}
+		values[def.Key] = s.clamp(def, parsed)
+	}
+	return values, nil
+}
+
+func digestRaw(raw map[string]string) string {
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, key := range keys {
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(raw[key])
+		b.WriteByte('\n')
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Store) Close() {
+	s.closeOnce.Do(func() {
+		s.cancel()
+		s.wg.Wait()
+	})
+}
+
+func (s *Store) Get(key string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	value, ok := s.cur.values[key]
+	if !ok {
+		panic("unknown setting: " + key)
+	}
+	return value
+}
+
+func (s *Store) All() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]int, len(s.cur.values))
+	for key, value := range s.cur.values {
+		out[key] = value
+	}
+	return out
+}
+
+func (s *Store) Definitions() []Definition {
+	out := make([]Definition, 0, len(definitions))
+	for _, def := range definitions {
+		capped := def
+		capped.Max = s.effectiveMax(def)
+		out = append(out, capped)
+	}
+	return out
+}
+
 type Patch map[string]json.RawMessage
 
-// toNumber accepts JSON numbers and numeric strings, mirroring the
-// TypeScript Number coercion the service has always allowed.
 func toNumber(raw json.RawMessage) (float64, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -219,21 +303,148 @@ func (s *Store) Update(ctx context.Context, patch Patch) (map[string]int, error)
 	if len(updates) == 0 {
 		return nil, apierr.New(400, "no_settings_provided")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	values := make(map[string]string, len(updates))
-	for _, item := range updates {
-		values[item.key] = strconv.Itoa(item.value)
-	}
-	if err := s.db.SetSettings(ctx, values); err != nil {
+	_, fresh, err := s.db.UpdateSettings(ctx, func(current map[string]string) (map[string]string, error) {
+		for key, raw := range current {
+			def, ok := definition(key)
+			if !ok {
+				continue
+			}
+			if _, err := strconv.Atoi(raw); err != nil {
+				return nil, fmt.Errorf("setting %s: invalid stored value", key)
+			}
+			_ = def
+		}
+		out := make(map[string]string, len(updates))
+		for _, item := range updates {
+			out[item.key] = strconv.Itoa(item.value)
+		}
+		return out, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	for _, item := range updates {
-		s.values[item.key] = item.value
+	values, err := s.parseSnapshot(fresh)
+	if err != nil {
+		return nil, err
 	}
-	out := make(map[string]int, len(s.values))
-	for key, value := range s.values {
+	s.swap(fresh, values)
+	out := make(map[string]int, len(values))
+	for key, value := range values {
 		out[key] = value
 	}
 	return out, nil
+}
+
+func (s *Store) swap(raw map[string]string, values map[string]int) {
+	digest := digestRaw(raw)
+	s.mu.Lock()
+	if s.cur != nil && s.cur.digest == digest {
+		s.mu.Unlock()
+		return
+	}
+	s.cur = &snapshot{digest: digest, values: values}
+	s.mu.Unlock()
+}
+
+func (s *Store) reload(ctx context.Context) error {
+	ver, raw, err := s.db.LoadSettingsSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	values, err := s.parseSnapshot(raw)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.cur = &snapshot{version: ver, digest: digestRaw(raw), values: values}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) listenerLoop() {
+	defer s.wg.Done()
+	for {
+		if s.runCtx.Err() != nil {
+			return
+		}
+		conn, err := s.db.ConnectListener(s.runCtx)
+		if err != nil {
+			s.opts.Logger.Warn("settings listener connect failed", "err", err)
+			if !sleepCtx(s.runCtx, s.opts.ListenerBackoff) {
+				return
+			}
+			continue
+		}
+		if _, err := conn.Exec(s.runCtx, "LISTEN settings_changed"); err != nil {
+			_ = conn.Close(context.Background())
+			if !sleepCtx(s.runCtx, s.opts.ListenerBackoff) {
+				return
+			}
+			continue
+		}
+		if err := s.reload(s.runCtx); err != nil {
+			_ = conn.Close(context.Background())
+			if !sleepCtx(s.runCtx, s.opts.ListenerBackoff) {
+				return
+			}
+			continue
+		}
+		for s.runCtx.Err() == nil {
+			nctx, cancel := context.WithTimeout(s.runCtx, 30*time.Second)
+			_, err := conn.WaitForNotification(nctx)
+			cancel()
+			if err == nil {
+				select {
+				case s.fetchCh <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			if nctx.Err() != nil && s.runCtx.Err() == nil {
+				continue
+			}
+			break
+		}
+		_ = conn.Close(context.Background())
+		if !sleepCtx(s.runCtx, s.opts.ListenerBackoff) {
+			return
+		}
+	}
+}
+
+func (s *Store) fallbackLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.opts.FallbackInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.runCtx.Done():
+			return
+		case <-s.fetchCh:
+			if err := s.reload(s.runCtx); err != nil {
+				s.opts.Logger.Warn("settings reload failed", "err", err)
+			}
+		case <-ticker.C:
+			if !sleepCtx(s.runCtx, time.Duration(rand.Int64N(int64(5*time.Second)))) {
+				return
+			}
+			if err := s.reload(s.runCtx); err != nil {
+				s.opts.Logger.Warn("settings fallback resync failed", "err", err)
+			}
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }

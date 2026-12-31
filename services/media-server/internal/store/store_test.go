@@ -3,32 +3,17 @@ package store
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/testdb"
 )
 
 const testHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 const testAsset = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const secondAsset = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-
-func TestDatabaseDirectoryModeHasNoWorldBits(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "sqlite")
-	db, err := Open(filepath.Join(dir, "media.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	info, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm()&0o007 != 0 {
-		t.Fatalf("database directory mode = %o has world bits", info.Mode().Perm())
-	}
-}
 
 func TestStoreHonorsCanceledContext(t *testing.T) {
 	db := openTestStore(t)
@@ -61,7 +46,7 @@ func (testPlanner) DerivativeRelPath(hash, variant, format string) (string, erro
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	db, err := Open(filepath.Join(t.TempDir(), "media.db"))
+	db, err := Open(context.Background(), DBConfig{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

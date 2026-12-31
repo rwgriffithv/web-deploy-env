@@ -3,13 +3,13 @@ package store
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
+
+	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/testdb"
 )
 
 func TestStoreLexiconReplaceCASAndPersist(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "db", "message.db")
-	s, err := Open(path)
+	s, err := Open(context.Background(), Options{DatabaseURL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestStoreLexiconReplaceCASAndPersist(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	reopened, err := Open(path)
+	reopened, err := Open(context.Background(), Options{DatabaseURL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -85,8 +85,7 @@ func TestStoreLexiconReplaceCASAndPersist(t *testing.T) {
 }
 
 func TestRunGCPrunesModerationHistoryPreservesActiveState(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "db", "message.db")
-	s, err := Open(path)
+	s, err := Open(context.Background(), Options{DatabaseURL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -164,8 +163,7 @@ func TestRunGCPrunesModerationHistoryPreservesActiveState(t *testing.T) {
 }
 
 func TestModerationDirectoryFiltersSortsPaginationAndTimestamps(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "db", "message.db")
-	s, err := Open(path)
+	s, err := Open(context.Background(), Options{DatabaseURL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

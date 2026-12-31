@@ -3,10 +3,11 @@ package settings
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/testdb"
 )
 
 func raw(value string) json.RawMessage {
@@ -15,7 +16,7 @@ func raw(value string) json.RawMessage {
 
 func newSettings(t *testing.T, caps map[string]int, seeds map[string]string) (*Store, *store.Store) {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	db, err := store.Open(context.Background(), store.DBConfig{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +96,7 @@ func TestRuntimeCaps(t *testing.T) {
 }
 
 func TestStoredValueAboveRuntimeCapIsClamped(t *testing.T) {
-	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	db, err := store.Open(context.Background(), store.DBConfig{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +130,7 @@ func TestSeedAboveRuntimeCapIsClamped(t *testing.T) {
 }
 
 func TestRejectsMalformedSeed(t *testing.T) {
-	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	db, err := store.Open(context.Background(), store.DBConfig{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +141,7 @@ func TestRejectsMalformedSeed(t *testing.T) {
 }
 
 func TestRejectsMalformedStoredValue(t *testing.T) {
-	db, err := store.Open(filepath.Join(t.TempDir(), "media.db"))
+	db, err := store.Open(context.Background(), store.DBConfig{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -39,7 +39,7 @@ func (s *Server) outboxList(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if err := s.acquire("read", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 		return err
 	}
 	messages, next, err := s.db.ListOutbox(r.Context(), grant.SourceApp, grant.Principal, limit, createdCursor)
@@ -98,7 +98,7 @@ func (s *Server) outboxItem(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	if err := s.acquire("read", grant.Principal); err != nil {
+	if err := s.acquire(r.Context(), "read", grant.Principal); err != nil {
 		return err
 	}
 	detail, err := s.db.GetOutboxDetail(r.Context(), grant.SourceApp, grant.Principal, store.OutboxDetailQuery{
@@ -173,7 +173,7 @@ func (s *Server) senderRetryFanout(w http.ResponseWriter, r *http.Request) error
 	if err := requireEmptyBody(w, r); err != nil {
 		return err
 	}
-	if err := s.acquireSend(grant.Principal); err != nil {
+	if err := s.acquireSend(r.Context(), grant.Principal); err != nil {
 		return err
 	}
 	job, err := s.db.RetrySenderFailedFanout(r.Context(), grant.SourceApp, grant.Principal,

@@ -92,7 +92,7 @@ func TestScalarResponseStructs(t *testing.T) {
 		{"capabilityResponse", capabilityResponse{Token: "t", JTI: "j", ExpiresAt: 1, Purpose: "p", Audience: "a", Sub: "s"}, []string{"token", "jti", "expiresAt", "purpose", "audience", "sub"}},
 		{"authConfigResponse", authConfigResponse{PasswordMinLength: 8, SessionIdleTTLSeconds: 1, SessionAbsoluteTTLSeconds: 2, AccessTTLSeconds: 3, TokenTTLSeconds: 4, Issuer: "i", JWKSURL: "u"}, []string{"passwordMinLength", "sessionIdleTtlSeconds", "sessionAbsoluteTtlSeconds", "accessTtlSeconds", "tokenTtlSeconds", "issuer", "jwksUrl"}},
 		{"authCounterSnapshot", authCounterSnapshot{Requests: 1, Logins: 2, LoginFailures: 3, SessionLookups: 4, AccessTokens: 5, Capabilities: 6, RateLimited: 7}, []string{"requests", "logins", "loginFailures", "sessionLookups", "accessTokens", "capabilities", "rateLimited"}},
-		{"authMaintenanceGCResponse", authMaintenanceGCResponse{SessionsPruned: 1, AccountTokensPruned: 2, EventsPruned: 3, RevokedCapabilitiesPruned: 4, KeysPruned: 5}, []string{"sessionsPruned", "accountTokensPruned", "eventsPruned", "revokedCapabilitiesPruned", "keysPruned"}},
+		{"authMaintenanceGCResponse", authMaintenanceGCResponse{SessionsPruned: 1, AccountTokensPruned: 2, EventsPruned: 3, RevokedCapabilitiesPruned: 4, RateLimitBucketsPruned: 5}, []string{"sessionsPruned", "accountTokensPruned", "eventsPruned", "revokedCapabilitiesPruned", "rateLimitBucketsPruned"}},
 		{"sessionListResponse", sessionListResponse{Items: []store.SessionSummary{session}, Total: 1, Limit: 50, Offset: 0}, []string{"items", "total", "limit", "offset"}},
 	}
 	for _, tc := range cases {

@@ -29,6 +29,10 @@ func assertValidHash(hash string) error {
 	return nil
 }
 
+// FileStorage separates the durable data tree (originals/ and derivatives/
+// under MEDIA_DATA_DIR) from the ephemeral scratch tree (MEDIA_TMP_DIR). Both
+// live on the same shared filesystem in deployments so temp+fsync+rename stays
+// atomic, while backups copy only the durable root.
 type FileStorage struct {
 	baseDir        string
 	originalsDir   string
@@ -36,12 +40,13 @@ type FileStorage struct {
 	tmpDir         string
 }
 
-func New(baseDir string) *FileStorage {
+// New constructs storage over separate durable and scratch roots.
+func New(dataDir, tmpDir string) *FileStorage {
 	return &FileStorage{
-		baseDir:        baseDir,
-		originalsDir:   filepath.Join(baseDir, "originals"),
-		derivativesDir: filepath.Join(baseDir, "derivatives"),
-		tmpDir:         filepath.Join(baseDir, "tmp"),
+		baseDir:        dataDir,
+		originalsDir:   filepath.Join(dataDir, "originals"),
+		derivativesDir: filepath.Join(dataDir, "derivatives"),
+		tmpDir:         tmpDir,
 	}
 }
 
@@ -64,9 +69,9 @@ func (s *FileStorage) OriginalPath(hash, ext string) (string, error) {
 	return filepath.Join(s.originalsDir, hash[0:2], hash[2:4], hash+"."+ext), nil
 }
 
-// DerivativePath resolves a derivative file under the fixed filename layout.
-// Callers pass variant and format from the derivatives allowlist, never a
-// user-supplied path.
+// DerivativePath resolves the deterministic derivative file layout. Token-
+// unique published paths selected by database CAS take precedence; this path
+// remains a compatibility/read fallback for rows without a published path.
 func (s *FileStorage) DerivativePath(hash, variant, format string) (string, error) {
 	if err := assertValidHash(hash); err != nil {
 		return "", err
@@ -74,8 +79,27 @@ func (s *FileStorage) DerivativePath(hash, variant, format string) (string, erro
 	return filepath.Join(s.derivativesDir, hash[0:2], hash[2:4], hash, variant+"."+format), nil
 }
 
-// OriginalRelPath is the outbox form of OriginalPath: relative to the media
-// root so the records survive a volume mount change.
+// DerivativeTokenPaths returns token-unique staged and published relative
+// paths under the durable derivatives tree. Both files live under the same
+// content hash directory, so another replica/claim cannot overwrite them.
+func (s *FileStorage) DerivativeTokenPaths(
+	hash, variant, format, token string,
+) (stagedRel, publishedRel string, err error) {
+	if err := assertValidHash(hash); err != nil {
+		return "", "", err
+	}
+	if token == "" || strings.ContainsAny(token, "/\\") {
+		return "", "", errors.New("invalid claim token")
+	}
+	dir := filepath.Join("derivatives", hash[0:2], hash[2:4], hash)
+	base := variant + "." + format + "." + token
+	stagedRel = filepath.Join(dir, base+".staged")
+	publishedRel = filepath.Join(dir, base)
+	return stagedRel, publishedRel, nil
+}
+
+// OriginalRelPath is the outbox form of OriginalPath: relative to the durable
+// media root so the records survive a volume mount change.
 func (s *FileStorage) OriginalRelPath(hash, ext string) (string, error) {
 	path, err := s.OriginalPath(hash, ext)
 	if err != nil {
@@ -93,7 +117,7 @@ func (s *FileStorage) DerivativeRelPath(hash, variant, format string) (string, e
 	return filepath.Rel(s.baseDir, path)
 }
 
-// AbsPath resolves an outbox path and rejects escapes from the media root.
+// AbsPath resolves an outbox path and rejects escapes from the durable root.
 func (s *FileStorage) AbsPath(relative string) (string, error) {
 	if filepath.IsAbs(relative) {
 		return "", errors.New("deletion path must be relative")
@@ -130,17 +154,36 @@ func (s *FileStorage) PutFromTemp(tempPath, destPath string) error {
 			return removeErr
 		}
 	}
-	// The completion time, not the uploader's write time, is what the
-	// filesystem reconciler treats as "finished". Best effort: the bytes are
-	// already in place and the mtime is already recent, so a timestamp failure
-	// must not reject an otherwise durable upload.
 	now := time.Now()
 	_ = os.Chtimes(destPath, now, now)
 	return syncDir(filepath.Dir(destPath))
 }
 
+// PublishStaged fsyncs a staged durable file and atomically renames it to its
+// token-unique published path, syncing the directory before metadata CAS.
+func (s *FileStorage) PublishStaged(stagedPath, publishedPath string) error {
+	if err := os.MkdirAll(filepath.Dir(publishedPath), 0o770); err != nil {
+		return err
+	}
+	if err := syncFile(stagedPath); err != nil {
+		return err
+	}
+	if err := os.Rename(stagedPath, publishedPath); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(publishedPath))
+}
+
+// SyncFileAndDir fsyncs a file and its parent directory.
+func SyncFileAndDir(path string) error {
+	if err := syncFile(path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
 func (s *FileStorage) copyAcrossDevices(source, destination string) error {
-	temp := destination + ".incoming"
+	temp := destination + ".incoming." + randomHex(8)
 	in, err := os.Open(source)
 	if err != nil {
 		return err
@@ -242,6 +285,7 @@ func (s *FileStorage) removeEmptyHashDirs(dir string) {
 // StoredFile is one file under originals/ or derivatives/ with its mtime.
 type StoredFile struct {
 	Path       string
+	RelPath    string
 	ModTime    time.Time
 	Derivative bool
 }
@@ -256,6 +300,9 @@ func (s *FileStorage) WalkStoredFiles(ctx context.Context, visit func(StoredFile
 		{s.originalsDir, false},
 		{s.derivativesDir, true},
 	} {
+		if _, err := os.Stat(root.dir); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		err := filepath.Walk(root.dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
@@ -266,7 +313,14 @@ func (s *FileStorage) WalkStoredFiles(ctx context.Context, visit func(StoredFile
 			if info.IsDir() {
 				return nil
 			}
-			return visit(StoredFile{Path: path, ModTime: info.ModTime(), Derivative: root.derivative})
+			rel, relErr := filepath.Rel(s.baseDir, path)
+			if relErr != nil {
+				return relErr
+			}
+			return visit(StoredFile{
+				Path: path, RelPath: filepath.ToSlash(rel),
+				ModTime: info.ModTime(), Derivative: root.derivative,
+			})
 		})
 		if err != nil {
 			return err
@@ -275,23 +329,29 @@ func (s *FileStorage) WalkStoredFiles(ctx context.Context, visit func(StoredFile
 	return nil
 }
 
-func (s *FileStorage) CreateTempPath(suffix string) string {
-	buf := make([]byte, 16)
+func randomHex(size int) string {
+	buf := make([]byte, size)
 	if _, err := rand.Read(buf); err != nil {
 		panic(err)
 	}
-	return filepath.Join(s.tmpDir, hex.EncodeToString(buf)+suffix)
+	return hex.EncodeToString(buf)
 }
 
-// RemoveStaleTempFiles clears interrupted writes, skipping the tus directory.
-// It reports both removals and failures so maintenance can surface partial
-// progress.
-func (s *FileStorage) RemoveStaleTempFiles(maxAge time.Duration) (removed int, failed int, err error) {
+func (s *FileStorage) CreateTempPath(suffix string) string {
+	return filepath.Join(s.tmpDir, randomHex(16)+suffix)
+}
+
+// RemoveStaleTempFiles clears interrupted scratch writes older than cutoff,
+// skipping the tus directory. It reports removals and failures so maintenance
+// can surface partial progress.
+func (s *FileStorage) RemoveStaleTempFiles(cutoff time.Time) (removed int, failed int, err error) {
 	entries, err := os.ReadDir(s.tmpDir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
 		return 0, 0, err
 	}
-	cutoff := time.Now().Add(-maxAge)
 	for _, entry := range entries {
 		if entry.Name() == "tus" {
 			continue

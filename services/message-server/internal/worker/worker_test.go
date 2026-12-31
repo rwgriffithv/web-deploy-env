@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/textproto"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +13,8 @@ import (
 
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/email"
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/testdb"
 )
 
 const testSourceApp = "app-client"
@@ -52,7 +53,7 @@ func testPolicy() mapPolicy {
 
 func openStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open(filepath.Join(t.TempDir(), "message.db"))
+	s, err := store.Open(context.Background(), store.Options{DatabaseURL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,21 +11,21 @@ import (
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/testdb"
 )
 
 type testEnv struct {
 	server *Server
 	http   *httptest.Server
-	dbPath string
+	dsn    string
 }
 
 func newTestEnv(t testing.TB) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "auth", "db", "auth.db")
+	dsn := testdb.DSN(t)
 	values := map[string]string{
-		"AUTH_DATA_DIR":                                    filepath.Join(dir, "auth"),
-		"AUTH_DB_PATH":                                     dbPath,
+		"DATABASE_URL":                                     dsn,
 		"AUTH_KEY_DIR":                                     filepath.Join(dir, "auth", "keys"),
 		"AUTH_API_TOKEN":                                   "test-api-token",
 		"AUTH_ISSUER":                                      "https://auth.test",
@@ -57,7 +57,7 @@ func newTestEnv(t testing.TB) *testEnv {
 		ts.Close()
 		_ = server.Close()
 	})
-	return &testEnv{server: server, http: ts, dbPath: dbPath}
+	return &testEnv{server: server, http: ts, dsn: dsn}
 }
 
 func (e *testEnv) do(t testing.TB, method, path string, body any, headers map[string]string) (int, map[string]any) {

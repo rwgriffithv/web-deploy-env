@@ -44,39 +44,21 @@ func CreateSession(
 	now time.Time,
 ) (string, *store.SessionRecord, error) {
 	raw := token.GenerateOpaqueToken()
-	created := now.Unix()
-	absolute := created + int64(policy.Get("session_absolute_ttl_seconds"))
-	idle := created + int64(policy.Get("session_idle_ttl_seconds"))
-	if idle > absolute {
-		idle = absolute
-	}
 	record := store.NewSession{
-		ID:                token.NewUUID(),
-		Sub:               user.Sub,
-		TokenHash:         token.HashOpaque(raw),
-		CreatedAt:         created,
-		LastSeenAt:        created,
-		IdleExpiresAt:     idle,
-		AbsoluteExpiresAt: absolute,
-		ClientID:          client.ClientID,
-		UserAgent:         userAgent,
-		ClientIP:          clientIP,
+		ID:                 token.NewUUID(),
+		Sub:                user.Sub,
+		TokenHash:          token.HashOpaque(raw),
+		IdleTTLSeconds:     int64(policy.Get("session_idle_ttl_seconds")),
+		AbsoluteTTLSeconds: int64(policy.Get("session_absolute_ttl_seconds")),
+		ClientID:           client.ClientID,
+		UserAgent:          userAgent,
+		ClientIP:           clientIP,
 	}
-	if err := db.CreateSession(ctx, record); err != nil {
+	created, err := db.CreateSession(ctx, record)
+	if err != nil {
 		return "", nil, fmt.Errorf("create session: %w", err)
 	}
-	return raw, &store.SessionRecord{
-		ID:                record.ID,
-		Sub:               record.Sub,
-		TokenHash:         record.TokenHash,
-		CreatedAt:         record.CreatedAt,
-		LastSeenAt:        record.LastSeenAt,
-		IdleExpiresAt:     record.IdleExpiresAt,
-		AbsoluteExpiresAt: record.AbsoluteExpiresAt,
-		ClientID:          record.ClientID,
-		UserAgent:         record.UserAgent,
-		ClientIP:          record.ClientIP,
-	}, nil
+	return raw, created, nil
 }
 
 // ResolveSession validates the opaque bearer, account state, and client state,
@@ -101,17 +83,12 @@ func ResolveSession(
 	}
 	idleTTL := int64(policy.Get("session_idle_ttl_seconds"))
 	touchInterval := int64(policy.Get("session_touch_interval_seconds"))
-	if err := db.TouchSession(ctx, record.ID, now.Unix(), idleTTL, touchInterval); err != nil {
+	touched, err := db.TouchSession(ctx, record.ID, idleTTL, touchInterval)
+	if err != nil {
 		return nil, fmt.Errorf("touch session: %w", err)
 	}
-	// TouchSession applies under the same conditions; reflect the write in the
-	// returned record so responses do not report a stale idle expiry.
-	if touchInterval > 0 && record.LastSeenAt <= now.Unix()-touchInterval {
-		record.LastSeenAt = now.Unix()
-		record.IdleExpiresAt = now.Unix() + idleTTL
-		if record.IdleExpiresAt > record.AbsoluteExpiresAt {
-			record.IdleExpiresAt = record.AbsoluteExpiresAt
-		}
+	if touched != nil {
+		session.Record = touched
 	}
 	return session, nil
 }
@@ -127,14 +104,21 @@ func ResolveSessionByID(ctx context.Context, db *store.Store, id string, now tim
 }
 
 func liveSession(ctx context.Context, db *store.Store, record *store.SessionRecord, now int64) (*Session, error) {
-	if record == nil || record.RevokedAt != nil || record.IdleExpiresAt <= now || record.AbsoluteExpiresAt <= now {
+	if record == nil {
+		return nil, ErrInvalidSession
+	}
+	dbNow := record.ServerNow
+	if dbNow <= 0 {
+		dbNow = now
+	}
+	if record.RevokedAt != nil || record.IdleExpiresAt <= dbNow || record.AbsoluteExpiresAt <= dbNow {
 		return nil, ErrInvalidSession
 	}
 	user, err := db.GetUserBySub(ctx, record.Sub)
 	if err != nil {
 		return nil, fmt.Errorf("look up session user: %w", err)
 	}
-	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now) {
+	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(user.ServerNow) {
 		return nil, ErrInvalidSession
 	}
 	client, err := db.GetClient(ctx, record.ClientID)
@@ -249,7 +233,7 @@ func MintAccessToken(
 // Audit records an event. Best effort: auditing must never fail the operation
 // it describes.
 func Audit(ctx context.Context, db *store.Store, sub *string, typ string, metadata map[string]any, ip *string) {
-	_ = db.InsertEvent(ctx, sub, typ, metadata, ip, time.Now().Unix())
+	_ = db.InsertEvent(ctx, sub, typ, metadata, ip)
 }
 
 func IssueAccountToken(
@@ -266,14 +250,14 @@ func IssueAccountToken(
 		ttl = *ttlSeconds
 	}
 	raw := token.GenerateOpaqueToken()
-	expiresAt := now.Unix() + int64(ttl)
-	if err := db.IssueAccountToken(ctx, store.NewAccountToken{
-		Jti:       token.NewUUID(),
-		Sub:       user.Sub,
-		Purpose:   purpose,
-		TokenHash: token.HashOpaque(raw),
-		ExpiresAt: expiresAt,
-	}, now.Unix()); err != nil {
+	expiresAt, err := db.IssueAccountToken(ctx, store.NewAccountToken{
+		Jti:        token.NewUUID(),
+		Sub:        user.Sub,
+		Purpose:    purpose,
+		TokenHash:  token.HashOpaque(raw),
+		TTLSeconds: int64(ttl),
+	})
+	if err != nil {
 		return "", 0, fmt.Errorf("issue account token: %w", err)
 	}
 	return raw, expiresAt, nil
@@ -290,14 +274,21 @@ func ResolveAccountToken(
 	if err != nil {
 		return "", nil, err
 	}
-	if row == nil || row.Purpose != purpose || row.ConsumedAt != nil || row.ExpiresAt <= now.Unix() {
+	if row == nil {
+		return "", nil, apierr.New(401, "invalid_token")
+	}
+	dbNow := row.ServerNow
+	if dbNow <= 0 {
+		dbNow = now.Unix()
+	}
+	if row.Purpose != purpose || row.ConsumedAt != nil || row.ExpiresAt <= dbNow {
 		return "", nil, apierr.New(401, "invalid_token")
 	}
 	user, err := db.GetUserBySub(ctx, row.Sub)
 	if err != nil {
 		return "", nil, err
 	}
-	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(now.Unix()) {
+	if user == nil || user.DeletedAt != nil || !user.IsActive || user.IsBanned(user.ServerNow) {
 		return "", nil, apierr.New(401, "invalid_token")
 	}
 	return row.Jti, user, nil

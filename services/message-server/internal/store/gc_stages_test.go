@@ -177,7 +177,7 @@ func TestRunGCMembershipAndSoftDeletedGroupBatches(t *testing.T) {
 		t.Fatal("soft-deleted group with thread was purged")
 	}
 	// No app-wrap purge signal or parent-owned table exists in this service.
-	rows, err := s.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+	rows, err := s.db.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()`)
 	if err != nil {
 		t.Fatal(err)
 	}

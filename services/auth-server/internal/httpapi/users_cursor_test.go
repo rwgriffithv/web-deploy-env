@@ -6,33 +6,39 @@ import (
 	"encoding/json"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 func (e *testEnv) execSQL(t testing.TB, query string, args ...any) {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+e.dbPath+"?_txlock=immediate")
+	db, err := sql.Open("pgx", e.dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	if _, err := db.Exec(query, args...); err != nil {
-		t.Fatalf("exec %q: %v", query, err)
+	// Test queries were written with SQLite-style ? placeholders; rewrite for PostgreSQL.
+	out := query
+	for i := 1; i <= len(args); i++ {
+		out = strings.Replace(out, "?", "$"+strconv.Itoa(i), 1)
+	}
+	if _, err := db.Exec(out, args...); err != nil {
+		t.Fatalf("exec %q: %v", out, err)
 	}
 }
 
 func (e *testEnv) createUserAt(t testing.TB, username string, createdAt int64) string {
 	t.Helper()
 	sub := e.createUser(t, username, "password123")
-	e.execSQL(t, `UPDATE users SET created_at = ?, updated_at = ? WHERE sub = ?`,
+	e.execSQL(t, `UPDATE users SET created_at = to_timestamp($1), updated_at = to_timestamp($2) WHERE sub = $3`,
 		createdAt, createdAt, sub)
 	return sub
 }
 
 func (e *testEnv) markUserDeletedAt(t testing.TB, sub string, deletedAt int64) {
 	t.Helper()
-	e.execSQL(t, `UPDATE users SET deleted_at = ?, is_active = 0, updated_at = ? WHERE sub = ?`,
+	e.execSQL(t, `UPDATE users SET deleted_at = to_timestamp($1), is_active = false, updated_at = to_timestamp($2) WHERE sub = $3`,
 		deletedAt, deletedAt, sub)
 }
 
@@ -457,7 +463,7 @@ func TestListUsersCursorChurnAndSnapshotCaveats(t *testing.T) {
 	// later page (documented active-scan snapshot caveat).
 	later := env.createUserAt(t, "later", 400)
 	env.markUserDeletedAt(t, env.createUserAt(t, "deleted-active", 150), 500)
-	env.execSQL(t, `UPDATE users SET deleted_at = NULL, is_active = 1 WHERE sub = ?`, restorable)
+	env.execSQL(t, `UPDATE users SET deleted_at = NULL, is_active = true WHERE sub = ?`, restorable)
 	status, body = env.do(t, "GET",
 		"/auth/api/v1/admin/users?limit=10&cursor="+url.QueryEscape(next), nil, serviceHeaders())
 	if status != 200 {

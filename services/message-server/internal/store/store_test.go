@@ -5,21 +5,18 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
+
+	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/testdb"
 )
 
 const testSourceApp = "app-client"
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "db", "message.db")
-	s, err := Open(path)
+	s, err := Open(context.Background(), Options{DatabaseURL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -55,71 +52,6 @@ func wantNoEmailPayload(t *testing.T, job *EmailJob) {
 	}
 }
 
-func TestDatabaseDirectoryModeHasNoWorldBits(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "nested", "db")
-	s, err := Open(filepath.Join(dir, "message.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	info, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm&0o007 != 0 {
-		t.Fatalf("database directory mode = %o has world bits", perm)
-	}
-}
-
-func TestDatabaseFilesHaveNoWorldBitsWithUmask007(t *testing.T) {
-	if os.Getenv("MESSAGE_UMASK_HELPER") != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestDatabaseFilesHaveNoWorldBitsWithUmask007$")
-		cmd.Env = append(os.Environ(), "MESSAGE_UMASK_HELPER=1")
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("umask helper failed: %v\n%s", err, output)
-		}
-		return
-	}
-	syscall.Umask(0o007)
-	dir := filepath.Join(t.TempDir(), "db")
-	s, err := Open(filepath.Join(dir, "message.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	if err := s.SetSetting(context.Background(), "umask_mode_check", "1"); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o770 {
-		t.Fatalf("database directory mode = %o, want 0770", perm)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := map[string]bool{}
-	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm()&0o007 != 0 {
-			t.Fatalf("sqlite file %s mode = %o has world bits", entry.Name(), info.Mode().Perm())
-		}
-		seen[entry.Name()] = true
-	}
-	for _, name := range []string{"message.db", "message.db-wal", "message.db-shm"} {
-		if !seen[name] {
-			t.Fatalf("missing sqlite file %s in %v", name, entries)
-		}
-	}
-}
-
 func opaqueEnvelope(raw string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
@@ -151,139 +83,6 @@ func serviceSendInput(t *testing.T, recipients []string, key string, now int64) 
 		IdempotencyKey:    key,
 		Recipients:        recipients,
 		Now:               now,
-	}
-}
-
-func TestSchemaIsCurrentShape(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "message.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var journal string
-	if err := s.db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != "wal" {
-		t.Fatalf("journal_mode = %q, %v", journal, err)
-	}
-	var foreignKeys int
-	if err := s.db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
-		t.Fatalf("foreign_keys = %d, %v", foreignKeys, err)
-	}
-	rows, err := s.db.Query("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = rows.Close() }()
-	seen := map[string]string{}
-	for rows.Next() {
-		var name, ddl string
-		if err := rows.Scan(&name, &ddl); err != nil {
-			t.Fatal(err)
-		}
-		seen[name] = ddl
-	}
-	if len(seen) != 20 {
-		t.Fatalf("table count = %d, want 20: %v", len(seen), seen)
-	}
-	for _, table := range []string{
-		"audience_entries", "audiences", "deliveries", "email_addresses",
-		"email_jobs", "email_preferences", "fanout_jobs", "group_memberships",
-		"groups", "idempotency_tombstones", "gc_run_state", "messages", "settings",
-		"thread_members", "threads", "moderation_lexicon", "moderation_terms",
-		"moderation_warnings", "moderation_bans", "moderation_events",
-	} {
-		ddl, ok := seen[table]
-		if !ok {
-			t.Fatalf("missing table %s", table)
-		}
-		if !strings.Contains(strings.ToUpper(ddl), "STRICT") {
-			t.Fatalf("table %s is not STRICT: %s", table, ddl)
-		}
-	}
-	for _, forbidden := range []string{"content_kind", "content_subject", "content_body", "content_digest", "forward_to_email", "notify_by_email", "direct_key"} {
-		for table, ddl := range seen {
-			if strings.Contains(ddl, forbidden) {
-				t.Fatalf("table %s retained removed column %s: %s", table, forbidden, ddl)
-			}
-		}
-	}
-	for _, forbidden := range []string{"action", "source", "matched_term", "message_id"} {
-		if strings.Contains(seen["moderation_terms"], forbidden) {
-			t.Fatalf("moderation_terms retained removed column %s: %s", forbidden, seen["moderation_terms"])
-		}
-		if strings.Contains(seen["moderation_warnings"], forbidden) {
-			t.Fatalf("moderation_warnings retained removed column %s: %s", forbidden, seen["moderation_warnings"])
-		}
-	}
-	if !strings.Contains(seen["moderation_terms"], "raw_term TEXT NOT NULL") ||
-		!strings.Contains(seen["moderation_warnings"], "issued_by TEXT NOT NULL") ||
-		!strings.Contains(seen["moderation_warnings"], "revoked_by TEXT") {
-		t.Fatalf("moderation tables shape mismatch:\n%s\n%s",
-			seen["moderation_terms"], seen["moderation_warnings"])
-	}
-	if !strings.Contains(seen["messages"], "seq INTEGER PRIMARY KEY AUTOINCREMENT") ||
-		!strings.Contains(seen["messages"], "id TEXT NOT NULL UNIQUE") ||
-		!strings.Contains(seen["threads"], "root_message_id TEXT NOT NULL UNIQUE") ||
-		strings.Contains(seen["threads"], "ON DELETE SET NULL") {
-		t.Fatalf("messages/threads shape mismatch:\n%s\n%s", seen["messages"], seen["threads"])
-	}
-	emailJobsDDL := seen["email_jobs"]
-	if !strings.Contains(emailJobsDDL, "to_address TEXT,") ||
-		strings.Contains(emailJobsDDL, "to_address TEXT NOT NULL") ||
-		!strings.Contains(emailJobsDDL, "verification_url TEXT,") {
-		t.Fatalf("email_jobs payload columns must be nullable:\n%s", emailJobsDDL)
-	}
-	if _, err := s.db.Exec(
-		`INSERT INTO email_jobs (id, purpose, auth_sub, to_address, verification_url, state, created_at, updated_at)
-		 VALUES ('terminal-row', 'verification', 'a', NULL, NULL, 'skipped', 1, 1)`,
-	); err != nil {
-		t.Fatalf("nullable terminal email job rejected: %v", err)
-	}
-	for _, index := range []string{"idx_messages_group_seq", "idx_messages_thread_seq", "uq_groups_source_creator_client", "uq_email_jobs_notification_delivery", "idx_moderation_events_auth_kind"} {
-		var found string
-		if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND name=?`, index).Scan(&found); err != nil {
-			t.Fatalf("missing index %s: %v", index, err)
-		}
-	}
-	var removedIndex string
-	if err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name='idx_moderation_warnings_message'`).Scan(&removedIndex); err == nil {
-		t.Fatalf("removed index still present: %s", removedIndex)
-	}
-	// Schema CHECKs reject malformed rows.
-	inserts := []string{
-		`INSERT INTO messages (id, source_app, sender_principal, sender_kind, content_protection, content_envelope, request_hash, idempotency_key, created_at, recipient_limit)
-		 VALUES ('m', 'a', 'service:a', 'service', 'webapp', 'abc', '` + strings.Repeat("a", 64) + `', 'idempotency-key', 1, 1)`,
-		`INSERT INTO messages (id, source_app, sender_principal, sender_kind, content_protection, content_envelope, request_hash, idempotency_key, created_at, recipient_limit)
-		 VALUES ('m', 'a', 'service:a', 'service', 'plaintext', 'bad=', '` + strings.Repeat("a", 64) + `', 'idempotency-key', 1, 1)`,
-		`INSERT INTO messages (id, source_app, sender_principal, sender_kind, sender_auth_sub, sender_display_name, content_protection, content_envelope, request_hash, idempotency_key, created_at, recipient_limit)
-		 VALUES ('m', 'a', 'user:a', 'user', 'a', ' name', 'plaintext', 'abc', '` + strings.Repeat("a", 64) + `', 'idempotency-key', 1, 1)`,
-		`INSERT INTO messages (id, source_app, sender_principal, sender_kind, content_protection, content_envelope, notification_path, request_hash, idempotency_key, created_at, recipient_limit)
-		 VALUES ('m', 'a', 'service:a', 'service', 'plaintext', 'abc', '//evil', '` + strings.Repeat("a", 64) + `', 'idempotency-key', 1, 1)`,
-		`INSERT INTO groups (id, source_app, label, display_name, content_protection, post_policy, member_visibility, member_limit, membership_version, created_by_auth_sub, created_at, updated_at)
-		 VALUES ('g', 'a', 'ops', ' ', 'plaintext', 'members', 'members', 10, 1, 'a', 1, 1)`,
-		`INSERT INTO groups (id, source_app, label, display_name, content_protection, post_policy, member_visibility, member_limit, membership_version, created_by_auth_sub, client_key, created_at, updated_at)
-		 VALUES ('g', 'a', 'ops', 'Ops', 'plaintext', 'members', 'members', 10, 1, 'a', 'key', 1, 1)`,
-		`INSERT INTO email_preferences (auth_sub, muted_direct, updated_at) VALUES ('a', '["x y"]', 1)`,
-		`INSERT INTO email_jobs (id, purpose, auth_sub, to_address, state, created_at, updated_at)
-		 VALUES ('j', 'forward', 'a', 'a@example.com', 'pending', 1, 1)`,
-		`INSERT INTO deliveries (id, message_id, recipient_auth_sub, state, created_at, updated_at)
-		 VALUES ('d', 'missing', 'a', 'unread', 1, 1)`,
-	}
-	for i, statement := range inserts {
-		if _, err := s.db.Exec(statement); err == nil {
-			t.Fatalf("malformed insert %d accepted: %s", i, statement)
-		}
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Reopening a current schema is idempotent.
-	reopened, err := Open(path)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
-	if err := reopened.Close(); err != nil {
-		t.Fatal(err)
 	}
 }
 

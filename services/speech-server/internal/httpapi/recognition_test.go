@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -20,6 +19,8 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/session"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
+
+	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/testdb"
 )
 
 const recognitionPublicOrigin = "https://app.test"
@@ -36,7 +37,7 @@ type recognitionTestServer struct {
 func newRecognitionTestServer(t *testing.T, withRecognitionDeps bool) *recognitionTestServer {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(filepath.Join(t.TempDir(), "db", "speech.db"))
+	db, err := store.Open(context.Background(), store.Options{URL: testdb.DSN(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

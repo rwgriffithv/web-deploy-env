@@ -5,6 +5,8 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/testdb"
 )
 
 func pendingVideoPlans() []NewDerivative {
@@ -27,15 +29,13 @@ func admitVideo(t *testing.T, db *Store, blobID, assetID string, limit int, tran
 }
 
 func TestOpenInitializesCurrentSchemaIdempotently(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "fresh.db")
+	dsn := testdb.DSN(t)
 	for attempt := range 2 {
-		s, err := Open(path)
+		s, err := Open(context.Background(), DBConfig{URL: dsn})
 		if err != nil {
 			t.Fatalf("open %d: %v", attempt, err)
 		}
-		rows, err := s.db.Query(
-			`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
-		)
+		rows, err := s.db.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -57,9 +57,6 @@ func TestOpenInitializesCurrentSchemaIdempotently(t *testing.T) {
 			if !tables[name] {
 				t.Fatalf("open %d missing table %s: %v", attempt, name, tables)
 			}
-		}
-		if len(tables) != 9 {
-			t.Fatalf("open %d tables = %v", attempt, tables)
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)

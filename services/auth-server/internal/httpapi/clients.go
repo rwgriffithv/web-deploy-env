@@ -83,7 +83,7 @@ func (s *Server) upsertClient(w http.ResponseWriter, r *http.Request) error {
 		ClientID: clientID, Name: strings.TrimSpace(name), Kind: kind,
 		Enabled: enabled, CanIntrospect: introspect,
 		Audiences: audiences, Scopes: scopes,
-	}, time.Now().Unix())
+	})
 	if err != nil {
 		return err
 	}
@@ -174,7 +174,7 @@ func (s *Server) createClientSecret(w http.ResponseWriter, r *http.Request) erro
 	raw := token.GenerateOpaqueToken()
 	secretID := token.NewUUID()
 	if err := s.db.CreateClientSecret(r.Context(), secretID, clientID,
-		token.HashOpaque(raw), now, expiresAt); err != nil {
+		token.HashOpaque(raw), expiresAt); err != nil {
 		return err
 	}
 	access.Audit(r.Context(), s.db, nil, "client.secret_created", map[string]any{
@@ -206,7 +206,7 @@ func (s *Server) listClientSecrets(w http.ResponseWriter, r *http.Request) error
 func (s *Server) revokeClientSecret(w http.ResponseWriter, r *http.Request) error {
 	clientID := r.PathValue("clientID")
 	secretID := r.PathValue("secretID")
-	revoked, err := s.db.RevokeClientSecret(r.Context(), clientID, secretID, time.Now().Unix())
+	revoked, err := s.db.RevokeClientSecret(r.Context(), clientID, secretID)
 	if err != nil {
 		return err
 	}

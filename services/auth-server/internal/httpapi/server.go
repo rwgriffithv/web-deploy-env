@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -29,7 +28,6 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/token"
 	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/httpauth"
-	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/ratelimit"
 )
 
 type counters struct {
@@ -60,26 +58,39 @@ type Server struct {
 	settings     *settings.Store
 	keys         *keys.Manager
 	passwordGate *password.Gate
-	limiter      *ratelimit.Limiter
 	mux          *http.ServeMux
 	logger       *slog.Logger
 	metrics      counters
 	gcMu         sync.Mutex
 	started      time.Time
+	draining     atomic.Bool
 }
 
 func New(cfg config.Config) (*Server, error) {
-	db, err := store.Open(cfg.DBPath)
+	return NewWithContext(context.Background(), cfg)
+}
+
+// NewWithContext opens the database, loads/seeds settings, loads readonly
+// signing keys, and registers routes. The database startup lock/schema step
+// runs inside settings.NewWithOptions before auth serves.
+func NewWithContext(ctx context.Context, cfg config.Config) (*Server, error) {
+	db, err := store.Open(ctx, store.Options{
+		DSN:          cfg.DatabaseURL,
+		MaxOpenConns: cfg.DatabaseMaxOpenConns,
+		MaxIdleConns: cfg.DatabaseMaxIdleConns,
+		LockMaxConns: cfg.DatabaseLockMaxConns,
+	})
 	if err != nil {
 		return nil, err
 	}
-	policy, err := settings.New(context.Background(), db, cfg.SettingsSeeds)
+	policy, err := settings.NewWithOptions(ctx, db, cfg.SettingsSeeds, settings.Options{})
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	manager, err := keys.Open(cfg.KeyDir)
+	manager, err := keys.OpenReadOnly(cfg.KeyDir)
 	if err != nil {
+		policy.Close()
 		_ = db.Close()
 		return nil, err
 	}
@@ -89,7 +100,6 @@ func New(cfg config.Config) (*Server, error) {
 		settings:     policy,
 		keys:         manager,
 		passwordGate: newPasswordGate(policy),
-		limiter:      ratelimit.New(),
 		mux:          http.NewServeMux(),
 		logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		started:      time.Now(),
@@ -105,11 +115,27 @@ func (s *Server) SetLogger(logger *slog.Logger) {
 }
 
 func (s *Server) Close() error {
+	if s.settings != nil {
+		s.settings.Close()
+	}
 	return s.db.Close()
 }
 
+// BeginDrain flips readiness and API responses to 503 while in-flight requests
+// drain so Kubernetes removes the endpoint before termination.
+func (s *Server) BeginDrain() { s.draining.Store(true) }
+
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.draining.Load() {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"shutting_down"}`))
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
 }
 
 const gcStartupDelay = time.Minute
@@ -198,7 +224,7 @@ func (s *Server) requireServiceClient(r *http.Request, introspect bool) (*store.
 	if result != httpauth.OK {
 		return nil, apierr.New(401, "unauthorized")
 	}
-	client, err := s.db.ResolveClientSecret(r.Context(), token.HashOpaque(raw), time.Now().Unix())
+	client, err := s.db.ResolveClientSecret(r.Context(), token.HashOpaque(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -266,12 +292,19 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	s.writeJSON(w, 500, errorResponse{Error: "internal_error"})
 }
 
-func (s *Server) hit(key string, limit int, window time.Duration, now time.Time) ratelimit.Result {
-	return s.limiter.Hit(key, limit, window, s.settings.Get("rate_limit_max_entries"), now)
+func (s *Server) hit(ctx context.Context, key, limitSetting string, limit int, window time.Duration, now time.Time) (store.RateLimitResult, error) {
+	seconds := int(window.Seconds())
+	if seconds < 1 {
+		seconds = 1
+	}
+	return s.db.HitRateLimit(ctx, key, limitSetting, limit, seconds)
 }
 
-func (s *Server) rateLimited(resetAt time.Time) error {
-	retryAfter := int(math.Ceil(time.Until(resetAt).Seconds()))
+func (s *Server) rateLimited(result store.RateLimitResult) error {
+	retryAfter := result.RetryAfter
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
 	return apierr.NewRetryAfter(429, "rate_limited", retryAfter)
 }
 
@@ -400,8 +433,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /auth/api/v1/admin/stats", s.mgmt(s.stats))
 	s.mux.HandleFunc("POST /auth/api/v1/admin/maintenance/gc", s.mgmt(s.maintenanceGC))
 	s.mux.HandleFunc("GET /auth/api/v1/admin/keys", s.mgmt(s.listKeys))
-	s.mux.HandleFunc("POST /auth/api/v1/admin/keys/rotate", s.mgmt(s.rotateKey))
-	s.mux.HandleFunc("POST /auth/api/v1/admin/keys/emergency-rotate", s.mgmt(s.emergencyRotateKey))
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) error {
