@@ -235,7 +235,7 @@ func (s *Server) WaitHandlers(ctx context.Context) bool {
 	}
 }
 
-// CloseDB closes SQLite. Callers must ensure workers and handlers are done.
+// CloseDB closes the PostgreSQL pool. Callers must ensure workers and handlers are done.
 func (s *Server) CloseDB() error {
 	if s.settings != nil {
 		s.settings.Close()
@@ -250,7 +250,7 @@ func (s *Server) wakeDeletions() {
 }
 
 // Close is the test-convenience lifecycle: stop background loops,
-// cancel workers, and close SQLite.
+// cancel workers, and close the PostgreSQL pool.
 func (s *Server) Close() error {
 	s.StopMaintenance()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

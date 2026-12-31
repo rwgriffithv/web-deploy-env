@@ -17,7 +17,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/testdb"
 )
 
-// testSettings builds a real settings store in a temporary SQLite database.
+// testSettings builds a real settings store against the test PostgreSQL database.
 func testSettings(t *testing.T, overrides map[string]string) *settings.Store {
 	t.Helper()
 	dsn := testdb.DSN(t)

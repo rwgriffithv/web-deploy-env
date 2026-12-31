@@ -1,4 +1,4 @@
-// Package settings owns the speech service's live policy stored in SQLite.
+// Package settings owns the speech service's live policy stored in PostgreSQL.
 // Environment values seed the first boot only; afterwards the database is
 // authoritative.
 package settings

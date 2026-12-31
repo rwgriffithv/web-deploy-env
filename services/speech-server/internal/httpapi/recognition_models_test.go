@@ -479,8 +479,7 @@ func TestRecognitionAcceptsScriptedClientWithoutOrigin(t *testing.T) {
 }
 
 // TestRecognitionDoesNotPersistSpeechModelBacked runs one full STT segment and
-// asserts the data directory holds only the config database and its SQLite
-// sidecars. No audio or transcript file may be written.
+// asserts the data directory remains empty. No audio or transcript file may be written.
 func TestRecognitionDoesNotPersistSpeechModelBacked(t *testing.T) {
 	env := newModelEnv(t)
 	stt := env.sttToken(t, nil)
@@ -494,13 +493,6 @@ func TestRecognitionDoesNotPersistSpeechModelBacked(t *testing.T) {
 	expectEvent(t, conn, "final", 60*time.Second)
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 
-	allowed := map[string]bool{
-		"db/speech.db":         true,
-		"db/speech.db-wal":     true,
-		"db/speech.db-shm":     true,
-		"db/speech.db-journal": true,
-	}
-	_ = allowed
 	seen := 0
 	if err := filepath.Walk(env.dataDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {

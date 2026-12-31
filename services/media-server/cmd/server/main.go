@@ -172,7 +172,7 @@ func run() int {
 
 	// 3. Wait for the HTTP drain. On timeout force-close connections, cancel
 	// handler base contexts, and wait for a bounded grace. If handlers still
-	// will not exit, skip SQLite close and exit non-zero.
+	// will not exit, skip database close and exit non-zero.
 	httpErr := <-httpDone
 	if httpErr != nil {
 		logger.Error("http drain timed out; forcing close", "err", httpErr)
@@ -182,7 +182,7 @@ func run() int {
 		drained := api.WaitHandlers(graceCtx)
 		cancelGrace()
 		if !drained {
-			logger.Error("http handlers did not exit; skipping SQLite close")
+			logger.Error("http handlers did not exit; skipping database close")
 			return 1
 		}
 	} else {
@@ -190,7 +190,7 @@ func run() int {
 		drained := api.WaitHandlers(waitCtx)
 		cancelWait()
 		if !drained {
-			logger.Error("http handlers still active after drain; skipping SQLite close")
+			logger.Error("http handlers still active after drain; skipping database close")
 			return 1
 		}
 	}

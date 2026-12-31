@@ -70,7 +70,7 @@ type Store struct {
 
 // Open opens the PostgreSQL pool and initializes the current-shape schema under
 // the fixed startup advisory lock and bounded DDL budget. It never reads or
-// migrates SQLite state.
+// migrates legacy SQLite state.
 func Open(ctx context.Context, cfg DBConfig) (*Store, error) {
 	return OpenWithInit(ctx, cfg, nil)
 }

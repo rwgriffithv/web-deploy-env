@@ -1,5 +1,5 @@
 // Package jobs owns the durable video and audio derivative workers. Jobs are
-// claimed from SQLite with short BEGIN IMMEDIATE transactions, run outside any
+// claimed from PostgreSQL with short fenced transactions, run outside any
 // database transaction, and publish validated outputs under the blob hash lock.
 package jobs
 
