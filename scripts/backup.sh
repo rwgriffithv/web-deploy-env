@@ -155,6 +155,9 @@ IN_PROGRESS_FILE="${BACKUP_DIR}/.in-progress.json"
 # media hold lease expires (or is released by the script) and a new backup starts.
 if [[ -f "$IN_PROGRESS_FILE" ]]; then
     prior_id="$(sed -nE 's/.*"backupId"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$IN_PROGRESS_FILE" | head -n1)"
+    if [[ -n "$prior_id" && ! "$prior_id" =~ ^full_[A-Za-z0-9_]+$ ]]; then
+        fail "Invalid prior backup id in ${IN_PROGRESS_FILE}; refusing to clean paths."
+    fi
     if [[ -n "$prior_id" && ! -f "${BACKUP_DIR}/manifests/${prior_id}.json" ]]; then
         log "Discarding incomplete prior backup ${prior_id} (no manifest)."
         rm -rf "${BACKUP_DIR}/artifacts/${prior_id}"
@@ -382,11 +385,57 @@ rm -f "$IN_PROGRESS_FILE" "$DB_ENTRIES_FILE" "$artifact_entries_file" "$image_di
 
 log "Manifest written: ${BACKUP_DIR}/manifests/${BACKUP_ID}.json"
 
+# Reap tombstones/orphans left by a prune killed mid-step so quota accounting
+# and retained sets converge on the next run.
+reap_interrupted_prune() {
+    local tombstone bid dir artifact_rel
+    shopt -s nullglob
+    local manifest_tombstones=("${BACKUP_DIR}/manifests"/full_*.json.pruned)
+    shopt -u nullglob
+    for tombstone in "${manifest_tombstones[@]}"; do
+        bid="$(basename "$tombstone" .json.pruned)"
+        [[ "$bid" =~ ^full_[A-Za-z0-9_]+$ ]] || continue
+        rm -rf "${BACKUP_DIR}/artifacts/${bid}"
+        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz.age"
+        rm -f "${BACKUP_DIR}/catalog/entries/full-${bid}.json" \
+            "${BACKUP_DIR}/catalog/entries/${bid}-keys.json"
+        rm -f "$tombstone"
+        log "Reaped interrupted prune tombstone ${bid}."
+    done
+    shopt -s nullglob
+    local catalog_tombstones=("${BACKUP_DIR}/catalog/entries"/*.json.pruned)
+    shopt -u nullglob
+    for tombstone in "${catalog_tombstones[@]}"; do
+        artifact_rel="$(sed -nE 's/.*"artifact":\{[^}]*"path":"([^"]+)".*/\1/p' "$tombstone" | head -n1 || true)"
+        if [[ -n "$artifact_rel" && "$artifact_rel" == artifacts/keys/* && "$artifact_rel" != *..* ]]; then
+            rm -f "${BACKUP_DIR}/${artifact_rel}"
+        fi
+        rm -f "$tombstone"
+        log "Reaped interrupted catalog prune tombstone $(basename "$tombstone")."
+    done
+    shopt -s nullglob
+    local artifact_dirs=("${BACKUP_DIR}/artifacts"/full_*)
+    shopt -u nullglob
+    for dir in "${artifact_dirs[@]}"; do
+        [[ -d "$dir" ]] || continue
+        bid="$(basename "$dir")"
+        [[ "$bid" =~ ^full_[A-Za-z0-9_]+$ ]] || continue
+        if [[ ! -f "${BACKUP_DIR}/manifests/${bid}.json" ]]; then
+            rm -rf "$dir"
+            rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz.age"
+            rm -f "${BACKUP_DIR}/catalog/entries/full-${bid}.json" \
+                "${BACKUP_DIR}/catalog/entries/${bid}-keys.json"
+            log "Reaped orphaned backup artifacts ${bid} (no manifest)."
+        fi
+    done
+}
+
 # Retention: newest complete restorable set is never pruned; oldest eligible
 # manifests first in crash-safe order (tombstone manifest -> artifacts ->
 # catalog entry). Space quota fails loudly if it would delete the newest set.
 prune_backups() {
     local now_epoch cutoff_epoch max_bytes newest_manifest current_bytes
+    reap_interrupted_prune
     now_epoch="$(date +%s)"
     cutoff_epoch=$((now_epoch - BACKUP_RETENTION_DAYS * 86400))
     max_bytes="$BACKUP_MAX_BYTES"

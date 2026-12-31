@@ -301,6 +301,51 @@ run_in_project "$crash_proj" "$backup_services" \
 [[ ! -e "$crash_proj/backups/catalog/entries/full-full_OLD.json" ]] || fail_test "incomplete prior catalog not discarded"
 assert_file_contains "$crash_proj/out" "Discarding incomplete prior backup full_OLD" "crash rerun"
 
+# backup: rerun reaps prune tombstones and orphaned artifacts left by a crash.
+reap_proj="$tmp_dir/backup-reap"
+setup_project "$reap_proj"
+mkdir -p "$reap_proj/data/media/data" "$reap_proj/data/auth-keys" \
+    "$reap_proj/backups/manifests" "$reap_proj/backups/artifacts/full_PRUNED" \
+    "$reap_proj/backups/artifacts/full_ORPHAN" "$reap_proj/backups/artifacts/keys" \
+    "$reap_proj/backups/catalog/entries"
+write_keys "$reap_proj/data/auth-keys"
+printf 'tombstone\n' >"$reap_proj/backups/manifests/full_PRUNED.json.pruned"
+printf 'partial\n' >"$reap_proj/backups/artifacts/full_PRUNED/db.dump"
+printf 'partial\n' >"$reap_proj/backups/artifacts/full_ORPHAN/db.dump"
+printf 'key\n' >"$reap_proj/backups/artifacts/keys/key_archive_full_PRUNED-keys.tar.gz.age"
+printf 'entry\n' >"$reap_proj/backups/catalog/entries/full-full_PRUNED.json"
+printf 'entry\n' >"$reap_proj/backups/catalog/entries/full_PRUNED-keys.json"
+printf 'entry\n' >"$reap_proj/backups/catalog/entries/full-full_ORPHAN.json"
+printf 'entry\n' >"$reap_proj/backups/catalog/entries/full_ORPHAN-keys.json"
+run_in_project "$reap_proj" "$backup_services" \
+    bash "$reap_proj/web-deploy-env/scripts/backup.sh" >"$reap_proj/out" 2>&1 \
+    || fail_test "rerun backup after interrupted prune failed: $(cat "$reap_proj/out")"
+[[ ! -e "$reap_proj/backups/manifests/full_PRUNED.json.pruned" ]] || fail_test "tombstone not reaped"
+[[ ! -e "$reap_proj/backups/artifacts/full_PRUNED" ]] || fail_test "tombstoned artifacts not reaped"
+[[ ! -e "$reap_proj/backups/artifacts/full_ORPHAN" ]] || fail_test "orphan artifacts not reaped"
+[[ ! -e "$reap_proj/backups/artifacts/keys/key_archive_full_PRUNED-keys.tar.gz.age" ]] ||
+    fail_test "tombstoned key archive not reaped"
+[[ ! -e "$reap_proj/backups/catalog/entries/full-full_ORPHAN.json" ]] ||
+    fail_test "orphan catalog entry not reaped"
+assert_file_contains "$reap_proj/out" "Reaped interrupted prune tombstone full_PRUNED" "prune tombstone reap"
+assert_file_contains "$reap_proj/out" "Reaped orphaned backup artifacts full_ORPHAN" "orphan reap"
+
+# backup: invalid prior backup id in the in-progress marker is rejected safely.
+badmarker_proj="$tmp_dir/backup-badmarker"
+setup_project "$badmarker_proj"
+mkdir -p "$badmarker_proj/data/media/data" "$badmarker_proj/data/auth-keys" \
+    "$badmarker_proj/backups" "$badmarker_proj/outside"
+write_keys "$badmarker_proj/data/auth-keys"
+printf 'keep\n' >"$badmarker_proj/outside/keep.txt"
+printf '{"backupId":"../../outside","windowId":"../../outside","state":"in-progress"}\n' \
+    >"$badmarker_proj/backups/.in-progress.json"
+if run_in_project "$badmarker_proj" "$backup_services" \
+    bash "$badmarker_proj/web-deploy-env/scripts/backup.sh" >"$badmarker_proj/out" 2>&1; then
+    fail_test "backup should reject invalid prior backup id"
+fi
+assert_file_contains "$badmarker_proj/out" "Invalid prior backup id" "invalid prior id rejection"
+[[ -f "$badmarker_proj/outside/keep.txt" ]] || fail_test "invalid prior id must not delete paths outside backups"
+
 # restore: restores DBs, durable media data, and keys, then starts services.
 restore_proj="$tmp_dir/restore-full"
 setup_project "$restore_proj"
