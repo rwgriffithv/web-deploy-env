@@ -1,6 +1,9 @@
 package store
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // EmailJobCursor is the deterministic (updated_at DESC, id DESC) keyset
 // position for the admin email job list.
@@ -46,18 +49,20 @@ func (s *Store) ListEmailJobs(ctx context.Context, filter EmailJobListFilter) ([
 	query := `SELECT ` + emailJobColumns + ` FROM email_jobs WHERE 1 = 1`
 	args := []any{}
 	if state != "all" {
-		query += ` AND state = ?`
 		args = append(args, state)
+		query += fmt.Sprintf(` AND state = $%d`, len(args))
 	}
 	if filter.Cursor != nil {
 		if filter.Cursor.UpdatedAt < 0 || filter.Cursor.ID == "" || len(filter.Cursor.ID) > 128 {
 			return nil, nil, ErrInvalidCursor
 		}
-		query += ` AND (updated_at < ? OR (updated_at = ? AND id < ?))`
-		args = append(args, filter.Cursor.UpdatedAt, filter.Cursor.UpdatedAt, filter.Cursor.ID)
+		updatedAt := unixTimestamp(filter.Cursor.UpdatedAt)
+		args = append(args, updatedAt, updatedAt, filter.Cursor.ID)
+		query += fmt.Sprintf(` AND (updated_at < $%d OR (updated_at = $%d AND id < $%d))`,
+			len(args)-2, len(args)-1, len(args))
 	}
-	query += ` ORDER BY updated_at DESC, id DESC LIMIT ?`
 	args = append(args, limit+1)
+	query += fmt.Sprintf(` ORDER BY updated_at DESC, id DESC LIMIT $%d`, len(args))
 	jobs, err := queryEmailJobs(ctx, s.db, query, args...)
 	if err != nil {
 		return nil, nil, err

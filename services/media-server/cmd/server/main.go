@@ -21,7 +21,6 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/config"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/httpapi"
-	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/variants"
 )
@@ -30,10 +29,6 @@ import (
 // in-flight HTTP writes; libvips calls cannot be cancelled. Workers are
 // cancelled concurrently so long drains do not delay ffmpeg cancellation.
 const drainWindow = 45 * time.Second
-
-// minUploadBytesPerSecond keeps the request deadline proportional to the
-// upload cap, like the TypeScript server's requestTimeout.
-const minUploadBytesPerSecond = 256 * 1024
 
 func logLevel(name string) slog.Level {
 	switch strings.ToLower(name) {
@@ -118,10 +113,10 @@ func run() int {
 		return 1
 	}
 
-	readTimeout := time.Duration(maxInt64(
-		int64(30*time.Second),
-		int64(cfg.MaxUploadBytes/minUploadBytesPerSecond)*int64(time.Second),
-	))
+	readTimeout := cfg.UploadRequestMaxDuration + 30*time.Second
+	if readTimeout < 30*time.Second {
+		readTimeout = 30 * time.Second
+	}
 	httpServer := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
 		Handler:           api.Handler(),
@@ -195,6 +190,7 @@ func run() int {
 		}
 	}
 
+	api.StopUploads()
 	if err := api.CloseDB(); err != nil {
 		logger.Error("close database failed", "err", err)
 		exitCode = 1
@@ -314,7 +310,6 @@ func runReconcile(cfg config.Config, args []string) int {
 		return 1
 	}
 	defer func() { _ = db.Close() }()
-	storageRoot := storage.New(cfg.DataDir, cfg.TmpDir)
 	type expectedFile struct {
 		rel    string
 		sha    string
@@ -328,17 +323,11 @@ func runReconcile(cfg config.Config, args []string) int {
 		return 1
 	}
 	for _, blob := range blobs {
-		path, err := storageRoot.OriginalPath(blob.ID, blob.Ext)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
+		rel := filepathToSlash(blob.OriginalPath)
+		if rel == "" {
+			fmt.Fprintln(os.Stderr, "blob missing original_path")
 			return 1
 		}
-		rel, err := storageRoot.OriginalRelPath(blob.ID, blob.Ext)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		_ = path
 		expected[rel] = expectedFile{rel: rel, sha: blob.ID, size: blob.Size, haveSz: true}
 	}
 	derivatives, err := db.ListAllDerivatives(ctx)
@@ -347,30 +336,22 @@ func runReconcile(cfg config.Config, args []string) int {
 		return 1
 	}
 	for _, d := range derivatives {
-		if d.Status != "ready" {
-			continue
-		}
-		var rel string
-		if d.PublishedPath != nil && *d.PublishedPath != "" {
-			rel = *d.PublishedPath
-		} else {
-			rel, err = storageRoot.DerivativeRelPath(d.BlobID, d.Variant, d.Format)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
+		if d.Status == "ready" {
+			if d.PublishedPath == nil || *d.PublishedPath == "" {
+				fmt.Fprintln(os.Stderr, "ready derivative missing published_path")
 				return 1
 			}
+			rel := filepathToSlash(*d.PublishedPath)
+			ef := expectedFile{rel: rel}
+			if d.SHA256 != nil {
+				ef.sha = *d.SHA256
+			}
+			if d.Size != nil {
+				ef.size = *d.Size
+				ef.haveSz = true
+			}
+			expected[rel] = ef
 		}
-		rel = strings.TrimPrefix(filepathToSlash(rel), "derivatives/")
-		rel = "derivatives/" + rel
-		ef := expectedFile{rel: rel}
-		if d.SHA256 != nil {
-			ef.sha = *d.SHA256
-		}
-		if d.Size != nil {
-			ef.size = *d.Size
-			ef.haveSz = true
-		}
-		expected[rel] = ef
 	}
 	drift := false
 	reportDrift := func(kind, path string, detail string) {
@@ -403,10 +384,16 @@ func runReconcile(cfg config.Config, args []string) int {
 			}
 		}
 	}
+	protected := map[string]bool{}
+	if derivativePaths, err := db.ListDerivativeReferencePaths(ctx); err == nil {
+		for path := range derivativePaths {
+			protected[filepathToSlash(path)] = true
+		}
+	}
 	seen := map[string]bool{}
 	if _, err := os.Stat(cfg.DataDir); err == nil {
 		_ = walkFiles(cfg.DataDir, func(rel string, info os.FileInfo) error {
-			if strings.HasPrefix(rel, "tmp/") || strings.HasPrefix(rel, "derivatives/") && strings.HasSuffix(rel, ".staged") {
+			if protected[rel] {
 				return nil
 			}
 			if _, ok := expected[rel]; !ok {
@@ -477,13 +464,6 @@ func hashFile(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func maxInt64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 // healthcheck probes the local /healthz endpoint and returns a process exit

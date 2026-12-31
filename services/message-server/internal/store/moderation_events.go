@@ -3,18 +3,21 @@ package store
 import (
 	"context"
 	"database/sql"
+	"time"
 )
 
 func scanModerationEvent(row interface{ Scan(dest ...any) error }) (*ModerationEvent, error) {
 	var (
-		event   ModerationEvent
-		authSub sql.NullString
-		detail  sql.NullString
+		event     ModerationEvent
+		authSub   sql.NullString
+		detail    sql.NullString
+		createdAt time.Time
 	)
 	if err := row.Scan(&event.Seq, &event.Kind, &authSub, &event.Actor,
-		&detail, &event.CreatedAt); err != nil {
+		&detail, &createdAt); err != nil {
 		return nil, err
 	}
+	event.CreatedAt = createdAt.Unix()
 	if authSub.Valid {
 		value := authSub.String
 		event.AuthSub = &value
@@ -40,13 +43,13 @@ func (s *Store) ListModerationEvents(ctx context.Context, limit int, cursor *Seq
 		}
 		rows, err = s.db.QueryContext(ctx,
 			`SELECT seq, kind, auth_sub, actor, detail, created_at
-			 FROM moderation_events WHERE seq < ? ORDER BY seq DESC LIMIT ?`,
+			 FROM moderation_events WHERE seq < $1 ORDER BY seq DESC LIMIT $2`,
 			cursor.Seq, limit+1,
 		)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
 			`SELECT seq, kind, auth_sub, actor, detail, created_at
-			 FROM moderation_events ORDER BY seq DESC LIMIT ?`, limit+1,
+			 FROM moderation_events ORDER BY seq DESC LIMIT $1`, limit+1,
 		)
 	}
 	if err != nil {

@@ -1,7 +1,7 @@
 -- Current-shape PostgreSQL schema for media-server.
 -- CREATE TABLE/INDEX IF NOT EXISTS only. No schema version table, migration
 -- branch, or legacy-shape detection exists. Breaking schema changes reset the
--- logical database through the guarded operator reset path.
+-- logical database through the guarded operator reset path and clear scratch.
 
 CREATE TABLE IF NOT EXISTS blobs (
   id TEXT PRIMARY KEY,
@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS blobs (
   height INTEGER,
   duration_ms BIGINT,
   kind TEXT NOT NULL CHECK (kind IN ('image','video','audio','document')),
+  original_path TEXT NOT NULL UNIQUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -83,9 +84,10 @@ CREATE TABLE IF NOT EXISTS derivatives (
   height INTEGER,
   duration_ms BIGINT,
   size BIGINT,
-  sha256 TEXT,
-  attempts INTEGER NOT NULL DEFAULT 0,
+  sha256 TEXT CHECK (sha256 IS NULL OR sha256 ~ '^[0-9a-f]{64}$'),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   last_error TEXT,
+  failed_at TIMESTAMPTZ,
   claimed_at TIMESTAMPTZ,
   claim_token TEXT,
   claim_owner TEXT,
@@ -95,12 +97,23 @@ CREATE TABLE IF NOT EXISTS derivatives (
   staged_path TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  UNIQUE (blob_id, variant, format)
+  UNIQUE (blob_id, variant, format),
+  CONSTRAINT derivatives_claim_shape CHECK (
+    (status = 'running' AND claim_token IS NOT NULL AND claim_owner IS NOT NULL
+      AND claimed_at IS NOT NULL AND lease_expires_at IS NOT NULL)
+    OR (status <> 'running' AND claim_token IS NULL AND claim_owner IS NULL
+      AND claimed_at IS NULL AND lease_expires_at IS NULL)
+  ),
+  CONSTRAINT derivatives_ready_path CHECK (status <> 'ready' OR published_path IS NOT NULL)
 );
 
 CREATE INDEX IF NOT EXISTS idx_derivatives_blob ON derivatives(blob_id);
 CREATE INDEX IF NOT EXISTS idx_derivatives_jobs ON derivatives(role, status, variant, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_derivatives_lease ON derivatives(status, lease_expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_derivatives_published_path
+  ON derivatives(published_path) WHERE published_path IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_derivatives_staged_path
+  ON derivatives(staged_path) WHERE staged_path IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -116,42 +129,75 @@ CREATE TABLE IF NOT EXISTS settings_version (
 
 CREATE TABLE IF NOT EXISTS upload_sessions (
   upload_id TEXT PRIMARY KEY,
-  grant_jti TEXT UNIQUE,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  grant_jti TEXT,
   principal TEXT NOT NULL,
-  declared_bytes BIGINT NOT NULL CHECK (declared_bytes >= 0),
+  capability_issuer TEXT NOT NULL,
+  capability_subject TEXT NOT NULL,
+  declared_bytes BIGINT NOT NULL CHECK (declared_bytes > 0),
   bytes_received BIGINT NOT NULL DEFAULT 0 CHECK (bytes_received >= 0),
-  state TEXT NOT NULL CHECK (state IN ('active','completed','failed','aborted','expired')),
-  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  state TEXT NOT NULL CHECK (state IN ('active','finishing','completed','failed','aborted','expired')),
+  filename TEXT NOT NULL,
+  visibility TEXT NOT NULL CHECK (visibility IN ('public','private')),
+  kind TEXT NOT NULL DEFAULT '' CHECK (kind IN ('','image','video','audio','document')),
+  chunk_size BIGINT NOT NULL CHECK (chunk_size > 0),
   finishing_at TIMESTAMPTZ,
-  resume_attempts INTEGER NOT NULL DEFAULT 0,
+  resume_attempts INTEGER NOT NULL DEFAULT 0 CHECK (resume_attempts >= 0),
   failure_reason TEXT,
+  completed_asset_id TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  capability_expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT upload_sessions_bytes CHECK (bytes_received <= declared_bytes)
+);
+
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_state_expires ON upload_sessions(state, expires_at);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_state_updated ON upload_sessions(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_principal_active
+  ON upload_sessions(principal, created_at) WHERE state IN ('active','finishing');
+
+CREATE TABLE IF NOT EXISTS upload_leases (
+  upload_id TEXT PRIMARY KEY REFERENCES upload_sessions(upload_id) ON DELETE CASCADE,
+  claim_token TEXT NOT NULL UNIQUE,
+  operation TEXT NOT NULL CHECK (operation IN ('append','finish')),
+  holder_instance_id TEXT NOT NULL,
+  holder_backend_pid INTEGER NOT NULL,
+  holder_backend_start TIMESTAMPTZ NOT NULL,
+  lease_expires_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS idx_upload_sessions_principal_active
-  ON upload_sessions(principal, created_at) WHERE state = 'active';
-CREATE INDEX IF NOT EXISTS idx_upload_sessions_state_created ON upload_sessions(state, created_at);
-CREATE INDEX IF NOT EXISTS idx_upload_sessions_state_updated ON upload_sessions(state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_upload_leases_expires ON upload_leases(lease_expires_at);
 
 CREATE TABLE IF NOT EXISTS upload_chunks (
   upload_id TEXT NOT NULL REFERENCES upload_sessions(upload_id) ON DELETE CASCADE,
   offset BIGINT NOT NULL CHECK (offset >= 0),
-  length BIGINT NOT NULL CHECK (length >= 0),
+  length BIGINT NOT NULL CHECK (length > 0),
   sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
-  file_name TEXT NOT NULL,
+  file_name TEXT NOT NULL UNIQUE,
+  claim_token TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (upload_id, offset)
 );
 
-CREATE TABLE IF NOT EXISTS upload_leases (
-  upload_id TEXT PRIMARY KEY,
-  lock_owner TEXT NOT NULL,
-  claim_token TEXT NOT NULL,
-  lease_expires_at TIMESTAMPTZ NOT NULL,
-  holder_backend_pid INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS upload_byte_rates (
+  principal TEXT PRIMARY KEY,
+  tokens DOUBLE PRECISION NOT NULL CHECK (tokens >= 0),
+  capacity DOUBLE PRECISION NOT NULL CHECK (capacity > 0),
+  refill_per_second DOUBLE PRECISION NOT NULL CHECK (refill_per_second > 0),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS pending_publications (
+  path TEXT PRIMARY KEY,
+  owner_lease_token TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_publications_expires ON pending_publications(expires_at);
 
 CREATE TABLE IF NOT EXISTS file_deletions (
   path TEXT PRIMARY KEY,
@@ -181,12 +227,6 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 
 CREATE INDEX IF NOT EXISTS idx_rate_limits_window_end ON rate_limits(window_end);
 
-CREATE TABLE IF NOT EXISTS upload_byte_rates (
-  principal TEXT PRIMARY KEY,
-  tokens DOUBLE PRECISION NOT NULL,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
 CREATE TABLE IF NOT EXISTS backup_holds (
   hold_id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
@@ -202,6 +242,9 @@ CREATE TABLE IF NOT EXISTS maintenance_status (
   owner TEXT NOT NULL DEFAULT '',
   run_id TEXT NOT NULL DEFAULT '',
   claim_token TEXT NOT NULL DEFAULT '',
+  holder_instance_id TEXT NOT NULL DEFAULT '',
+  holder_backend_pid INTEGER,
+  holder_backend_start TIMESTAMPTZ,
   lease_expires_at TIMESTAMPTZ,
   heartbeat_at TIMESTAMPTZ,
   last_run_at TIMESTAMPTZ,

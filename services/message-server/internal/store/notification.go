@@ -36,13 +36,13 @@ func defaultNotificationPreferences() NotificationPreferences {
 func (s *Store) GetNotificationPreferences(ctx context.Context, authSub string) (NotificationPreferences, error) {
 	prefs := defaultNotificationPreferences()
 	var (
-		direct, group, thread                int
+		direct, group, thread                bool
 		mutedDirect, mutedGroup, mutedThread string
 	)
 	err := s.db.QueryRowContext(ctx,
 		`SELECT notify_direct, notify_group, notify_thread,
 		        muted_direct, muted_group, muted_thread
-		 FROM email_preferences WHERE auth_sub = ?`, authSub,
+		 FROM email_preferences WHERE auth_sub = $1`, authSub,
 	).Scan(&direct, &group, &thread, &mutedDirect, &mutedGroup, &mutedThread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return prefs, nil
@@ -63,7 +63,7 @@ func (s *Store) GetNotificationPreferences(ctx context.Context, authSub string) 
 		return prefs, err
 	}
 	return NotificationPreferences{
-		Direct: direct == 1, Group: group == 1, Thread: thread == 1,
+		Direct: direct, Group: group, Thread: thread,
 		MutedDirect: parsedDirect, MutedGroup: parsedGroup, MutedThread: parsedThread,
 	}, nil
 }
@@ -90,7 +90,7 @@ func (s *Store) PutNotificationPreferences(ctx context.Context, authSub string, 
 		`INSERT INTO email_preferences
 		 (auth_sub, notify_direct, notify_group, notify_thread,
 		  muted_direct, muted_group, muted_thread, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		 ON CONFLICT(auth_sub) DO UPDATE SET
 		   notify_direct = excluded.notify_direct,
 		   notify_group = excluded.notify_group,
@@ -99,8 +99,8 @@ func (s *Store) PutNotificationPreferences(ctx context.Context, authSub string, 
 		   muted_group = excluded.muted_group,
 		   muted_thread = excluded.muted_thread,
 		   updated_at = excluded.updated_at`,
-		authSub, boolInt(prefs.Direct), boolInt(prefs.Group), boolInt(prefs.Thread),
-		mutedDirect, mutedGroup, mutedThread, now,
+		authSub, prefs.Direct, prefs.Group, prefs.Thread,
+		mutedDirect, mutedGroup, mutedThread, unixTimestamp(now),
 	)
 	if err != nil {
 		return NotificationPreferences{}, err
@@ -116,7 +116,7 @@ func notificationCategory(ctx context.Context, q queryer, messageID string) (str
 	err := q.QueryRowContext(ctx,
 		`SELECT m.thread_id, m.group_id, g.label
 		 FROM messages m LEFT JOIN groups g ON g.id = m.group_id
-		 WHERE m.id = ?`, messageID,
+		 WHERE m.id = $1`, messageID,
 	).Scan(&threadID, &groupID, &groupLabel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
@@ -169,7 +169,7 @@ func prepareNotificationJob(ctx context.Context, tx *sql.Tx, message *Message, d
 	var address string
 	err := tx.QueryRowContext(ctx,
 		`SELECT address FROM email_addresses
-		 WHERE auth_sub = ? AND verified_at IS NOT NULL`, recipientAuthSub,
+		 WHERE auth_sub = $1 AND verified_at IS NOT NULL`, recipientAuthSub,
 	).Scan(&address)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -216,13 +216,13 @@ func prepareNotificationJob(ctx context.Context, tx *sql.Tx, message *Message, d
 func getPreferencesQ(ctx context.Context, q queryer, authSub string) (NotificationPreferences, error) {
 	prefs := defaultNotificationPreferences()
 	var (
-		direct, group, thread                int
+		direct, group, thread                bool
 		mutedDirect, mutedGroup, mutedThread string
 	)
 	err := q.QueryRowContext(ctx,
 		`SELECT notify_direct, notify_group, notify_thread,
 		        muted_direct, muted_group, muted_thread
-		 FROM email_preferences WHERE auth_sub = ?`, authSub,
+		 FROM email_preferences WHERE auth_sub = $1`, authSub,
 	).Scan(&direct, &group, &thread, &mutedDirect, &mutedGroup, &mutedThread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return prefs, nil
@@ -243,7 +243,7 @@ func getPreferencesQ(ctx context.Context, q queryer, authSub string) (Notificati
 		return prefs, err
 	}
 	return NotificationPreferences{
-		Direct: direct == 1, Group: group == 1, Thread: thread == 1,
+		Direct: direct, Group: group, Thread: thread,
 		MutedDirect: parsedDirect, MutedGroup: parsedGroup, MutedThread: parsedThread,
 	}, nil
 }
@@ -308,8 +308,8 @@ func (s *Store) GetNotificationContent(ctx context.Context, deliveryID string) (
 		threadLabel    sql.NullString
 		notification   sql.NullString
 		messageID      string
-		deliveryDelete sql.NullInt64
-		groupDelete    sql.NullInt64
+		deliveryDelete sql.NullTime
+		groupDelete    sql.NullTime
 		threadID       sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx,
@@ -319,7 +319,7 @@ func (s *Store) GetNotificationContent(ctx context.Context, deliveryID string) (
 		 JOIN messages m ON m.id = d.message_id
 		 LEFT JOIN groups g ON g.id = m.group_id
 		 LEFT JOIN threads t ON t.id = m.thread_id
-		 WHERE d.id = ?`, deliveryID,
+		 WHERE d.id = $1`, deliveryID,
 	).Scan(&messageID, &content.SenderKind, &senderDisplay, &notification,
 		&groupName, &groupDelete, &threadID, &threadLabel, &deliveryDelete)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -397,7 +397,7 @@ func (s *Store) RetrySenderFailedFanout(ctx context.Context, sourceApp, principa
 	)
 	err = tx.QueryRowContext(ctx,
 		`SELECT source_app, sender_principal, sender_auth_sub, sender_kind
-		 FROM messages WHERE id = ?`, messageID,
+		 FROM messages WHERE id = $1`, messageID,
 	).Scan(&messageSource, &messagePrincipal, &messageAuth, &senderKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -433,11 +433,11 @@ func (s *Store) RetrySenderFailedFanout(ctx context.Context, sourceApp, principa
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE fanout_jobs
-			 SET state = 'pending', attempts = 0, next_attempt_at = ?,
+			 SET state = 'pending', attempts = 0, next_attempt_at = $1,
 			     leased_until = NULL, claim_token = NULL, last_error = NULL,
-			     failed_at = NULL, updated_at = ?
-			 WHERE message_id = ? AND state = 'failed'`,
-			now, now, messageID,
+			     failed_at = NULL, updated_at = $2
+			 WHERE message_id = $3 AND state = 'failed'`,
+			unixTimestamp(now), unixTimestamp(now), messageID,
 		); err != nil {
 			return nil, err
 		}

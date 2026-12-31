@@ -11,6 +11,10 @@ import (
 // released.
 var ErrBackupHoldLost = errors.New("backup hold lost")
 
+// ErrBackupHoldTimeout reports that acquiring the exclusive cleanup gate timed
+// out within its bounded wait.
+var ErrBackupHoldTimeout = errors.New("backup_hold_timeout")
+
 // AcquireBackupHold takes the exclusive cleanup-gate lock (waiting for any
 // in-flight unlink batch to commit), then inserts its own durable hold row and
 // commits before the backup records recovery point T.
@@ -39,15 +43,18 @@ func (s *Store) AcquireBackupHold(
 	if _, err := tx.ExecContext(ctx,
 		`SELECT pg_advisory_xact_lock($1)`, CleanupGateLockKey,
 	); err != nil {
+		if isLockTimeout(err) {
+			return time.Time{}, ErrBackupHoldTimeout
+		}
 		return time.Time{}, err
 	}
 	var expires time.Time
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO backup_holds (hold_id, owner, acquired_at, expires_at, updated_at)
-		 VALUES ($1, $2, now(), now() + make_interval(secs => $3), now())
+		 VALUES ($1, $2, clock_timestamp(), clock_timestamp() + make_interval(secs => $3), clock_timestamp())
 		 ON CONFLICT (hold_id) DO UPDATE SET
 		   expires_at = excluded.expires_at,
-		   updated_at = now()
+		   updated_at = clock_timestamp()
 		 WHERE backup_holds.owner = excluded.owner
 		 RETURNING expires_at`,
 		holdID, owner, ttl.Seconds(),
@@ -76,8 +83,8 @@ func (s *Store) RenewBackupHold(
 	var expires time.Time
 	err := s.db.QueryRowContext(ctx,
 		`UPDATE backup_holds
-		 SET expires_at = now() + make_interval(secs => $3), updated_at = now()
-		 WHERE hold_id = $1 AND owner = $2 AND expires_at > now()
+		 SET expires_at = clock_timestamp() + make_interval(secs => $3), updated_at = clock_timestamp()
+		 WHERE hold_id = $1 AND owner = $2 AND expires_at > clock_timestamp()
 		 RETURNING expires_at`,
 		holdID, owner, ttl.Seconds(),
 	).Scan(&expires)
@@ -104,7 +111,7 @@ func (s *Store) ReleaseBackupHold(ctx context.Context, holdID, owner string) (bo
 func (s *Store) CountActiveBackupHolds(ctx context.Context) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM backup_holds WHERE expires_at > now()`,
+		`SELECT COUNT(*) FROM backup_holds WHERE expires_at > clock_timestamp()`,
 	).Scan(&count)
 	return count, err
 }
@@ -144,7 +151,7 @@ func (s *Store) CleanupExpiredBackupHolds(ctx context.Context, limit int) (int64
 	result, err := s.db.ExecContext(ctx,
 		`DELETE FROM backup_holds
 		 WHERE hold_id IN (
-		   SELECT hold_id FROM backup_holds WHERE expires_at <= now()
+		   SELECT hold_id FROM backup_holds WHERE expires_at <= clock_timestamp()
 		   ORDER BY expires_at LIMIT $1
 		 )`, limit,
 	)
@@ -154,45 +161,12 @@ func (s *Store) CleanupExpiredBackupHolds(ctx context.Context, limit int) (int64
 	return result.RowsAffected()
 }
 
-// WithDeletionGateTx runs fn in a transaction holding the shared cleanup-gate
-// advisory lock. backup-hold acquisition takes the exclusive variant and waits
-// for these unlink-batch transactions to commit.
-func (s *Store) WithDeletionGateTx(
-	ctx context.Context,
-	statementTimeout time.Duration,
-	fn func(*sql.Tx) error,
-) error {
-	if statementTimeout <= 0 {
-		statementTimeout = 30 * time.Second
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `SET LOCAL statement_timeout = '30s'`); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`SELECT pg_advisory_xact_lock_shared($1)`, CleanupGateLockKey,
-	); err != nil {
-		return err
-	}
-	if err := fn(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 // AnyActiveHoldTx reports whether any unexpired backup hold exists. Callers
 // invoke it inside the shared cleanup-gate transaction.
 func AnyActiveHoldTx(ctx context.Context, tx *sql.Tx) (bool, error) {
 	var exists bool
 	err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS (SELECT 1 FROM backup_holds WHERE expires_at > now())`,
+		`SELECT EXISTS (SELECT 1 FROM backup_holds WHERE expires_at > clock_timestamp())`,
 	).Scan(&exists)
 	return exists, err
 }

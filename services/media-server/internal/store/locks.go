@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,22 +21,32 @@ type LockClass int
 const (
 	// LockClassMaintenance serves startup/DDL, periodic/manual GC leaders and
 	// maintenance-owned long-lived locks. Two slots are reserved so maintenance
-	// work cannot be starved by tus/request locks.
+	// work cannot be starved by request locks.
 	LockClassMaintenance LockClass = iota
-	// LockClassRequest serves tus per-upload and request-class locks. Up to six
-	// slots are available on the default lock budget.
+	// LockClassRequest serves per-upload append locks, heartbeats, and finish
+	// lease workers. Up to six slots are available on the default lock budget.
 	LockClassRequest
 )
 
 const (
-	maintenanceLockSlots = 2
-	requestLockSlotsMax  = 6
-	// RequestLockTimeout is the bounded wait for request/tus lock acquisition.
+	// MaintenanceLockSlots is the fixed maintenance reserve size.
+	MaintenanceLockSlots = 2
+	// RequestLockSlots is the fixed request reserve size.
+	RequestLockSlots = 6
+	// RequestLockTimeout is the bounded wait for request lock acquisition.
 	RequestLockTimeout = 5 * time.Second
 	// StartupLockTimeout bounds the startup advisory-lock acquisition.
 	StartupLockTimeout = 30 * time.Second
 	// StartupDDLBudget bounds startup DDL + seed-gate retry work.
 	StartupDDLBudget = 2 * time.Minute
+	// LockHeartbeatInterval is the fixed lease heartbeat cadence.
+	LockHeartbeatInterval = 15 * time.Second
+	// LockHeartbeatAttemptTimeout bounds one heartbeat statement.
+	LockHeartbeatAttemptTimeout = 5 * time.Second
+	// LockHeartbeatMaxFailures cancels work after consecutive failures.
+	LockHeartbeatMaxFailures = 2
+	// LockHeartbeatStaleAfter cancels work when no heartbeat succeeds for this long.
+	LockHeartbeatStaleAfter = 40 * time.Second
 )
 
 var (
@@ -59,6 +71,7 @@ type lockSlot struct {
 // cancellation, panic, unlock error, or validation failure.
 type LockManager struct {
 	connConfig  *pgx.ConnConfig
+	instanceID  string
 	maintenance chan *lockSlot
 	request     chan *lockSlot
 
@@ -67,28 +80,38 @@ type LockManager struct {
 }
 
 // NewLockManager builds a lock reserve partitioned into 2 maintenance slots
-// and up to 6 request/tus slots from the configured total budget.
-func NewLockManager(databaseURL string, maxConns int) (*LockManager, error) {
+// and up to 6 request slots from the configured total budget.
+func NewLockManager(databaseURL string, maxConns int, instanceID string) (*LockManager, error) {
 	config, err := lockConnConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	if maxConns < 1 {
-		maxConns = 8
+	if maxConns < MaintenanceLockSlots+RequestLockSlots {
+		return nil, fmt.Errorf(
+			"lock reserve requires at least %d connections (2 maintenance + 6 request)",
+			MaintenanceLockSlots+RequestLockSlots,
+		)
 	}
-	maintenance := maintenanceLockSlots
+	if strings.TrimSpace(instanceID) == "" {
+		instanceID = defaultInstanceID()
+	}
+	maintenance := MaintenanceLockSlots
 	if maxConns < maintenance {
 		maintenance = maxConns
 	}
+	if maintenance < 0 {
+		maintenance = 0
+	}
 	request := maxConns - maintenance
-	if request > requestLockSlotsMax {
-		request = requestLockSlotsMax
+	if request > RequestLockSlots {
+		request = RequestLockSlots
 	}
 	if request < 0 {
 		request = 0
 	}
 	manager := &LockManager{
 		connConfig:  config,
+		instanceID:  instanceID,
 		maintenance: make(chan *lockSlot, maintenance),
 		request:     make(chan *lockSlot, request),
 	}
@@ -101,6 +124,14 @@ func NewLockManager(databaseURL string, maxConns int) (*LockManager, error) {
 	return manager, nil
 }
 
+func defaultInstanceID() string {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "unknown"
+	}
+	return fmt.Sprintf("%s-%d", host, os.Getpid())
+}
+
 func lockConnConfig(databaseURL string) (*pgx.ConnConfig, error) {
 	config, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
@@ -109,16 +140,29 @@ func lockConnConfig(databaseURL string) (*pgx.ConnConfig, error) {
 	if config.RuntimeParams == nil {
 		config.RuntimeParams = map[string]string{}
 	}
-	// Keepalive settings bound network-partition release to ~60 s. Paused
-	// processes are handled by the durable lease/fencing rows.
+	// Keepalive settings bound network-partition release. Paused processes are
+	// handled by the durable lease/fencing rows.
 	config.RuntimeParams["tcp_keepalives_idle"] = "30"
 	config.RuntimeParams["tcp_keepalives_interval"] = "10"
 	config.RuntimeParams["tcp_keepalives_count"] = "3"
-	config.RuntimeParams["application_name"] = "media-server-lock"
 	if config.ConnectTimeout <= 0 {
 		config.ConnectTimeout = 5 * time.Second
 	}
 	return config, nil
+}
+
+// InstanceID returns the application-level identity recorded on leases.
+func (m *LockManager) InstanceID() string {
+	if m == nil {
+		return ""
+	}
+	return m.instanceID
+}
+
+// ApplicationName returns the exact PostgreSQL application_name used by lock
+// reserve connections for eviction verification.
+func (m *LockManager) ApplicationName() string {
+	return "media-server-lock:" + m.instanceID
 }
 
 func (m *LockManager) classChannel(class LockClass) chan *lockSlot {
@@ -144,10 +188,15 @@ func (m *LockManager) acquireSlot(ctx context.Context, class LockClass) (*lockSl
 		return slot, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	default:
+		return nil, ErrLockExhausted
 	}
 }
 
 func (m *LockManager) releaseSlot(slot *lockSlot, closeConn bool) {
+	if slot == nil {
+		return
+	}
 	if closeConn && slot.conn != nil {
 		_ = slot.conn.Close(context.Background())
 		slot.conn = nil
@@ -162,10 +211,17 @@ func (m *LockManager) releaseSlot(slot *lockSlot, closeConn bool) {
 		}
 		return
 	}
-	m.classChannel(slot.class) <- slot
+	select {
+	case m.classChannel(slot.class) <- slot:
+	default:
+		if slot.conn != nil {
+			_ = slot.conn.Close(context.Background())
+			slot.conn = nil
+		}
+	}
 }
 
-func (m *LockManager) ensureConn(ctx context.Context, slot *lockSlot, appName string) error {
+func (m *LockManager) ensureConn(ctx context.Context, slot *lockSlot) error {
 	if slot.conn != nil && !slot.conn.IsClosed() {
 		return m.validateNoAdvisoryLocks(ctx, slot.conn)
 	}
@@ -173,15 +229,16 @@ func (m *LockManager) ensureConn(ctx context.Context, slot *lockSlot, appName st
 	if config.RuntimeParams == nil {
 		config.RuntimeParams = map[string]string{}
 	}
-	if appName != "" {
-		config.RuntimeParams["application_name"] = appName
-	}
+	config.RuntimeParams["application_name"] = m.ApplicationName()
 	conn, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		return err
 	}
 	slot.conn = conn
-	return m.validateNoAdvisoryLocks(ctx, conn)
+	if err := m.validateNoAdvisoryLocks(ctx, conn); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (m *LockManager) validateNoAdvisoryLocks(ctx context.Context, conn *pgx.Conn) error {
@@ -205,9 +262,15 @@ type HeldLock struct {
 	slot     *lockSlot
 	conn     *pgx.Conn
 	key      int64
+	shared   bool
 	appName  string
 	poisoned atomic.Bool
 	once     sync.Once
+
+	hbMu     sync.Mutex
+	hbCancel context.CancelFunc
+	hbDone   chan struct{}
+	hbFailed atomic.Bool
 }
 
 // PID returns the PostgreSQL backend PID holding the lock.
@@ -219,14 +282,119 @@ func (h *HeldLock) PID() int32 {
 }
 
 // Conn returns the dedicated connection holding the lock. Callers must not
-// close or concurrently query it outside the lock lifetime.
+// close or concurrently query it outside the lock lifetime or heartbeat.
 func (h *HeldLock) Conn() *pgx.Conn { return h.conn }
+
+// InstanceID returns the media instance that owns this reserve connection.
+func (h *HeldLock) InstanceID() string {
+	if h == nil || h.manager == nil {
+		return ""
+	}
+	return h.manager.instanceID
+}
+
+// BackendStart returns PostgreSQL's observed backend_start for this reserve
+// connection. It is recorded on durable leases for verified eviction.
+func (h *HeldLock) BackendStart(ctx context.Context) (time.Time, error) {
+	if h == nil || h.conn == nil {
+		return time.Time{}, errors.New("lock connection is not held")
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, LockHeartbeatAttemptTimeout)
+	defer cancel()
+	var started time.Time
+	if err := h.conn.QueryRow(queryCtx,
+		`SELECT backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()`,
+	).Scan(&started); err != nil {
+		return time.Time{}, err
+	}
+	return started.UTC(), nil
+}
 
 // Poison marks the connection as unusable; Release closes it instead of
 // returning a potentially lock-poisoned connection to the reserve.
 func (h *HeldLock) Poison() {
 	if h != nil {
 		h.poisoned.Store(true)
+	}
+}
+
+// StartHeartbeat renews a lease on the held reserve connection every 15 s.
+// Two consecutive failures or 40 s without success cancels the returned
+// context; callers must stop work and never commit after cancellation.
+func (h *HeldLock) StartHeartbeat(
+	ctx context.Context,
+	renew func(context.Context, *pgx.Conn) error,
+) context.Context {
+	if h == nil || renew == nil {
+		return ctx
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	h.hbMu.Lock()
+	if h.hbCancel != nil {
+		h.hbCancel()
+	}
+	h.hbCancel = cancel
+	h.hbDone = done
+	h.hbMu.Unlock()
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(LockHeartbeatInterval)
+		defer ticker.Stop()
+		consecutive := 0
+		lastSuccess := time.Now()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				if h.hbFailed.Load() {
+					return
+				}
+				attemptCtx, attemptCancel := context.WithTimeout(hbCtx, LockHeartbeatAttemptTimeout)
+				err := renew(attemptCtx, h.conn)
+				attemptCancel()
+				if err == nil {
+					consecutive = 0
+					lastSuccess = time.Now()
+					continue
+				}
+				consecutive++
+				if consecutive >= LockHeartbeatMaxFailures || time.Since(lastSuccess) >= LockHeartbeatStaleAfter {
+					h.hbFailed.Store(true)
+					h.Poison()
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	if h.hbFailed.Load() {
+		cancel()
+	}
+	return hbCtx
+}
+
+// HeartbeatFailed reports whether the heartbeat loop gave up.
+func (h *HeldLock) HeartbeatFailed() bool {
+	return h != nil && h.hbFailed.Load()
+}
+
+func (h *HeldLock) stopHeartbeat() {
+	if h == nil {
+		return
+	}
+	h.hbMu.Lock()
+	cancel := h.hbCancel
+	done := h.hbDone
+	h.hbCancel = nil
+	h.hbDone = nil
+	h.hbMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -238,6 +406,7 @@ func (h *HeldLock) Release() error {
 	}
 	var releaseErr error
 	h.once.Do(func() {
+		h.stopHeartbeat()
 		closeConn := h.poisoned.Load()
 		if !closeConn && h.conn != nil {
 			unlockCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -246,10 +415,12 @@ func (h *HeldLock) Release() error {
 				releaseErr = err
 				closeConn = true
 			}
+			function := `pg_advisory_unlock($1)`
+			if h.shared {
+				function = `pg_advisory_unlock_shared($1)`
+			}
 			var unlocked bool
-			if err := h.conn.QueryRow(unlockCtx,
-				`SELECT pg_advisory_unlock($1)`, h.key,
-			).Scan(&unlocked); err != nil {
+			if err := h.conn.QueryRow(unlockCtx, `SELECT `+function, h.key).Scan(&unlocked); err != nil {
 				releaseErr = err
 				closeConn = true
 			} else if !unlocked {
@@ -264,14 +435,35 @@ func (h *HeldLock) Release() error {
 	return releaseErr
 }
 
-// Acquire obtains a session advisory lock on a dedicated reserve connection,
-// waiting at most timeout (bounded to the context deadline). The lock uses
-// PostgreSQL lock_timeout and retries with jitter within the deadline.
+// Acquire obtains a session-exclusive advisory lock on a dedicated reserve
+// connection, waiting at most timeout (bounded to the context deadline).
 func (m *LockManager) Acquire(
 	ctx context.Context,
 	class LockClass,
 	key int64,
 	timeout time.Duration,
+) (*HeldLock, error) {
+	return m.acquire(ctx, class, key, timeout, false)
+}
+
+// AcquireShared obtains a shared session advisory lock for read-like gates such
+// as cleanup batches. Shared and exclusive acquisitions use the same bigint
+// key space and therefore conflict as intended.
+func (m *LockManager) AcquireShared(
+	ctx context.Context,
+	class LockClass,
+	key int64,
+	timeout time.Duration,
+) (*HeldLock, error) {
+	return m.acquire(ctx, class, key, timeout, true)
+}
+
+func (m *LockManager) acquire(
+	ctx context.Context,
+	class LockClass,
+	key int64,
+	timeout time.Duration,
+	shared bool,
 ) (*HeldLock, error) {
 	if timeout <= 0 {
 		timeout = RequestLockTimeout
@@ -283,32 +475,26 @@ func (m *LockManager) Acquire(
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
-	slot, err := m.acquireSlot(ctx, class)
+	slot, err := m.acquireSlot(waitCtx, class)
 	if err != nil {
 		return nil, err
 	}
-	appName := "media-server-request-lock"
-	if class == LockClassMaintenance {
-		appName = "media-server-maintenance-lock"
-	}
-	if err := m.ensureConn(waitCtx, slot, appName); err != nil {
-		closeConn := slot.conn != nil && slot.conn.IsClosed()
-		m.releaseSlot(slot, closeConn || true)
+	if err := m.ensureConn(waitCtx, slot); err != nil {
+		m.releaseSlot(slot, true)
 		return nil, err
 	}
 
-	// Set a bounded lock_timeout and retry until the request/startup deadline.
 	locked := false
+	lockFunction := `pg_advisory_lock($1)`
+	if shared {
+		lockFunction = `pg_advisory_lock_shared($1)`
+	}
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			break
 		}
-		attempt := timeout
-		if remaining < attempt {
-			attempt = remaining
-		}
-		ms := attempt.Milliseconds()
+		ms := remaining.Milliseconds()
 		if ms < 1 {
 			ms = 1
 		}
@@ -318,7 +504,7 @@ func (m *LockManager) Acquire(
 			m.releaseSlot(slot, true)
 			return nil, err
 		}
-		_, err := slot.conn.Exec(waitCtx, `SELECT pg_advisory_lock($1)`, key)
+		_, err := slot.conn.Exec(waitCtx, `SELECT `+lockFunction, key)
 		if err == nil {
 			locked = true
 			break
@@ -333,18 +519,20 @@ func (m *LockManager) Acquire(
 		jitter := time.Duration(25+rand.Intn(75)) * time.Millisecond
 		select {
 		case <-time.After(jitter):
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			m.releaseSlot(slot, false)
-			return nil, ctx.Err()
+			return nil, waitCtx.Err()
 		}
 	}
 	if !locked {
 		_, _ = slot.conn.Exec(context.Background(), `SET lock_timeout = '0'`)
-		m.releaseSlot(slot, false)
+		invalid := m.validateNoAdvisoryLocks(context.Background(), slot.conn) != nil
+		m.releaseSlot(slot, invalid)
 		return nil, ErrLockTimeout
 	}
 	return &HeldLock{
-		manager: m, slot: slot, conn: slot.conn, key: key, appName: appName,
+		manager: m, slot: slot, conn: slot.conn, key: key, shared: shared,
+		appName: m.ApplicationName(),
 	}, nil
 }
 
@@ -358,8 +546,7 @@ func (m *LockManager) TryAcquire(
 	if err != nil {
 		return nil, err
 	}
-	appName := "media-server-gc-lock"
-	if err := m.ensureConn(ctx, slot, appName); err != nil {
+	if err := m.ensureConn(ctx, slot); err != nil {
 		m.releaseSlot(slot, true)
 		return nil, err
 	}
@@ -375,7 +562,8 @@ func (m *LockManager) TryAcquire(
 		return nil, ErrLockBusy
 	}
 	return &HeldLock{
-		manager: m, slot: slot, conn: slot.conn, key: key, appName: appName,
+		manager: m, slot: slot, conn: slot.conn, key: key,
+		appName: m.ApplicationName(),
 	}, nil
 }
 
@@ -444,7 +632,7 @@ func (m *LockManager) startupTxAttempt(
 	if err != nil {
 		return err
 	}
-	if err := m.ensureConn(ctx, slot, "media-server-startup"); err != nil {
+	if err := m.ensureConn(ctx, slot); err != nil {
 		m.releaseSlot(slot, true)
 		return err
 	}
@@ -455,7 +643,6 @@ func (m *LockManager) startupTxAttempt(
 			m.releaseSlot(slot, true)
 			return
 		}
-		// Validate the connection is clean before returning it.
 		if err := m.validateNoAdvisoryLocks(context.Background(), conn); err != nil {
 			m.releaseSlot(slot, true)
 			return
@@ -523,36 +710,24 @@ func (m *LockManager) Close() {
 
 func isLockTimeout(err error) bool {
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return pgErr.Code == "55P03" // lock_not_available
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		return true
 	}
-	return false
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "lock timeout") || strings.Contains(text, "canceling statement due to lock timeout")
 }
 
 func startupRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		code := pgErr.Code
-		if code == "55P03" || code == "40P01" || code == "40001" ||
-			code == "57014" || len(code) >= 2 && (code[:2] == "53" || code[:2] == "57" || code[:2] == "08") {
-			return true
-		}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if isLockTimeout(err) {
 		return true
 	}
-	// Connection loss and driver errors surface without a PgError. Retry until
-	// the DDL budget, but do not swallow explicit validation errors.
-	var connectErr *pgconn.ConnectError
-	if errors.As(err, &connectErr) {
-		return true
-	}
-	if pgconn.SafeToRetry(err) {
-		return true
-	}
-	return false
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "deadlock") || strings.Contains(text, "connection") ||
+		strings.Contains(text, "eof") || strings.Contains(text, "serialization")
 }

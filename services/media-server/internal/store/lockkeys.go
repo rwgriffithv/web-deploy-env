@@ -12,7 +12,7 @@ import (
 // | startup           | schema + first-boot seed gate | fixed FNV-1a 64("startup")             |
 // | gc-leader         | periodic/manual GC leader     | fixed FNV-1a 64("gc-leader")           |
 // | cleanup-gate      | backup-hold vs unlink batches | fixed FNV-1a 64("cleanup-gate")        |
-// | upload            | per-upload tus/advisory lock  | FNV-1a 64("upload:" + upload_id)       |
+// | upload            | per-upload advisory lock      | FNV-1a 64("upload:" + upload_id)       |
 // | content           | per-content SHA-256 lifecycle | FNV-1a 64("content:" + sha256)         |
 // | upload-admission  | global/subject admission gate | FNV-1a 64("upload-admission:" + scope) |
 // | maintenance-status| maintenance status transition | FNV-1a 64("maintenance-status")        |

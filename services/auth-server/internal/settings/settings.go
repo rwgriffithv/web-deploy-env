@@ -101,14 +101,12 @@ type Store struct {
 
 	current atomicPointer
 
-	listenerMu     sync.Mutex
-	listenerCancel context.CancelFunc
-	listenerWG     sync.WaitGroup
-	kick           chan struct{}
-	fetchCh        chan struct{}
-	closeOnce      sync.Once
-	runCtx         context.Context
-	cancel         context.CancelFunc
+	listenerWG sync.WaitGroup
+	kick       chan struct{}
+	fetchCh    chan struct{}
+	closeOnce  sync.Once
+	runCtx     context.Context
+	cancel     context.CancelFunc
 }
 
 // atomicPointer stores an immutable *snapshot.

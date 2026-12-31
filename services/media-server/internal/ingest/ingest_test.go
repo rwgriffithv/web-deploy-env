@@ -139,7 +139,6 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetDeletionPlanner(fileStorage)
 	t.Cleanup(func() { _ = db.Close() })
 	policy, err := settings.New(context.Background(), db, nil, nil)
 	if err != nil {
@@ -148,7 +147,9 @@ func newFixture(t *testing.T) *fixture {
 	cfg, err := config.Load(func(name string) string {
 		switch name {
 		case "MEDIA_DATA_DIR":
-			return filepath.Join(dir, "media")
+			return filepath.Join(dir, "media", "data")
+		case "MEDIA_TMP_DIR":
+			return filepath.Join(dir, "media", "tmp")
 		case "DATABASE_URL":
 			return testdb.DSN(t)
 		}
@@ -158,7 +159,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	engine := newFakeEngine()
-	service := New(fileStorage, db, cfg, policy, semaphore.New(), storage.NewHashLocks(), engine)
+	service := New(fileStorage, db, cfg, policy, semaphore.New(), engine)
 	proc := &fakeProcessor{dimensions: variants.Dimensions{Width: 800, Height: 600}}
 	service.proc = proc
 	return &fixture{
@@ -211,6 +212,18 @@ func audioProbe() transcode.MediaInfo {
 			Index: 0, CodecType: "audio", CodecName: "pcm_s16le", Channels: 2, SampleRate: 44100,
 		},
 	}
+}
+
+func countStoredFiles(t *testing.T, fileStorage *storage.FileStorage) int {
+	t.Helper()
+	count := 0
+	if err := fileStorage.WalkStoredFiles(context.Background(), func(storage.StoredFile) error {
+		count++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return count
 }
 
 func TestIngestTextDocument(t *testing.T) {
@@ -452,7 +465,10 @@ func TestVideoIngestGeneratesPosterTripleAndPendingTranscodes(t *testing.T) {
 		if posterRow.Width == nil || *posterRow.Width != 640 || posterRow.Height == nil || *posterRow.Height != 360 {
 			t.Fatalf("poster %s dims = %+v", format, posterRow)
 		}
-		path, err := f.storage.DerivativePath(row.BlobID, "poster", string(format))
+		if posterRow.PublishedPath == nil || *posterRow.PublishedPath == "" {
+			t.Fatalf("poster %s has no token published path: %+v", format, posterRow)
+		}
+		path, err := f.storage.AbsDataPath(*posterRow.PublishedPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -469,7 +485,14 @@ func TestVideoIngestGeneratesPosterTripleAndPendingTranscodes(t *testing.T) {
 			t.Fatalf("transcode codecs = %+v", row)
 		}
 	}
-	original, _ := f.storage.OriginalPath(row.BlobID, row.Ext)
+	blob, err := f.db.GetBlob(context.Background(), row.BlobID)
+	if err != nil || blob == nil {
+		t.Fatalf("blob = %+v, %v", blob, err)
+	}
+	original, err := f.storage.AbsDataPath(blob.OriginalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(original); err != nil {
 		t.Fatalf("original file: %v", err)
 	}
@@ -528,9 +551,8 @@ func TestVideoPosterFailureRejectsUpload(t *testing.T) {
 			if blob, _ := f.db.GetBlob(context.Background(), hash); blob != nil {
 				t.Fatal("a rejected video must not store blob metadata")
 			}
-			original, _ := f.storage.OriginalPath(hash, "mp4")
-			if _, statErr := os.Stat(original); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatal("a rejected video must not store its original")
+			if countStoredFiles(t, f.storage) != 0 {
+				t.Fatal("a rejected video must not store durable files")
 			}
 		})
 	}
@@ -748,12 +770,8 @@ func TestQueueFullRejectsBeforePublishingFiles(t *testing.T) {
 			if blob, _ := f.db.GetBlob(context.Background(), hash); blob != nil {
 				t.Fatal("rejected upload must not record blob metadata")
 			}
-			original, _ := f.storage.OriginalPath(hash, "mp4")
-			if testCase.kind == "audio" {
-				original, _ = f.storage.OriginalPath(hash, "wav")
-			}
-			if _, statErr := os.Stat(original); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("rejected upload must not publish original: %v", statErr)
+			if countStoredFiles(t, f.storage) != 0 {
+				t.Fatal("rejected upload must not publish durable files")
 			}
 			rows, _ := f.db.ListDerivatives(context.Background(), first.BlobID)
 			transcodes := 0
@@ -779,11 +797,16 @@ func TestDuplicateUploadResetsFailedTranscodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		claimed, err := f.db.ClaimDerivative(context.Background(), "video", 3)
+		claimed, err := f.db.ClaimDerivativeForOwner(
+			context.Background(), "video", 1, "ingest-test", time.Minute,
+			func(blobID, claimToken, variant, format string) (string, string, error) {
+				return f.storage.DerivativeTokenPaths(blobID, variant, format, claimToken)
+			},
+		)
 		if err != nil || claimed == nil {
 			t.Fatalf("claim = %+v, %v", claimed, err)
 		}
-		if err := f.db.FailDerivative(context.Background(), claimed.ID, *claimed.ClaimToken, "failed"); err != nil {
+		if _, err := f.db.FailDerivativeClaim(context.Background(), claimed.ID, *claimed.ClaimToken, "failed", 1); err != nil {
 			t.Fatal(err)
 		}
 	}

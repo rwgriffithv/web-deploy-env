@@ -1,25 +1,18 @@
 package httpapi
 
 import (
-	"context"
-	"encoding/base64"
 	"errors"
-	"io"
 	"math"
 	"net/http"
-	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/apierr"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/authcontract"
-	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/ingest"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/maintenance"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/settings"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/storage"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
-	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/uploadguard"
 )
 
 // maxPaginateOffset matches the TS helper's 2^53 bound in spirit but stays
@@ -47,176 +40,6 @@ func intQuery(raw string, fallback, min, maxValue int) int {
 		return maxValue
 	}
 	return int(floored)
-}
-
-// parseAllowedKinds validates the optional X-Allowed-Kinds header. An absent
-// header means unrestricted (nil, nil). A present header must be one field
-// value containing non-empty comma-separated lowercase kind names; duplicates
-// are removed preserving first occurrence. Any malformed value is rejected.
-func parseAllowedKinds(header http.Header) ([]store.MediaKind, error) {
-	values := header.Values("X-Allowed-Kinds")
-	if len(values) == 0 {
-		return nil, nil
-	}
-	invalid := apierr.New(400, "invalid_allowed_kinds")
-	if len(values) != 1 {
-		return nil, invalid
-	}
-	kinds := []store.MediaKind{}
-	seen := map[store.MediaKind]struct{}{}
-	for _, entry := range strings.Split(values[0], ",") {
-		token := strings.Trim(entry, " \t")
-		kind := store.MediaKind(token)
-		if token == "" || !kind.Valid() {
-			return nil, invalid
-		}
-		if _, exists := seen[kind]; exists {
-			continue
-		}
-		seen[kind] = struct{}{}
-		kinds = append(kinds, kind)
-	}
-	return kinds, nil
-}
-
-// uploadFilename decodes the UTF-8 filename from its base64url header form.
-// HTTP header values are byte-oriented; base64url keeps names portable and
-// avoids relying on proxy charset handling.
-func uploadFilename(r *http.Request) (string, error) {
-	encoded := r.Header.Get("X-Filename-B64")
-	if encoded == "" {
-		return "upload", nil
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		return "", apierr.New(400, "invalid_filename_encoding")
-	}
-	if len(raw) == 0 {
-		return "upload", nil
-	}
-	return string(raw), nil
-}
-
-func (s *Server) uploadMedia(w http.ResponseWriter, r *http.Request) error {
-	allowedKinds, err := parseAllowedKinds(r.Header)
-	if err != nil {
-		return err
-	}
-	filename, err := uploadFilename(r)
-	if err != nil {
-		return err
-	}
-	var visibility store.Visibility
-	switch value := strings.TrimSpace(r.Header.Get("X-Visibility")); value {
-	case "", string(store.VisibilityPublic):
-		visibility = store.VisibilityPublic
-	case string(store.VisibilityPrivate):
-		visibility = store.VisibilityPrivate
-	default:
-		return apierr.New(400, "invalid_visibility")
-	}
-
-	uploadID, err := uploadguard.NewUploadID()
-	if err != nil {
-		return err
-	}
-	releaseRequest := s.guard.BeginRequest(uploadID)
-	defer releaseRequest()
-
-	releaseSlot, ok := s.guard.TryAcquireStream()
-	if !ok {
-		return apierr.NewRetryAfter(503, "upload_capacity_exhausted", 1)
-	}
-	paced := s.guard.Pace(
-		r.Context(), r.Body, uploadguard.ServicePrincipal, releaseSlot, refreshResponseDeadlines(w),
-	)
-	defer paced.Finish()
-
-	session, err := s.guard.AdmitInternal(r.Context(), uploadID)
-	if err != nil {
-		var apiErr *apierr.Error
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusTooManyRequests {
-			s.counters.RateLimited().Add(1)
-		}
-		return err
-	}
-
-	failed := true
-	failSession := func() {
-		if !failed {
-			return
-		}
-		failed = false
-		s.failInternalUpload(r.Context(), session.UploadID)
-	}
-	defer failSession()
-
-	temp := s.storage.CreateTempPath(".upload")
-	limit := int64(s.settings.Get("max_upload_mb")) * 1024 * 1024
-	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o660)
-	if err != nil {
-		return err
-	}
-	written, copyErr := io.Copy(file, io.LimitReader(paced, limit+1))
-	closeErr := file.Close()
-	paced.Finish()
-	s.recordInternalBytes(r.Context(), session.UploadID, paced.BytesRead())
-	if copyErr != nil {
-		_ = s.storage.Remove(temp)
-		failSession()
-		return copyErr
-	}
-	if closeErr != nil {
-		_ = s.storage.Remove(temp)
-		failSession()
-		return closeErr
-	}
-	if written > limit {
-		_ = s.storage.Remove(temp)
-		failSession()
-		return apierr.New(413, "payload_too_large")
-	}
-	media, err := s.ingest.Ingest(r.Context(), temp, ingest.Options{
-		OriginalName:    filename,
-		Visibility:      visibility,
-		AllowedKinds:    allowedKinds,
-		UploadSessionID: session.UploadID,
-	})
-	if err != nil {
-		failSession()
-		return err
-	}
-	failed = false
-	s.writeJSON(w, http.StatusOK, media)
-	return nil
-}
-
-func (s *Server) failInternalUpload(ctx context.Context, uploadID string) {
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if _, err := s.guard.FailSession(writeCtx, uploadID); err != nil {
-		s.logger.Warn("internal upload session cleanup failed", "id", uploadID, "err", err)
-	}
-}
-
-func (s *Server) recordInternalBytes(ctx context.Context, uploadID string, delivered int64) {
-	if delivered <= 0 {
-		return
-	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := s.guard.AddBytes(writeCtx, uploadID, delivered); err != nil {
-		s.logger.Warn("internal upload bytes accounting failed", "id", uploadID, "err", err)
-	}
-}
-
-func refreshResponseDeadlines(w http.ResponseWriter) func() {
-	return func() {
-		controller := http.NewResponseController(w)
-		now := time.Now()
-		_ = controller.SetReadDeadline(now.Add(60 * time.Second))
-		_ = controller.SetWriteDeadline(now.Add(120 * time.Second))
-	}
 }
 
 func (s *Server) listMedia(w http.ResponseWriter, r *http.Request) error {
@@ -273,9 +96,7 @@ func (s *Server) deleteMedia(w http.ResponseWriter, r *http.Request) error {
 	// Normal replacement/deletion goes through references. This endpoint is
 	// admin cleanup for an unreferenced asset (rejected upload, failed ref
 	// write, abuse takedown). A referenced asset is never silently detached.
-	unlock := s.locks.Lock(media.BlobID)
 	result, err := s.db.DeleteUnreferencedAsset(r.Context(), media.ID)
-	unlock()
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrAssetReferenced):
@@ -346,7 +167,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) error {
 	}
 	status := maintenance.Status{}
 	if s.runner != nil {
-		status = s.runner.Status()
+		status = s.runner.Status(r.Context())
 	}
 	s.writeJSON(w, http.StatusOK, mediaStatsResponse{
 		UptimeSeconds: int(time.Since(s.started).Seconds() + 0.5),

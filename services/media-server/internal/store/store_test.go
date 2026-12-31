@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,42 +17,38 @@ const testHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const testAsset = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const secondAsset = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
-func TestStoreHonorsCanceledContext(t *testing.T) {
-	db := openTestStore(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	if _, err := db.GetBlob(ctx, testHash); !errors.Is(err, context.Canceled) {
-		t.Fatalf("GetBlob error = %v, want context.Canceled", err)
-	}
-	if db.Ping(ctx) {
-		t.Fatal("Ping with a canceled context succeeded")
-	}
-	if err := db.SetSettings(ctx, map[string]string{"rate_limit_public": "10"}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("SetSettings error = %v, want context.Canceled", err)
-	}
-	if value, err := db.GetSetting(context.Background(), "rate_limit_public"); err != nil || value != nil {
-		t.Fatalf("canceled SetSettings wrote a row: value=%v err=%v", value, err)
+func testHolder() FinishLeaseHolder {
+	return FinishLeaseHolder{
+		InstanceID:   "test-instance",
+		BackendPID:   4242,
+		BackendStart: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	}
 }
 
-type testPlanner struct{}
-
-func (testPlanner) OriginalRelPath(hash, ext string) (string, error) {
-	return filepath.Join("originals", hash+"."+ext), nil
+func testPathFn(blobID, token, variant, format string) (string, string, error) {
+	staged := fmt.Sprintf("derivatives/%s/%s.%s.%s.staged", blobID, variant, format, token)
+	published := fmt.Sprintf("derivatives/%s/%s.%s.%s", blobID, variant, format, token)
+	return staged, published, nil
 }
 
-func (testPlanner) DerivativeRelPath(hash, variant, format string) (string, error) {
-	return filepath.Join("derivatives", hash, variant+"."+format), nil
+func backdateFileDeletions(t *testing.T, db *Store) {
+	t.Helper()
+	if _, err := db.db.Exec(
+		`UPDATE file_deletions SET created_at = clock_timestamp() - interval '2 minutes'`,
+	); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	db, err := Open(context.Background(), DBConfig{URL: testdb.DSN(t)})
+	db, err := Open(context.Background(), DBConfig{
+		URL:        testdb.DSN(t),
+		InstanceID: "test-instance",
+	})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	db.SetDeletionPlanner(testPlanner{})
 	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
@@ -62,6 +60,7 @@ func insertAsset(t *testing.T, db *Store, id, visibility string) *MediaRow {
 	if _, err := db.InsertBlob(context.Background(), NewBlob{
 		ID: testHash, Mime: "image/png", Ext: "png", Size: 123,
 		Width: intPtr(10), Height: intPtr(20), Kind: KindImage,
+		OriginalPath: "originals/" + testHash + ".token.png",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +85,49 @@ func reference(t *testing.T, db *Store, namespace, key, assetID string) *Referen
 		t.Fatal(err)
 	}
 	return ref
+}
+
+func markImageDerivativeReady(t *testing.T, db *Store, blobID, variant, format, mime string, size int64) *DerivativeRow {
+	t.Helper()
+	row, _, err := db.EnsureAndClaimImageDerivative(
+		context.Background(), blobID, variant, format, mime,
+		"test-worker", 5, time.Minute, testPathFn,
+	)
+	if err != nil || row == nil || row.Status != "running" || row.ClaimToken == nil {
+		t.Fatalf("claim image derivative = %+v, %v", row, err)
+	}
+	width, height := 10, 10
+	if err := db.MarkDerivativeReady(context.Background(), MarkDerivativeReadyRequest{
+		ID: row.ID, BlobID: blobID, ClaimToken: *row.ClaimToken, Mime: mime,
+		Width: &width, Height: &height, Size: size,
+		SHA256: strings.Repeat("a", 64),
+	}); err != nil {
+		t.Fatalf("mark image derivative ready: %v", err)
+	}
+	ready, err := db.GetDerivative(context.Background(), blobID, variant, format)
+	if err != nil || ready == nil {
+		t.Fatalf("ready image derivative = %+v, %v", ready, err)
+	}
+	return ready
+}
+
+func TestStoreHonorsCanceledContext(t *testing.T) {
+	db := openTestStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := db.GetBlob(ctx, testHash); !errors.Is(err, context.Canceled) {
+		t.Fatalf("GetBlob error = %v, want context.Canceled", err)
+	}
+	if db.Ping(ctx) {
+		t.Fatal("Ping with a canceled context succeeded")
+	}
+	if err := db.SetSettings(ctx, map[string]string{"rate_limit_public": "10"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SetSettings error = %v, want context.Canceled", err)
+	}
+	if value, err := db.GetSetting(context.Background(), "rate_limit_public"); err != nil || value != nil {
+		t.Fatalf("canceled SetSettings wrote a row: value=%v err=%v", value, err)
+	}
 }
 
 func TestInsertReadListRequiresReference(t *testing.T) {
@@ -124,6 +166,7 @@ func TestBlobIsIdempotentAndAssetsAreDistinct(t *testing.T) {
 	first, err := db.InsertBlob(context.Background(), NewBlob{
 		ID: testHash, Mime: "image/png", Ext: "png", Size: 123,
 		Width: intPtr(10), Height: intPtr(20), Kind: KindImage,
+		OriginalPath: "originals/" + testHash + ".first.png",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -131,11 +174,13 @@ func TestBlobIsIdempotentAndAssetsAreDistinct(t *testing.T) {
 	second, err := db.InsertBlob(context.Background(), NewBlob{
 		ID: testHash, Mime: "image/png", Ext: "png", Size: 999,
 		Width: intPtr(1), Height: intPtr(1), Kind: KindImage,
+		OriginalPath: "originals/" + testHash + ".second.png",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.Size != first.Size || second.Width == nil || *second.Width != 10 {
+	if second.Size != first.Size || second.Width == nil || *second.Width != 10 ||
+		second.OriginalPath != first.OriginalPath {
 		t.Fatalf("duplicate blob changed the row: %+v", second)
 	}
 
@@ -163,17 +208,17 @@ func TestDerivatives(t *testing.T) {
 	db := openTestStore(t)
 	if _, err := db.InsertBlob(context.Background(), NewBlob{
 		ID: testHash, Mime: "image/png", Ext: "png", Size: 10, Kind: KindImage,
+		OriginalPath: "originals/" + testHash + ".token.png",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.UpsertReadyImageDerivative(context.Background(), testHash, "thumb", "webp", "image/webp", 32, 16, 42); err != nil {
-		t.Fatal(err)
-	}
+	_ = markImageDerivativeReady(t, db, testHash, "thumb", "webp", "image/webp", 42)
 	row, err := db.GetDerivative(context.Background(), testHash, "thumb", "webp")
 	if err != nil || row == nil || row.Size == nil || *row.Size != 42 {
 		t.Fatalf("derivative: %+v, %v", row, err)
 	}
-	if row.Role != "image" || row.Status != "ready" || row.Mime != "image/webp" {
+	if row.Role != "image" || row.Status != "ready" || row.Mime != "image/webp" ||
+		row.PublishedPath == nil || *row.PublishedPath == "" {
 		t.Fatalf("derivative identity = %+v", row)
 	}
 	items, err := db.ListDerivatives(context.Background(), testHash)
@@ -285,13 +330,12 @@ func TestDeleteUnreferencedAssetGuardsReferences(t *testing.T) {
 func TestDeleteUnreferencedAssetEnqueuesDerivativeFiles(t *testing.T) {
 	db := openTestStore(t)
 	insertAsset(t, db, testAsset, "public")
-	if err := db.UpsertReadyImageDerivative(context.Background(), testHash, "poster", "webp", "image/webp", 64, 36, 10); err != nil {
-		t.Fatal(err)
-	}
+	ready := markImageDerivativeReady(t, db, testHash, "poster", "webp", "image/webp", 10)
 	result, err := db.DeleteUnreferencedAsset(context.Background(), testAsset)
 	if err != nil || !result.BlobPurged {
 		t.Fatalf("delete = %+v, %v", result, err)
 	}
+	backdateFileDeletions(t, db)
 	items, err := db.ListDueFileDeletions(context.Background(), 10)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("outbox = %+v, %v", items, err)
@@ -300,11 +344,11 @@ func TestDeleteUnreferencedAssetEnqueuesDerivativeFiles(t *testing.T) {
 	for _, item := range items {
 		paths[filepath.Clean(item.Path)] = true
 	}
-	if !paths[filepath.Join("originals", testHash+".png")] {
+	if !paths[filepath.Clean("originals/"+testHash+".token.png")] {
 		t.Fatalf("original not enqueued: %v", paths)
 	}
-	if !paths[filepath.Join("derivatives", testHash, "poster.webp")] {
-		t.Fatalf("poster not enqueued: %v", paths)
+	if ready.PublishedPath == nil || !paths[filepath.Clean(*ready.PublishedPath)] {
+		t.Fatalf("poster not enqueued: %v (published=%v)", paths, ready.PublishedPath)
 	}
 }
 
@@ -333,6 +377,7 @@ func TestIngestAdmissionTransactionRollsBackBlob(t *testing.T) {
 	_, err := db.AdmitIngest(context.Background(), IngestRequest{
 		Blob: NewBlob{
 			ID: testHash, Mime: "image/png", Ext: "png", Size: 1, Kind: KindImage,
+			OriginalPath: "originals/" + testHash + ".token.png",
 		},
 		Asset: NewAsset{
 			ID: testAsset, BlobID: testHash, OriginalName: "bad.png", Visibility: Visibility("bogus"),
@@ -353,7 +398,7 @@ func TestListPurgeableAssetsUsesCorrectWindow(t *testing.T) {
 	if _, err := db.DeleteReference(context.Background(), "app", "home"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.db.Exec("UPDATE assets SET unreferenced_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?", testAsset); err != nil {
+	if err := db.BackdateAssetUnreferenced(context.Background(), testAsset, time.Now().Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	// Previously referenced: still inside 30-day retention.
@@ -373,7 +418,7 @@ func TestListPurgeableAssetsUsesCorrectWindow(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.db.Exec("UPDATE assets SET unreferenced_at = '2000-01-01T00:00:00.000Z' WHERE id = ?", orphan); err != nil {
+	if err := db.BackdateAssetUnreferenced(context.Background(), orphan, time.Now().Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	// Never referenced: uses the upload grace, not the 30-day retention.
@@ -390,6 +435,10 @@ func TestFileDeletionOutboxLifecycle(t *testing.T) {
 	if err != nil || !result.BlobPurged {
 		t.Fatalf("delete = %+v, %v", result, err)
 	}
+	if due, err := db.ListDueFileDeletions(context.Background(), 10); err != nil || len(due) != 0 {
+		t.Fatalf("fresh deletions must respect the 30s grace: %v, %v", due, err)
+	}
+	backdateFileDeletions(t, db)
 	items, err := db.ListDueFileDeletions(context.Background(), 10)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("outbox = %v, %v", items, err)
@@ -398,15 +447,39 @@ func TestFileDeletionOutboxLifecycle(t *testing.T) {
 	if item.Kind != "original" || item.BlobID != testHash {
 		t.Fatalf("outbox item = %+v", item)
 	}
-	next := time.Now().Add(time.Hour)
-	if err := db.FailFileDeletion(context.Background(), item.Path, "permission denied", next); err != nil {
-		t.Fatal(err)
+	claimed, err := db.ClaimFileDeletions(context.Background(), "worker", 10, time.Minute)
+	if err != nil || len(claimed) != 1 || claimed[0].ClaimToken == nil {
+		t.Fatalf("claimed = %+v, %v", claimed, err)
+	}
+	token := *claimed[0].ClaimToken
+	if ok, err := db.RenewFileDeletionClaim(context.Background(), item.Path, "wrong", "worker", time.Minute); err != nil || ok {
+		t.Fatalf("renew wrong token = %v, %v", ok, err)
+	}
+	if ok, err := db.RenewFileDeletionClaim(context.Background(), item.Path, token, "worker", time.Minute); err != nil || !ok {
+		t.Fatalf("renew = %v, %v", ok, err)
+	}
+	if ok, err := db.CompleteFileDeletion(context.Background(), item.Path, "wrong"); err != nil || ok {
+		t.Fatalf("complete wrong token = %v, %v", ok, err)
+	}
+	if ok, err := db.FailFileDeletionBackoff(context.Background(), item.Path, token, "permission denied", time.Hour); err != nil || !ok {
+		t.Fatalf("fail backoff = %v, %v", ok, err)
 	}
 	if due, _ := db.ListDueFileDeletions(context.Background(), 10); len(due) != 0 {
 		t.Fatalf("failed item should wait for backoff: %v", due)
 	}
-	if err := db.CompleteFileDeletion(context.Background(), item.Path); err != nil {
+	if _, err := db.db.Exec(
+		`UPDATE file_deletions SET next_attempt_at = clock_timestamp() - interval '1 second' WHERE path = $1`,
+		item.Path,
+	); err != nil {
 		t.Fatal(err)
+	}
+	claimed, err = db.ClaimFileDeletions(context.Background(), "worker", 10, time.Minute)
+	if err != nil || len(claimed) != 1 || claimed[0].ClaimToken == nil {
+		t.Fatalf("reclaimed = %+v, %v", claimed, err)
+	}
+	token = *claimed[0].ClaimToken
+	if ok, err := db.CompleteFileDeletion(context.Background(), item.Path, token); err != nil || !ok {
+		t.Fatalf("complete = %v, %v", ok, err)
 	}
 	if pending, _ := db.CountFileDeletions(context.Background()); pending != 0 {
 		t.Fatal("completed row should be removed")
@@ -479,9 +552,7 @@ func TestSettingsAndCounters(t *testing.T) {
 		t.Fatalf("setting overwrite = %v, %v", value, err)
 	}
 	insertAsset(t, db, testAsset, "public")
-	if err := db.UpsertReadyImageDerivative(context.Background(), testHash, "sm", "jpg", "image/jpeg", 1, 1, 7); err != nil {
-		t.Fatal(err)
-	}
+	markImageDerivativeReady(t, db, testHash, "sm", "jpg", "image/jpeg", 7)
 	usage, err := db.UsageBytes(context.Background())
 	if err != nil || usage != 130 {
 		t.Fatalf("usage = %d, %v", usage, err)
@@ -505,10 +576,11 @@ func TestListOrphanedBlobsOlderThan(t *testing.T) {
 	db := openTestStore(t)
 	if _, err := db.InsertBlob(context.Background(), NewBlob{
 		ID: testHash, Mime: "image/png", Ext: "png", Size: 10, Kind: KindImage,
+		OriginalPath: "originals/" + testHash + ".token.png",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.db.Exec("UPDATE blobs SET created_at = '2000-01-01T00:00:00.000Z'"); err != nil {
+	if err := db.BackdateBlobCreated(context.Background(), testHash, time.Now().Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := db.ListOrphanedBlobsOlderThan(context.Background(), 0)

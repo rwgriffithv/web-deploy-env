@@ -24,6 +24,7 @@ func insertNamedAsset(
 	t.Helper()
 	if _, err := db.InsertBlob(context.Background(), NewBlob{
 		ID: assetID, Mime: "application/octet-stream", Ext: "bin", Size: 1, Kind: kind,
+		OriginalPath: "originals/" + assetID + ".bin",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +119,7 @@ func TestTagsCRUDListAndCounts(t *testing.T) {
 	}
 
 	// Identical display rename is a no-op; case-only rename updates the display.
-	if _, err := db.db.Exec(`UPDATE tags SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`, alpha.ID); err != nil {
+	if _, err := db.db.Exec(`UPDATE tags SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = $1`, alpha.ID); err != nil {
 		t.Fatal(err)
 	}
 	noop, err := db.RenameTag(ctx, alpha.ID, "alpha")
@@ -157,7 +158,7 @@ func TestTagsCRUDListAndCounts(t *testing.T) {
 	assetPrivate := insertNamedAsset(t, db, testHashID(2), "secret.png", KindImage, VisibilityPrivate)
 	mustPutReference(t, db, "app", "public", assetPublic.ID, []string{alpha.ID, zeta.ID})
 	mustPutReference(t, db, "app", "private", assetPrivate.ID, []string{alpha.ID})
-	if _, err := db.db.Exec(`UPDATE assets SET referenced_at = '2001-01-01T00:00:00.000Z' WHERE id = ?`, assetPublic.ID); err != nil {
+	if _, err := db.db.Exec(`UPDATE assets SET referenced_at = '2001-01-01T00:00:00.000Z' WHERE id = $1`, assetPublic.ID); err != nil {
 		t.Fatal(err)
 	}
 	updatedAlpha, err := db.GetTag(ctx, alpha.ID)

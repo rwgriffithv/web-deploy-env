@@ -19,9 +19,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/moderation"
-	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/pgdriver"
 )
 
 //go:embed schema.sql
@@ -163,7 +163,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
 	applyDialKeepalive(cfg)
-	db := sql.OpenDB(pgdriver.NewConnector(*cfg))
+	db := sql.OpenDB(stdlib.GetConnector(*cfg))
 	db.SetMaxOpenConns(opts.MaxOpenConns)
 	db.SetMaxIdleConns(opts.MaxIdleConns)
 	db.SetConnMaxLifetime(opts.ConnMaxLifetime)
@@ -310,6 +310,25 @@ func (s *Store) ConnectListener(ctx context.Context) (*pgx.Conn, error) {
 
 func nowUnix() int64 { return time.Now().Unix() }
 
+func unixTimestamp(seconds int64) time.Time {
+	return time.Unix(seconds, 0).UTC()
+}
+
+func nullableUnixTimestamp(seconds *int64) any {
+	if seconds == nil {
+		return nil
+	}
+	return unixTimestamp(*seconds)
+}
+
+func nullableTimeUnix(value sql.NullTime) *int64 {
+	if !value.Valid {
+		return nil
+	}
+	seconds := value.Time.Unix()
+	return &seconds
+}
+
 func IsUniqueViolation(err error) bool {
 	if err == nil {
 		return false
@@ -362,7 +381,7 @@ func NewID() string {
 
 func (s *Store) GetSetting(ctx context.Context, key string) (*string, error) {
 	var value string
-	err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = ?", key).Scan(&value)
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM settings WHERE key = $1", key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -428,7 +447,7 @@ func (s *Store) seedOrUpdateSettingsTx(ctx context.Context, tx *sql.Tx, values m
 		value := values[key]
 		if onlyAbsent {
 			res, err := tx.ExecContext(ctx,
-				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, now())
+				`INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
 				 ON CONFLICT (key) DO NOTHING`,
 				key, value,
 			)
@@ -445,7 +464,7 @@ func (s *Store) seedOrUpdateSettingsTx(ctx context.Context, tx *sql.Tx, values m
 			continue
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, now())
+			`INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
 			 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 			key, value,
 		); err != nil {
@@ -463,7 +482,7 @@ func (s *Store) seedOrUpdateSettingsTx(ctx context.Context, tx *sql.Tx, values m
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx,
-		`SELECT pg_notify('settings_changed', ?::text)`, version,
+		`SELECT pg_notify('settings_changed', $1::text)`, version,
 	); err != nil {
 		return err
 	}
@@ -494,7 +513,7 @@ func SeedSettingsTx(ctx context.Context, tx *sql.Tx, values map[string]string) e
 	wrote := false
 	for _, key := range keys {
 		res, err := tx.ExecContext(ctx,
-			`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, now())
+			`INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
 			 ON CONFLICT (key) DO NOTHING`,
 			key, values[key],
 		)
@@ -520,7 +539,7 @@ func SeedSettingsTx(ctx context.Context, tx *sql.Tx, values map[string]string) e
 		return err
 	}
 	_, err := tx.ExecContext(ctx,
-		`SELECT pg_notify('settings_changed', ?::text)`, version,
+		`SELECT pg_notify('settings_changed', $1::text)`, version,
 	)
 	return err
 }
@@ -574,7 +593,7 @@ func (s *Store) UpdateSettingsTx(ctx context.Context, validate func(current map[
 		sort.Strings(keys)
 		for _, key := range keys {
 			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, now())
+				`INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
 				 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 				key, updates[key],
 			); err != nil {
@@ -589,7 +608,7 @@ func (s *Store) UpdateSettingsTx(ctx context.Context, validate func(current map[
 			return 0, nil, err
 		}
 		if _, err := tx.ExecContext(ctx,
-			`SELECT pg_notify('settings_changed', ?::text)`, version,
+			`SELECT pg_notify('settings_changed', $1::text)`, version,
 		); err != nil {
 			return 0, nil, err
 		}

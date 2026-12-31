@@ -2,14 +2,16 @@ package store
 
 import (
 	"context"
+	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/message-server/internal/moderation"
 )
 
 func (s *Store) initModeration(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx,
-		`INSERT OR IGNORE INTO moderation_lexicon (id, revision, updated_at, updated_by)
-		 VALUES (1, 1, 0, 'system:initial')`,
+		`INSERT INTO moderation_lexicon (id, revision, updated_at, updated_by)
+		 VALUES (1, 1, to_timestamp(0), 'system:initial')
+		 ON CONFLICT (id) DO NOTHING`,
 	); err != nil {
 		return err
 	}
@@ -57,12 +59,16 @@ func (s *Store) GetLexicon(ctx context.Context) (*ModerationLexicon, error) {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var meta ModerationLexicon
+	var (
+		meta      ModerationLexicon
+		updatedAt time.Time
+	)
 	if err := tx.QueryRowContext(ctx,
 		`SELECT revision, updated_at, updated_by FROM moderation_lexicon WHERE id = 1`,
-	).Scan(&meta.Revision, &meta.UpdatedAt, &meta.UpdatedBy); err != nil {
+	).Scan(&meta.Revision, &updatedAt, &meta.UpdatedBy); err != nil {
 		return nil, err
 	}
+	meta.UpdatedAt = updatedAt.Unix()
 	rows, err := tx.QueryContext(ctx,
 		`SELECT raw_term FROM moderation_terms ORDER BY term ASC`)
 	if err != nil {
@@ -123,8 +129,8 @@ func (s *Store) ReplaceLexicon(ctx context.Context, expectedRevision int, terms 
 	}
 	revision := current + 1
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE moderation_lexicon SET revision = ?, updated_at = ?, updated_by = ? WHERE id = 1`,
-		revision, now, actor,
+		`UPDATE moderation_lexicon SET revision = $1, updated_at = $2, updated_by = $3 WHERE id = 1`,
+		revision, unixTimestamp(now), actor,
 	); err != nil {
 		return nil, err
 	}
@@ -132,7 +138,7 @@ func (s *Store) ReplaceLexicon(ctx context.Context, expectedRevision int, terms 
 		return nil, err
 	}
 	statement, err := tx.PrepareContext(ctx,
-		`INSERT INTO moderation_terms (term, raw_term) VALUES (?, ?)`)
+		`INSERT INTO moderation_terms (term, raw_term) VALUES ($1, $2)`)
 	if err != nil {
 		return nil, err
 	}
@@ -148,8 +154,8 @@ func (s *Store) ReplaceLexicon(ctx context.Context, expectedRevision int, terms 
 	detail := "revision=" + itoa(revision) + " terms=" + itoa(len(entries))
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO moderation_events (kind, auth_sub, actor, detail, created_at)
-		 VALUES (?, NULL, ?, ?, ?)`,
-		ModerationEventLexiconReplaced, actor, detail, now,
+		 VALUES ($1, NULL, $2, $3, $4)`,
+		ModerationEventLexiconReplaced, actor, detail, unixTimestamp(now),
 	); err != nil {
 		return nil, err
 	}

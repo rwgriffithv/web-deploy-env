@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -46,9 +47,10 @@ type Options struct {
 	OriginalName string
 	Visibility   store.Visibility
 	AllowedKinds []store.MediaKind
-	// UploadSessionID is the durable upload ledger row completed by this
-	// ingest. Empty is the single-request ingest path used by internal tests.
-	UploadSessionID string
+	// UploadSessionID and FinishClaimToken fence metadata completion to the
+	// current finish lease of the chunk-protocol upload session.
+	UploadSessionID  string
+	FinishClaimToken string
 }
 
 type Service struct {
@@ -57,7 +59,6 @@ type Service struct {
 	cfg      config.Config
 	settings *settings.Store
 	sem      *semaphore.Semaphore
-	locks    *storage.HashLocks
 	proc     variants.Processor
 	engine   Engine
 	logger   *slog.Logger
@@ -70,7 +71,6 @@ func New(
 	cfg config.Config,
 	policy *settings.Store,
 	sem *semaphore.Semaphore,
-	locks *storage.HashLocks,
 	engine Engine,
 ) *Service {
 	return &Service{
@@ -79,7 +79,6 @@ func New(
 		cfg:      cfg,
 		settings: policy,
 		sem:      sem,
-		locks:    locks,
 		proc:     variants.NewProcessor(),
 		engine:   engine,
 		logger:   slog.New(slog.DiscardHandler),
@@ -249,26 +248,32 @@ func transcodePlans(plans []derivatives.PlanRow) []store.NewDerivative {
 }
 
 type posterFile struct {
-	Format   derivatives.ImageFormat
-	TempPath string
-	Width    int
-	Height   int
-	Size     int64
+	Format       derivatives.ImageFormat
+	TempPath     string
+	PublishedRel string
+	SHA256       string
+	Width        int
+	Height       int
+	Size         int64
 }
 
 func posterPlans(files []posterFile) []store.NewDerivative {
 	rows := make([]store.NewDerivative, 0, len(files))
 	for _, file := range files {
 		width, height, size := file.Width, file.Height, file.Size
+		sha := file.SHA256
+		path := file.PublishedRel
 		rows = append(rows, store.NewDerivative{
-			Variant: "poster",
-			Format:  string(file.Format),
-			Role:    string(derivatives.RolePoster),
-			Status:  string(derivatives.StatusReady),
-			Mime:    derivatives.ImageMIME(file.Format),
-			Width:   &width,
-			Height:  &height,
-			Size:    &size,
+			Variant:       "poster",
+			Format:        string(file.Format),
+			Role:          string(derivatives.RolePoster),
+			Status:        string(derivatives.StatusReady),
+			Mime:          derivatives.ImageMIME(file.Format),
+			Width:         &width,
+			Height:        &height,
+			Size:          &size,
+			SHA256:        &sha,
+			PublishedPath: &path,
 		})
 	}
 	return rows
@@ -360,8 +365,17 @@ func clampSeek(seek, duration time.Duration) time.Duration {
 	return seek
 }
 
+func randomToken() (string, error) {
+	buffer := make([]byte, 16)
+	if _, err := rand.Read(buffer); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buffer), nil
+}
+
 func (s *Service) preparePosters(
 	ctx context.Context,
+	workDir string,
 	sourcePath string,
 	videoIndex int,
 	duration time.Duration,
@@ -371,8 +385,7 @@ func (s *Service) preparePosters(
 		return nil, err
 	}
 	defer release()
-	pngTemp := s.storage.CreateTempPath(".poster.png")
-	defer func() { _ = s.storage.Remove(pngTemp) }()
+	pngTemp := filepath.Join(workDir, "poster-frame.png")
 	if err := s.engine.ExtractPosterFrame(
 		ctx, sourcePath, videoIndex, clampSeek(s.cfg.PosterSeek, duration), pngTemp,
 	); err != nil {
@@ -386,19 +399,13 @@ func (s *Service) preparePosters(
 		return nil, apierr.New(422, "video_decode_failed")
 	}
 	files := make([]posterFile, 0, len(derivatives.ImageFormats))
-	cleanup := func() {
-		for _, file := range files {
-			_ = s.storage.Remove(file.TempPath)
-		}
-	}
 	for _, format := range derivatives.ImageFormats {
-		output := s.storage.CreateTempPath("." + string(format))
+		output := filepath.Join(workDir, "poster."+string(format))
 		generated, err := s.proc.GeneratePoster(
 			pngTemp, output, s.cfg.PosterWidth, variants.Format(format), s.cfg.MaxPixels,
 		)
 		if err != nil {
 			_ = s.storage.Remove(output)
-			cleanup()
 			var apiErr *apierr.Error
 			if errors.As(err, &apiErr) && apiErr.Status == 503 {
 				return nil, err
@@ -408,12 +415,17 @@ func (s *Service) preparePosters(
 		}
 		if generated.Width <= 0 || generated.Height <= 0 || generated.Size <= 0 {
 			_ = s.storage.Remove(output)
-			cleanup()
 			return nil, apierr.New(422, "video_decode_failed")
+		}
+		sha, err := storage.HashFile(output)
+		if err != nil {
+			_ = s.storage.Remove(output)
+			return nil, err
 		}
 		files = append(files, posterFile{
 			Format:   format,
 			TempPath: output,
+			SHA256:   sha,
 			Width:    generated.Width,
 			Height:   generated.Height,
 			Size:     generated.Size,
@@ -423,6 +435,18 @@ func (s *Service) preparePosters(
 }
 
 func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options) (*store.MediaRow, error) {
+	if options.UploadSessionID != "" && options.FinishClaimToken == "" {
+		return nil, errors.New("upload session ingest requires a finish lease token")
+	}
+	attemptToken, err := randomToken()
+	if err != nil {
+		return nil, err
+	}
+	workDir, err := s.storage.TokenWorkDir(attemptToken)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = s.storage.RemoveTree(workDir) }()
 	cleanupPaths := []string{sourcePath}
 	defer func() {
 		for _, path := range cleanupPaths {
@@ -480,7 +504,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		}
 		var dimensions variants.Dimensions
 		if s.cfg.StripMetadata && variants.CanSanitize(finalMime) {
-			output := s.storage.CreateTempPath("." + finalExt)
+			output := filepath.Join(workDir, "sanitized."+finalExt)
 			cleanupPaths = append(cleanupPaths, output)
 			release, err := s.acquireTransform(ctx)
 			if err != nil {
@@ -540,12 +564,9 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 			ms := transcode.DurationMillis(info.Duration)
 			durationMs = &ms
 			transcodes = transcodePlans(derivatives.VideoPlans(info.Audio != nil))
-			preparedPosters, err := s.preparePosters(ctx, workingPath, info.Video.Index, info.Duration)
+			preparedPosters, err := s.preparePosters(ctx, workDir, workingPath, info.Video.Index, info.Duration)
 			if err != nil {
 				return nil, err
-			}
-			for _, file := range preparedPosters {
-				cleanupPaths = append(cleanupPaths, file.TempPath)
 			}
 			posters = preparedPosters
 
@@ -600,9 +621,6 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		return nil, err
 	}
 
-	unlock := s.locks.Lock(hash)
-	defer unlock()
-
 	existingBlob, err := s.db.GetBlob(ctx, hash)
 	if err != nil {
 		return nil, err
@@ -633,6 +651,7 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		blob.Height = existingBlob.Height
 		blob.DurationMs = existingBlob.DurationMs
 		blob.Kind = existingBlob.Kind
+		blob.OriginalPath = existingBlob.OriginalPath
 	} else {
 		stat, err := os.Stat(workingPath)
 		if err != nil {
@@ -641,50 +660,139 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		blob.Size = stat.Size()
 	}
 
-	originalDest, err := s.storage.OriginalPath(hash, blob.Ext)
-	if err != nil {
-		return nil, err
-	}
-	publishOriginal := existingBlob == nil || !s.storage.Exists(originalDest)
-
-	publishPosterKeys := map[string]bool{}
-	publishPosters := []posterFile{}
-	for _, file := range posters {
-		key := store.DerivativeKey("poster", string(file.Format))
-		destination, err := s.storage.DerivativePath(hash, "poster", string(file.Format))
+	publishOriginal := false
+	repairOriginal := false
+	expectedOldOriginal := ""
+	if existingBlob == nil {
+		publishOriginal = true
+		token, err := randomToken()
 		if err != nil {
 			return nil, err
 		}
-		if existing, ok := existingByKey[key]; ok && existing.Status == "ready" && s.storage.Exists(destination) {
-			continue
+		rel, err := s.storage.OriginalTokenPath(hash, blob.Ext, token)
+		if err != nil {
+			return nil, err
 		}
-		publishPosterKeys[key] = true
+		blob.OriginalPath = rel
+	} else {
+		absolute, err := s.storage.AbsDataPath(existingBlob.OriginalPath)
+		if err != nil {
+			return nil, fmt.Errorf("existing blob original path: %w", err)
+		}
+		if !s.storage.Exists(absolute) {
+			publishOriginal = true
+			repairOriginal = true
+			expectedOldOriginal = existingBlob.OriginalPath
+			token, err := randomToken()
+			if err != nil {
+				return nil, err
+			}
+			rel, err := s.storage.OriginalTokenPath(hash, blob.Ext, token)
+			if err != nil {
+				return nil, err
+			}
+			blob.OriginalPath = rel
+		}
+	}
+
+	publishPosters := []posterFile{}
+	posterReplaceFrom := map[string]string{}
+	for _, file := range posters {
+		key := store.DerivativeKey("poster", string(file.Format))
+		if existing, ok := existingByKey[key]; ok && existing.Status == "ready" &&
+			existing.PublishedPath != nil && *existing.PublishedPath != "" {
+			absolute, err := s.storage.AbsDataPath(*existing.PublishedPath)
+			if err == nil && s.storage.Exists(absolute) {
+				continue
+			}
+			if existing.PublishedPath != nil {
+				posterReplaceFrom[key] = *existing.PublishedPath
+			}
+		}
+		token, err := randomToken()
+		if err != nil {
+			return nil, err
+		}
+		_, publishedRel, err := s.storage.DerivativeTokenPaths(hash, "poster", string(file.Format), token)
+		if err != nil {
+			return nil, err
+		}
+		file.PublishedRel = publishedRel
 		publishPosters = append(publishPosters, file)
 	}
 
-	published := []string{}
-	publish := func() error {
-		if publishOriginal {
-			if err := s.storage.PutFromTemp(workingPath, originalDest); err != nil {
-				return err
-			}
-			published = append(published, originalDest)
+	publicationToken := options.FinishClaimToken
+	publicationOperation := "finish"
+	if publicationToken == "" {
+		publicationToken, err = randomToken()
+		if err != nil {
+			return nil, err
 		}
-		for _, file := range publishPosters {
-			destination, err := s.storage.DerivativePath(hash, "poster", string(file.Format))
-			if err != nil {
-				return err
-			}
-			if err := s.storage.PutFromTemp(file.TempPath, destination); err != nil {
-				return err
-			}
-			published = append(published, destination)
-		}
-		return nil
+		publicationOperation = "ingest"
+	}
+	publicationTTL := s.cfg.UploadLeaseTTL
+	if publicationTTL <= 0 {
+		publicationTTL = 60 * time.Second
 	}
 
+	type publishTarget struct {
+		rel      string
+		tempPath string
+	}
+	targets := []publishTarget{}
+	if publishOriginal {
+		targets = append(targets, publishTarget{rel: blob.OriginalPath, tempPath: workingPath})
+	}
+	for _, file := range publishPosters {
+		targets = append(targets, publishTarget{rel: file.PublishedRel, tempPath: file.TempPath})
+	}
+	pendingPaths := []string{}
+	cleanupPending := func() {
+		for _, path := range pendingPaths {
+			_ = s.db.DiscardPendingPublication(ctx, path, publicationToken, publicationOperation)
+		}
+	}
+	for _, target := range targets {
+		if err := s.db.CreatePendingPublication(
+			ctx, target.rel, publicationToken, publicationOperation, publicationTTL,
+		); err != nil {
+			cleanupPending()
+			return nil, fmt.Errorf("reserve publication intent: %w", err)
+		}
+		pendingPaths = append(pendingPaths, target.rel)
+	}
+	published := []string{}
+	publishErr := func() error {
+		for _, target := range targets {
+			if err := s.storage.PublishTemp(target.tempPath, target.rel); err != nil {
+				return err
+			}
+			published = append(published, target.rel)
+		}
+		return nil
+	}()
+	if publishErr != nil {
+		for _, path := range published {
+			if abs, err := s.storage.AbsDataPath(path); err == nil {
+				_ = s.storage.RemoveFileAndSync(abs)
+			}
+		}
+		cleanupPending()
+		return nil, fmt.Errorf("publish ingest file: %w", publishErr)
+	}
+	cleanupPublished := func() {
+		for _, path := range published {
+			if abs, err := s.storage.AbsDataPath(path); err == nil {
+				_ = s.storage.RemoveFileAndSync(abs)
+			}
+		}
+	}
+
+	blobID := hash
 	assetID, err := newAssetID()
 	if err != nil {
+		cleanupPublished()
+		cleanupPending()
 		return nil, err
 	}
 	queueLimits := map[string]int{
@@ -695,28 +803,40 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 	if maxGB := s.settings.Get("max_total_gb"); maxGB > 0 {
 		maxTotalBytes = int64(maxGB) * 1024 * 1024 * 1024
 	}
+	var finish *store.UploadFinish
+	if options.UploadSessionID != "" {
+		finish = &store.UploadFinish{
+			UploadID: options.UploadSessionID, ClaimToken: options.FinishClaimToken,
+		}
+	}
+	publishPosterKeys := map[string]bool{}
+	for _, file := range publishPosters {
+		publishPosterKeys[store.DerivativeKey("poster", string(file.Format))] = true
+	}
 	row, err := s.db.AdmitIngest(ctx, store.IngestRequest{
 		Blob: blob,
 		Asset: store.NewAsset{
 			ID:           assetID,
-			BlobID:       hash,
+			BlobID:       blobID,
 			OriginalName: cleanName(options.OriginalName),
 			Visibility:   options.Visibility,
 		},
-		Transcodes:       transcodes,
-		Posters:          posterPlans(posters),
-		PublishPosters:   publishPosterKeys,
-		Publish:          publish,
-		QueueLimits:      queueLimits,
-		MaxTotalBytes:    maxTotalBytes,
-		SessionID:        options.UploadSessionID,
-		UploadExpiration: time.Duration(s.settings.Get("tus_expiration_hours")) * time.Hour,
-		Now:              time.Now(),
+		Transcodes:           transcodes,
+		Posters:              posterPlans(publishPosters),
+		PublishPosters:       publishPosterKeys,
+		PosterReplaceFrom:    posterReplaceFrom,
+		PendingPaths:         pendingPaths,
+		PublicationToken:     publicationToken,
+		PublicationOperation: publicationOperation,
+		RepairOriginal:       repairOriginal,
+		ExpectedOriginalPath: expectedOldOriginal,
+		QueueLimits:          queueLimits,
+		MaxTotalBytes:        maxTotalBytes,
+		Finish:               finish,
 	})
 	if err != nil {
-		for _, destination := range published {
-			_ = s.storage.Remove(destination)
-		}
+		cleanupPublished()
+		cleanupPending()
 		var queueErr *store.QueueFullError
 		if errors.As(err, &queueErr) {
 			return nil, apierr.NewRetryAfter(503, queueErr.Role+"_transcode_queue_full", 1)
@@ -725,6 +845,26 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 			return nil, apierr.New(507, "storage_quota_exceeded")
 		}
 		return nil, fmt.Errorf("record asset: %w", err)
+	}
+	// If a concurrent repair or poster update won, its metadata does not
+	// reference our token-unique file; remove only our own path.
+	if publishOriginal && repairOriginal && row != nil {
+		if currentBlob, lookupErr := s.db.GetBlob(ctx, blobID); lookupErr == nil &&
+			currentBlob != nil && currentBlob.OriginalPath != blob.OriginalPath {
+			if abs, pathErr := s.storage.AbsDataPath(blob.OriginalPath); pathErr == nil {
+				_ = s.storage.RemoveFileAndSync(abs)
+			}
+		}
+	}
+	for _, file := range publishPosters {
+		key := store.DerivativeKey("poster", string(file.Format))
+		if current, lookupErr := s.db.GetDerivative(ctx, blobID, "poster", string(file.Format)); lookupErr == nil &&
+			current != nil && current.PublishedPath != nil && *current.PublishedPath != file.PublishedRel {
+			if abs, pathErr := s.storage.AbsDataPath(file.PublishedRel); pathErr == nil {
+				_ = s.storage.RemoveFileAndSync(abs)
+			}
+		}
+		_ = key
 	}
 	if s.notifier != nil && (blob.Kind == store.KindVideo || blob.Kind == store.KindAudio) {
 		s.notifier(blob.Kind)

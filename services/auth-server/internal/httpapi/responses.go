@@ -242,12 +242,6 @@ type keyResponse struct {
 	RetiresAt   *string `json:"retiresAt"`
 }
 
-type keyRotateResponse struct {
-	Key             keyResponse `json:"key"`
-	RetiredKeys     []string    `json:"retiredKeys,omitempty"`
-	SessionsRevoked int64       `json:"sessionsRevoked,omitempty"`
-}
-
 func keyWire(entry keys.KeyMeta) keyResponse {
 	out := keyResponse{
 		KID:         entry.KID,

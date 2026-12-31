@@ -29,13 +29,13 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 	}
 	if _, err := db.db.Exec(
 		`UPDATE reference_tags SET created_at = '2000-01-01T00:00:00.000Z'
-		 WHERE namespace = 'app' AND ref_key = 'key' AND tag_id = ?`, first.ID,
+		 WHERE namespace = 'app' AND ref_key = 'key' AND tag_id = $1`, first.ID,
 	); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.db.Exec(
 		`UPDATE assets SET referenced_at = '2000-01-01T00:00:00.000Z',
-		 unreferenced_at = NULL WHERE id = ?`, asset.ID,
+		 unreferenced_at = NULL WHERE id = $1`, asset.ID,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 	}
 	var retainedCreated string
 	if err := db.db.QueryRow(
-		`SELECT created_at FROM reference_tags WHERE namespace = 'app' AND ref_key = 'key' AND tag_id = ?`,
+		`SELECT created_at FROM reference_tags WHERE namespace = 'app' AND ref_key = 'key' AND tag_id = $1`,
 		first.ID,
 	).Scan(&retainedCreated); err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 		t.Fatalf("retained membership created_at = %q", retainedCreated)
 	}
 	var assetReferencedAt string
-	if err := db.db.QueryRow(`SELECT referenced_at FROM assets WHERE id = ?`, asset.ID).Scan(&assetReferencedAt); err != nil {
+	if err := db.db.QueryRow(`SELECT referenced_at FROM assets WHERE id = $1`, asset.ID).Scan(&assetReferencedAt); err != nil {
 		t.Fatal(err)
 	}
 	if assetReferencedAt != "2000-01-01T00:00:00.000Z" {
@@ -159,7 +159,7 @@ func TestReferenceTagReplacementPreservesTimestampsAndLiveness(t *testing.T) {
 	if _, err := db.DeleteTag(ctx, first.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.db.QueryRow(`SELECT COUNT(*) FROM reference_tags WHERE tag_id = ?`, first.ID).Scan(&count); err != nil || count != 0 {
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM reference_tags WHERE tag_id = $1`, first.ID).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("cascade after tag delete = %d %v", count, err)
 	}
 	otherRef, otherAsset, err := db.GetReference(ctx, "app", "other")

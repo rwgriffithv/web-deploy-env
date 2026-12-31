@@ -43,7 +43,6 @@ func newEnvWith(t *testing.T, overrides map[string]string) *env {
 		"MEDIA_DATA_DIR":          filepath.Join(dir, "media", "data"),
 		"MEDIA_TMP_DIR":           filepath.Join(dir, "media", "tmp"),
 		"DATABASE_URL":            testdb.DSN(t),
-		"MEDIA_TUS_DIR":           filepath.Join(dir, "tus"),
 		"MEDIA_API_TOKEN":         apiToken,
 		"MEDIA_MAX_UPLOAD_MB":     "1",
 		"MEDIA_RATE_LIMIT_UPLOAD": "1000",
@@ -99,14 +98,6 @@ func (e *env) readNamespaceToken(namespace, prefix, file string) string {
 		claims["file"] = file
 	}
 	return e.auth.Sign("media_read_namespace", claims, nil)
-}
-
-func (e *env) uploadToken(maxBytes int64, visibility, kind string) string {
-	claims := map[string]any{"max_bytes": float64(maxBytes), "visibility": visibility}
-	if kind != "" {
-		claims["kind"] = kind
-	}
-	return e.auth.Sign("media_upload", claims, nil)
 }
 
 func privatePath(mediaID, file, token string) string {
@@ -224,16 +215,15 @@ func TestSettingsContract(t *testing.T) {
 	}
 	values := body["settings"].(map[string]any)
 	for key, want := range map[string]float64{
-		"tus_expiration_hours":           1,
 		"upload_sessions_per_subject":    3,
 		"upload_sessions_total":          128,
-		"upload_stream_concurrency":      8,
+		"upload_stream_concurrency":      4,
+		"upload_finish_concurrency":      2,
 		"upload_rate_mb_per_min":         120,
 		"upload_rate_burst_mb":           32,
 		"upload_service_sessions":        4,
 		"upload_service_rate_mb_per_min": 240,
 		"upload_service_rate_burst_mb":   64,
-		"upload_session_retention_hours": 168,
 	} {
 		if values[key] != want {
 			t.Fatalf("setting %s = %v, want %v", key, values[key], want)
@@ -244,7 +234,8 @@ func TestSettingsContract(t *testing.T) {
 		definitionKeys[entry.(map[string]any)["key"].(string)] = true
 	}
 	for _, key := range []string{
-		"unreferenced_retention_days", "orphan_grace_hours", "temp_file_grace_hours", "upload_session_retention_hours",
+		"unreferenced_retention_days", "orphan_grace_hours",
+		"upload_sessions_per_subject", "upload_sessions_total", "upload_stream_concurrency", "upload_finish_concurrency",
 		"video_transcode_concurrency", "video_transcode_queue", "audio_transcode_concurrency", "audio_transcode_queue",
 		"video_max_duration_seconds", "video_max_long_edge", "video_max_short_edge", "audio_max_duration_seconds",
 	} {
@@ -526,7 +517,7 @@ func TestContractMediaCoreEnvelopes(t *testing.T) {
 	assertKeys(t, "error", failure, "error")
 	assertKind(t, "error.error", failure["error"], "string")
 
-	response, payload = e.api(t, http.MethodPost, "/media/api/v1/media", testPNG(t))
+	response, payload = e.upload(t, testPNG(t), "image/png", "dot.png", "public", "")
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("upload = %d %s", response.StatusCode, payload)
 	}

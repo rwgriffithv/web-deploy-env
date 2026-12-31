@@ -17,17 +17,20 @@ var (
 
 // MaintenanceStatus is the shared persistent maintenance status row.
 type MaintenanceStatus struct {
-	Owner          string     `json:"-"`
-	RunID          string     `json:"-"`
-	ClaimToken     string     `json:"-"`
-	LeaseExpiresAt *time.Time `json:"-"`
-	HeartbeatAt    *time.Time `json:"-"`
-	LastRunAt      *time.Time `json:"-"`
-	LastSuccessAt  *time.Time `json:"-"`
-	LastError      string     `json:"-"`
-	Runs           int64      `json:"-"`
-	Failures       int64      `json:"-"`
-	MissingFiles   int64      `json:"-"`
+	Owner              string     `json:"-"`
+	RunID              string     `json:"-"`
+	ClaimToken         string     `json:"-"`
+	HolderInstanceID   string     `json:"-"`
+	HolderBackendPID   *int32     `json:"-"`
+	HolderBackendStart *time.Time `json:"-"`
+	LeaseExpiresAt     *time.Time `json:"-"`
+	HeartbeatAt        *time.Time `json:"-"`
+	LastRunAt          *time.Time `json:"-"`
+	LastSuccessAt      *time.Time `json:"-"`
+	LastError          string     `json:"-"`
+	Runs               int64      `json:"-"`
+	Failures           int64      `json:"-"`
+	MissingFiles       int64      `json:"-"`
 }
 
 func (s *Store) ensureMaintenanceStatusTx(ctx context.Context, tx *sql.Tx) error {
@@ -38,21 +41,32 @@ func (s *Store) ensureMaintenanceStatusTx(ctx context.Context, tx *sql.Tx) error
 
 func scanMaintenanceStatus(row rowScanner) (*MaintenanceStatus, error) {
 	var (
-		status      MaintenanceStatus
-		lease       sql.NullTime
-		heartbeat   sql.NullTime
-		lastRun     sql.NullTime
-		lastSuccess sql.NullTime
+		status       MaintenanceStatus
+		backendPID   sql.NullInt64
+		backendStart sql.NullTime
+		lease        sql.NullTime
+		heartbeat    sql.NullTime
+		lastRun      sql.NullTime
+		lastSuccess  sql.NullTime
 	)
 	if err := row.Scan(
-		&status.Owner, &status.RunID, &status.ClaimToken, &lease, &heartbeat,
-		&lastRun, &lastSuccess, &status.LastError, &status.Runs,
-		&status.Failures, &status.MissingFiles,
+		&status.Owner, &status.RunID, &status.ClaimToken,
+		&status.HolderInstanceID, &backendPID, &backendStart,
+		&lease, &heartbeat, &lastRun, &lastSuccess, &status.LastError,
+		&status.Runs, &status.Failures, &status.MissingFiles,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
+	}
+	if backendPID.Valid {
+		v := int32(backendPID.Int64)
+		status.HolderBackendPID = &v
+	}
+	if backendStart.Valid {
+		v := backendStart.Time.UTC()
+		status.HolderBackendStart = &v
 	}
 	if lease.Valid {
 		v := lease.Time.UTC()
@@ -73,8 +87,10 @@ func scanMaintenanceStatus(row rowScanner) (*MaintenanceStatus, error) {
 	return &status, nil
 }
 
-const maintenanceStatusColumns = `owner, run_id, claim_token, lease_expires_at,
-	heartbeat_at, last_run_at, last_success_at, last_error, runs, failures, missing_files`
+const maintenanceStatusColumns = `owner, run_id, claim_token,
+	holder_instance_id, holder_backend_pid, holder_backend_start,
+	lease_expires_at, heartbeat_at, last_run_at, last_success_at, last_error,
+	runs, failures, missing_files`
 
 // GetMaintenanceStatus returns the shared status row, ensuring the singleton
 // exists on first use.
@@ -98,7 +114,8 @@ func (s *Store) GetMaintenanceStatus(ctx context.Context) (*MaintenanceStatus, e
 // expired row is reconciled to interrupted/failed before the new run starts.
 func (s *Store) BeginMaintenanceRun(
 	ctx context.Context,
-	owner, runID, claimToken string,
+	runID, claimToken string,
+	holder FinishLeaseHolder,
 	leaseTTL time.Duration,
 	incrementRuns bool,
 ) error {
@@ -114,8 +131,8 @@ func (s *Store) BeginMaintenanceRun(
 		var active bool
 		err := tx.QueryRowContext(ctx,
 			`SELECT claim_token,
-			        COALESCE(lease_expires_at <= now(), true),
-			        claim_token <> '' AND COALESCE(lease_expires_at > now(), false)
+			        COALESCE(lease_expires_at <= clock_timestamp(), true),
+			        claim_token <> '' AND COALESCE(lease_expires_at > clock_timestamp(), false)
 			 FROM maintenance_status WHERE id = 1 FOR UPDATE`,
 		).Scan(&currentToken, &leaseExpired, &active)
 		if err != nil {
@@ -126,20 +143,23 @@ func (s *Store) BeginMaintenanceRun(
 		}
 		failuresIncrement := 0
 		if currentToken != "" && leaseExpired {
-			// Stale owner reconciled only after lease expiry; never before.
 			failuresIncrement = 1
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE maintenance_status
 			 SET owner = $1, run_id = $2, claim_token = $3,
-			     lease_expires_at = now() + make_interval(secs => $4),
-			     heartbeat_at = now(), last_run_at = now(),
-			     last_error = CASE WHEN $5::int > 0 THEN 'interrupted: stale owner' ELSE last_error END,
-			     runs = runs + CASE WHEN $6::boolean THEN 1 ELSE 0 END,
-			     failures = failures + $5::int,
-			     updated_at = now()
+			     holder_instance_id = $4, holder_backend_pid = $5,
+			     holder_backend_start = $6,
+			     lease_expires_at = clock_timestamp() + make_interval(secs => $7),
+			     heartbeat_at = clock_timestamp(), last_run_at = clock_timestamp(),
+			     last_error = CASE WHEN $8::int > 0 THEN 'interrupted: stale owner' ELSE last_error END,
+			     runs = runs + CASE WHEN $9::boolean THEN 1 ELSE 0 END,
+			     failures = failures + $8::int,
+			     updated_at = clock_timestamp()
 			 WHERE id = 1`,
-			owner, runID, claimToken, leaseTTL.Seconds(), failuresIncrement, incrementRuns,
+			holder.InstanceID, runID, claimToken, holder.InstanceID,
+			holder.BackendPID, holder.BackendStart, leaseTTL.Seconds(),
+			failuresIncrement, incrementRuns,
 		); err != nil {
 			return err
 		}
@@ -159,11 +179,11 @@ func (s *Store) HeartbeatMaintenanceRun(
 	}
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE maintenance_status
-		 SET heartbeat_at = now(),
-		     lease_expires_at = now() + make_interval(secs => $2),
-		     updated_at = now()
+		 SET heartbeat_at = clock_timestamp(),
+		     lease_expires_at = clock_timestamp() + make_interval(secs => $2),
+		     updated_at = clock_timestamp()
 		 WHERE id = 1 AND claim_token = $1
-		   AND lease_expires_at > now()`,
+		   AND lease_expires_at > clock_timestamp()`,
 		claimToken, leaseTTL.Seconds(),
 	)
 	if err != nil {
@@ -190,10 +210,10 @@ func FenceMaintenanceTx(
 	var one int
 	err := tx.QueryRowContext(ctx,
 		`UPDATE maintenance_status
-		 SET heartbeat_at = now(),
-		     lease_expires_at = now() + make_interval(secs => $2),
-		     updated_at = now()
-		 WHERE id = 1 AND claim_token = $1 AND lease_expires_at > now()
+		 SET heartbeat_at = clock_timestamp(),
+		     lease_expires_at = clock_timestamp() + make_interval(secs => $2),
+		     updated_at = clock_timestamp()
+		 WHERE id = 1 AND claim_token = $1 AND lease_expires_at > clock_timestamp()
 		 RETURNING 1`,
 		claimToken, leaseTTL.Seconds(),
 	).Scan(&one)
@@ -214,11 +234,12 @@ func (s *Store) FinishMaintenanceRun(
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE maintenance_status
 		 SET claim_token = '', lease_expires_at = NULL, heartbeat_at = NULL,
-		     last_success_at = CASE WHEN $2 THEN now() ELSE last_success_at END,
+		     holder_instance_id = '', holder_backend_pid = NULL, holder_backend_start = NULL,
+		     last_success_at = CASE WHEN $2 THEN clock_timestamp() ELSE last_success_at END,
 		     last_error = CASE WHEN $2 THEN '' ELSE $3 END,
 		     failures = failures + CASE WHEN $2 THEN 0 ELSE 1 END,
 		     missing_files = COALESCE($4, missing_files),
-		     updated_at = now()
+		     updated_at = clock_timestamp()
 		 WHERE id = 1 AND claim_token = $1`,
 		claimToken, success, errMessage, missingFiles,
 	)
@@ -237,9 +258,10 @@ func (s *Store) ReconcileStaleMaintenanceRun(ctx context.Context) (bool, error) 
 		 SET failures = failures + 1,
 		     last_error = 'interrupted: stale owner',
 		     claim_token = '', lease_expires_at = NULL, heartbeat_at = NULL,
-		     updated_at = now()
+		     holder_instance_id = '', holder_backend_pid = NULL, holder_backend_start = NULL,
+		     updated_at = clock_timestamp()
 		 WHERE id = 1 AND claim_token <> ''
-		   AND lease_expires_at IS NOT NULL AND lease_expires_at <= now()`,
+		   AND lease_expires_at IS NOT NULL AND lease_expires_at <= clock_timestamp()`,
 	)
 	if err != nil {
 		return false, err
@@ -269,9 +291,9 @@ func (s *Store) PurgeUnreferencedAssetsBatch(
 			 WHERE NOT EXISTS (SELECT 1 FROM asset_refs r WHERE r.asset_id = a.id)
 			   AND a.unreferenced_at IS NOT NULL
 			   AND (
-			     (a.referenced_at IS NULL AND a.unreferenced_at <= now() - make_interval(secs => $1))
+			     (a.referenced_at IS NULL AND a.unreferenced_at <= clock_timestamp() - make_interval(secs => $1))
 			     OR
-			     (a.referenced_at IS NOT NULL AND a.unreferenced_at <= now() - make_interval(secs => $2))
+			     (a.referenced_at IS NOT NULL AND a.unreferenced_at <= clock_timestamp() - make_interval(secs => $2))
 			   )
 			 ORDER BY a.unreferenced_at ASC, a.id ASC
 			 LIMIT $3
@@ -336,7 +358,7 @@ func (s *Store) ReclaimOrphanBlobsBatch(
 		rows, err := tx.QueryContext(ctx,
 			`SELECT b.id FROM blobs b
 			 WHERE NOT EXISTS (SELECT 1 FROM assets a WHERE a.blob_id = b.id)
-			   AND b.created_at <= now() - make_interval(secs => $1)
+			   AND b.created_at <= clock_timestamp() - make_interval(secs => $1)
 			 ORDER BY b.created_at ASC, b.id ASC
 			 LIMIT $2
 			 FOR UPDATE OF b SKIP LOCKED`,
@@ -385,7 +407,7 @@ func (s *Store) DeleteExpiredRateLimits(ctx context.Context, grace time.Duration
 		`DELETE FROM rate_limits
 		 WHERE (scope, key) IN (
 		   SELECT scope, key FROM rate_limits
-		   WHERE window_end + make_interval(secs => $1) <= now()
+		   WHERE window_end + make_interval(secs => $1) <= clock_timestamp()
 		   ORDER BY window_end ASC
 		   LIMIT $2
 		 )`,

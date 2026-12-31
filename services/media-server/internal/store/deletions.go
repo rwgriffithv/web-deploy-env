@@ -6,13 +6,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"time"
 )
 
-// ErrMissingDeletionPlanner guards purge paths that would otherwise delete
-// metadata without recording the corresponding file deletion.
-var ErrMissingDeletionPlanner = errors.New("deletion planner is not configured")
+// ErrMissingDeletionPath guards purge paths that would delete metadata without
+// a DB-recorded durable path and deletion intent.
+var ErrMissingDeletionPath = errors.New("deletion path is missing")
 
 func newDeletionClaimToken() (string, error) {
 	buffer := make([]byte, 16)
@@ -24,7 +23,7 @@ func newDeletionClaimToken() (string, error) {
 
 func (s *Store) enqueueFileDeletionTx(ctx context.Context, tx *sql.Tx, path, blobID, kind string) error {
 	if path == "" {
-		return nil
+		return ErrMissingDeletionPath
 	}
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO file_deletions (path, blob_id, kind)
@@ -36,31 +35,20 @@ func (s *Store) enqueueFileDeletionTx(ctx context.Context, tx *sql.Tx, path, blo
 }
 
 func (s *Store) enqueueFileDeletionsTx(ctx context.Context, tx *sql.Tx, blob BlobRow, derivatives []DerivativeRow) error {
-	if s.planner == nil {
-		return ErrMissingDeletionPlanner
+	if blob.OriginalPath == "" {
+		return ErrMissingDeletionPath
 	}
-	original, err := s.planner.OriginalRelPath(blob.ID, blob.Ext)
-	if err != nil {
-		return fmt.Errorf("plan original path: %w", err)
-	}
-	if err := s.enqueueFileDeletionTx(ctx, tx, original, blob.ID, "original"); err != nil {
+	if err := s.enqueueFileDeletionTx(ctx, tx, blob.OriginalPath, blob.ID, "original"); err != nil {
 		return err
 	}
 	for _, derivative := range derivatives {
 		if derivative.Status != "ready" {
 			continue
 		}
-		path := ""
-		if derivative.PublishedPath != nil && *derivative.PublishedPath != "" {
-			path = *derivative.PublishedPath
-		} else {
-			planned, planErr := s.planner.DerivativeRelPath(blob.ID, derivative.Variant, derivative.Format)
-			if planErr != nil {
-				return fmt.Errorf("plan derivative path: %w", planErr)
-			}
-			path = planned
+		if derivative.PublishedPath == nil || *derivative.PublishedPath == "" {
+			return ErrMissingDeletionPath
 		}
-		if err := s.enqueueFileDeletionTx(ctx, tx, path, blob.ID, "derivative"); err != nil {
+		if err := s.enqueueFileDeletionTx(ctx, tx, *derivative.PublishedPath, blob.ID, "derivative"); err != nil {
 			return err
 		}
 	}
@@ -95,14 +83,17 @@ func scanFileDeletion(row rowScanner) (*FileDeletion, error) {
 }
 
 // ListDueFileDeletions returns a bounded batch of unlink intents whose
-// backoff elapsed and whose DB-time 30 s cleanup grace has passed.
+// backoff elapsed and whose DB-time initial cleanup grace passed.
 func (s *Store) ListDueFileDeletions(ctx context.Context, limit int) ([]FileDeletion, error) {
+	if limit <= 0 {
+		limit = 100
+	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+fileDeletionColumns+`
 		 FROM file_deletions
-		 WHERE next_attempt_at <= now()
-		   AND created_at <= now() - interval '30 seconds'
-		   AND (claim_token IS NULL OR lease_expires_at <= now())
+		 WHERE next_attempt_at <= clock_timestamp()
+		   AND created_at <= clock_timestamp() - interval '30 seconds'
+		   AND (claim_token IS NULL OR lease_expires_at <= clock_timestamp())
 		 ORDER BY next_attempt_at ASC, path ASC
 		 LIMIT $1`,
 		limit,
@@ -123,10 +114,10 @@ func (s *Store) ListDueFileDeletions(ctx context.Context, limit int) ([]FileDele
 }
 
 // ClaimFileDeletions claims a bounded due batch with SKIP LOCKED and durable
-// claim tokens/leases. Each item gets a unique claim token.
+// claim tokens/leases using PostgreSQL time. Each item gets a unique token.
 func (s *Store) ClaimFileDeletions(ctx context.Context, owner string, limit int, ttl time.Duration) ([]FileDeletion, error) {
-	if limit <= 0 {
-		limit = 500
+	if limit <= 0 || limit > 100 {
+		limit = 100
 	}
 	if ttl <= 0 {
 		ttl = 60 * time.Second
@@ -136,9 +127,9 @@ func (s *Store) ClaimFileDeletions(ctx context.Context, owner string, limit int,
 		rows, err := tx.QueryContext(ctx,
 			`SELECT `+fileDeletionColumns+`
 			 FROM file_deletions
-			 WHERE next_attempt_at <= now()
-			   AND created_at <= now() - interval '30 seconds'
-			   AND (claim_token IS NULL OR lease_expires_at <= now())
+			 WHERE next_attempt_at <= clock_timestamp()
+			   AND created_at <= clock_timestamp() - interval '30 seconds'
+			   AND (claim_token IS NULL OR lease_expires_at <= clock_timestamp())
 			 ORDER BY next_attempt_at ASC, path ASC
 			 LIMIT $1
 			 FOR UPDATE SKIP LOCKED`,
@@ -170,8 +161,8 @@ func (s *Store) ClaimFileDeletions(ctx context.Context, owner string, limit int,
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE file_deletions
 				 SET claim_token = $2, claim_owner = $3,
-				     lease_expires_at = now() + make_interval(secs => $4),
-				     heartbeat_at = now()
+				     lease_expires_at = clock_timestamp() + make_interval(secs => $4),
+				     heartbeat_at = clock_timestamp()
 				 WHERE path = $1`,
 				claimed[index].Path, token, owner, ttl.Seconds(),
 			); err != nil {
@@ -188,12 +179,15 @@ func (s *Store) ClaimFileDeletions(ctx context.Context, owner string, limit int,
 
 // RenewFileDeletionClaim CAS-extends one deletion claim lease.
 func (s *Store) RenewFileDeletionClaim(ctx context.Context, path, token, owner string, ttl time.Duration) (bool, error) {
+	if ttl <= 0 {
+		ttl = 60 * time.Second
+	}
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE file_deletions
-		 SET lease_expires_at = now() + make_interval(secs => $4),
-		     heartbeat_at = now()
+		 SET lease_expires_at = clock_timestamp() + make_interval(secs => $4),
+		     heartbeat_at = clock_timestamp()
 		 WHERE path = $1 AND claim_token = $2 AND claim_owner = $3
-		   AND lease_expires_at > now()`,
+		   AND lease_expires_at > clock_timestamp()`,
 		path, token, owner, ttl.Seconds(),
 	)
 	if err != nil {
@@ -213,51 +207,107 @@ func (s *Store) ReleaseFileDeletionClaim(ctx context.Context, path, token string
 	return err
 }
 
-// CompleteFileDeletion removes the outbox row after a successful unlink (or a
-// deliberate cancellation because the blob was recreated).
-func (s *Store) CompleteFileDeletion(ctx context.Context, path string) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM file_deletions WHERE path = $1", path)
-	return err
+// DeletionEligibility is the immediate pre-unlink recheck result.
+type DeletionEligibility struct {
+	TokenLive     bool
+	ActiveHold    bool
+	ReferenceLive bool
 }
 
-// FailFileDeletion records a failed unlink, increments attempts, and schedules
-// the retry using the supplied DB-time-relative backoff.
-func (s *Store) FailFileDeletion(ctx context.Context, path, message string, nextAttempt time.Time) error {
-	delay := time.Until(nextAttempt)
-	if delay < time.Second {
-		delay = time.Second
+// CheckDeletionEligibility rechecks the claim token, active backup holds, and
+// every metadata reference immediately before an unlink. It uses PostgreSQL
+// time only.
+func (s *Store) CheckDeletionEligibility(ctx context.Context, path, claimToken string) (DeletionEligibility, error) {
+	var result DeletionEligibility
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM file_deletions
+		   WHERE path = $1 AND claim_token = $2
+		     AND lease_expires_at > clock_timestamp()
+		 )`, path, claimToken,
+	).Scan(&result.TokenLive); err != nil {
+		return result, err
 	}
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE file_deletions
-		 SET attempts = attempts + 1,
-		     last_error = $2,
-		     next_attempt_at = now() + make_interval(secs => $3),
-		     claim_token = NULL, claim_owner = NULL, lease_expires_at = NULL
-		 WHERE path = $1`,
-		path, message, delay.Seconds(),
-	)
-	return err
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM backup_holds WHERE expires_at > clock_timestamp()
+		 )`,
+	).Scan(&result.ActiveHold); err != nil {
+		return result, err
+	}
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS (
+		   SELECT 1 FROM blobs WHERE original_path = $1
+		   UNION ALL
+		   SELECT 1 FROM derivatives WHERE published_path = $1 OR staged_path = $1
+		   UNION ALL
+		   SELECT 1 FROM pending_publications
+		     WHERE path = $1 AND expires_at + interval '60 seconds' > clock_timestamp()
+		   UNION ALL
+		   SELECT 1 FROM upload_chunks WHERE file_name = $1
+		 )`, path,
+	).Scan(&result.ReferenceLive); err != nil {
+		return result, err
+	}
+	return result, nil
 }
 
-// FailFileDeletionBackoff records failure and schedules retry using DB time.
-func (s *Store) FailFileDeletionBackoff(ctx context.Context, path, token, message string, backoff time.Duration) error {
+// CompleteFileDeletion token-fences deletion of the outbox row after unlink.
+func (s *Store) CompleteFileDeletion(ctx context.Context, path, claimToken string) (bool, error) {
+	result, err := s.db.ExecContext(ctx,
+		`DELETE FROM file_deletions
+		 WHERE path = $1 AND claim_token = $2 AND lease_expires_at > clock_timestamp()`,
+		path, claimToken,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected > 0, err
+}
+
+// FailFileDeletionBackoff token-fences failure recording and schedules retry
+// using PostgreSQL time. A stale holder's failure cannot overwrite a new claim.
+func (s *Store) FailFileDeletionBackoff(ctx context.Context, path, token, message string, backoff time.Duration) (bool, error) {
 	if backoff < time.Second {
 		backoff = time.Second
 	}
-	_, err := s.db.ExecContext(ctx,
+	result, err := s.db.ExecContext(ctx,
 		`UPDATE file_deletions
-		 SET attempts = attempts + 1,
-		     last_error = $3,
-		     next_attempt_at = now() + make_interval(secs => $4),
+		 SET attempts = attempts + 1, last_error = $3,
+		     next_attempt_at = clock_timestamp() + make_interval(secs => $4),
 		     claim_token = NULL, claim_owner = NULL, lease_expires_at = NULL
-		 WHERE path = $1 AND ($2 = '' OR claim_token = $2)`,
+		 WHERE path = $1 AND claim_token = $2`,
 		path, token, message, backoff.Seconds(),
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected > 0, err
 }
 
 func (s *Store) CountFileDeletions(ctx context.Context) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM file_deletions").Scan(&count)
 	return count, err
+}
+
+// ListFileDeletionPaths returns all durable paths currently queued for
+// token-fenced deletion so orphan GC does not race the deletion worker.
+func (s *Store) ListFileDeletionPaths(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT path FROM file_deletions`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]bool{}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		out[path] = true
+	}
+	return out, rows.Err()
 }

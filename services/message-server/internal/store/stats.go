@@ -46,7 +46,7 @@ func (s *Store) Stats(ctx context.Context) (StatsSnapshot, error) {
 		{DeliveryStateArchived, &snapshot.Archived},
 	} {
 		if err := single(
-			`SELECT COUNT(*) FROM deliveries WHERE state = ? AND deleted_at IS NULL`,
+			`SELECT COUNT(*) FROM deliveries WHERE state = $1 AND deleted_at IS NULL`,
 			state.dest, state.name,
 		); err != nil {
 			return snapshot, err

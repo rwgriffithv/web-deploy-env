@@ -1,9 +1,6 @@
 package store
 
-import (
-	"hash/fnv"
-	"strings"
-)
+import "hash/fnv"
 
 // Advisory lock key table (single owner for auth-server).
 //
@@ -56,9 +53,3 @@ func NamespacedKey(class string, parts ...string) int64 {
 // Transaction row-lock paths use SET LOCAL lock_timeout = '5s' and
 // statement_timeout = '15s' (startup DDL 60s, GC batch 30s).
 const GlobalRowLockOrder = "settings_version -> settings/limiter rows sorted by key -> domain aggregate rows -> per-object rows sorted by primary key"
-
-// NamespacedKeyCollisionTestKey is a helper used by tests to assert the
-// documented prefix separation between lock classes.
-func lockClassPrefix(class string) string {
-	return strings.TrimSpace(class)
-}

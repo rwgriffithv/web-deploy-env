@@ -6,9 +6,12 @@ package authcap
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	authkitcontract "github.com/rwgriffithv/web-deploy-env/services/go-authkit/contract"
@@ -23,8 +26,11 @@ import (
 var (
 	// ErrRequired means the request carried no capability.
 	ErrRequired = apierr.New(401, "capability_required")
-	// ErrInvalid covers every malformed, expired, or otherwise rejected token.
+	// ErrInvalid covers every malformed or otherwise rejected token.
 	ErrInvalid = apierr.New(401, "invalid_capability")
+	// ErrExpired reports a structurally valid upload capability whose time
+	// window ended; upload routes map it to capability_expired.
+	ErrExpired = apierr.New(401, "capability_expired")
 	// ErrUnavailable means auth could not be reached and no usable cache exists.
 	ErrUnavailable = apierr.New(503, "auth_unavailable")
 	// ErrScope means a valid capability did not cover the requested resource.
@@ -36,13 +42,13 @@ type ReadVerifier interface {
 	VerifyRead(ctx context.Context, token string) (*ReadGrant, error)
 }
 
-// UploadVerifier is the narrow upload port consumed by tus.
+// UploadVerifier is the narrow upload port consumed by the upload protocol.
 type UploadVerifier interface {
 	VerifyUpload(ctx context.Context, token string) (*UploadGrant, error)
 }
 
 // ServiceVerifier is the full verifier port used to construct both HTTP
-// handlers and the tus service.
+// handlers and the upload service.
 type ServiceVerifier interface {
 	ReadVerifier
 	UploadVerifier
@@ -86,6 +92,7 @@ type UploadGrant struct {
 	MaxBytes   int64
 	Visibility string
 	Kind       string
+	Issuer     string
 	JTI        string
 	Subject    string
 	ClientID   string
@@ -115,6 +122,8 @@ type Options struct {
 // Verifier verifies capability JWTs for the media service.
 type Verifier struct {
 	verifier *authkitverifier.Verifier
+	now      func() time.Time
+	skew     time.Duration
 }
 
 // New builds a verifier. It performs no network I/O; issuer and JWKS discovery
@@ -137,7 +146,11 @@ func newVerifier(options Options, contract authkitcontract.Contract, audience st
 	if err != nil {
 		return nil, err
 	}
-	return &Verifier{verifier: inner}, nil
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Verifier{verifier: inner, now: now, skew: options.ClockSkew}, nil
 }
 
 func mapVerifyError(err error) error {
@@ -167,9 +180,43 @@ func (v *Verifier) VerifyRead(ctx context.Context, token string) (*ReadGrant, er
 func (v *Verifier) VerifyUpload(ctx context.Context, token string) (*UploadGrant, error) {
 	claims, err := v.verifier.Verify(ctx, token, authcontract.PurposeUpload)
 	if err != nil {
-		return nil, mapVerifyError(err)
+		mapped := mapVerifyError(err)
+		if errors.Is(mapped, ErrInvalid) && uploadCapabilityExpired(token, v.now, v.skew) {
+			return nil, ErrExpired
+		}
+		return nil, mapped
 	}
 	return uploadGrant(claims)
+}
+
+// uploadCapabilityExpired distinguishes an expired upload capability from a
+// malformed one after the shared verifier collapses time failures to
+// ErrInvalid. It reads the unverified payload only to choose the response code;
+// the token has already been rejected and can never authorize an operation.
+func uploadCapabilityExpired(token string, now func() time.Time, skew time.Duration) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var decoded struct {
+		Purpose string `json:"purpose"`
+		Exp     int64  `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		return false
+	}
+	if decoded.Purpose != authcontract.PurposeUpload || decoded.Exp <= 0 {
+		return false
+	}
+	leeway := int64(skew / time.Second)
+	if leeway < 0 {
+		leeway = 0
+	}
+	return decoded.Exp <= now().Unix()-leeway
 }
 
 // CapabilityFromQuery returns the single cap query parameter. Missing,
@@ -187,7 +234,7 @@ func CapabilityFromQuery(r *http.Request) (string, error) {
 
 // UploadCapabilityFromHeader returns the JWT from "Authorization: Upload
 // <jwt>" using the shared HTTP credential parser. The scheme stays stable for
-// tus clients; the value is a JWT capability.
+// upload clients; the value is a JWT capability.
 func UploadCapabilityFromHeader(header http.Header) (string, error) {
 	raw, result := httpauth.ParseAuthorization(header, "Upload")
 	if result != httpauth.OK {
@@ -252,6 +299,7 @@ func uploadGrant(claims *authkitjwt.Claims) (*UploadGrant, error) {
 	grant := &UploadGrant{
 		MaxBytes:   int64(number),
 		Visibility: visibility,
+		Issuer:     claims.Issuer,
 		JTI:        claims.JTI,
 		Subject:    claims.Subject,
 		ClientID:   claims.ClientID,

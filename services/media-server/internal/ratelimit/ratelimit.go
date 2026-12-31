@@ -1,6 +1,6 @@
 // Package ratelimit provides the media service's route-class and client-IP
-// helpers for edge rate limiting. The fixed-window bucket implementation is
-// owned by services/go-authkit/ratelimit.
+// helpers for edge rate limiting. Durable limiter state is owned by the media
+// server's PostgreSQL store.
 package ratelimit
 
 import (

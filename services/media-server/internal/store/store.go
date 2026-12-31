@@ -38,15 +38,16 @@ const (
 
 // BlobRow is immutable content metadata, keyed by the sha256 of the bytes.
 type BlobRow struct {
-	ID         string    `json:"id"`
-	Mime       string    `json:"mime"`
-	Ext        string    `json:"ext"`
-	Size       int64     `json:"size"`
-	Width      *int      `json:"width"`
-	Height     *int      `json:"height"`
-	DurationMs *int64    `json:"durationMs"`
-	Kind       MediaKind `json:"kind"`
-	CreatedAt  string    `json:"createdAt"`
+	ID           string    `json:"id"`
+	Mime         string    `json:"mime"`
+	Ext          string    `json:"ext"`
+	Size         int64     `json:"size"`
+	Width        *int      `json:"width"`
+	Height       *int      `json:"height"`
+	DurationMs   *int64    `json:"durationMs"`
+	Kind         MediaKind `json:"kind"`
+	OriginalPath string    `json:"-"`
+	CreatedAt    string    `json:"createdAt"`
 }
 
 // MediaRow is an asset joined with its blob. ID is the app-facing asset id;
@@ -70,14 +71,15 @@ type MediaRow struct {
 }
 
 type NewBlob struct {
-	ID         string
-	Mime       string
-	Ext        string
-	Size       int64
-	Width      *int
-	Height     *int
-	DurationMs *int64
-	Kind       MediaKind
+	ID           string
+	Mime         string
+	Ext          string
+	Size         int64
+	Width        *int
+	Height       *int
+	DurationMs   *int64
+	Kind         MediaKind
+	OriginalPath string
 }
 
 type NewAsset struct {
@@ -106,6 +108,7 @@ type DerivativeRow struct {
 	SHA256         *string `json:"sha256,omitempty"`
 	Attempts       int     `json:"attempts"`
 	LastError      *string `json:"lastError"`
+	FailedAt       *string `json:"failedAt,omitempty"`
 	ClaimedAt      *string `json:"claimedAt"`
 	ClaimToken     *string `json:"claimToken"`
 	ClaimOwner     *string `json:"-"`
@@ -188,14 +191,6 @@ type ListOptions struct {
 	Visibility Visibility
 }
 
-// DeletionPlanner converts blob metadata into paths relative to the media
-// root. The store records those paths in the deletion outbox inside the same
-// transaction that removes the metadata; the worker resolves them later.
-type DeletionPlanner interface {
-	OriginalRelPath(hash, ext string) (string, error)
-	DerivativeRelPath(hash, variant, format string) (string, error)
-}
-
 // FileDeletion is one durable unlink intent.
 type FileDeletion struct {
 	Path          string  `json:"path"`
@@ -262,7 +257,7 @@ var mediaColumns = `a.id, a.blob_id, a.original_name, b.mime, b.ext, b.size,
 
 const mediaFrom = `assets a JOIN blobs b ON b.id = a.blob_id`
 
-var blobColumns = `id, mime, ext, size, width, height, duration_ms, kind, ` + tsCol("created_at")
+var blobColumns = `id, mime, ext, size, width, height, duration_ms, kind, original_path, ` + tsCol("created_at")
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -329,7 +324,7 @@ func scanBlob(row rowScanner) (*BlobRow, error) {
 	)
 	if err := row.Scan(
 		&blob.ID, &blob.Mime, &blob.Ext, &blob.Size, &width, &height,
-		&durationMs, &blob.Kind, &blob.CreatedAt,
+		&durationMs, &blob.Kind, &blob.OriginalPath, &blob.CreatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -350,10 +345,10 @@ func getBlobTx(ctx context.Context, tx *sql.Tx, id string) (*BlobRow, error) {
 // idempotent: an existing blob row is returned unchanged.
 func (s *Store) InsertBlob(ctx context.Context, blob NewBlob) (*BlobRow, error) {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO blobs (id, mime, ext, size, width, height, duration_ms, kind)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		`INSERT INTO blobs (id, mime, ext, size, width, height, duration_ms, kind, original_path)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		 ON CONFLICT(id) DO NOTHING`,
-		blob.ID, blob.Mime, blob.Ext, blob.Size, blob.Width, blob.Height, blob.DurationMs, blob.Kind,
+		blob.ID, blob.Mime, blob.Ext, blob.Size, blob.Width, blob.Height, blob.DurationMs, blob.Kind, blob.OriginalPath,
 	)
 	if err != nil {
 		return nil, err

@@ -12,7 +12,8 @@ func TestOwnedPathModesHaveNoWorldBits(t *testing.T) {
 		e.server.storage.TmpDir(),
 		filepath.Join(e.server.storage.BaseDir(), "originals"),
 		filepath.Join(e.server.storage.BaseDir(), "derivatives"),
-		e.cfg.TusDir,
+		filepath.Join(e.server.storage.TmpDir(), "uploads"),
+		filepath.Join(e.server.storage.TmpDir(), "work"),
 	} {
 		info, err := os.Stat(dir)
 		if err != nil {

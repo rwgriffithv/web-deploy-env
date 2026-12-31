@@ -1,11 +1,9 @@
 package httpapi
 
 import (
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/store"
 )
@@ -52,14 +50,4 @@ func (s *Server) admitEdgeRequest(w http.ResponseWriter, r *http.Request, class 
 	w.Header().Set("Retry-After", strconv.Itoa(retry))
 	s.writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "rate_limited"})
 	return false
-}
-
-// retryAfterSeconds formats a reset delay as whole seconds rounded up, with a
-// floor of one second.
-func retryAfterSeconds(now, resetAt time.Time) int {
-	seconds := int(math.Ceil(resetAt.Sub(now).Seconds()))
-	if seconds < 1 {
-		return 1
-	}
-	return seconds
 }

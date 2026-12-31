@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -15,6 +14,7 @@ type UploadState string
 
 const (
 	UploadActive    UploadState = "active"
+	UploadFinishing UploadState = "finishing"
 	UploadCompleted UploadState = "completed"
 	UploadFailed    UploadState = "failed"
 	UploadAborted   UploadState = "aborted"
@@ -22,32 +22,60 @@ const (
 )
 
 func (s UploadState) Valid() bool {
-	return s == UploadActive || s == UploadCompleted || s == UploadFailed ||
-		s == UploadAborted || s == UploadExpired
+	switch s {
+	case UploadActive, UploadFinishing, UploadCompleted, UploadFailed, UploadAborted, UploadExpired:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s UploadState) Terminal() bool {
-	return s.Valid() && s != UploadActive
+	return s.Valid() && s != UploadActive && s != UploadFinishing
 }
 
 var (
-	// ErrUploadGrantReused reports a duplicate capability jti binding, even if
-	// the original upload is already terminal.
-	ErrUploadGrantReused = errors.New("upload grant reused")
-	// ErrUploadSessionNotActive reports that a completion did not find an
-	// active session to transition.
+	// ErrUploadClaimMismatch reports an idempotency-key conflict with a
+	// different binding tuple.
+	ErrUploadClaimMismatch = errors.New("upload claim mismatch")
+	// ErrUploadSessionNotActive reports a mutation that needs an active session.
 	ErrUploadSessionNotActive = errors.New("upload session is not active")
 	// ErrUploadLeaseLost reports a chunk/finish write whose lease token no
-	// longer matches or whose lease has expired.
+	// longer matches, has the wrong operation, or has expired.
 	ErrUploadLeaseLost = errors.New("upload lease lost")
 	// ErrUploadFinishing reports a durable finishing state already set.
 	ErrUploadFinishing = errors.New("upload finishing")
 	// ErrUploadDiverged reports committed chunk/file divergence.
 	ErrUploadDiverged = errors.New("upload state diverged")
+	// ErrUploadExpired reports a lapsed active session.
+	ErrUploadExpired = errors.New("upload expired")
+	// ErrCapabilityTTLTooShort reports a capability that cannot cover the
+	// create-time invariant.
+	ErrCapabilityTTLTooShort = errors.New("capability ttl too short")
+	// ErrUploadChunkAlreadyCommitted reports a primary-key race on a chunk.
+	ErrUploadChunkAlreadyCommitted = errors.New("upload chunk already committed")
 )
 
+// UploadTerminalError reports a terminal session state.
+type UploadTerminalError struct {
+	State UploadState
+}
+
+func (e *UploadTerminalError) Error() string {
+	return "upload terminal: " + string(e.State)
+}
+
+// UploadIncompleteError reports a completion request before all declared bytes
+// were committed.
+type UploadIncompleteError struct {
+	Offset int64
+}
+
+func (e *UploadIncompleteError) Error() string {
+	return fmt.Sprintf("upload incomplete at offset %d", e.Offset)
+}
+
 // ActiveUploadLimitError reports a per-principal or global active-session cap.
-// RetryAfterSeconds is computed from DB time (never pod clocks).
 type ActiveUploadLimitError struct {
 	Scope             string
 	EarliestExpiry    time.Time
@@ -60,41 +88,49 @@ func (e *ActiveUploadLimitError) Error() string {
 
 // UploadSession is one durable upload ledger row.
 type UploadSession struct {
-	UploadID       string          `json:"uploadId"`
-	GrantJTI       *string         `json:"grantJti,omitempty"`
-	Principal      string          `json:"principal"`
-	DeclaredBytes  int64           `json:"declaredBytes"`
-	BytesReceived  int64           `json:"bytesReceived"`
-	State          UploadState     `json:"state"`
-	Metadata       json.RawMessage `json:"-"`
-	FinishingAt    *string         `json:"-"`
-	ResumeAttempts int             `json:"-"`
-	FailureReason  *string         `json:"-"`
-	CreatedAt      string          `json:"createdAt"`
-	UpdatedAt      string          `json:"updatedAt"`
+	UploadID            string      `json:"uploadId"`
+	IdempotencyKey      string      `json:"-"`
+	GrantJTI            *string     `json:"grantJti,omitempty"`
+	Principal           string      `json:"principal"`
+	CapabilityIssuer    string      `json:"-"`
+	CapabilitySubject   string      `json:"-"`
+	DeclaredBytes       int64       `json:"declaredBytes"`
+	BytesReceived       int64       `json:"bytesReceived"`
+	State               UploadState `json:"state"`
+	Filename            string      `json:"filename"`
+	Visibility          Visibility  `json:"visibility"`
+	Kind                MediaKind   `json:"-"`
+	ChunkSize           int64       `json:"chunkSize"`
+	FinishingAt         *string     `json:"-"`
+	ResumeAttempts      int         `json:"-"`
+	FailureReason       *string     `json:"-"`
+	CompletedAssetID    *string     `json:"-"`
+	ExpiresAt           string      `json:"expiresAt"`
+	CapabilityExpiresAt string      `json:"-"`
+	CreatedAt           string      `json:"createdAt"`
+	UpdatedAt           string      `json:"updatedAt"`
+	Lapsed              bool        `json:"-"`
 }
 
-// UploadChunk is one durable committed chunk record. The file lives under
-// MEDIA_TUS_DIR with a claim-token-unique name.
+// UploadChunk is one durable committed chunk record.
 type UploadChunk struct {
-	UploadID  string
-	Offset    int64
-	Length    int64
-	SHA256    string
-	FileName  string
-	CreatedAt string
+	UploadID   string
+	Offset     int64
+	Length     int64
+	SHA256     string
+	FileName   string
+	ClaimToken string
+	CreatedAt  string
 }
 
-var uploadSessionColumns = `upload_id, grant_jti, principal, declared_bytes,
-	bytes_received, state, metadata::text,
-	` + tsNullCol("finishing_at") + `, resume_attempts, failure_reason,
-	` + tsCol("created_at") + `, ` + tsCol("updated_at")
+var uploadSessionColumns = `upload_id, idempotency_key, grant_jti, principal,
+	capability_issuer, capability_subject, declared_bytes, bytes_received, state,
+	filename, visibility, kind, chunk_size, ` + tsNullCol("finishing_at") + `,
+	resume_attempts, failure_reason, completed_asset_id, ` + tsCol("expires_at") + `,
+	` + tsCol("capability_expires_at") + `, ` + tsCol("created_at") + `, ` + tsCol("updated_at") +
+	`, (state = 'active' AND expires_at <= clock_timestamp())`
 
 const uploadTimestampLayout = "2006-01-02T15:04:05.000Z"
-
-func formatUploadTimestamp(value time.Time) string {
-	return value.UTC().Format(uploadTimestampLayout)
-}
 
 // ParseUploadTimestamp parses the media store's UTC millisecond timestamp.
 func ParseUploadTimestamp(value string) (time.Time, error) {
@@ -105,31 +141,23 @@ func ParseUploadTimestamp(value string) (time.Time, error) {
 	return parsed.UTC(), nil
 }
 
-func (session *UploadSession) CreatedTime() (time.Time, error) {
-	return ParseUploadTimestamp(session.CreatedAt)
-}
-
-func (session *UploadSession) ExpiresAt(expiration time.Duration) (time.Time, error) {
-	created, err := session.CreatedTime()
-	if err != nil {
-		return time.Time{}, err
-	}
-	return created.Add(expiration), nil
-}
-
 func scanUploadSession(row rowScanner) (*UploadSession, error) {
 	var (
-		session       UploadSession
-		grantJTI      sql.NullString
-		state         string
-		metadata      string
-		finishingAt   sql.NullString
-		failureReason sql.NullString
+		session          UploadSession
+		grantJTI         sql.NullString
+		state            string
+		kind             string
+		finishingAt      sql.NullString
+		failureReason    sql.NullString
+		completedAssetID sql.NullString
 	)
 	if err := row.Scan(
-		&session.UploadID, &grantJTI, &session.Principal, &session.DeclaredBytes,
-		&session.BytesReceived, &state, &metadata, &finishingAt,
-		&session.ResumeAttempts, &failureReason, &session.CreatedAt, &session.UpdatedAt,
+		&session.UploadID, &session.IdempotencyKey, &grantJTI, &session.Principal,
+		&session.CapabilityIssuer, &session.CapabilitySubject, &session.DeclaredBytes,
+		&session.BytesReceived, &state, &session.Filename, &session.Visibility, &kind,
+		&session.ChunkSize, &finishingAt, &session.ResumeAttempts, &failureReason,
+		&completedAssetID, &session.ExpiresAt, &session.CapabilityExpiresAt,
+		&session.CreatedAt, &session.UpdatedAt, &session.Lapsed,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -138,28 +166,35 @@ func scanUploadSession(row rowScanner) (*UploadSession, error) {
 	}
 	session.GrantJTI = stringPtrFromNull(grantJTI)
 	session.State = UploadState(state)
-	session.Metadata = json.RawMessage(metadata)
-	if len(session.Metadata) == 0 {
-		session.Metadata = json.RawMessage(`{}`)
-	}
+	session.Kind = MediaKind(kind)
 	session.FinishingAt = stringPtrFromNull(finishingAt)
 	session.FailureReason = stringPtrFromNull(failureReason)
+	session.CompletedAssetID = stringPtrFromNull(completedAssetID)
 	return &session, nil
 }
 
-// UploadAdmissionRequest is an atomic create-time session admission. Now is
-// retained for source compatibility only; admission uses PostgreSQL time.
+// UploadAdmissionRequest is one atomic create-time session admission. The
+// binding tuple is compared on idempotency-key conflicts; admission uses
+// PostgreSQL time only.
 type UploadAdmissionRequest struct {
 	UploadID             string
+	IdempotencyKey       string
 	GrantJTI             *string
 	Principal            string
+	CapabilityIssuer     string
+	CapabilitySubject    string
 	DeclaredBytes        int64
+	Filename             string
+	Visibility           Visibility
+	Kind                 MediaKind
+	ChunkSize            int64
+	SessionTTL           time.Duration
+	FinishMaxDuration    time.Duration
+	CapabilityExpiresAt  time.Time
 	MaxPrincipalSessions int
 	MaxTotalSessions     int
 	MaxTotalBytes        int64
 	CheckQuota           bool
-	Expiration           time.Duration
-	Now                  time.Time
 }
 
 func retryAfterFromDBSeconds(seconds float64) int {
@@ -193,16 +228,40 @@ func activeLimitError(
 	}
 }
 
-// AdmitUploadSession atomically checks duplicate jti, profile/global active
-// caps, and optional quota reservation before inserting an active session.
-// Admission ordering uses global -> subject advisory xact locks so concurrent
-// replicas cannot oversubscribe caps or quota.
-func (s *Store) AdmitUploadSession(ctx context.Context, request UploadAdmissionRequest) (*UploadSession, error) {
-	if request.Expiration <= 0 {
-		return nil, errors.New("upload admission expiration must be positive")
+func uploadBindingEqual(existing *UploadSession, request UploadAdmissionRequest) bool {
+	return existing.Principal == request.Principal &&
+		existing.CapabilityIssuer == request.CapabilityIssuer &&
+		existing.CapabilitySubject == request.CapabilitySubject &&
+		existing.IdempotencyKey == request.IdempotencyKey &&
+		existing.DeclaredBytes == request.DeclaredBytes &&
+		existing.Visibility == request.Visibility &&
+		existing.Kind == request.Kind &&
+		existing.Filename == request.Filename
+}
+
+// AdmitUploadSession atomically creates or returns an idempotently bound
+// session. Admission caps count only live active/finishing sessions and are
+// evaluated under the global -> subject admission advisory locks.
+func (s *Store) AdmitUploadSession(
+	ctx context.Context,
+	request UploadAdmissionRequest,
+) (*UploadSession, bool, error) {
+	if request.SessionTTL <= 0 {
+		return nil, false, errors.New("upload session ttl must be positive")
 	}
-	expirationSeconds := request.Expiration.Seconds()
-	var admitted *UploadSession
+	if request.FinishMaxDuration <= 0 {
+		return nil, false, errors.New("upload finish max duration must be positive")
+	}
+	if request.DeclaredBytes <= 0 || request.ChunkSize <= 0 {
+		return nil, false, errors.New("upload declared bytes and chunk size must be positive")
+	}
+	if request.IdempotencyKey == "" || request.Principal == "" ||
+		request.CapabilityIssuer == "" || request.CapabilitySubject == "" ||
+		request.Filename == "" {
+		return nil, false, errors.New("upload binding fields are required")
+	}
+	var session *UploadSession
+	created := false
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`,
 			UploadAdmissionLockKey("global")); err != nil {
@@ -212,30 +271,44 @@ func (s *Store) AdmitUploadSession(ctx context.Context, request UploadAdmissionR
 			UploadAdmissionLockKey("subject:"+request.Principal)); err != nil {
 			return err
 		}
-		if request.GrantJTI != nil {
-			var exists int
-			err := tx.QueryRowContext(ctx,
-				"SELECT 1 FROM upload_sessions WHERE grant_jti = $1", *request.GrantJTI,
-			).Scan(&exists)
-			if err == nil {
-				return ErrUploadGrantReused
+		existing, err := scanUploadSession(tx.QueryRowContext(ctx,
+			`SELECT `+uploadSessionColumns+` FROM upload_sessions
+			 WHERE idempotency_key = $1 FOR UPDATE`, request.IdempotencyKey,
+		))
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			if !uploadBindingEqual(existing, request) {
+				return ErrUploadClaimMismatch
 			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
+			session = existing
+			return nil
+		}
+		var tooShort bool
+		if err := tx.QueryRowContext(ctx,
+			`SELECT $1::timestamptz < clock_timestamp()
+			   + make_interval(secs => $2)
+			   + make_interval(secs => $3)
+			   + interval '5 minutes'`,
+			request.CapabilityExpiresAt, request.SessionTTL.Seconds(),
+			request.FinishMaxDuration.Seconds(),
+		).Scan(&tooShort); err != nil {
+			return err
+		}
+		if tooShort {
+			return ErrCapabilityTTLTooShort
 		}
 
+		liveWhere := `(state = 'finishing' OR (state = 'active' AND expires_at > clock_timestamp()))`
 		var principalCount int
 		var principalRemaining float64
 		if err := tx.QueryRowContext(ctx,
 			`SELECT COUNT(*),
-			        COALESCE(EXTRACT(EPOCH FROM (
-			          MIN(created_at) + make_interval(secs => $2) - now()
-			        )), 0)
+			        COALESCE(EXTRACT(EPOCH FROM (MIN(expires_at) - clock_timestamp())), 0)
 			 FROM upload_sessions
-			 WHERE state = 'active' AND principal = $1
-			   AND created_at > now() - make_interval(secs => $2)`,
-			request.Principal, expirationSeconds,
+			 WHERE `+liveWhere+` AND principal = $1`,
+			request.Principal,
 		).Scan(&principalCount, &principalRemaining); err != nil {
 			return err
 		}
@@ -248,13 +321,8 @@ func (s *Store) AdmitUploadSession(ctx context.Context, request UploadAdmissionR
 		var totalRemaining float64
 		if err := tx.QueryRowContext(ctx,
 			`SELECT COUNT(*),
-			        COALESCE(EXTRACT(EPOCH FROM (
-			          MIN(created_at) + make_interval(secs => $1) - now()
-			        )), 0)
-			 FROM upload_sessions
-			 WHERE state = 'active'
-			   AND created_at > now() - make_interval(secs => $1)`,
-			expirationSeconds,
+			        COALESCE(EXTRACT(EPOCH FROM (MIN(expires_at) - clock_timestamp())), 0)
+			 FROM upload_sessions WHERE `+liveWhere,
 		).Scan(&totalCount, &totalRemaining); err != nil {
 			return err
 		}
@@ -271,10 +339,7 @@ func (s *Store) AdmitUploadSession(ctx context.Context, request UploadAdmissionR
 			var reserved int64
 			if err := tx.QueryRowContext(ctx,
 				`SELECT COALESCE(SUM(declared_bytes), 0)
-				 FROM upload_sessions
-				 WHERE state = 'active'
-				   AND created_at > now() - make_interval(secs => $1)`,
-				expirationSeconds,
+				 FROM upload_sessions WHERE `+liveWhere,
 			).Scan(&reserved); err != nil {
 				return err
 			}
@@ -283,26 +348,32 @@ func (s *Store) AdmitUploadSession(ctx context.Context, request UploadAdmissionR
 			}
 		}
 
+		kind := string(request.Kind)
 		row, err := scanUploadSession(tx.QueryRowContext(ctx,
 			`INSERT INTO upload_sessions
-			   (upload_id, grant_jti, principal, declared_bytes, bytes_received, state)
-			 VALUES ($1, $2, $3, $4, 0, 'active')
+			   (upload_id, idempotency_key, grant_jti, principal,
+			    capability_issuer, capability_subject, declared_bytes,
+			    bytes_received, state, filename, visibility, kind, chunk_size,
+			    expires_at, capability_expires_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'active', $8, $9, $10, $11,
+			         LEAST(clock_timestamp() + make_interval(secs => $12), $13), $13)
 			 RETURNING `+uploadSessionColumns,
-			request.UploadID, nullableStringArg(request.GrantJTI), request.Principal,
-			request.DeclaredBytes,
+			request.UploadID, request.IdempotencyKey, nullableStringArg(request.GrantJTI),
+			request.Principal, request.CapabilityIssuer, request.CapabilitySubject,
+			request.DeclaredBytes, request.Filename, request.Visibility, kind,
+			request.ChunkSize, request.SessionTTL.Seconds(), request.CapabilityExpiresAt,
 		))
 		if err != nil {
-			var activeErr *ActiveUploadLimitError
-			if !errors.As(err, &activeErr) &&
-				(stringsContainsUnique(err)) {
-				return ErrUploadGrantReused
+			if stringsContainsUnique(err) {
+				return ErrUploadClaimMismatch
 			}
 			return err
 		}
-		admitted = row
+		session = row
+		created = true
 		return nil
 	})
-	return admitted, err
+	return session, created, err
 }
 
 func stringsContainsUnique(err error) bool {
@@ -352,13 +423,6 @@ func nullableStringArg(value *string) any {
 	return *value
 }
 
-// GetUploadSessionByJTI returns the session bound to a capability jti or nil.
-func (s *Store) GetUploadSessionByJTI(ctx context.Context, jti string) (*UploadSession, error) {
-	return scanUploadSession(s.db.QueryRowContext(ctx,
-		"SELECT "+uploadSessionColumns+" FROM upload_sessions WHERE grant_jti = $1", jti,
-	))
-}
-
 // GetUploadSession returns one session by upload id or nil.
 func (s *Store) GetUploadSession(ctx context.Context, uploadID string) (*UploadSession, error) {
 	return scanUploadSession(s.db.QueryRowContext(ctx,
@@ -366,23 +430,25 @@ func (s *Store) GetUploadSession(ctx context.Context, uploadID string) (*UploadS
 	))
 }
 
-// UpdateUploadMetadata stores tus metadata JSON on the session row.
-func (s *Store) UpdateUploadMetadata(ctx context.Context, uploadID string, metadata []byte) error {
-	if len(metadata) == 0 {
-		metadata = []byte(`{}`)
+// GetUploadSessionWithDBTime returns the session plus PostgreSQL clock_timestamp
+// so binding/TTL prechecks do not depend on pod clocks.
+func (s *Store) GetUploadSessionWithDBTime(ctx context.Context, uploadID string) (*UploadSession, time.Time, error) {
+	session, err := s.GetUploadSession(ctx, uploadID)
+	if err != nil {
+		return nil, time.Time{}, err
 	}
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE upload_sessions SET metadata = $2::jsonb, updated_at = now()
-		 WHERE upload_id = $1`, uploadID, string(metadata),
-	)
-	return err
+	now, err := s.Now(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return session, now, nil
 }
 
-// ListActiveUploadSessions returns every active row ordered by creation time.
-func (s *Store) ListActiveUploadSessions(ctx context.Context) ([]UploadSession, error) {
+// ListLiveUploadSessions returns active/finishing rows ordered by creation.
+func (s *Store) ListLiveUploadSessions(ctx context.Context) ([]UploadSession, error) {
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT "+uploadSessionColumns+` FROM upload_sessions
-		 WHERE state = 'active' ORDER BY created_at ASC, upload_id ASC`,
+		 WHERE state IN ('active','finishing') ORDER BY created_at ASC, upload_id ASC`,
 	)
 	if err != nil {
 		return nil, err
@@ -399,117 +465,53 @@ func (s *Store) ListActiveUploadSessions(ctx context.Context) ([]UploadSession, 
 	return items, rows.Err()
 }
 
-// TransitionActiveUploadSession is the single CAS transition for an active
-// session. Terminal rows are never overwritten. Expiry/update time is DB time.
-func (s *Store) TransitionActiveUploadSession(
-	ctx context.Context,
-	uploadID string,
-	to UploadState,
-	_ time.Time,
-) (bool, error) {
-	if !to.Terminal() {
-		return false, fmt.Errorf("invalid terminal upload state %q", to)
-	}
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE upload_sessions
-		 SET state = $1, updated_at = now()
-		 WHERE upload_id = $2 AND state = 'active'`,
-		string(to), uploadID,
+// ExpireLapsedUploadSessions transitions active rows whose immutable expires_at
+// has passed and that have no live append lease. The query is fenced by DB
+// time; callers may repeat it.
+func (s *Store) ExpireLapsedUploadSessions(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`UPDATE upload_sessions s
+		 SET state = 'expired', updated_at = clock_timestamp()
+		 WHERE s.state = 'active' AND s.expires_at <= clock_timestamp()
+		   AND NOT EXISTS (
+		     SELECT 1 FROM upload_leases l
+		     WHERE l.upload_id = s.upload_id AND l.operation = 'append'
+		       AND l.lease_expires_at > clock_timestamp()
+		   )
+		 RETURNING s.upload_id`,
 	)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	changed, err := result.RowsAffected()
-	return changed > 0, err
+	defer func() { _ = rows.Close() }()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
-// TransitionActiveUploadSessionWithLease CASes a terminal transition only
-// while the supplied upload lease token is still current and unexpired.
-func (s *Store) TransitionActiveUploadSessionWithLease(
-	ctx context.Context,
-	uploadID, claimToken string,
-	to UploadState,
-	reason string,
-) (bool, error) {
-	if !to.Terminal() {
-		return false, fmt.Errorf("invalid terminal upload state %q", to)
-	}
-	var changed bool
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		var token string
-		var expired bool
-		err := tx.QueryRowContext(ctx,
-			`SELECT claim_token, lease_expires_at <= now()
-			 FROM upload_leases WHERE upload_id = $1 FOR UPDATE`, uploadID,
-		).Scan(&token, &expired)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrUploadLeaseLost
-		}
-		if err != nil {
-			return err
-		}
-		if token != claimToken || expired {
-			return ErrUploadLeaseLost
-		}
-		result, err := tx.ExecContext(ctx,
-			`UPDATE upload_sessions
-			 SET state = $1, failure_reason = NULLIF($2, ''), finishing_at = NULL, updated_at = now()
-			 WHERE upload_id = $3 AND state = 'active'`,
-			string(to), reason, uploadID,
-		)
-		if err != nil {
-			return err
-		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		changed = affected > 0
-		return nil
-	})
-	return changed, err
-}
-
-// AddUploadBytesReceived adds a delivered-byte increment. Accounting updates
-// are allowed on terminal rows for crash/response timing; state is untouched.
-func (s *Store) AddUploadBytesReceived(ctx context.Context, uploadID string, delta int64, _ time.Time) error {
-	if delta <= 0 {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE upload_sessions
-		 SET bytes_received = bytes_received + $1, updated_at = now()
-		 WHERE upload_id = $2`,
-		delta, uploadID,
-	)
-	return err
-}
-
-// ReconcileActiveServiceSessions fails leftover active internal sessions at
-// startup because no internal request survives a restart.
-func (s *Store) ReconcileActiveServiceSessions(ctx context.Context, principal string, _ time.Time) (int64, error) {
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE upload_sessions
-		 SET state = 'failed', updated_at = now()
-		 WHERE state = 'active' AND principal = $1`,
-		principal,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
-// CleanupTerminalUploadSessions deletes terminal rows only when DB time is
-// strictly past updated_at + requiredRetention. Active rows are never touched.
+// CleanupTerminalUploadSessions deletes terminal rows only after both the
+// terminal retention and capability expiry + 1 h have elapsed.
 func (s *Store) CleanupTerminalUploadSessions(
 	ctx context.Context,
 	requiredRetention time.Duration,
-	_ time.Time,
 ) (int64, error) {
+	if requiredRetention <= 0 {
+		requiredRetention = 24 * time.Hour
+	}
 	result, err := s.db.ExecContext(ctx,
 		`DELETE FROM upload_sessions
-		 WHERE state != 'active' AND updated_at < now() - make_interval(secs => $1)`,
+		 WHERE state IN ('completed','failed','aborted','expired')
+		   AND updated_at <= clock_timestamp() - make_interval(secs => $1)
+		   AND capability_expires_at <= clock_timestamp() - interval '1 hour'
+		   AND NOT EXISTS (
+		     SELECT 1 FROM upload_chunks c WHERE c.upload_id = upload_sessions.upload_id
+		   )`,
 		requiredRetention.Seconds(),
 	)
 	if err != nil {
@@ -518,210 +520,42 @@ func (s *Store) CleanupTerminalUploadSessions(
 	return result.RowsAffected()
 }
 
-// BackdateUploadSessionCreated moves a session's creation timestamp for
-// expiry tests. Request handlers never call it.
-func (s *Store) BackdateUploadSessionCreated(ctx context.Context, uploadID string, at time.Time) error {
-	_, err := s.db.ExecContext(ctx,
-		"UPDATE upload_sessions SET created_at = $1 WHERE upload_id = $2",
-		at.UTC(), uploadID,
-	)
-	return err
-}
-
-// UploadSessionExpired evaluates creation-based expiry with DB time.
-func (s *Store) UploadSessionExpired(ctx context.Context, uploadID string, expiration time.Duration) (bool, error) {
-	var expired bool
-	err := s.db.QueryRowContext(ctx,
-		`SELECT created_at + make_interval(secs => $2) <= now()
-		 FROM upload_sessions WHERE upload_id = $1`,
-		uploadID, expiration.Seconds(),
-	).Scan(&expired)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+// ListTerminalUploadSessionsForCleanup returns terminal sessions whose chunk
+// files may be deleted after grace and that hold no lease.
+func (s *Store) ListTerminalUploadSessionsForCleanup(
+	ctx context.Context,
+	grace time.Duration,
+) ([]UploadSession, error) {
+	if grace <= 0 {
+		grace = 10 * time.Minute
 	}
-	return expired, err
-}
-
-// ClaimExpiredUploadLease CAS-rotates an expired or absent lease to the new
-// token and returns the previous holder's backend PID for eviction. It returns
-// evicted=false when the existing lease is still unexpired (another live
-// owner) and ok=false when no expired row existed.
-func (s *Store) ClaimExpiredUploadLease(
-	ctx context.Context,
-	uploadID, owner, newToken string,
-	ttl time.Duration,
-	newBackendPID int32,
-) (previousPID int32, claimed bool, err error) {
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		var oldPID int32
-		var expired bool
-		var token string
-		err := tx.QueryRowContext(ctx,
-			`SELECT holder_backend_pid, lease_expires_at <= now(), claim_token
-			 FROM upload_leases WHERE upload_id = $1 FOR UPDATE`,
-			uploadID,
-		).Scan(&oldPID, &expired, &token)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !expired {
-			return nil
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE upload_leases
-			 SET lock_owner = $2, claim_token = $3,
-			     lease_expires_at = now() + make_interval(secs => $4),
-			     holder_backend_pid = $5, updated_at = now()
-			 WHERE upload_id = $1`,
-			uploadID, owner, newToken, ttl.Seconds(), newBackendPID,
-		); err != nil {
-			return err
-		}
-		previousPID = oldPID
-		claimed = true
-		return nil
-	})
-	return previousPID, claimed, err
-}
-
-// ActivateUploadLease installs a fresh lease after the caller holds the
-// per-upload session advisory lock.
-func (s *Store) ActivateUploadLease(
-	ctx context.Context,
-	uploadID, owner, token string,
-	ttl time.Duration,
-	backendPID int32,
-) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO upload_leases
-		   (upload_id, lock_owner, claim_token, lease_expires_at, holder_backend_pid, updated_at)
-		 VALUES ($1, $2, $3, now() + make_interval(secs => $4), $5, now())
-		 ON CONFLICT (upload_id) DO UPDATE SET
-		   lock_owner = excluded.lock_owner,
-		   claim_token = excluded.claim_token,
-		   lease_expires_at = excluded.lease_expires_at,
-		   holder_backend_pid = excluded.holder_backend_pid,
-		   updated_at = now()`,
-		uploadID, owner, token, ttl.Seconds(), backendPID,
-	)
-	return err
-}
-
-// RenewUploadLease CAS-extends a live lease. Expired or rotated tokens fail.
-func (s *Store) RenewUploadLease(
-	ctx context.Context,
-	uploadID, token string,
-	ttl time.Duration,
-) (bool, error) {
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE upload_leases
-		 SET lease_expires_at = now() + make_interval(secs => $3), updated_at = now()
-		 WHERE upload_id = $1 AND claim_token = $2 AND lease_expires_at > now()`,
-		uploadID, token, ttl.Seconds(),
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+uploadSessionColumns+` FROM upload_sessions s
+		 WHERE s.state IN ('completed','failed','aborted','expired')
+		   AND s.updated_at <= clock_timestamp() - make_interval(secs => $1)
+		   AND NOT EXISTS (SELECT 1 FROM upload_leases l WHERE l.upload_id = s.upload_id)
+		 ORDER BY s.updated_at ASC, s.upload_id ASC`,
+		grace.Seconds(),
 	)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	affected, err := result.RowsAffected()
-	return affected > 0, err
-}
-
-func (s *Store) ReleaseUploadLease(ctx context.Context, uploadID, token string) error {
-	_, err := s.db.ExecContext(ctx,
-		`DELETE FROM upload_leases WHERE upload_id = $1 AND claim_token = $2`,
-		uploadID, token,
-	)
-	return err
-}
-
-// UploadLeaseToken returns the current lease token for diagnostics/tests.
-func (s *Store) UploadLeaseToken(ctx context.Context, uploadID string) (string, bool, error) {
-	var token string
-	var expired bool
-	err := s.db.QueryRowContext(ctx,
-		`SELECT claim_token, lease_expires_at <= now() FROM upload_leases WHERE upload_id = $1`,
-		uploadID,
-	).Scan(&token, &expired)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	return token, expired, nil
-}
-
-// RecordUploadChunk records a verified, fsynced chunk file and advances the
-// session offset in one lease-checked transaction.
-func (s *Store) RecordUploadChunk(
-	ctx context.Context,
-	uploadID, claimToken string,
-	offset, length int64,
-	sha256Hex, fileName string,
-) (int64, error) {
-	if length < 0 || sha256Hex == "" || fileName == "" {
-		return 0, errors.New("invalid chunk record")
-	}
-	var newOffset int64
-	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		var token string
-		var expired bool
-		err := tx.QueryRowContext(ctx,
-			`SELECT claim_token, lease_expires_at <= now()
-			 FROM upload_leases WHERE upload_id = $1 FOR UPDATE`, uploadID,
-		).Scan(&token, &expired)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrUploadLeaseLost
-		}
+	defer func() { _ = rows.Close() }()
+	items := []UploadSession{}
+	for rows.Next() {
+		item, err := scanUploadSession(rows)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if token != claimToken || expired {
-			return ErrUploadLeaseLost
-		}
-		var state string
-		var currentOffset int64
-		var finishing bool
-		if err := tx.QueryRowContext(ctx,
-			`SELECT state, bytes_received, finishing_at IS NOT NULL
-			 FROM upload_sessions WHERE upload_id = $1 FOR UPDATE`, uploadID,
-		).Scan(&state, &currentOffset, &finishing); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrUploadSessionNotActive
-			}
-			return err
-		}
-		if state != string(UploadActive) || finishing {
-			return ErrUploadSessionNotActive
-		}
-		if currentOffset != offset {
-			return fmt.Errorf("offset mismatch: committed %d requested %d", currentOffset, offset)
-		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO upload_chunks (upload_id, offset, length, sha256, file_name)
-			 VALUES ($1, $2, $3, $4, $5)`,
-			uploadID, offset, length, sha256Hex, fileName,
-		); err != nil {
-			return err
-		}
-		newOffset = offset + length
-		_, err = tx.ExecContext(ctx,
-			`UPDATE upload_sessions
-			 SET bytes_received = $2, updated_at = now()
-			 WHERE upload_id = $1`, uploadID, newOffset,
-		)
-		return err
-	})
-	return newOffset, err
+		items = append(items, *item)
+	}
+	return items, rows.Err()
 }
 
 // ListUploadChunks returns committed chunks in offset order.
 func (s *Store) ListUploadChunks(ctx context.Context, uploadID string) ([]UploadChunk, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT upload_id, offset, length, sha256, file_name, `+tsCol("created_at")+`
+		`SELECT upload_id, offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
 		 FROM upload_chunks WHERE upload_id = $1 ORDER BY offset ASC`, uploadID,
 	)
 	if err != nil {
@@ -732,7 +566,7 @@ func (s *Store) ListUploadChunks(ctx context.Context, uploadID string) ([]Upload
 	for rows.Next() {
 		var item UploadChunk
 		if err := rows.Scan(&item.UploadID, &item.Offset, &item.Length,
-			&item.SHA256, &item.FileName, &item.CreatedAt); err != nil {
+			&item.SHA256, &item.FileName, &item.ClaimToken, &item.CreatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -740,140 +574,93 @@ func (s *Store) ListUploadChunks(ctx context.Context, uploadID string) ([]Upload
 	return items, rows.Err()
 }
 
-// BeginUploadFinishing durably suppresses a second concurrent finish under the
-// session row lock and validates the upload lease token.
-func (s *Store) BeginUploadFinishing(ctx context.Context, uploadID, claimToken string) (bool, error) {
-	var started bool
+// GetUploadChunk returns the committed chunk at an exact offset or nil.
+func (s *Store) GetUploadChunk(ctx context.Context, uploadID string, offset int64) (*UploadChunk, error) {
+	var item UploadChunk
+	err := s.db.QueryRowContext(ctx,
+		`SELECT upload_id, offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
+		 FROM upload_chunks WHERE upload_id = $1 AND offset = $2`, uploadID, offset,
+	).Scan(&item.UploadID, &item.Offset, &item.Length, &item.SHA256,
+		&item.FileName, &item.ClaimToken, &item.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+// ListUploadChunkFileNames returns every committed chunk path for GC
+// protection and terminal cleanup.
+func (s *Store) ListUploadChunkFileNames(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT file_name FROM upload_chunks ORDER BY file_name`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out = append(out, name)
+	}
+	return out, rows.Err()
+}
+
+// ClearUploadChunksUnderLease deletes committed chunk rows for a terminal
+// session while holding no live finishing lease. It is used only for confirmed
+// abort cleanup or leader cleanup after grace.
+func (s *Store) ClearUploadChunksUnderLease(ctx context.Context, uploadID string) ([]UploadChunk, error) {
+	var removed []UploadChunk
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		var token string
-		var expired bool
+		var state string
 		err := tx.QueryRowContext(ctx,
-			`SELECT claim_token, lease_expires_at <= now()
-			 FROM upload_leases WHERE upload_id = $1 FOR UPDATE`, uploadID,
-		).Scan(&token, &expired)
+			`SELECT state FROM upload_sessions WHERE upload_id = $1 FOR UPDATE`, uploadID,
+		).Scan(&state)
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrUploadLeaseLost
+			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if token != claimToken || expired {
-			return ErrUploadLeaseLost
-		}
-		var state string
-		var finishing sql.NullString
-		if err := tx.QueryRowContext(ctx,
-			`SELECT state, finishing_at::text FROM upload_sessions
-			 WHERE upload_id = $1 FOR UPDATE`, uploadID,
-		).Scan(&state, &finishing); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrUploadSessionNotActive
-			}
-			return err
-		}
-		if state != string(UploadActive) {
+		if UploadState(state) == UploadFinishing || UploadState(state) == UploadActive {
 			return ErrUploadSessionNotActive
 		}
-		if finishing.Valid {
-			return ErrUploadFinishing
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE upload_sessions SET finishing_at = now(), updated_at = now()
-			 WHERE upload_id = $1`, uploadID); err != nil {
-			return err
-		}
-		started = true
-		return nil
-	})
-	return started, err
-}
-
-// RecordUploadDivergence increments resume attempts and durably fails the
-// upload once attempts reach maxAttempts or age reaches ttl (24 h). Decisions
-// use PostgreSQL time.
-func (s *Store) RecordUploadDivergence(
-	ctx context.Context,
-	uploadID, reason string,
-	maxAttempts int,
-	ttl time.Duration,
-) (terminal bool, attempts int, err error) {
-	if maxAttempts < 1 {
-		maxAttempts = 3
-	}
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE upload_sessions
-			 SET resume_attempts = resume_attempts + 1,
-			     failure_reason = $2,
-			     updated_at = now()
-			 WHERE upload_id = $1 AND state = 'active'`,
-			uploadID, reason,
-		); err != nil {
-			return err
-		}
-		var currentAttempts int
-		var tooOld bool
-		var state string
+		var leaseCount int
 		if err := tx.QueryRowContext(ctx,
-			`SELECT state, resume_attempts,
-			        created_at + make_interval(secs => $2) <= now()
-			 FROM upload_sessions WHERE upload_id = $1 FOR UPDATE`,
-			uploadID, ttl.Seconds(),
-		).Scan(&state, &currentAttempts, &tooOld); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrUploadSessionNotActive
+			`SELECT COUNT(*) FROM upload_leases WHERE upload_id = $1`, uploadID,
+		).Scan(&leaseCount); err != nil {
+			return err
+		}
+		if leaseCount > 0 {
+			return ErrUploadLeaseLost
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT upload_id, offset, length, sha256, file_name, claim_token, `+tsCol("created_at")+`
+			 FROM upload_chunks WHERE upload_id = $1 ORDER BY offset`, uploadID,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var item UploadChunk
+			if err := rows.Scan(&item.UploadID, &item.Offset, &item.Length,
+				&item.SHA256, &item.FileName, &item.ClaimToken, &item.CreatedAt); err != nil {
+				_ = rows.Close()
+				return err
 			}
+			removed = append(removed, item)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
 			return err
 		}
-		attempts = currentAttempts
-		if state != string(UploadActive) {
-			return nil
-		}
-		if currentAttempts >= maxAttempts || tooOld {
-			terminal = true
-			_, err := tx.ExecContext(ctx,
-				`UPDATE upload_sessions
-				 SET state = 'failed', failure_reason = $2, finishing_at = NULL, updated_at = now()
-				 WHERE upload_id = $1`, uploadID, reason,
-			)
-			return err
-		}
-		return nil
+		_ = rows.Close()
+		_, err = tx.ExecContext(ctx, `DELETE FROM upload_chunks WHERE upload_id = $1`, uploadID)
+		return err
 	})
-	return terminal, attempts, err
-}
-
-// FailUploadSessionWithReason marks an active upload failed with a stored reason.
-func (s *Store) FailUploadSessionWithReason(ctx context.Context, uploadID, reason string) (bool, error) {
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE upload_sessions
-		 SET state = 'failed', failure_reason = NULLIF($2, ''), finishing_at = NULL, updated_at = now()
-		 WHERE upload_id = $1 AND state = 'active'`, uploadID, reason,
-	)
-	if err != nil {
-		return false, err
-	}
-	affected, err := result.RowsAffected()
-	return affected > 0, err
-}
-
-// ExpireActiveUploadSession CASes an active session to expired only when DB
-// time is at or past its creation-based expiry.
-func (s *Store) ExpireActiveUploadSession(
-	ctx context.Context,
-	uploadID string,
-	expiration time.Duration,
-) (bool, error) {
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE upload_sessions
-		 SET state = 'expired', updated_at = now()
-		 WHERE upload_id = $1 AND state = 'active'
-		   AND created_at + make_interval(secs => $2) <= now()`,
-		uploadID, expiration.Seconds(),
-	)
-	if err != nil {
-		return false, err
-	}
-	affected, err := result.RowsAffected()
-	return affected > 0, err
+	return removed, err
 }

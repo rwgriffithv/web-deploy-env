@@ -25,8 +25,14 @@ func TestDefaults(t *testing.T) {
 	if cfg.DataDir != filepath.Join(wd, "data", "media", "data") {
 		t.Fatalf("data dir = %q", cfg.DataDir)
 	}
-	if cfg.TmpDir != filepath.Join(wd, "data", "media", "tmp") || cfg.TusDir != filepath.Join(wd, "data", "media", "tmp", "tus") {
-		t.Fatalf("tmp/tus = %q %q", cfg.TmpDir, cfg.TusDir)
+	if cfg.TmpDir != filepath.Join(wd, "data", "media", "tmp") {
+		t.Fatalf("tmp = %q", cfg.TmpDir)
+	}
+	if cfg.UploadChunkBytes != 8*1024*1024 || cfg.UploadStallTimeout != 30*time.Second ||
+		cfg.UploadRequestMaxDuration != 5*time.Minute || cfg.UploadFinishMaxDuration != 30*time.Minute ||
+		cfg.UploadLeaseTTL != 60*time.Second || cfg.UploadSessionTTL != 24*time.Hour ||
+		cfg.UploadTerminalRetention != 24*time.Hour {
+		t.Fatalf("upload defaults = %+v", cfg)
 	}
 	if cfg.Host != "0.0.0.0" || cfg.Port != 8081 || cfg.LogLevel != "info" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
@@ -50,22 +56,26 @@ func TestDatabaseURLRequired(t *testing.T) {
 
 func TestExplicitValues(t *testing.T) {
 	cfg, err := Load(getenv(map[string]string{
-		"DATABASE_URL":         "postgres://u:p@db:5432/media",
-		"MEDIA_DATA_DIR":       "/data/media/data",
-		"MEDIA_TMP_DIR":        "/data/media/tmp",
-		"MEDIA_TUS_DIR":        "/data/tus",
-		"MEDIA_HOST":           "127.0.0.1",
-		"MEDIA_PORT":           "9091",
-		"LOG_LEVEL":            " DEBUG ",
-		"MEDIA_VARIANTS":       "small:100,large:1000",
-		"MEDIA_POSTER_WIDTH":   "960",
-		"MEDIA_POSTER_SEEK_MS": "500",
+		"DATABASE_URL":               "postgres://u:p@db:5432/media",
+		"MEDIA_DATA_DIR":             "/data/media/data",
+		"MEDIA_TMP_DIR":              "/data/media/tmp",
+		"MEDIA_UPLOAD_CHUNK_BYTES":   "1048576",
+		"MEDIA_UPLOAD_STALL_TIMEOUT": "45s",
+		"MEDIA_HOST":                 "127.0.0.1",
+		"MEDIA_PORT":                 "9091",
+		"LOG_LEVEL":                  " DEBUG ",
+		"MEDIA_VARIANTS":             "small:100,large:1000",
+		"MEDIA_POSTER_WIDTH":         "960",
+		"MEDIA_POSTER_SEEK_MS":       "500",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.DataDir != "/data/media/data" || cfg.TusDir != "/data/tus" {
+	if cfg.DataDir != "/data/media/data" || cfg.TmpDir != "/data/media/tmp" {
 		t.Fatalf("paths = %+v", cfg)
+	}
+	if cfg.UploadChunkBytes != 1048576 || cfg.UploadStallTimeout != 45*time.Second {
+		t.Fatalf("upload config = %+v", cfg)
 	}
 	if cfg.Host != "127.0.0.1" || cfg.Port != 9091 || cfg.LogLevel != "debug" {
 		t.Fatalf("host/port/log = %+v", cfg)
@@ -87,6 +97,7 @@ func TestInvalidValues(t *testing.T) {
 		{"MEDIA_VARIANTS": "poster:100"},
 		{"MEDIA_POSTER_WIDTH": "0"},
 		{"DATABASE_MAX_OPEN_CONNS": "0"},
+		{"DATABASE_LOCK_MAX_CONNS": "7"},
 	}
 	for _, overrides := range cases {
 		env := baseMediaEnv()

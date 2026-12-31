@@ -1,6 +1,7 @@
 # Media service image. The builder is the shared development base (Go
-# toolchain + libvips headers); the runtime is the common Go service base plus
-# the libvips shared library. Neither deployment base carries dev tooling.
+# toolchain copied from web-deploy-go-toolchain + libvips headers); the runtime
+# is the common Go service base plus the libvips shared library. Neither
+# deployment base carries dev tooling.
 #
 # Build context: web-deploy-env/ (media-server and go-authkit live under services/).
 # Compose tags the built service as

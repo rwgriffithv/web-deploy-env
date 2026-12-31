@@ -202,12 +202,12 @@ func insertMessageRow(ctx context.Context, tx *sql.Tx, message Message) error {
 		  sender_display_name, content_protection, content_envelope,
 		  notification_path, request_hash, idempotency_key, created_at,
 		  group_id, thread_id, reply_to_message_id, recipient_limit)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 		message.ID, message.SourceApp, message.SenderPrincipal,
 		nullString(message.SenderAuthSub), message.SenderKind,
 		nullString(message.SenderDisplayName), message.ContentProtection,
 		message.ContentEnvelope, nullString(message.NotificationPath),
-		message.RequestHash, message.IdempotencyKey, message.CreatedAt,
+		message.RequestHash, message.IdempotencyKey, unixTimestamp(message.CreatedAt),
 		nullString(message.GroupID), nullString(message.ThreadID),
 		nullString(message.ReplyToMessageID), message.RecipientLimit,
 	)
@@ -219,28 +219,28 @@ func insertThreadRow(ctx context.Context, tx *sql.Tx, thread Thread) error {
 		`INSERT INTO threads
 		 (id, source_app, group_id, label, root_message_id,
 		  created_by_auth_sub, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		thread.ID, thread.SourceApp, nullString(thread.GroupID),
 		nullString(thread.Label), thread.RootMessageID,
-		thread.CreatedByAuthSub, thread.CreatedAt, thread.UpdatedAt,
+		thread.CreatedByAuthSub, unixTimestamp(thread.CreatedAt), unixTimestamp(thread.UpdatedAt),
 	)
 	return err
 }
 
 func insertThreadMember(ctx context.Context, tx *sql.Tx, threadID, authSub, actor string, now int64, ignore bool) error {
 	query := `INSERT INTO thread_members (thread_id, auth_sub, added_at, added_by_auth_sub)
-		VALUES (?, ?, ?, ?)`
+		VALUES ($1, $2, $3, $4)`
 	if ignore {
 		query += ` ON CONFLICT(thread_id, auth_sub) DO NOTHING`
 	}
-	_, err := tx.ExecContext(ctx, query, threadID, authSub, now, actor)
+	_, err := tx.ExecContext(ctx, query, threadID, authSub, unixTimestamp(now), actor)
 	return err
 }
 
 func existingConversationResult(ctx context.Context, q queryer, sourceApp, principal, key, hash string, now int64) (*ConversationResult, error) {
 	message, err := scanMessage(q.QueryRowContext(ctx,
 		`SELECT `+messageColumns+` FROM messages
-		 WHERE source_app = ? AND sender_principal = ? AND idempotency_key = ?`,
+		 WHERE source_app = $1 AND sender_principal = $2 AND idempotency_key = $3`,
 		sourceApp, principal, key,
 	))
 	if err != nil {
@@ -255,9 +255,9 @@ func existingConversationResult(ctx context.Context, q queryer, sourceApp, princ
 	var tombstoneHash string
 	err = q.QueryRowContext(ctx,
 		`SELECT request_hash FROM idempotency_tombstones
-		 WHERE source_app = ? AND sender_principal = ? AND idempotency_key = ?
-		   AND expires_at > ?`,
-		sourceApp, principal, key, now,
+		 WHERE source_app = $1 AND sender_principal = $2 AND idempotency_key = $3
+		   AND expires_at > $4`,
+		sourceApp, principal, key, unixTimestamp(now),
 	).Scan(&tombstoneHash)
 	if err == nil {
 		if tombstoneHash != hash {
@@ -310,23 +310,23 @@ func groupSnapshotCount(ctx context.Context, q queryer, groupID string, version 
 	var count int
 	err := q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM group_memberships
-		 WHERE group_id = ? AND auth_sub <> ?
-		   AND added_version <= ?
-		   AND (removed_version IS NULL OR removed_version > ?)`,
+		 WHERE group_id = $1 AND auth_sub <> $2
+		   AND added_version <= $3
+		   AND (removed_version IS NULL OR removed_version > $4)`,
 		groupID, sender, version, version,
 	).Scan(&count)
 	return count, err
 }
 
 func groupActiveMember(ctx context.Context, q queryer, groupID, authSub string) (bool, error) {
-	var exists int
+	var exists bool
 	err := q.QueryRowContext(ctx,
 		`SELECT EXISTS (
 			SELECT 1 FROM group_memberships
-			WHERE group_id = ? AND auth_sub = ? AND removed_version IS NULL
+			WHERE group_id = $1 AND auth_sub = $2 AND removed_version IS NULL
 		)`, groupID, authSub,
 	).Scan(&exists)
-	return exists == 1, err
+	return exists, err
 }
 
 func checkFanoutAdmission(ctx context.Context, tx *sql.Tx, principal string, target int, limits ConversationLimits) error {
@@ -335,7 +335,7 @@ func checkFanoutAdmission(ctx context.Context, tx *sql.Tx, principal string, tar
 		if err := tx.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM fanout_jobs fj
 			 JOIN messages m ON m.id = fj.message_id
-			 WHERE fj.state IN ('pending', 'sending') AND m.sender_principal = ?`,
+			 WHERE fj.state IN ('pending', 'sending') AND m.sender_principal = $1`,
 			principal,
 		).Scan(&count); err != nil {
 			return err
@@ -347,7 +347,7 @@ func checkFanoutAdmission(ctx context.Context, tx *sql.Tx, principal string, tar
 	if limits.FanoutMaxPendingDeliveries > 0 {
 		var remaining int64
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(SUM(MAX(a.target_count - fj.delivered_count, 0)), 0)
+			`SELECT COALESCE(SUM(GREATEST(a.target_count - fj.delivered_count, 0)), 0)
 			 FROM fanout_jobs fj
 			 JOIN audiences a ON a.id = fj.audience_id
 			 WHERE fj.state IN ('pending', 'sending')`,
@@ -388,9 +388,10 @@ func prepareGroupFanout(ctx context.Context, tx *sql.Tx, group *Group,
 		 (id, source_app, client_key, kind, group_id, membership_version,
 		  state, target_count, created_by_auth_sub, created_at,
 		  sealed_at, sent_at, updated_at)
-		 VALUES (?, ?, NULL, 'group', ?, ?, 'sent', ?, ?, ?, ?, ?, ?)`,
+		 VALUES ($1, $2, NULL, 'group', $3, $4, 'sent', $5, $6, $7, $8, $9, $10)`,
 		audienceID, group.SourceApp, group.ID, group.MembershipVersion,
-		target, senderAuthSub, now, now, now, now,
+		target, senderAuthSub, unixTimestamp(now), unixTimestamp(now),
+		unixTimestamp(now), unixTimestamp(now),
 	); err != nil {
 		return nil, err
 	}
@@ -412,8 +413,8 @@ func insertAudienceFanoutJob(ctx context.Context, tx *sql.Tx, messageID, audienc
 		 (message_id, audience_id, cursor_auth_sub, delivered_count,
 		  state, attempts, next_attempt_at, leased_until, claim_token,
 		  last_error, created_at, updated_at, failed_at, completed_at)
-		 VALUES (?, ?, NULL, 0, 'pending', 0, ?, NULL, NULL, NULL, ?, ?, NULL, NULL)`,
-		messageID, audienceID, now, now, now,
+		 VALUES ($1, $2, NULL, 0, 'pending', 0, $3, NULL, NULL, NULL, $4, $5, NULL, NULL)`,
+		messageID, audienceID, unixTimestamp(now), unixTimestamp(now), unixTimestamp(now),
 	)
 	return err
 }

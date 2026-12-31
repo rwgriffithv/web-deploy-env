@@ -249,3 +249,30 @@ func TestVerifyAuthUnavailable(t *testing.T) {
 		t.Fatalf("err = %v, want unavailable", err)
 	}
 }
+
+func TestVerifyUploadExpiredCapability(t *testing.T) {
+	h := authcaptest.New(t)
+	expired := h.Sign("media_upload", map[string]any{
+		"max_bytes": float64(1048576), "visibility": "public",
+	}, func(c *authkitjwt.Claims) {
+		now := time.Now()
+		c.IssuedAt = now.Add(-10 * time.Minute).Unix()
+		c.NotBefore = c.IssuedAt
+		c.ExpiresAt = now.Add(-2 * time.Minute).Unix()
+	})
+	if _, err := h.Verifier.VerifyUpload(context.Background(), expired); err != authcap.ErrExpired {
+		t.Fatalf("expired upload err = %v, want ErrExpired", err)
+	}
+	// Within skew leeway the token is still valid.
+	justExpired := h.Sign("media_upload", map[string]any{
+		"max_bytes": float64(1048576), "visibility": "public",
+	}, func(c *authkitjwt.Claims) {
+		now := time.Now()
+		c.IssuedAt = now.Add(-10 * time.Minute).Unix()
+		c.NotBefore = c.IssuedAt
+		c.ExpiresAt = now.Add(-10 * time.Second).Unix()
+	})
+	if grant, err := h.Verifier.VerifyUpload(context.Background(), justExpired); err != nil || grant == nil {
+		t.Fatalf("within skew = %+v, %v", grant, err)
+	}
+}

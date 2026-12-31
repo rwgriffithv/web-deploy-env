@@ -99,10 +99,10 @@ var purposes = []contract.Purpose{
 	},
 	{
 		Name:                 PurposeUpload,
-		Description:          "Perform one bounded resumable upload.",
+		Description:          "Create and manage one bounded resumable chunk upload session.",
 		Audience:             Audience,
-		DefaultTTLSeconds:    900,
-		MaxTTLSeconds:        3600,
+		DefaultTTLSeconds:    90000,
+		MaxTTLSeconds:        172800,
 		ClaimSchema:          json.RawMessage(uploadSchema),
 		Revocable:            false,
 		RequireIntrospection: false,

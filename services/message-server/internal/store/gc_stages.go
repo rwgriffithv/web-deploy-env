@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 )
 
 func gcStageTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) (GcResult, bool, error)) (GcResult, bool, error) {
@@ -46,9 +47,9 @@ func (s *Store) gcStageExpiredFailedFanout(ctx context.Context, failedCutoff int
 		result := GcResult{}
 		rows, err := tx.QueryContext(ctx,
 			`SELECT message_id FROM fanout_jobs
-			 WHERE state = 'failed' AND failed_at IS NOT NULL AND failed_at < ?
-			 ORDER BY message_id ASC LIMIT ?`,
-			failedCutoff, gcBatchSize,
+			 WHERE state = 'failed' AND failed_at IS NOT NULL AND failed_at < $1
+			 ORDER BY message_id ASC LIMIT $2`,
+			unixTimestamp(failedCutoff), gcBatchSize,
 		)
 		if err != nil {
 			return GcResult{}, false, err
@@ -70,13 +71,13 @@ func (s *Store) gcStageExpiredFailedFanout(ctx context.Context, failedCutoff int
 		full := len(messageIDs) == gcBatchSize
 		for _, messageID := range messageIDs {
 			deliveries, err := countTx(ctx, tx,
-				`SELECT COUNT(*) FROM deliveries WHERE message_id = ?`, messageID)
+				`SELECT COUNT(*) FROM deliveries WHERE message_id = $1`, messageID)
 			if err != nil {
 				return GcResult{}, false, err
 			}
 			jobs, err := countTx(ctx, tx,
 				`SELECT COUNT(*) FROM email_jobs
-				 WHERE delivery_id IN (SELECT id FROM deliveries WHERE message_id = ?)`,
+				 WHERE delivery_id IN (SELECT id FROM deliveries WHERE message_id = $1)`,
 				messageID,
 			)
 			if err != nil {
@@ -85,7 +86,7 @@ func (s *Store) gcStageExpiredFailedFanout(ctx context.Context, failedCutoff int
 			var sourceApp, principal, key, requestHash string
 			err = tx.QueryRowContext(ctx,
 				`SELECT source_app, sender_principal, idempotency_key, request_hash
-				 FROM messages WHERE id = ?`, messageID,
+				 FROM messages WHERE id = $1`, messageID,
 			).Scan(&sourceApp, &principal, &key, &requestHash)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
@@ -94,7 +95,7 @@ func (s *Store) gcStageExpiredFailedFanout(ctx context.Context, failedCutoff int
 				return GcResult{}, false, err
 			}
 			if _, err := tx.ExecContext(ctx,
-				`DELETE FROM deliveries WHERE message_id = ?`, messageID,
+				`DELETE FROM deliveries WHERE message_id = $1`, messageID,
 			); err != nil {
 				return GcResult{}, false, err
 			}
@@ -103,17 +104,18 @@ func (s *Store) gcStageExpiredFailedFanout(ctx context.Context, failedCutoff int
 				`INSERT INTO idempotency_tombstones
 				 (source_app, sender_principal, idempotency_key, request_hash,
 				  message_id, purged_at, expires_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7)
 				 ON CONFLICT(source_app, sender_principal, idempotency_key) DO UPDATE SET
 				   request_hash = excluded.request_hash,
 				   message_id = excluded.message_id,
 				   purged_at = excluded.purged_at,
 				   expires_at = excluded.expires_at`,
-				sourceApp, principal, key, requestHash, messageID, now, expiresAt,
+				sourceApp, principal, key, requestHash, messageID,
+				unixTimestamp(now), unixTimestamp(expiresAt),
 			); err != nil {
 				return GcResult{}, false, err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, messageID); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id = $1`, messageID); err != nil {
 				return GcResult{}, false, err
 			}
 			result.DeliveriesPurged += int(deliveries)
@@ -129,13 +131,14 @@ func (s *Store) gcStageDeliveryPurge(ctx context.Context, policy GcPolicy, softC
 	return gcStageTx(ctx, s.db, func(tx *sql.Tx) (GcResult, bool, error) {
 		result := GcResult{}
 		query := `SELECT d.id, d.message_id FROM deliveries d
-			WHERE (d.deleted_at IS NOT NULL AND d.deleted_at <= ?`
-		args := []any{softCutoff}
+			WHERE (d.deleted_at IS NOT NULL AND d.deleted_at <= $1`
+		args := []any{unixTimestamp(softCutoff)}
 		if maxAgeEnabled {
-			query += ` OR d.created_at <= ?`
-			args = append(args, maxAgeCutoff)
+			query += ` OR d.created_at <= $2`
+			args = append(args, unixTimestamp(maxAgeCutoff))
 		}
-		query += `) AND NOT EXISTS (
+		failedIdx := len(args) + 1
+		query += fmt.Sprintf(`) AND NOT EXISTS (
 			SELECT 1 FROM email_jobs j
 			WHERE j.delivery_id = d.id AND j.state IN ('pending', 'sending')
 		) AND NOT EXISTS (
@@ -143,14 +146,14 @@ func (s *Store) gcStageDeliveryPurge(ctx context.Context, policy GcPolicy, softC
 			WHERE fj.message_id = d.message_id AND (
 				fj.state IN ('pending', 'sending') OR (
 					fj.state = 'failed' AND fj.failed_at IS NOT NULL AND
-					fj.failed_at >= ?
+					fj.failed_at >= $%d
 				)
 			)
-		) ORDER BY d.id LIMIT ?`
+		) ORDER BY d.id LIMIT $%d`, failedIdx, failedIdx+1)
 		if policy.FanoutFailedRetentionDays > 0 {
-			args = append(args, now-int64(policy.FanoutFailedRetentionDays)*86400)
+			args = append(args, unixTimestamp(now-int64(policy.FanoutFailedRetentionDays)*86400))
 		} else {
-			args = append(args, now)
+			args = append(args, unixTimestamp(now))
 		}
 		args = append(args, gcBatchSize)
 
@@ -181,18 +184,18 @@ func (s *Store) gcStageDeliveryPurge(ctx context.Context, policy GcPolicy, softC
 		seenMessages := map[string]bool{}
 		for _, item := range candidates {
 			jobCount, err := countTx(ctx, tx,
-				`SELECT COUNT(*) FROM email_jobs WHERE delivery_id = ?`, item.id)
+				`SELECT COUNT(*) FROM email_jobs WHERE delivery_id = $1`, item.id)
 			if err != nil {
 				return GcResult{}, false, err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM deliveries WHERE id = ?`, item.id); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM deliveries WHERE id = $1`, item.id); err != nil {
 				return GcResult{}, false, err
 			}
 			result.DeliveriesPurged++
 			result.EmailJobsPurged += int(jobCount)
 
 			remaining, err := countTx(ctx,
-				tx, `SELECT COUNT(*) FROM deliveries WHERE message_id = ?`, item.messageID)
+				tx, `SELECT COUNT(*) FROM deliveries WHERE message_id = $1`, item.messageID)
 			if err != nil {
 				return GcResult{}, false, err
 			}
@@ -203,7 +206,7 @@ func (s *Store) gcStageDeliveryPurge(ctx context.Context, policy GcPolicy, softC
 			var activeJob int
 			if err := tx.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM fanout_jobs
-				 WHERE message_id = ? AND state IN ('pending', 'sending')`,
+				 WHERE message_id = $1 AND state IN ('pending', 'sending')`,
 				item.messageID,
 			).Scan(&activeJob); err != nil {
 				return GcResult{}, false, err
@@ -219,7 +222,7 @@ func (s *Store) gcStageDeliveryPurge(ctx context.Context, policy GcPolicy, softC
 			)
 			err = tx.QueryRowContext(ctx,
 				`SELECT source_app, sender_principal, idempotency_key, request_hash
-				 FROM messages WHERE id = ?`, item.messageID,
+				 FROM messages WHERE id = $1`, item.messageID,
 			).Scan(&sourceApp, &principal, &key, &requestHash)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
@@ -232,17 +235,18 @@ func (s *Store) gcStageDeliveryPurge(ctx context.Context, policy GcPolicy, softC
 				`INSERT INTO idempotency_tombstones
 				 (source_app, sender_principal, idempotency_key, request_hash,
 				  message_id, purged_at, expires_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7)
 				 ON CONFLICT(source_app, sender_principal, idempotency_key) DO UPDATE SET
 				   request_hash = excluded.request_hash,
 				   message_id = excluded.message_id,
 				   purged_at = excluded.purged_at,
 				   expires_at = excluded.expires_at`,
-				sourceApp, principal, key, requestHash, item.messageID, now, expiresAt,
+				sourceApp, principal, key, requestHash, item.messageID,
+				unixTimestamp(now), unixTimestamp(expiresAt),
 			); err != nil {
 				return GcResult{}, false, err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id = ?`, item.messageID); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id = $1`, item.messageID); err != nil {
 				return GcResult{}, false, err
 			}
 			result.MessagesPurged++
@@ -257,10 +261,10 @@ func (s *Store) gcStageUnreferencedAudiences(ctx context.Context, audienceCutoff
 		purged, err := execCountTx(ctx, tx,
 			`DELETE FROM audiences WHERE id IN (
 				SELECT a.id FROM audiences a
-				WHERE a.updated_at <= ?
+				WHERE a.updated_at <= $1
 				  AND NOT EXISTS (SELECT 1 FROM fanout_jobs fj WHERE fj.audience_id = a.id)
-				ORDER BY a.updated_at, a.id LIMIT ?
-			)`, audienceCutoff, gcBatchSize)
+				ORDER BY a.updated_at, a.id LIMIT $2
+			)`, unixTimestamp(audienceCutoff), gcBatchSize)
 		if err != nil {
 			return GcResult{}, false, err
 		}
@@ -272,10 +276,10 @@ func (s *Store) gcStageMembershipIntervals(ctx context.Context, cutoff int64, fa
 	return gcStageTx(ctx, s.db, func(tx *sql.Tx) (GcResult, bool, error) {
 		var args []any
 		query := `DELETE FROM group_memberships
-			WHERE rowid IN (
-				SELECT gm.rowid FROM group_memberships gm
+			WHERE (group_id, auth_sub, added_version) IN (
+				SELECT gm.group_id, gm.auth_sub, gm.added_version FROM group_memberships gm
 				WHERE gm.removed_version IS NOT NULL AND gm.removed_at IS NOT NULL
-				  AND gm.removed_at <= ?
+				  AND gm.removed_at <= $1
 				  AND NOT EXISTS (
 					SELECT 1 FROM fanout_jobs fj
 					JOIN audiences a ON a.id = fj.audience_id
@@ -283,17 +287,17 @@ func (s *Store) gcStageMembershipIntervals(ctx context.Context, cutoff int64, fa
 					  AND (
 						fj.state IN ('pending', 'sending') OR (
 							fj.state = 'failed' AND fj.failed_at IS NOT NULL AND
-							fj.failed_at >= ?)
+							fj.failed_at >= $2)
 					  )
 					  AND gm.added_version <= a.membership_version
 					  AND a.membership_version < gm.removed_version
 				  )
-				ORDER BY gm.rowid LIMIT ?)`
-		args = append(args, cutoff)
+				ORDER BY gm.removed_at, gm.group_id, gm.auth_sub, gm.added_version LIMIT $3)`
+		args = append(args, unixTimestamp(cutoff))
 		if failedRetentionDays > 0 {
-			args = append(args, now-int64(failedRetentionDays)*86400)
+			args = append(args, unixTimestamp(now-int64(failedRetentionDays)*86400))
 		} else {
-			args = append(args, now)
+			args = append(args, unixTimestamp(now))
 		}
 		args = append(args, gcBatchSize)
 		affected, err := execCountTx(ctx, tx, query, args...)
@@ -310,7 +314,7 @@ func (s *Store) gcStageEmptyThreads(ctx context.Context) (GcResult, bool, error)
 			`DELETE FROM threads WHERE id IN (
 				SELECT t.id FROM threads t
 				WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id)
-				ORDER BY t.id LIMIT ?
+				ORDER BY t.id LIMIT $1
 			)`, gcBatchSize)
 		if err != nil {
 			return GcResult{}, false, err
@@ -326,7 +330,7 @@ func (s *Store) gcStageSoftDeletedGroups(ctx context.Context, groupCutoff int64)
 		affected, err := execCountTx(ctx, tx,
 			`DELETE FROM groups WHERE id IN (
 				SELECT g.id FROM groups g
-				WHERE g.deleted_at IS NOT NULL AND g.deleted_at <= ?
+				WHERE g.deleted_at IS NOT NULL AND g.deleted_at <= $1
 				  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.group_id = g.id)
 				  AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.group_id = g.id)
 				  AND NOT EXISTS (
@@ -335,8 +339,8 @@ func (s *Store) gcStageSoftDeletedGroups(ctx context.Context, groupCutoff int64)
 				    WHERE a.group_id = g.id
 				  )
 				  AND NOT EXISTS (SELECT 1 FROM audiences a WHERE a.group_id = g.id)
-				ORDER BY g.id LIMIT ?
-			)`, groupCutoff, gcBatchSize)
+				ORDER BY g.id LIMIT $2
+			)`, unixTimestamp(groupCutoff), gcBatchSize)
 		if err != nil {
 			return GcResult{}, false, err
 		}
@@ -349,9 +353,9 @@ func (s *Store) gcStageTerminalEmailJobs(ctx context.Context, cutoff int64) (GcR
 		deleted, err := execCountTx(ctx, tx,
 			`DELETE FROM email_jobs WHERE id IN (
 				SELECT id FROM email_jobs
-				WHERE state IN ('sent', 'failed', 'skipped') AND updated_at <= ?
-				ORDER BY updated_at, id LIMIT ?
-			)`, cutoff, gcBatchSize)
+				WHERE state IN ('sent', 'failed', 'skipped') AND updated_at <= $1
+				ORDER BY updated_at, id LIMIT $2
+			)`, unixTimestamp(cutoff), gcBatchSize)
 		if err != nil {
 			return GcResult{}, false, err
 		}
@@ -362,11 +366,11 @@ func (s *Store) gcStageTerminalEmailJobs(ctx context.Context, cutoff int64) (GcR
 func (s *Store) gcStageExpiredTombstones(ctx context.Context, now int64) (GcResult, bool, error) {
 	return gcStageTx(ctx, s.db, func(tx *sql.Tx) (GcResult, bool, error) {
 		tombstones, err := execCountTx(ctx, tx,
-			`DELETE FROM idempotency_tombstones WHERE rowid IN (
-				SELECT rowid FROM idempotency_tombstones
-				WHERE expires_at <= ?
-				ORDER BY expires_at, rowid LIMIT ?
-			)`, now, gcBatchSize)
+			`DELETE FROM idempotency_tombstones WHERE (source_app, sender_principal, idempotency_key) IN (
+				SELECT source_app, sender_principal, idempotency_key FROM idempotency_tombstones
+				WHERE expires_at <= $1
+				ORDER BY expires_at, source_app, sender_principal, idempotency_key LIMIT $2
+			)`, unixTimestamp(now), gcBatchSize)
 		if err != nil {
 			return GcResult{}, false, err
 		}
@@ -378,13 +382,13 @@ func (s *Store) gcStageExpiredVerificationHashes(ctx context.Context, now int64)
 	return gcStageTx(ctx, s.db, func(tx *sql.Tx) (GcResult, bool, error) {
 		cleared, err := execCountTx(ctx, tx,
 			`UPDATE email_addresses
-			 SET verification_hash = NULL, verification_expires_at = NULL, updated_at = ?
-			 WHERE rowid IN (
-				SELECT rowid FROM email_addresses
+			 SET verification_hash = NULL, verification_expires_at = NULL, updated_at = $1
+			 WHERE auth_sub IN (
+				SELECT auth_sub FROM email_addresses
 				WHERE verification_hash IS NOT NULL AND verification_expires_at IS NOT NULL
-				  AND verification_expires_at <= ? AND verified_at IS NULL
-				ORDER BY auth_sub LIMIT ?
-			)`, now, now, gcBatchSize)
+				  AND verification_expires_at <= $2 AND verified_at IS NULL
+				ORDER BY auth_sub LIMIT $3
+			)`, unixTimestamp(now), unixTimestamp(now), gcBatchSize)
 		if err != nil {
 			return GcResult{}, false, err
 		}
@@ -398,9 +402,9 @@ func (s *Store) gcStageModerationWarnings(ctx context.Context, cutoff int64) (Gc
 			`DELETE FROM moderation_warnings WHERE id IN (
 				SELECT id FROM moderation_warnings
 				WHERE (acknowledged_at IS NOT NULL OR revoked_at IS NOT NULL)
-				  AND created_at <= ?
-				ORDER BY created_at, id LIMIT ?
-			)`, cutoff, gcBatchSize)
+				  AND created_at <= $1
+				ORDER BY created_at, id LIMIT $2
+			)`, unixTimestamp(cutoff), gcBatchSize)
 		if err != nil {
 			return GcResult{}, false, err
 		}
@@ -413,9 +417,9 @@ func (s *Store) gcStageModerationEvents(ctx context.Context, cutoff int64) (GcRe
 		deleted, err := execCountTx(ctx, tx,
 			`DELETE FROM moderation_events WHERE seq IN (
 				SELECT seq FROM moderation_events
-				WHERE created_at <= ?
-				ORDER BY created_at, seq LIMIT ?
-			)`, cutoff, gcBatchSize)
+				WHERE created_at <= $1
+				ORDER BY created_at, seq LIMIT $2
+			)`, unixTimestamp(cutoff), gcBatchSize)
 		if err != nil {
 			return GcResult{}, false, err
 		}

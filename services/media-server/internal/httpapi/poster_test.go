@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/derivatives"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
 )
 
@@ -22,15 +21,26 @@ func (e *env) insertVideoAsset(t *testing.T, assetID, blobID string, visibility 
 	width, height := 640, 360
 	size := int64(len(posterBytes))
 	var posters []store.NewDerivative
+	var posterRel string
 	if withPoster {
+		_, published, err := e.server.storage.DerivativeTokenPaths(blobID, "poster", "webp", "postertoken1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		posterRel = published
 		posters = append(posters, store.NewDerivative{
 			Variant: "poster", Format: "webp", Role: "poster", Status: "ready",
-			Mime: "image/webp", Width: &width, Height: &height, Size: &size,
+			Mime: "image/webp", Width: &width, Height: &height, Size: &size, PublishedPath: &published,
 		})
+	}
+	originalRel, err := e.server.storage.OriginalTokenPath(blobID, "mp4", "originaltoken1")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if _, err := e.server.db.AdmitIngest(context.Background(), store.IngestRequest{
 		Blob: store.NewBlob{
 			ID: blobID, Mime: "video/mp4", Ext: "mp4", Size: 11, Kind: store.KindVideo,
+			OriginalPath: originalRel,
 		},
 		Asset: store.NewAsset{
 			ID: assetID, BlobID: blobID, OriginalName: "clip.mp4", Visibility: visibility,
@@ -40,13 +50,13 @@ func (e *env) insertVideoAsset(t *testing.T, assetID, blobID string, visibility 
 		t.Fatal(err)
 	}
 
-	original, err := e.server.storage.OriginalPath(blobID, "mp4")
+	original, err := e.server.storage.AbsDataPath(originalRel)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.writeStored(t, original, []byte("video-bytes"))
 	if withPoster {
-		posterPath, err := e.server.storage.DerivativePath(blobID, "poster", string(derivatives.FormatWebP))
+		posterPath, err := e.server.storage.AbsDataPath(posterRel)
 		if err != nil {
 			t.Fatal(err)
 		}

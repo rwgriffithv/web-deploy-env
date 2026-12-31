@@ -15,7 +15,7 @@ func TestRunGCBoundedTombstoneBatchesAndMaxBatches(t *testing.T) {
 			`INSERT INTO idempotency_tombstones
 			 (source_app, sender_principal, idempotency_key, request_hash,
 			  message_id, purged_at, expires_at)
-			 VALUES ('app', 'service:app', ?, ?, 'm', 1, 10)`,
+			 VALUES ('app', 'service:app', $1, $2, 'm', to_timestamp(1), to_timestamp(10))`,
 			fmt.Sprintf("key-%d", i), "hash",
 		); err != nil {
 			t.Fatal(err)
@@ -93,7 +93,7 @@ func TestRunGCMembershipAndSoftDeletedGroupBatches(t *testing.T) {
 			`INSERT INTO group_memberships
 			 (group_id, auth_sub, role, added_version, removed_version,
 			  added_by_auth_sub, added_at, removed_at)
-			 VALUES (?, ?, 'member', 1, 2, 'alice', 1, 2)`,
+			 VALUES ($1, $2, 'member', 1, 2, 'alice', to_timestamp(1), to_timestamp(2))`,
 			group.Group.ID, fmt.Sprintf("removed-%d", i),
 		); err != nil {
 			t.Fatal(err)
@@ -161,7 +161,7 @@ func TestRunGCMembershipAndSoftDeletedGroupBatches(t *testing.T) {
 	if _, err := s.db.Exec(
 		`INSERT INTO threads
 		 (id, source_app, group_id, label, root_message_id, created_by_auth_sub, created_at, updated_at)
-		 VALUES ('thread-1', ?, ?, NULL, 'root-1', 'alice', 100, 100)`,
+		 VALUES ('thread-1', $1, $2, NULL, 'root-1', 'alice', to_timestamp(100), to_timestamp(100))`,
 		testSourceApp, occupied.Group.ID,
 	); err != nil {
 		t.Fatal(err)

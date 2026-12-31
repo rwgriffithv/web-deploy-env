@@ -116,7 +116,3 @@ type revokeCapabilityRequest struct {
 	Token  validate.Field[string] `json:"token"`
 	Reason validate.Field[string] `json:"reason"`
 }
-
-type rotateKeyRequest struct {
-	Reason validate.Field[string] `json:"reason"`
-}

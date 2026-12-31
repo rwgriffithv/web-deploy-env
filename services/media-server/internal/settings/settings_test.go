@@ -135,7 +135,7 @@ func TestRejectsMalformedSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if _, err := New(context.Background(), db, nil, map[string]string{"upload_grant_max_ttl": "2h"}); err == nil {
+	if _, err := New(context.Background(), db, nil, map[string]string{"max_upload_mb": "abc"}); err == nil {
 		t.Fatal("expected a non-numeric seed to fail")
 	}
 }
@@ -171,49 +171,54 @@ func TestSeedsOnlyFirstBoot(t *testing.T) {
 func TestUploadLimitDefaultsAndSeeds(t *testing.T) {
 	policy, _ := newSettings(t, nil, nil)
 	defaults := map[string]int{
-		"tus_expiration_hours":           1,
 		"upload_sessions_per_subject":    3,
 		"upload_sessions_total":          128,
-		"upload_stream_concurrency":      8,
+		"upload_stream_concurrency":      4,
+		"upload_finish_concurrency":      2,
 		"upload_rate_mb_per_min":         120,
 		"upload_rate_burst_mb":           32,
 		"upload_service_sessions":        4,
 		"upload_service_rate_mb_per_min": 240,
 		"upload_service_rate_burst_mb":   64,
-		"upload_session_retention_hours": 168,
 	}
 	for key, want := range defaults {
 		if got := policy.Get(key); got != want {
 			t.Fatalf("default %s = %d, want %d", key, got, want)
 		}
 	}
-	if _, ok := definition("upload_grant_grace_hours"); ok {
-		t.Fatal("removed grant grace setting is still defined")
+	for _, removed := range []string{"upload_grant_max_ttl", "upload_session_retention_hours", "tus_expiration_hours", "temp_file_grace_hours"} {
+		if _, ok := definition(removed); ok {
+			t.Fatalf("removed setting %s is still defined", removed)
+		}
+	}
+	if _, err := policy.Update(context.Background(), Patch{"upload_stream_concurrency": raw("5")}); err == nil {
+		t.Fatal("stream concurrency above request reserve max should be rejected")
+	}
+	if _, err := policy.Update(context.Background(), Patch{"upload_finish_concurrency": raw("3")}); err == nil {
+		t.Fatal("finish concurrency above max should be rejected")
 	}
 
 	seeded, _ := newSettings(t, nil, map[string]string{
-		"tus_expiration_hours":           "2",
 		"upload_sessions_per_subject":    "5",
 		"upload_sessions_total":          "200",
-		"upload_stream_concurrency":      "4",
+		"upload_stream_concurrency":      "2",
+		"upload_finish_concurrency":      "1",
 		"upload_rate_mb_per_min":         "90",
 		"upload_rate_burst_mb":           "10",
 		"upload_service_sessions":        "6",
 		"upload_service_rate_mb_per_min": "180",
 		"upload_service_rate_burst_mb":   "20",
-		"upload_session_retention_hours": "24",
 	})
 	for key, want := range map[string]int{
-		"tus_expiration_hours":           2,
 		"upload_sessions_per_subject":    5,
 		"upload_sessions_total":          200,
-		"upload_stream_concurrency":      4,
+		"upload_stream_concurrency":      2,
+		"upload_finish_concurrency":      1,
 		"upload_rate_mb_per_min":         90,
 		"upload_rate_burst_mb":           10,
 		"upload_service_sessions":        6,
 		"upload_service_rate_mb_per_min": 180,
 		"upload_service_rate_burst_mb":   20,
-		"upload_session_retention_hours": 24,
 	} {
 		if got := seeded.Get(key); got != want {
 			t.Fatalf("seed %s = %d, want %d", key, got, want)

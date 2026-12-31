@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -61,7 +60,6 @@ type Server struct {
 	mux          *http.ServeMux
 	logger       *slog.Logger
 	metrics      counters
-	gcMu         sync.Mutex
 	started      time.Time
 	draining     atomic.Bool
 }

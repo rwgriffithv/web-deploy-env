@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"time"
 )
 
 // EmailLeaseSeconds is how long a claimed email job stays owned before a
@@ -21,23 +23,27 @@ func scanEmailJob(row interface{ Scan(dest ...any) error }) (*EmailJob, error) {
 		toAddress       sql.NullString
 		verificationURL sql.NullString
 		skipReason      sql.NullString
-		nextAttemptAt   sql.NullInt64
-		leasedUntil     sql.NullInt64
-		sentAt          sql.NullInt64
+		nextAttemptAt   sql.NullTime
+		leasedUntil     sql.NullTime
+		sentAt          sql.NullTime
 		claimToken      sql.NullString
 		lastError       sql.NullString
+		createdAt       time.Time
+		updatedAt       time.Time
 	)
 	if err := row.Scan(
 		&job.ID, &job.Purpose, &job.AuthSub, &deliveryID, &toAddress,
 		&verificationURL, &job.State, &skipReason, &job.Attempts,
 		&nextAttemptAt, &leasedUntil, &sentAt, &claimToken, &lastError,
-		&job.CreatedAt, &job.UpdatedAt,
+		&createdAt, &updatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	job.CreatedAt = createdAt.Unix()
+	job.UpdatedAt = updatedAt.Unix()
 	if deliveryID.Valid {
 		value := deliveryID.String
 		job.DeliveryID = &value
@@ -54,9 +60,9 @@ func scanEmailJob(row interface{ Scan(dest ...any) error }) (*EmailJob, error) {
 		value := skipReason.String
 		job.SkipReason = &value
 	}
-	job.NextAttemptAt = nullInt64Ptr(nextAttemptAt)
-	job.LeasedUntil = nullInt64Ptr(leasedUntil)
-	job.SentAt = nullInt64Ptr(sentAt)
+	job.NextAttemptAt = nullableTimeUnix(nextAttemptAt)
+	job.LeasedUntil = nullableTimeUnix(leasedUntil)
+	job.SentAt = nullableTimeUnix(sentAt)
 	if claimToken.Valid {
 		value := claimToken.String
 		job.ClaimToken = &value
@@ -68,26 +74,18 @@ func scanEmailJob(row interface{ Scan(dest ...any) error }) (*EmailJob, error) {
 	return &job, nil
 }
 
-func nullInt64Ptr(value sql.NullInt64) *int64 {
-	if !value.Valid {
-		return nil
-	}
-	out := value.Int64
-	return &out
-}
-
 func insertEmailJob(ctx context.Context, tx *sql.Tx, job EmailJob) error {
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO email_jobs
 		 (id, purpose, auth_sub, delivery_id, to_address, verification_url,
 		  state, skip_reason, attempts, next_attempt_at, leased_until, sent_at,
 		  claim_token, last_error, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 		job.ID, job.Purpose, job.AuthSub, nullString(job.DeliveryID), nullString(job.ToAddress),
 		nullString(job.VerificationURL), job.State, nullString(job.SkipReason),
-		job.Attempts, nullInt(job.NextAttemptAt), nullInt(job.LeasedUntil),
-		nullInt(job.SentAt), nullString(job.ClaimToken), nullString(job.LastError),
-		job.CreatedAt, job.UpdatedAt,
+		job.Attempts, nullableUnixTimestamp(job.NextAttemptAt), nullableUnixTimestamp(job.LeasedUntil),
+		nullableUnixTimestamp(job.SentAt), nullString(job.ClaimToken), nullString(job.LastError),
+		unixTimestamp(job.CreatedAt), unixTimestamp(job.UpdatedAt),
 	)
 	return err
 }
@@ -111,7 +109,7 @@ func queryEmailJobs(ctx context.Context, q queryer, query string, args ...any) (
 
 func (s *Store) GetEmailJob(ctx context.Context, id string) (*EmailJob, error) {
 	return scanEmailJob(s.db.QueryRowContext(ctx,
-		`SELECT `+emailJobColumns+` FROM email_jobs WHERE id = ?`, id))
+		`SELECT `+emailJobColumns+` FROM email_jobs WHERE id = $1`, id))
 }
 
 // ReclaimExpiredEmailJobs returns expired sending leases to pending.
@@ -119,9 +117,9 @@ func (s *Store) ReclaimExpiredEmailJobs(ctx context.Context, now int64) (int64, 
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_jobs
 		 SET state = 'pending', leased_until = NULL, claim_token = NULL,
-		     next_attempt_at = ?, updated_at = ?
-		 WHERE state = 'sending' AND (leased_until IS NULL OR leased_until <= ?)`,
-		now, now, now,
+		     next_attempt_at = $1, updated_at = $2
+		 WHERE state = 'sending' AND (leased_until IS NULL OR leased_until <= $3)`,
+		unixTimestamp(now), unixTimestamp(now), unixTimestamp(now),
 	)
 	if err != nil {
 		return 0, err
@@ -132,11 +130,11 @@ func (s *Store) ReclaimExpiredEmailJobs(ctx context.Context, now int64) (int64, 
 func skipEmailJobTx(ctx context.Context, tx *sql.Tx, id, reason string, now int64) error {
 	_, err := tx.ExecContext(ctx,
 		`UPDATE email_jobs
-		 SET state = 'skipped', skip_reason = ?, to_address = NULL,
+		 SET state = 'skipped', skip_reason = $1, to_address = NULL,
 		     verification_url = NULL, leased_until = NULL, claim_token = NULL,
-		     updated_at = ?
-		 WHERE id = ? AND state = 'pending'`,
-		reason, now, id,
+		     updated_at = $2
+		 WHERE id = $3 AND state = 'pending'`,
+		reason, unixTimestamp(now), id,
 	)
 	return err
 }
@@ -159,8 +157,8 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 		}
 		var (
 			messageID      string
-			deliveryDelete sql.NullInt64
-			groupDelete    sql.NullInt64
+			deliveryDelete sql.NullTime
+			groupDelete    sql.NullTime
 			senderAuthSub  sql.NullString
 			threadID       sql.NullString
 			groupID        sql.NullString
@@ -173,7 +171,7 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 			 JOIN deliveries d ON d.id = ej.delivery_id
 			 JOIN messages m ON m.id = d.message_id
 			 LEFT JOIN groups g ON g.id = m.group_id
-			 WHERE ej.id = ?`, job.ID,
+			 WHERE ej.id = $1`, job.ID,
 		).Scan(&messageID, &deliveryDelete, &groupDelete, &senderAuthSub,
 			&threadID, &groupID, &groupLabel)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -187,10 +185,10 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 		}
 		var (
 			address    string
-			verifiedAt sql.NullInt64
+			verifiedAt sql.NullTime
 		)
 		err = tx.QueryRowContext(ctx,
-			`SELECT address, verified_at FROM email_addresses WHERE auth_sub = ?`,
+			`SELECT address, verified_at FROM email_addresses WHERE auth_sub = $1`,
 			job.AuthSub,
 		).Scan(&address, &verifiedAt)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -232,13 +230,13 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 	// and an unexpired stored hash.
 	var (
 		address    string
-		verifiedAt sql.NullInt64
+		verifiedAt sql.NullTime
 		hash       sql.NullString
-		expiresAt  sql.NullInt64
+		expiresAt  sql.NullTime
 	)
 	err := tx.QueryRowContext(ctx,
 		`SELECT address, verified_at, verification_hash, verification_expires_at
-		 FROM email_addresses WHERE auth_sub = ?`,
+		 FROM email_addresses WHERE auth_sub = $1`,
 		job.AuthSub,
 	).Scan(&address, &verifiedAt, &hash, &expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -248,7 +246,7 @@ func skipReasonForPending(ctx context.Context, tx *sql.Tx, job *EmailJob, emailE
 		return "", err
 	}
 	if verifiedAt.Valid || address != *job.ToAddress || !hash.Valid ||
-		!expiresAt.Valid || expiresAt.Int64 <= now {
+		!expiresAt.Valid || expiresAt.Time.Unix() <= now {
 		return "address_changed", nil
 	}
 	return "", nil
@@ -293,8 +291,12 @@ func emailJobKeysetClause(query string, args []any, hasCursor bool, nextAttemptA
 	if !hasCursor {
 		return query, args
 	}
-	query += ` AND (next_attempt_at > ? OR (next_attempt_at = ? AND (created_at > ? OR (created_at = ? AND id > ?))))`
-	args = append(args, nextAttemptAt, nextAttemptAt, createdAt, createdAt, id)
+	query += fmt.Sprintf(
+		" AND (next_attempt_at > $%d OR (next_attempt_at = $%d AND (created_at > $%d OR (created_at = $%d AND id > $%d))))",
+		len(args)+1, len(args)+2, len(args)+3, len(args)+4, len(args)+5)
+	args = append(args,
+		unixTimestamp(nextAttemptAt), unixTimestamp(nextAttemptAt),
+		unixTimestamp(createdAt), unixTimestamp(createdAt), id)
 	return query, args
 }
 
@@ -318,12 +320,12 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 
 	// Phase 1: skip sweep before any cap check.
 	sweepQuery := `SELECT ` + emailJobColumns + ` FROM email_jobs
-		WHERE state = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?`
+		WHERE state = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= $1`
 	var sweepHasCursor bool
 	var sweepNext, sweepCreated int64
 	var sweepID string
 	for inspected := 0; inspected < maxInspect; inspected++ {
-		query, args := emailJobKeysetClause(sweepQuery, []any{now},
+		query, args := emailJobKeysetClause(sweepQuery, []any{unixTimestamp(now)},
 			sweepHasCursor, sweepNext, sweepCreated, sweepID)
 		query += ` ORDER BY next_attempt_at ASC, created_at ASC, id ASC LIMIT 1`
 		job, err := scanEmailJob(tx.QueryRowContext(ctx, query, args...))
@@ -354,8 +356,8 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 	if limits.GlobalPerMinute > 0 {
 		var sent int
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM email_jobs WHERE sent_at IS NOT NULL AND sent_at > ?`,
-			now-60,
+			`SELECT COUNT(*) FROM email_jobs WHERE sent_at IS NOT NULL AND sent_at > $1`,
+			unixTimestamp(now-60),
 		).Scan(&sent); err != nil {
 			return nil, 0, err
 		}
@@ -369,18 +371,19 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 
 	// Phase 3: recipient-cap candidate query with a bounded keyset loop.
 	candidateQuery := `SELECT ` + emailJobColumns + ` FROM email_jobs
-		WHERE state = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?`
+		WHERE state = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= $1`
 	var candidateHasCursor bool
 	var candidateNext, candidateCreated int64
 	var candidateID string
 	for inspected := 0; inspected < maxInspect; inspected++ {
-		query, args := emailJobKeysetClause(candidateQuery, []any{now},
+		query, args := emailJobKeysetClause(candidateQuery, []any{unixTimestamp(now)},
 			candidateHasCursor, candidateNext, candidateCreated, candidateID)
 		if limits.PerRecipientPerHour > 0 {
-			query += ` AND ((SELECT COUNT(*) FROM email_jobs capped
+			query += fmt.Sprintf(` AND ((SELECT COUNT(*) FROM email_jobs capped
 				WHERE capped.auth_sub = email_jobs.auth_sub
-				  AND capped.sent_at IS NOT NULL AND capped.sent_at > ?) < ?)`
-			args = append(args, now-3600, limits.PerRecipientPerHour)
+				  AND capped.sent_at IS NOT NULL AND capped.sent_at > $%d) < $%d)`,
+				len(args)+1, len(args)+2)
+			args = append(args, unixTimestamp(now-3600), limits.PerRecipientPerHour)
 		}
 		query += ` ORDER BY next_attempt_at ASC, created_at ASC, id ASC LIMIT 1`
 		job, err := scanEmailJob(tx.QueryRowContext(ctx, query, args...))
@@ -409,10 +412,10 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 		leasedUntil := now + int64(lease)
 		update, err := tx.ExecContext(ctx,
 			`UPDATE email_jobs
-			 SET state = 'sending', attempts = attempts + 1, claim_token = ?,
-			     leased_until = ?, updated_at = ?
-			 WHERE id = ? AND state = 'pending'`,
-			token, leasedUntil, now, job.ID,
+			 SET state = 'sending', attempts = attempts + 1, claim_token = $1,
+			     leased_until = $2, updated_at = $3
+			 WHERE id = $4 AND state = 'pending'`,
+			token, unixTimestamp(leasedUntil), unixTimestamp(now), job.ID,
 		)
 		if err != nil {
 			return nil, 0, err
@@ -425,7 +428,7 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 			return nil, 0, ErrClaimLost
 		}
 		claimed, err := scanEmailJob(tx.QueryRowContext(ctx,
-			`SELECT `+emailJobColumns+` FROM email_jobs WHERE id = ?`, job.ID))
+			`SELECT `+emailJobColumns+` FROM email_jobs WHERE id = $1`, job.ID))
 		if err != nil {
 			return nil, 0, err
 		}
@@ -446,11 +449,11 @@ func (s *Store) ClaimNextEmailJob(ctx context.Context, now int64, limits EmailLi
 func (s *Store) CompleteEmailJobSent(ctx context.Context, id, claimToken string, now int64) (bool, error) {
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_jobs
-		 SET state = 'sent', sent_at = ?, to_address = NULL,
+		 SET state = 'sent', sent_at = $1, to_address = NULL,
 		     verification_url = NULL, leased_until = NULL, claim_token = NULL,
-		     last_error = NULL, updated_at = ?
-		 WHERE id = ? AND state = 'sending' AND claim_token = ?`,
-		now, now, id, claimToken,
+		     last_error = NULL, updated_at = $2
+		 WHERE id = $3 AND state = 'sending' AND claim_token = $4`,
+		unixTimestamp(now), unixTimestamp(now), id, claimToken,
 	)
 	if err != nil {
 		return false, err
@@ -464,17 +467,17 @@ func (s *Store) CompleteEmailJobSent(ctx context.Context, id, claimToken string,
 
 func (s *Store) RetryOrFailEmailJob(ctx context.Context, id, claimToken, errorCode string, attempts, maxAttempts int, nextAttemptAt, now int64) (string, error) {
 	state := EmailStatePending
-	var next any = nextAttemptAt
+	var next any = unixTimestamp(nextAttemptAt)
 	if attempts >= maxAttempts {
 		state = EmailStateFailed
 		next = nil
 	}
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_jobs
-		 SET state = ?, last_error = ?, next_attempt_at = ?, leased_until = NULL,
-		     claim_token = NULL, updated_at = ?
-		 WHERE id = ? AND state = 'sending' AND claim_token = ?`,
-		state, errorCode, next, now, id, claimToken,
+		 SET state = $1, last_error = $2, next_attempt_at = $3, leased_until = NULL,
+		     claim_token = NULL, updated_at = $4
+		 WHERE id = $5 AND state = 'sending' AND claim_token = $6`,
+		state, errorCode, next, unixTimestamp(now), id, claimToken,
 	)
 	if err != nil {
 		return "", err
@@ -493,11 +496,11 @@ func (s *Store) RetryOrFailEmailJob(ctx context.Context, id, claimToken, errorCo
 func (s *Store) RetryFailedEmailJob(ctx context.Context, id string, now int64) (*EmailJob, error) {
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_jobs
-		 SET state = 'pending', attempts = 0, next_attempt_at = ?, sent_at = NULL,
+		 SET state = 'pending', attempts = 0, next_attempt_at = $1, sent_at = NULL,
 		     leased_until = NULL, claim_token = NULL, last_error = NULL,
-		     updated_at = ?
-		 WHERE id = ? AND state = 'failed'`,
-		now, now, id,
+		     updated_at = $2
+		 WHERE id = $3 AND state = 'failed'`,
+		unixTimestamp(now), unixTimestamp(now), id,
 	)
 	if err != nil {
 		return nil, err
@@ -522,7 +525,7 @@ func (s *Store) RetryFailedEmailJob(ctx context.Context, id string, now int64) (
 func (s *Store) LastEmailError(ctx context.Context, id string) (string, error) {
 	var value sql.NullString
 	err := s.db.QueryRowContext(ctx,
-		`SELECT last_error FROM email_jobs WHERE id = ?`, id).Scan(&value)
+		`SELECT last_error FROM email_jobs WHERE id = $1`, id).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}

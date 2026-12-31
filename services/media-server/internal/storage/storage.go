@@ -1,4 +1,7 @@
-// Package storage owns the content-addressed media files on disk.
+// Package storage owns the shared-filesystem layout: claim-token-unique
+// durable paths, scratch paths, publication rename sequencing, and startup
+// filesystem probes. It never recomputes deterministic original/derivative
+// paths; database rows own the only durable path references.
 package storage
 
 import (
@@ -7,16 +10,26 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
-var hashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var (
+	hashPattern  = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
+	extPattern   = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
+)
+
+// ErrCrossDeviceForbidden reports that a publish rename crossed filesystems.
+// There is no copy fallback; the caller must fail closed.
+var ErrCrossDeviceForbidden = errors.New("cross-device publish rename is forbidden")
 
 func IsValidHash(hash string) bool {
 	return hashPattern.MatchString(hash)
@@ -29,10 +42,15 @@ func assertValidHash(hash string) error {
 	return nil
 }
 
+func validToken(token string) bool {
+	return tokenPattern.MatchString(token) && !filepath.IsAbs(token) &&
+		!strings.ContainsAny(token, `/\`)
+}
+
 // FileStorage separates the durable data tree (originals/ and derivatives/
-// under MEDIA_DATA_DIR) from the ephemeral scratch tree (MEDIA_TMP_DIR). Both
-// live on the same shared filesystem in deployments so temp+fsync+rename stays
-// atomic, while backups copy only the durable root.
+// under MEDIA_DATA_DIR) from ephemeral scratch (MEDIA_TMP_DIR). Both must live
+// on the same shared filesystem so a file->fsync->rename->dir-fsync publish is
+// atomic; backups copy only the durable root.
 type FileStorage struct {
 	baseDir        string
 	originalsDir   string
@@ -54,7 +72,10 @@ func (s *FileStorage) BaseDir() string { return s.baseDir }
 func (s *FileStorage) TmpDir() string  { return s.tmpDir }
 
 func (s *FileStorage) Init() error {
-	for _, dir := range []string{s.originalsDir, s.derivativesDir, s.tmpDir} {
+	for _, dir := range []string{
+		s.originalsDir, s.derivativesDir, s.tmpDir,
+		filepath.Join(s.tmpDir, "uploads"), filepath.Join(s.tmpDir, "work"),
+	} {
 		if err := os.MkdirAll(dir, 0o770); err != nil {
 			return err
 		}
@@ -62,81 +83,155 @@ func (s *FileStorage) Init() error {
 	return nil
 }
 
-func (s *FileStorage) OriginalPath(hash, ext string) (string, error) {
+// OriginalTokenPath returns a token-unique durable original path relative to
+// the media data root. The database stores this path on the blob row.
+func (s *FileStorage) OriginalTokenPath(hash, ext, token string) (string, error) {
 	if err := assertValidHash(hash); err != nil {
 		return "", err
 	}
-	return filepath.Join(s.originalsDir, hash[0:2], hash[2:4], hash+"."+ext), nil
-}
-
-// DerivativePath resolves the deterministic derivative file layout. Token-
-// unique published paths selected by database CAS take precedence; this path
-// remains a compatibility/read fallback for rows without a published path.
-func (s *FileStorage) DerivativePath(hash, variant, format string) (string, error) {
-	if err := assertValidHash(hash); err != nil {
-		return "", err
+	ext = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ext)), ".")
+	if !extPattern.MatchString(ext) {
+		return "", errors.New("invalid original extension")
 	}
-	return filepath.Join(s.derivativesDir, hash[0:2], hash[2:4], hash, variant+"."+format), nil
+	if !validToken(token) {
+		return "", errors.New("invalid path token")
+	}
+	return filepath.ToSlash(filepath.Join(
+		"originals", hash[0:2], hash[2:4], hash+"."+token+"."+ext,
+	)), nil
 }
 
-// DerivativeTokenPaths returns token-unique staged and published relative
-// paths under the durable derivatives tree. Both files live under the same
-// content hash directory, so another replica/claim cannot overwrite them.
+// DerivativeTokenPaths returns token-unique staged and published relative paths
+// under the durable derivatives tree. Claim tokens reserve both paths before a
+// worker creates files.
 func (s *FileStorage) DerivativeTokenPaths(
 	hash, variant, format, token string,
 ) (stagedRel, publishedRel string, err error) {
 	if err := assertValidHash(hash); err != nil {
 		return "", "", err
 	}
-	if token == "" || strings.ContainsAny(token, "/\\") {
+	if !validToken(token) {
 		return "", "", errors.New("invalid claim token")
+	}
+	if !regexp.MustCompile(`^[a-z][a-z0-9_-]*$`).MatchString(variant) ||
+		!extPattern.MatchString(format) {
+		return "", "", errors.New("invalid derivative variant or format")
 	}
 	dir := filepath.Join("derivatives", hash[0:2], hash[2:4], hash)
 	base := variant + "." + format + "." + token
-	stagedRel = filepath.Join(dir, base+".staged")
-	publishedRel = filepath.Join(dir, base)
+	stagedRel = filepath.ToSlash(filepath.Join(dir, base+".staged"))
+	publishedRel = filepath.ToSlash(filepath.Join(dir, base))
 	return stagedRel, publishedRel, nil
 }
 
-// OriginalRelPath is the outbox form of OriginalPath: relative to the durable
-// media root so the records survive a volume mount change.
-func (s *FileStorage) OriginalRelPath(hash, ext string) (string, error) {
-	path, err := s.OriginalPath(hash, ext)
-	if err != nil {
-		return "", err
+// UploadScratchRel returns a scratch path relative to tmpDir for one upload
+// token file. The same helper forms committed chunk file_name values.
+func (s *FileStorage) UploadScratchRel(uploadID, token string) (string, error) {
+	if !validToken(uploadID) || !validToken(token) {
+		return "", errors.New("invalid upload scratch token")
 	}
-	return filepath.Rel(s.baseDir, path)
+	return filepath.ToSlash(filepath.Join("uploads", uploadID, token)), nil
 }
 
-// DerivativeRelPath is the outbox form of DerivativePath.
-func (s *FileStorage) DerivativeRelPath(hash, variant, format string) (string, error) {
-	path, err := s.DerivativePath(hash, variant, format)
-	if err != nil {
-		return "", err
+// UploadTempRel returns a transient temp path under the session directory. It
+// is never recorded as committed state.
+func (s *FileStorage) UploadTempRel(uploadID, name string) (string, error) {
+	if !validToken(uploadID) || !validToken(name) {
+		return "", errors.New("invalid upload temp token")
 	}
-	return filepath.Rel(s.baseDir, path)
+	return filepath.ToSlash(filepath.Join("uploads", uploadID, name+".tmp")), nil
 }
 
-// AbsPath resolves an outbox path and rejects escapes from the durable root.
+// TokenWorkDir creates and returns a token-unique scratch directory for one
+// ingest/transcode/probe attempt and all its intermediates.
+func (s *FileStorage) TokenWorkDir(token string) (string, error) {
+	if !validToken(token) {
+		return "", errors.New("invalid work token")
+	}
+	dir := filepath.Join(s.tmpDir, "work", token)
+	if err := os.MkdirAll(filepath.Join(s.tmpDir, "work"), 0o770); err != nil {
+		return "", err
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	return dir, nil
+}
+
+// AbsDataPath resolves a path relative to the durable data root and rejects
+// escapes. Absolute paths are never accepted.
+func (s *FileStorage) AbsDataPath(relative string) (string, error) {
+	return safeJoin(s.baseDir, relative)
+}
+
+// AbsTmpPath resolves a path relative to the scratch root and rejects escapes.
+func (s *FileStorage) AbsTmpPath(relative string) (string, error) {
+	return safeJoin(s.tmpDir, relative)
+}
+
+// AbsPath is the durable-path spelling retained for deletion intents.
 func (s *FileStorage) AbsPath(relative string) (string, error) {
-	if filepath.IsAbs(relative) {
-		return "", errors.New("deletion path must be relative")
+	return s.AbsDataPath(relative)
+}
+
+func safeJoin(root, relative string) (string, error) {
+	if relative == "" || filepath.IsAbs(relative) {
+		return "", errors.New("path must be non-empty and relative")
 	}
-	cleaned := filepath.Clean(relative)
+	cleaned := filepath.Clean(filepath.FromSlash(relative))
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", errors.New("deletion path escapes media root")
+		return "", errors.New("path escapes media root")
 	}
-	return filepath.Join(s.baseDir, cleaned), nil
+	return filepath.Join(root, cleaned), nil
 }
 
 func (s *FileStorage) Exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
-// PutFromTemp moves a completed file into place and makes the rename durable
-// before the caller commits metadata.
-func (s *FileStorage) PutFromTemp(tempPath, destPath string) error {
+// PublishTemp fsyncs the source file, renames it to a token-unique durable
+// path, and fsyncs the destination parent directory. Cross-device renames fail
+// closed; no copy fallback exists.
+func (s *FileStorage) PublishTemp(tempPath, destRel string) error {
+	destPath, err := s.AbsDataPath(destRel)
+	if err != nil {
+		return err
+	}
+	if err := validatePublishSource(tempPath); err != nil {
+		return err
+	}
+	return publishRename(tempPath, destPath)
+}
+
+// CommitScratchTemp fsyncs a temp scratch file, renames it within the scratch
+// tree to the committed scratch path, and fsyncs the parent directory.
+func (s *FileStorage) CommitScratchTemp(tempPath, committedRel string) error {
+	destPath, err := s.AbsTmpPath(committedRel)
+	if err != nil {
+		return err
+	}
+	if err := validatePublishSource(tempPath); err != nil {
+		return err
+	}
+	return publishRename(tempPath, destPath)
+}
+
+func validatePublishSource(tempPath string) error {
+	if tempPath == "" {
+		return errors.New("temp path is required")
+	}
+	info, err := os.Stat(tempPath)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return errors.New("temp path is a directory")
+	}
+	return nil
+}
+
+func publishRename(tempPath, destPath string) error {
 	if err := syncFile(tempPath); err != nil {
 		return err
 	}
@@ -144,24 +239,26 @@ func (s *FileStorage) PutFromTemp(tempPath, destPath string) error {
 		return err
 	}
 	if err := os.Rename(tempPath, destPath); err != nil {
-		if !errors.Is(err, os.ErrInvalid) && !isCrossDevice(err) {
-			return err
+		if isCrossDevice(err) {
+			return ErrCrossDeviceForbidden
 		}
-		if copyErr := s.copyAcrossDevices(tempPath, destPath); copyErr != nil {
-			return copyErr
-		}
-		if removeErr := os.Remove(tempPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return removeErr
-		}
+		return err
 	}
-	now := time.Now()
-	_ = os.Chtimes(destPath, now, now)
-	return syncDir(filepath.Dir(destPath))
+	if err := syncDir(filepath.Dir(destPath)); err != nil {
+		return err
+	}
+	return nil
 }
 
-// PublishStaged fsyncs a staged durable file and atomically renames it to its
-// token-unique published path, syncing the directory before metadata CAS.
+// PublishStaged fsyncs a staged durable file and renames it within the same
+// filesystem to its already-reserved published path, fsyncing the directory.
 func (s *FileStorage) PublishStaged(stagedPath, publishedPath string) error {
+	if stagedPath == "" || publishedPath == "" {
+		return errors.New("staged and published paths are required")
+	}
+	if err := copyCheckSameDevice(filepath.Dir(stagedPath), filepath.Dir(publishedPath)); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(publishedPath), 0o770); err != nil {
 		return err
 	}
@@ -169,6 +266,9 @@ func (s *FileStorage) PublishStaged(stagedPath, publishedPath string) error {
 		return err
 	}
 	if err := os.Rename(stagedPath, publishedPath); err != nil {
+		if isCrossDevice(err) {
+			return ErrCrossDeviceForbidden
+		}
 		return err
 	}
 	return syncDir(filepath.Dir(publishedPath))
@@ -180,38 +280,6 @@ func SyncFileAndDir(path string) error {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
-}
-
-func (s *FileStorage) copyAcrossDevices(source, destination string) error {
-	temp := destination + ".incoming." + randomHex(8)
-	in, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o660)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(temp)
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(temp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(temp)
-		return err
-	}
-	if err := os.Rename(temp, destination); err != nil {
-		_ = os.Remove(temp)
-		return err
-	}
-	return nil
 }
 
 func isCrossDevice(err error) bool {
@@ -255,7 +323,7 @@ func (s *FileStorage) RemoveTree(path string) error {
 }
 
 // RemoveFileAndSync removes one file, fsyncs its parent directory, and prunes
-// empty hash directories. It is the outbox worker's durable unlink.
+// empty storage directories. Missing paths are success.
 func (s *FileStorage) RemoveFileAndSync(path string) error {
 	if err := s.Remove(path); err != nil {
 		return err
@@ -264,15 +332,15 @@ func (s *FileStorage) RemoveFileAndSync(path string) error {
 	if err := syncDir(parent); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	s.removeEmptyHashDirs(parent)
+	s.removeEmptyDirs(parent)
 	return nil
 }
 
-// removeEmptyHashDirs removes empty aa/bb directories below originals or
-// derivatives, best effort.
-func (s *FileStorage) removeEmptyHashDirs(dir string) {
+func (s *FileStorage) removeEmptyDirs(dir string) {
 	for {
-		if dir == s.originalsDir || dir == s.derivativesDir || dir == s.baseDir || dir == "." {
+		if dir == s.originalsDir || dir == s.derivativesDir || dir == s.baseDir ||
+			dir == s.tmpDir || dir == filepath.Join(s.tmpDir, "uploads") ||
+			dir == filepath.Join(s.tmpDir, "work") || dir == "." || dir == "" {
 			return
 		}
 		if err := os.Remove(dir); err != nil {
@@ -290,8 +358,8 @@ type StoredFile struct {
 	Derivative bool
 }
 
-// WalkStoredFiles streams content-addressed originals and derivatives. The
-// callback may remove the current file.
+// WalkStoredFiles streams durable originals and derivatives. The callback may
+// remove the current file.
 func (s *FileStorage) WalkStoredFiles(ctx context.Context, visit func(StoredFile) error) error {
 	for _, root := range []struct {
 		dir        string
@@ -329,22 +397,52 @@ func (s *FileStorage) WalkStoredFiles(ctx context.Context, visit func(StoredFile
 	return nil
 }
 
-func randomHex(size int) string {
+// WalkScratchFiles streams files under tmp/ with relative paths.
+func (s *FileStorage) WalkScratchFiles(ctx context.Context, visit func(relPath, fullPath string, modTime time.Time, isDir bool) error) error {
+	if _, err := os.Stat(s.tmpDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return filepath.Walk(s.tmpDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rel, relErr := filepath.Rel(s.tmpDir, path)
+		if relErr != nil {
+			return relErr
+		}
+		if rel == "." {
+			return nil
+		}
+		return visit(filepath.ToSlash(rel), path, info.ModTime(), info.IsDir())
+	})
+}
+
+func randomHex(size int) (string, error) {
 	buf := make([]byte, size)
 	if _, err := rand.Read(buf); err != nil {
-		panic(err)
+		return "", err
 	}
-	return hex.EncodeToString(buf)
+	return hex.EncodeToString(buf), nil
 }
 
 func (s *FileStorage) CreateTempPath(suffix string) string {
-	return filepath.Join(s.tmpDir, randomHex(16)+suffix)
+	token, err := randomHex(16)
+	if err != nil {
+		panic(err)
+	}
+	return filepath.Join(s.tmpDir, token+suffix)
 }
 
-// RemoveStaleTempFiles clears interrupted scratch writes older than cutoff,
-// skipping the tus directory. It reports removals and failures so maintenance
-// can surface partial progress.
-func (s *FileStorage) RemoveStaleTempFiles(cutoff time.Time) (removed int, failed int, err error) {
+// RemoveStaleTempFiles removes old untracked scratch entries, skipping
+// protected relative prefixes supplied by the caller. Maintenance drives this
+// under the cleanup gate and protection rules.
+func (s *FileStorage) RemoveStaleTempFiles(cutoff time.Time, protect func(rel string) bool) (removed int, failed int, err error) {
 	entries, err := os.ReadDir(s.tmpDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -353,10 +451,11 @@ func (s *FileStorage) RemoveStaleTempFiles(cutoff time.Time) (removed int, faile
 		return 0, 0, err
 	}
 	for _, entry := range entries {
-		if entry.Name() == "tus" {
+		rel := entry.Name()
+		if protect != nil && protect(rel) {
 			continue
 		}
-		fullPath := filepath.Join(s.tmpDir, entry.Name())
+		fullPath := filepath.Join(s.tmpDir, rel)
 		info, err := entry.Info()
 		if err != nil || info.ModTime().After(cutoff) {
 			continue
@@ -382,3 +481,229 @@ func HashFile(path string) (string, error) {
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
+
+// ProbeResult reports the observed same-filesystem probe facts.
+type ProbeResult struct {
+	ModTime time.Time
+	FS      string
+	Device  uint64
+}
+
+// VerifyPublishFilesystem verifies that data/ and tmp/ share one filesystem,
+// validates observed NFS mount options, and performs a mode-restricted
+// create->fsync->rename->fsync-dir->read->unlink probe across both roots.
+func (s *FileStorage) VerifyPublishFilesystem() (ProbeResult, error) {
+	if err := s.Init(); err != nil {
+		return ProbeResult{}, err
+	}
+	dataDir, err := filepath.Abs(s.baseDir)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	tmpDir, err := filepath.Abs(s.tmpDir)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	dataDev, err := deviceOf(dataDir)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	tmpDev, err := deviceOf(tmpDir)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	if dataDev != tmpDev {
+		return ProbeResult{}, errors.New("data and tmp directories are not on the same filesystem")
+	}
+	dataFS, dataOpts, err := mountInfoFor(dataDir)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	tmpFS, tmpOpts, err := mountInfoFor(tmpDir)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	if err := verifyNFSOptions(dataDir, dataFS, dataOpts); err != nil {
+		return ProbeResult{}, err
+	}
+	if err := verifyNFSOptions(tmpDir, tmpFS, tmpOpts); err != nil {
+		return ProbeResult{}, err
+	}
+
+	token, err := randomHex(16)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	probeName := ".media-probe-" + token
+	source := filepath.Join(dataDir, probeName)
+	destination := filepath.Join(tmpDir, probeName)
+	defer func() {
+		_ = os.Remove(source)
+		_ = os.Remove(destination)
+	}()
+	file, err := os.OpenFile(source, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("create filesystem probe: %w", err)
+	}
+	if _, err := file.WriteString(token); err != nil {
+		_ = file.Close()
+		return ProbeResult{}, fmt.Errorf("write filesystem probe: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return ProbeResult{}, fmt.Errorf("fsync filesystem probe: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return ProbeResult{}, err
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	modTime := info.ModTime().UTC()
+	if err := os.Rename(source, destination); err != nil {
+		if isCrossDevice(err) {
+			return ProbeResult{}, ErrCrossDeviceForbidden
+		}
+		return ProbeResult{}, fmt.Errorf("rename filesystem probe across data/tmp: %w", err)
+	}
+	if err := syncDir(dataDir); err != nil {
+		return ProbeResult{}, fmt.Errorf("fsync probe source dir: %w", err)
+	}
+	if err := syncDir(tmpDir); err != nil {
+		return ProbeResult{}, fmt.Errorf("fsync probe destination dir: %w", err)
+	}
+	contents, err := os.ReadFile(destination)
+	if err != nil || string(contents) != token {
+		return ProbeResult{}, errors.New("filesystem probe readback mismatch")
+	}
+	if err := os.Remove(destination); err != nil {
+		return ProbeResult{}, fmt.Errorf("unlink filesystem probe: %w", err)
+	}
+	if err := syncDir(tmpDir); err != nil {
+		return ProbeResult{}, fmt.Errorf("fsync probe unlink dir: %w", err)
+	}
+	return ProbeResult{ModTime: modTime, FS: dataFS, Device: dataDev}, nil
+}
+
+func deviceOf(path string) (uint64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, errors.New("cannot observe filesystem device")
+	}
+	return uint64(stat.Dev), nil
+}
+
+func copyCheckSameDevice(a, b string) error {
+	da, err := deviceOf(a)
+	if err != nil {
+		return err
+	}
+	db, err := deviceOf(b)
+	if err != nil {
+		return err
+	}
+	if da != db {
+		return ErrCrossDeviceForbidden
+	}
+	return nil
+}
+
+type mountRecord struct {
+	mountPoint string
+	fsType     string
+	options    map[string]bool
+}
+
+func parseMountInfo(path string) ([]mountRecord, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	records := []mountRecord{}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.Split(line, " - ")
+		if len(parts) != 2 {
+			continue
+		}
+		left := strings.Fields(parts[0])
+		right := strings.Fields(parts[1])
+		if len(left) < 6 || len(right) < 3 {
+			continue
+		}
+		opts := map[string]bool{}
+		for _, list := range []string{left[5], right[2]} {
+			for _, entry := range strings.Split(list, ",") {
+				if entry != "" {
+					opts[entry] = true
+				}
+			}
+		}
+		records = append(records, mountRecord{
+			mountPoint: unescapeMountPath(left[4]),
+			fsType:     right[0],
+			options:    opts,
+		})
+	}
+	return records, nil
+}
+
+func unescapeMountPath(value string) string {
+	replacer := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	return replacer.Replace(value)
+}
+
+func mountInfoFor(path string) (string, map[string]bool, error) {
+	records, err := parseMountInfo("/proc/self/mountinfo")
+	if err != nil {
+		// Non-Linux test environments or restricted /proc: local behavior
+		// cannot be classified, so return local without asserting NFS options.
+		return "local", map[string]bool{}, nil
+	}
+	best := -1
+	var chosen mountRecord
+	for _, record := range records {
+		if path == record.mountPoint ||
+			strings.HasPrefix(path, strings.TrimSuffix(record.mountPoint, "/")+"/") ||
+			record.mountPoint == "/" {
+			if len(record.mountPoint) > best {
+				best = len(record.mountPoint)
+				chosen = record
+			}
+		}
+	}
+	if best < 0 {
+		return "", nil, fmt.Errorf("no mountinfo entry for %s", path)
+	}
+	return chosen.fsType, chosen.options, nil
+}
+
+func verifyNFSOptions(path, fsType string, options map[string]bool) error {
+	if fsType != "nfs" && fsType != "nfs4" {
+		return nil
+	}
+	required := []string{"hard", "timeo=600", "retrans=2", "actimeo=0", "lookupcache=none"}
+	for _, option := range required {
+		if !options[option] {
+			return fmt.Errorf("nfs mount for %s is missing required option %s", path, option)
+		}
+	}
+	versionOK := options["nfsvers=4.1"] || options["minorversion=1"] ||
+		(options["vers=4.1"] && options["nfsvers=4.1"])
+	if !versionOK {
+		return fmt.Errorf("nfs mount for %s must use nfsvers=4.1", path)
+	}
+	if options["soft"] {
+		return fmt.Errorf("nfs mount for %s must not use soft mounts", path)
+	}
+	return nil
+}
+
+var _ = strconv.Itoa

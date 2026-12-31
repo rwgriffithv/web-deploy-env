@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 const moderationWarningColumns = `id, auth_sub, reason, issued_by, created_at,
@@ -12,13 +13,14 @@ const moderationWarningColumns = `id, auth_sub, reason, issued_by, created_at,
 func scanModerationWarning(row interface{ Scan(dest ...any) error }) (*ModerationWarning, error) {
 	var (
 		warning   ModerationWarning
-		ackAt     sql.NullInt64
-		revokedAt sql.NullInt64
+		createdAt time.Time
+		ackAt     sql.NullTime
+		revokedAt sql.NullTime
 		revokedBy sql.NullString
 	)
 	if err := row.Scan(
 		&warning.ID, &warning.AuthSub, &warning.Reason,
-		&warning.IssuedBy, &warning.CreatedAt,
+		&warning.IssuedBy, &createdAt,
 		&ackAt, &revokedAt, &revokedBy,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -26,14 +28,9 @@ func scanModerationWarning(row interface{ Scan(dest ...any) error }) (*Moderatio
 		}
 		return nil, err
 	}
-	if ackAt.Valid {
-		value := ackAt.Int64
-		warning.AcknowledgedAt = &value
-	}
-	if revokedAt.Valid {
-		value := revokedAt.Int64
-		warning.RevokedAt = &value
-	}
+	warning.CreatedAt = createdAt.Unix()
+	warning.AcknowledgedAt = nullableTimeUnix(ackAt)
+	warning.RevokedAt = nullableTimeUnix(revokedAt)
 	if revokedBy.Valid {
 		value := revokedBy.String
 		warning.RevokedBy = &value
@@ -53,15 +50,15 @@ func insertModerationWarningTx(ctx context.Context, tx *sql.Tx, authSub, reason,
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO moderation_warnings
 		 (id, auth_sub, reason, issued_by, created_at, acknowledged_at, revoked_at, revoked_by)
-		 VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL)`,
-		warning.ID, warning.AuthSub, warning.Reason, warning.IssuedBy, warning.CreatedAt,
+		 VALUES ($1, $2, $3, $4, $5, NULL, NULL, NULL)`,
+		warning.ID, warning.AuthSub, warning.Reason, warning.IssuedBy, unixTimestamp(warning.CreatedAt),
 	); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO moderation_events (kind, auth_sub, actor, detail, created_at)
-		 VALUES (?, ?, ?, NULL, ?)`,
-		ModerationEventWarningIssued, authSub, issuedBy, now,
+		 VALUES ($1, $2, $3, NULL, $4)`,
+		ModerationEventWarningIssued, authSub, issuedBy, unixTimestamp(now),
 	); err != nil {
 		return nil, err
 	}
@@ -100,8 +97,8 @@ func (s *Store) ListActiveWarnings(ctx context.Context, authSub string) ([]Moder
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+moderationWarningColumns+` FROM moderation_warnings
-		 WHERE auth_sub = ? AND acknowledged_at IS NULL AND revoked_at IS NULL
-		 ORDER BY created_at DESC, id DESC LIMIT ?`,
+		 WHERE auth_sub = $1 AND acknowledged_at IS NULL AND revoked_at IS NULL
+		 ORDER BY created_at DESC, id DESC LIMIT $2`,
 		authSub, MaxActiveWarningList,
 	)
 	if err != nil {
@@ -125,7 +122,7 @@ func (s *Store) ListUserWarnings(ctx context.Context, authSub string) ([]Moderat
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+moderationWarningColumns+` FROM moderation_warnings
-		 WHERE auth_sub = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
+		 WHERE auth_sub = $1 ORDER BY created_at DESC, id DESC LIMIT $2`,
 		authSub, MaxAdminWarningList,
 	)
 	if err != nil {
@@ -157,7 +154,7 @@ func (s *Store) AcknowledgeWarning(ctx context.Context, authSub, warningID strin
 	defer func() { _ = tx.Rollback() }()
 	warning, err := scanModerationWarning(tx.QueryRowContext(ctx,
 		`SELECT `+moderationWarningColumns+` FROM moderation_warnings
-		 WHERE id = ? AND auth_sub = ?`, warningID, authSub))
+		 WHERE id = $1 AND auth_sub = $2`, warningID, authSub))
 	if err != nil {
 		return err
 	}
@@ -166,8 +163,8 @@ func (s *Store) AcknowledgeWarning(ctx context.Context, authSub, warningID strin
 	}
 	if warning.AcknowledgedAt == nil {
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE moderation_warnings SET acknowledged_at = ? WHERE id = ? AND auth_sub = ?`,
-			now, warningID, authSub,
+			`UPDATE moderation_warnings SET acknowledged_at = $1 WHERE id = $2 AND auth_sub = $3`,
+			unixTimestamp(now), warningID, authSub,
 		); err != nil {
 			return err
 		}
@@ -192,7 +189,7 @@ func (s *Store) RevokeWarning(ctx context.Context, authSub, warningID, actor str
 	defer func() { _ = tx.Rollback() }()
 	warning, err := scanModerationWarning(tx.QueryRowContext(ctx,
 		`SELECT `+moderationWarningColumns+` FROM moderation_warnings
-		 WHERE id = ? AND auth_sub = ?`, warningID, authSub))
+		 WHERE id = $1 AND auth_sub = $2`, warningID, authSub))
 	if err != nil {
 		return nil, err
 	}
@@ -203,15 +200,15 @@ func (s *Store) RevokeWarning(ctx context.Context, authSub, warningID, actor str
 		return nil, ErrWarningNotActive
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE moderation_warnings SET revoked_at = ?, revoked_by = ?
-		 WHERE id = ? AND auth_sub = ?`, now, actor, warningID, authSub,
+		`UPDATE moderation_warnings SET revoked_at = $1, revoked_by = $2
+		 WHERE id = $3 AND auth_sub = $4`, unixTimestamp(now), actor, warningID, authSub,
 	); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO moderation_events (kind, auth_sub, actor, detail, created_at)
-		 VALUES (?, ?, ?, NULL, ?)`,
-		ModerationEventWarningRevoked, authSub, actor, now,
+		 VALUES ($1, $2, $3, NULL, $4)`,
+		ModerationEventWarningRevoked, authSub, actor, unixTimestamp(now),
 	); err != nil {
 		return nil, err
 	}

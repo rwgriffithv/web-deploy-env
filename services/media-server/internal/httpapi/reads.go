@@ -66,11 +66,11 @@ func (s *Server) serveDerivative(
 	if row == nil || row.Status != "ready" {
 		return derivativeNotFound(w)
 	}
-	path, err := s.storage.DerivativePath(media.BlobID, row.Variant, row.Format)
-	if err != nil {
-		return err
+	if row.PublishedPath == nil || *row.PublishedPath == "" {
+		return derivativeNotFound(w)
 	}
-	if !s.storage.Exists(path) {
+	path, err := s.storage.AbsDataPath(*row.PublishedPath)
+	if err != nil || !s.storage.Exists(path) {
 		return derivativeNotFound(w)
 	}
 	relative, err := filepath.Rel(s.storage.BaseDir(), path)
@@ -123,9 +123,16 @@ func (s *Server) readMedia(w http.ResponseWriter, r *http.Request, private bool)
 			w.Header().Set("Cache-Control", "no-store")
 			return apierr.New(404, "not_found")
 		}
-		original, err := s.storage.OriginalPath(media.BlobID, media.Ext)
+		blob, err := s.db.GetBlob(r.Context(), media.BlobID)
 		if err != nil {
 			return err
+		}
+		if blob == nil || blob.OriginalPath == "" {
+			return apierr.New(404, "not_found")
+		}
+		original, err := s.storage.AbsDataPath(blob.OriginalPath)
+		if err != nil || !s.storage.Exists(original) {
+			return apierr.New(404, "not_found")
 		}
 		relative, err := filepath.Rel(s.storage.BaseDir(), original)
 		if err != nil {

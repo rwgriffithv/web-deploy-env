@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"time"
 )
 
 const (
@@ -42,12 +44,14 @@ const gcRunColumns = `run_id, trigger, state, started_at, updated_at, finished_a
 func scanGcRun(row interface{ Scan(dest ...any) error }) (*GcRun, error) {
 	var (
 		run        GcRun
-		finishedAt sql.NullInt64
-		lastDone   sql.NullInt64
+		startedAt  time.Time
+		updatedAt  time.Time
+		finishedAt sql.NullTime
+		lastDone   sql.NullTime
 		errorCode  sql.NullString
 	)
 	if err := row.Scan(
-		&run.RunID, &run.Trigger, &run.State, &run.StartedAt, &run.UpdatedAt,
+		&run.RunID, &run.Trigger, &run.State, &startedAt, &updatedAt,
 		&finishedAt, &lastDone, &errorCode,
 		&run.Result.DeliveriesPurged, &run.Result.MessagesPurged,
 		&run.Result.EmailJobsPurged, &run.Result.AudiencesPurged,
@@ -60,8 +64,10 @@ func scanGcRun(row interface{ Scan(dest ...any) error }) (*GcRun, error) {
 		}
 		return nil, err
 	}
-	run.FinishedAt = nullInt64Ptr(finishedAt)
-	run.LastCompletedAt = nullInt64Ptr(lastDone)
+	run.StartedAt = startedAt.Unix()
+	run.UpdatedAt = updatedAt.Unix()
+	run.FinishedAt = nullableTimeUnix(finishedAt)
+	run.LastCompletedAt = nullableTimeUnix(lastDone)
 	if errorCode.Valid {
 		value := errorCode.String
 		run.ErrorCode = &value
@@ -117,7 +123,7 @@ func (s *Store) BeginGcRun(ctx context.Context, runID, trigger string, now int64
 		   deliveries_purged, messages_purged, email_jobs_purged, audiences_purged,
 		   tombstones_created, tombstones_purged, verification_hashes_cleared,
 		   moderation_warnings_purged, moderation_events_purged)
-		 VALUES (1, ?, ?, 'running', ?, ?, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+		 VALUES (1, $1, $2, 'running', $3, $4, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 		 ON CONFLICT(id) DO UPDATE SET
 		   run_id = excluded.run_id,
 		   trigger = excluded.trigger,
@@ -136,7 +142,7 @@ func (s *Store) BeginGcRun(ctx context.Context, runID, trigger string, now int64
 		   moderation_warnings_purged = 0,
 		   moderation_events_purged = 0
 		 WHERE gc_run_state.state != 'running'`,
-		runID, trigger, now, now,
+		runID, trigger, unixTimestamp(now), unixTimestamp(now),
 	)
 	if err != nil {
 		return GcRun{}, err
@@ -164,7 +170,7 @@ func (s *Store) BeginGcRun(ctx context.Context, runID, trigger string, now int64
 // UpdateGcRunProgress persists accumulated counters for a running run with a
 // run_id/state CAS.
 func (s *Store) UpdateGcRunProgress(ctx context.Context, runID string, result GcResult, now int64) error {
-	args := []any{now}
+	args := []any{unixTimestamp(now)}
 	args = append(args, gcResultArgs(result)...)
 	args = append(args, runID)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -174,12 +180,12 @@ func (s *Store) UpdateGcRunProgress(ctx context.Context, runID string, result Gc
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx,
 		`UPDATE gc_run_state
-		 SET updated_at = max(?, started_at),
-		     deliveries_purged = ?, messages_purged = ?, email_jobs_purged = ?,
-		     audiences_purged = ?, tombstones_created = ?, tombstones_purged = ?,
-		     verification_hashes_cleared = ?, moderation_warnings_purged = ?,
-		     moderation_events_purged = ?
-		 WHERE id = 1 AND run_id = ? AND state = 'running'`,
+		 SET updated_at = max($1, started_at),
+		     deliveries_purged = $2, messages_purged = $3, email_jobs_purged = $4,
+		     audiences_purged = $5, tombstones_created = $6, tombstones_purged = $7,
+		     verification_hashes_cleared = $8, moderation_warnings_purged = $9,
+		     moderation_events_purged = $10
+		 WHERE id = 1 AND run_id = $11 AND state = 'running'`,
 		args...,
 	)
 	if err != nil {
@@ -196,28 +202,39 @@ func (s *Store) UpdateGcRunProgress(ctx context.Context, runID string, result Gc
 }
 
 func terminalGcRun(ctx context.Context, s *Store, runID, state string, errorCode any, result GcResult, now int64) (GcRun, error) {
+	args := []any{state, unixTimestamp(now), unixTimestamp(now)}
 	query := `UPDATE gc_run_state
-		SET state = ?,
-		    updated_at = max(?, started_at),
-		    finished_at = max(?, started_at)`
+		SET state = $1,
+		    updated_at = max($2, started_at),
+		    finished_at = max($3, started_at)`
 	if state == GcStateCompleted {
-		query += `,
-		    last_completed_at = max(?, started_at)`
-	}
-	query += `,
-		    error_code = ?,
-		    deliveries_purged = ?, messages_purged = ?, email_jobs_purged = ?,
-		    audiences_purged = ?, tombstones_created = ?, tombstones_purged = ?,
-		    verification_hashes_cleared = ?, moderation_warnings_purged = ?,
-		    moderation_events_purged = ?
-		WHERE id = 1 AND run_id = ? AND state = 'running'`
-	args := []any{state, now, now}
-	if state == GcStateCompleted {
-		args = append(args, now)
+		args = append(args, unixTimestamp(now))
+		query += fmt.Sprintf(`,
+		    last_completed_at = max($%d, started_at)`, len(args))
 	}
 	args = append(args, errorCode)
-	args = append(args, gcResultArgs(result)...)
+	errorIdx := len(args)
+	const resultCount = 9
+	counterStart := errorIdx + 1
+	counterArgs := gcResultArgs(result)
+	args = append(args, counterArgs...)
 	args = append(args, runID)
+	runIdx := len(args)
+	query += fmt.Sprintf(`,
+		    error_code = $%d,
+		    deliveries_purged = $%d, messages_purged = $%d, email_jobs_purged = $%d,
+		    audiences_purged = $%d, tombstones_created = $%d, tombstones_purged = $%d,
+		    verification_hashes_cleared = $%d, moderation_warnings_purged = $%d,
+		    moderation_events_purged = $%d
+		WHERE id = 1 AND run_id = $%d AND state = 'running'`,
+		errorIdx,
+		counterStart, counterStart+1, counterStart+2,
+		counterStart+3, counterStart+4, counterStart+5,
+		counterStart+6, counterStart+7, counterStart+8,
+		runIdx)
+	if len(counterArgs) != resultCount {
+		return GcRun{}, errors.New("unexpected gc result arg count")
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return GcRun{}, err
@@ -272,10 +289,10 @@ func (s *Store) ReconcileGcRun(ctx context.Context, now int64) (*GcRun, error) {
 		`UPDATE gc_run_state
 		 SET state = 'interrupted',
 		     error_code = 'interrupted',
-		     updated_at = max(?, started_at),
-		     finished_at = max(?, started_at)
+		     updated_at = max($1, started_at),
+		     finished_at = max($2, started_at)
 		 WHERE id = 1 AND state = 'running'`,
-		now, now,
+		unixTimestamp(now), unixTimestamp(now),
 	)
 	if err != nil {
 		return nil, err

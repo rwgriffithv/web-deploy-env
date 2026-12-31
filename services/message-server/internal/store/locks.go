@@ -275,24 +275,6 @@ func (r *lockReserve) releaseToken(class lockClass) {
 	r.requestTokens <- struct{}{}
 }
 
-// withLock runs fn while holding key, poisoning the reserve connection on
-// panic so a crashed critical section never returns a lock-bearing connection.
-func (r *lockReserve) withLock(ctx context.Context, class lockClass, key int64, try bool, timeout time.Duration, fn func() error) (holding bool, err error) {
-	lock, err := r.acquire(ctx, class, key, try, timeout)
-	if err != nil || lock == nil {
-		return false, err
-	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			lock.poison()
-			lock.release()
-			panic(rec)
-		}
-		lock.release()
-	}()
-	return true, fn()
-}
-
 func applyDialKeepalive(cfg *pgx.ConnConfig) {
 	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dialer := &net.Dialer{

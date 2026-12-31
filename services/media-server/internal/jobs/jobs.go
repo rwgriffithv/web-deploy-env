@@ -1,6 +1,7 @@
 // Package jobs owns the durable video and audio derivative workers. Jobs are
-// claimed from PostgreSQL with short fenced transactions, run outside any
-// database transaction, and publish validated outputs under the blob hash lock.
+// claimed from PostgreSQL with fenced, lease-bearing claims, write only their
+// own claim-token staged path, publish by same-filesystem rename, and CAS the
+// row ready under the current token.
 package jobs
 
 import (
@@ -10,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -22,15 +24,14 @@ import (
 )
 
 const (
-	MaxAttempts     = 3
+	MaxAttempts     = 5
+	ClaimLeaseTTL   = 60 * time.Second
+	HeartbeatPeriod = 20 * time.Second
 	defaultPoll     = 250 * time.Millisecond
 	failureTimeout  = 5 * time.Second
-	recoveryTimeout = 10 * time.Second
 )
 
-// Engine is the transcode adapter surface the workers depend on. It is an
-// interface so tests can inject deterministic failures without invoking
-// ffmpeg.
+// Engine is the transcode adapter surface the workers depend on.
 type Engine interface {
 	Probe(ctx context.Context, path string) (transcode.MediaInfo, error)
 	TranscodeVideo(ctx context.Context, request transcode.VideoRequest) error
@@ -46,7 +47,6 @@ type Deps struct {
 	Storage      *storage.FileStorage
 	Engine       Engine
 	Settings     *settings.Store
-	Locks        *storage.HashLocks
 	Logger       *slog.Logger
 	PollInterval time.Duration
 }
@@ -62,10 +62,10 @@ var classSpecs = []classSpec{
 	{role: "audio", concurrencyKey: "audio_transcode_concurrency", maxConcurrent: 8},
 }
 
-// Runner owns the worker class goroutines and their lifecycle.
 type Runner struct {
 	deps      Deps
 	poll      time.Duration
+	owner     string
 	videoWake chan struct{}
 	audioWake chan struct{}
 
@@ -83,15 +83,19 @@ func New(deps Deps) *Runner {
 	if poll <= 0 {
 		poll = defaultPoll
 	}
+	host, _ := os.Hostname()
+	if host == "" {
+		host = "media"
+	}
 	return &Runner{
 		deps:      deps,
 		poll:      poll,
+		owner:     fmt.Sprintf("%s-%d", host, os.Getpid()),
 		videoWake: make(chan struct{}, 1),
 		audioWake: make(chan struct{}, 1),
 	}
 }
 
-// SetLogger attaches the process logger after construction.
 func (r *Runner) SetLogger(logger *slog.Logger) {
 	if logger != nil {
 		r.deps.Logger = logger
@@ -112,13 +116,11 @@ func (r *Runner) enabled(role string) bool {
 	}
 }
 
-// Wake nudges both worker classes to check for pending rows.
 func (r *Runner) Wake() {
 	r.WakeRole("video")
 	r.WakeRole("audio")
 }
 
-// WakeRole nudges one worker class.
 func (r *Runner) WakeRole(role string) {
 	var channel chan struct{}
 	switch role {
@@ -135,22 +137,13 @@ func (r *Runner) WakeRole(role string) {
 	}
 }
 
-// Start runs the startup crash recovery pass and launches the enabled worker
-// classes. A class whose required tools/capabilities are missing stays stopped.
+// Start launches the enabled worker classes. Interrupted claims are reclaimed
+// by lease expiry; there is no startup recovery mutation.
 func (r *Runner) Start(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.started {
 		return nil
-	}
-	recoverCtx, cancel := context.WithTimeout(ctx, recoveryTimeout)
-	reset, failed, err := r.deps.DB.RecoverInterruptedDerivatives(recoverCtx, MaxAttempts)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("recover interrupted derivatives: %w", err)
-	}
-	if reset > 0 || failed > 0 {
-		r.deps.Logger.Info("recovered interrupted derivative jobs", "reset", reset, "failed", failed)
 	}
 	loopCtx, loopCancel := context.WithCancel(ctx)
 	r.cancel = loopCancel
@@ -166,8 +159,8 @@ func (r *Runner) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown cancels and waits for every worker (including active ffmpeg
-// children), then resets interrupted running rows with the fresh reset context.
+// Shutdown cancels and waits for every worker. Active claims are left to
+// expire/reclaim on the next owner rather than mutated at shutdown.
 func (r *Runner) Shutdown(resetCtx context.Context) error {
 	r.mu.Lock()
 	cancel := r.cancel
@@ -180,18 +173,6 @@ func (r *Runner) Shutdown(resetCtx context.Context) error {
 	}
 	if started {
 		r.wg.Wait()
-	}
-	if resetCtx == nil {
-		var cancelReset context.CancelFunc
-		resetCtx, cancelReset = context.WithTimeout(context.Background(), recoveryTimeout)
-		defer cancelReset()
-	}
-	reset, failed, err := r.deps.DB.RecoverInterruptedDerivatives(resetCtx, MaxAttempts)
-	if err != nil {
-		return fmt.Errorf("reset interrupted derivatives: %w", err)
-	}
-	if reset > 0 || failed > 0 {
-		r.deps.Logger.Info("reset interrupted derivative jobs on shutdown", "reset", reset, "failed", failed)
 	}
 	return nil
 }
@@ -212,7 +193,6 @@ func (r *Runner) classLoop(ctx context.Context, spec classSpec) {
 	ticker := time.NewTicker(r.poll)
 	defer ticker.Stop()
 	wake := r.wakeChannel(spec.role)
-
 	for {
 		if ctx.Err() != nil {
 			return
@@ -225,7 +205,12 @@ func (r *Runner) classLoop(ctx context.Context, spec classSpec) {
 			limit = spec.maxConcurrent
 		}
 		for active < limit {
-			claimed, err := r.deps.DB.ClaimDerivative(ctx, spec.role, MaxAttempts)
+			claimed, err := r.deps.DB.ClaimDerivativeForOwner(
+				ctx, spec.role, MaxAttempts, r.owner, ClaimLeaseTTL,
+				func(blobID, claimToken, variant, format string) (string, string, error) {
+					return r.deps.Storage.DerivativeTokenPaths(blobID, variant, format, claimToken)
+				},
+			)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
@@ -258,6 +243,34 @@ func (r *Runner) classLoop(ctx context.Context, spec classSpec) {
 }
 
 func (r *Runner) runJob(ctx context.Context, role string, row *store.DerivativeRow) {
+	claimToken := ""
+	if row.ClaimToken != nil {
+		claimToken = *row.ClaimToken
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		ticker := time.NewTicker(HeartbeatPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-workCtx.Done():
+				return
+			case <-ticker.C:
+				hbCtx, hbCancel := context.WithTimeout(workCtx, 5*time.Second)
+				ok, err := r.deps.DB.HeartbeatDerivativeClaim(hbCtx, row.ID, claimToken, ClaimLeaseTTL)
+				hbCancel()
+				if err != nil || !ok {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	defer func() { <-heartbeatDone }()
+
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			r.deps.Logger.Error("derivative job panic recovered",
@@ -267,13 +280,13 @@ func (r *Runner) runJob(ctx context.Context, role string, row *store.DerivativeR
 			}
 		}
 	}()
-	err := r.process(ctx, role, row)
+	err := r.process(workCtx, role, row)
 	if err == nil {
 		return
 	}
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-		// Shutdown interrupted the job; the reset pass will requeue or fail it
-		// according to the attempt cap.
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || workCtx.Err() != nil {
+		// Shutdown or heartbeat loss; the lease expires and a later claim
+		// attempt reclaims within the bounded backoff.
 		return
 	}
 	if errors.Is(err, store.ErrDerivativeClaimLost) {
@@ -304,10 +317,31 @@ func (r *Runner) markFailed(row *store.DerivativeRow, message string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), failureTimeout)
 	defer cancel()
-	return r.deps.DB.FailDerivative(ctx, row.ID, token, message)
+	_, err := r.deps.DB.FailDerivativeClaim(ctx, row.ID, token, message, MaxAttempts)
+	return err
 }
 
 func (r *Runner) process(ctx context.Context, role string, row *store.DerivativeRow) error {
+	if row.ClaimToken == nil || *row.ClaimToken == "" || row.StagedPath == nil || *row.StagedPath == "" ||
+		row.PublishedPath == nil || *row.PublishedPath == "" {
+		return errors.New("derivative claim is missing token paths")
+	}
+	claimToken := *row.ClaimToken
+	stagedAbs, err := r.deps.Storage.AbsDataPath(*row.StagedPath)
+	if err != nil {
+		return err
+	}
+	publishedAbs, err := r.deps.Storage.AbsDataPath(*row.PublishedPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// Staged is consumed by PublishStaged; remove leftovers on failure.
+		_ = os.Remove(stagedAbs)
+	}()
+	if err := os.MkdirAll(filepath.Dir(stagedAbs), 0o770); err != nil {
+		return err
+	}
 	blob, err := r.deps.DB.GetBlob(ctx, row.BlobID)
 	if err != nil {
 		return err
@@ -321,21 +355,17 @@ func (r *Runner) process(ctx context.Context, role string, row *store.Derivative
 	if role == "audio" && blob.Kind != store.KindAudio {
 		return fmt.Errorf("audio derivative belongs to %s blob", blob.Kind)
 	}
-	sourcePath, err := r.deps.Storage.OriginalPath(blob.ID, blob.Ext)
+	sourcePath, err := r.deps.Storage.AbsDataPath(blob.OriginalPath)
 	if err != nil {
 		return err
 	}
 	if !r.deps.Storage.Exists(sourcePath) {
 		return fmt.Errorf("source original file missing for blob %s", blob.ID)
 	}
-	tempPath := r.deps.Storage.CreateTempPath("." + row.Format)
-	defer func() { _ = r.deps.Storage.Remove(tempPath) }()
-
 	info, err := r.deps.Engine.Probe(ctx, sourcePath)
 	if err != nil {
 		return fmt.Errorf("probe source: %w", err)
 	}
-
 	var (
 		width      *int
 		height     *int
@@ -365,7 +395,7 @@ func (r *Runner) process(ctx context.Context, role string, row *store.Derivative
 		}
 		if err := r.deps.Engine.TranscodeVideo(ctx, transcode.VideoRequest{
 			InputPath:   sourcePath,
-			OutputPath:  tempPath,
+			OutputPath:  stagedAbs,
 			VideoIndex:  info.Video.Index,
 			AudioIndex:  audioIndex,
 			Variant:     row.Variant,
@@ -377,7 +407,7 @@ func (r *Runner) process(ctx context.Context, role string, row *store.Derivative
 		}); err != nil {
 			return fmt.Errorf("transcode video: %w", err)
 		}
-		outInfo, err := r.deps.Engine.ValidateOutput(ctx, tempPath, row.Variant, targetWidth, targetHeight, hasAudio)
+		outInfo, err := r.deps.Engine.ValidateOutput(ctx, stagedAbs, row.Variant, targetWidth, targetHeight, hasAudio)
 		if err != nil {
 			return fmt.Errorf("validate video output: %w", err)
 		}
@@ -394,13 +424,13 @@ func (r *Runner) process(ctx context.Context, role string, row *store.Derivative
 		}
 		if err := r.deps.Engine.TranscodeAudio(ctx, transcode.AudioRequest{
 			InputPath:  sourcePath,
-			OutputPath: tempPath,
+			OutputPath: stagedAbs,
 			AudioIndex: info.Audio.Index,
 			Variant:    row.Variant,
 		}); err != nil {
 			return fmt.Errorf("transcode audio: %w", err)
 		}
-		outInfo, err := r.deps.Engine.ValidateOutput(ctx, tempPath, row.Variant, 0, 0, false)
+		outInfo, err := r.deps.Engine.ValidateOutput(ctx, stagedAbs, row.Variant, 0, 0, false)
 		if err != nil {
 			return fmt.Errorf("validate audio output: %w", err)
 		}
@@ -409,68 +439,45 @@ func (r *Runner) process(ctx context.Context, role string, row *store.Derivative
 	default:
 		return fmt.Errorf("unsupported derivative role %q", role)
 	}
-
 	parsed, ok := derivatives.ParseDerivativeFile(row.Variant + "." + row.Format)
 	if !ok || string(parsed.Role) != role || parsed.Variant != row.Variant || parsed.Format != row.Format {
 		return fmt.Errorf("derivative file %s.%s is outside the allowlist", row.Variant, row.Format)
 	}
-	stat, err := os.Stat(tempPath)
+	stat, err := os.Stat(stagedAbs)
 	if err != nil {
 		return err
 	}
 	if stat.Size() <= 0 {
 		return errors.New("encoded output is empty")
 	}
-	destination, err := r.deps.Storage.DerivativePath(blob.ID, row.Variant, row.Format)
+	sha, err := storage.HashFile(stagedAbs)
 	if err != nil {
 		return err
 	}
-	claimToken := ""
-	if row.ClaimToken != nil {
-		claimToken = *row.ClaimToken
+	if err := r.deps.Storage.PublishStaged(stagedAbs, publishedAbs); err != nil {
+		return err
 	}
 	maxTotalBytes := int64(0)
 	if maxGB := r.deps.Settings.Get("max_total_gb"); maxGB > 0 {
 		maxTotalBytes = int64(maxGB) * 1024 * 1024 * 1024
 	}
-	return r.publish(ctx, blob.ID, row, tempPath, destination, claimToken, mime, width, height, durationMs, stat.Size(), maxTotalBytes)
-}
-
-func (r *Runner) publish(
-	ctx context.Context,
-	blobID string,
-	row *store.DerivativeRow,
-	tempPath, destination, claimToken, mime string,
-	width, height *int,
-	durationMs int64,
-	size, maxTotalBytes int64,
-) error {
-	unlock := r.deps.Locks.Lock(blobID)
-	defer unlock()
-	published := false
-	publishErr := r.deps.DB.PublishDerivative(ctx, store.PublishDerivativeRequest{
+	err = r.deps.DB.MarkDerivativeReady(ctx, store.MarkDerivativeReadyRequest{
 		ID:            row.ID,
-		BlobID:        blobID,
+		BlobID:        blob.ID,
 		ClaimToken:    claimToken,
 		Mime:          mime,
 		Width:         width,
 		Height:        height,
 		DurationMs:    &durationMs,
-		Size:          size,
+		Size:          stat.Size(),
+		SHA256:        sha,
 		MaxTotalBytes: maxTotalBytes,
-		Publish: func() error {
-			if err := r.deps.Storage.PutFromTemp(tempPath, destination); err != nil {
-				return err
-			}
-			published = true
-			return nil
-		},
 	})
-	if publishErr != nil && published {
-		if removeErr := r.deps.Storage.Remove(destination); removeErr != nil {
-			r.deps.Logger.Warn("remove unpublished derivative failed",
-				"path", filepath.Base(destination), "err", removeErr)
-		}
+	if err != nil {
+		_ = r.deps.Storage.RemoveFileAndSync(publishedAbs)
+		return err
 	}
-	return publishErr
+	return nil
 }
+
+var _ = exec.CommandContext

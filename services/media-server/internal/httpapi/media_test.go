@@ -2,13 +2,15 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,18 +20,141 @@ import (
 var samplePDF = []byte("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<<>>\n%%EOF\n")
 var privatePDF = []byte("%PDF-1.5\nprivate document\n%%EOF\n")
 
+var uploadSequence atomic.Uint64
+
+func nextUploadIdempotencyKey() string {
+	return fmt.Sprintf("test-upload-%d-%d", time.Now().UnixNano(), uploadSequence.Add(1))
+}
+
+func uploadCreateJSON(t *testing.T, length int64, filename, visibility, kind string) []byte {
+	t.Helper()
+	body := map[string]any{
+		"length":     length,
+		"filename":   filename,
+		"visibility": visibility,
+	}
+	if kind != "" {
+		body["kind"] = kind
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func (e *env) serviceCreateUpload(
+	t *testing.T,
+	length int64,
+	filename, visibility, kind, idempotencyKey string,
+) (*http.Response, []byte) {
+	t.Helper()
+	return e.request(t, http.MethodPost, "/media/uploads", map[string]string{
+		"Authorization":   "Bearer " + apiToken,
+		"Content-Type":    "application/json",
+		"Idempotency-Key": idempotencyKey,
+	}, uploadCreateJSON(t, length, filename, visibility, kind))
+}
+
+func (e *env) capabilityCreateUpload(
+	t *testing.T,
+	token string,
+	length int64,
+	filename, visibility, kind string,
+) (*http.Response, []byte) {
+	t.Helper()
+	return e.request(t, http.MethodPost, "/media/uploads", map[string]string{
+		"Authorization": "Upload " + token,
+		"Content-Type":  "application/json",
+	}, uploadCreateJSON(t, length, filename, visibility, kind))
+}
+
+func uploadIDFromPayload(t *testing.T, payload []byte) string {
+	t.Helper()
+	var created struct {
+		UploadID string `json:"uploadId"`
+	}
+	if err := json.Unmarshal(payload, &created); err != nil {
+		t.Fatalf("decode upload create %q: %v", payload, err)
+	}
+	if len(created.UploadID) != 32 {
+		t.Fatalf("uploadId = %q", created.UploadID)
+	}
+	return created.UploadID
+}
+
+// waitForUploadAsset polls the protocol status until ingestion reaches a
+// terminal state and returns the media asset row on success.
+func (e *env) waitForUploadAsset(t *testing.T, uploadID string) (*http.Response, []byte) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		response, payload := e.request(t, http.MethodGet, "/media/uploads/"+uploadID,
+			map[string]string{"Authorization": "Bearer " + apiToken}, nil)
+		if response.StatusCode != http.StatusOK {
+			return response, payload
+		}
+		var status map[string]any
+		if err := json.Unmarshal(payload, &status); err != nil {
+			t.Fatalf("decode upload status %q: %v", payload, err)
+		}
+		switch status["state"] {
+		case "completed":
+			assetID, _ := status["assetId"].(string)
+			if assetID == "" {
+				t.Fatalf("completed upload has no assetId: %s", payload)
+			}
+			return e.api(t, http.MethodGet, "/media/api/v1/media/"+assetID, nil)
+		case "failed":
+			reason, _ := status["error"].(string)
+			code := http.StatusUnprocessableEntity
+			if strings.Contains(reason, "unsupported_media_type") ||
+				strings.Contains(reason, "unsupported_media_kind") {
+				code = http.StatusUnsupportedMediaType
+			}
+			if strings.Contains(reason, "storage_quota") || strings.Contains(reason, "storage_full") {
+				code = http.StatusInsufficientStorage
+			}
+			body, _ := json.Marshal(map[string]string{"error": reason})
+			return &http.Response{StatusCode: code, Header: make(http.Header)}, body
+		case "aborted", "expired":
+			return &http.Response{StatusCode: http.StatusConflict, Header: make(http.Header)}, payload
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("upload %s did not complete: %s", uploadID, payload)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func (e *env) upload(t *testing.T, content []byte, contentType, filename, visibility, allowedKinds string) (*http.Response, []byte) {
 	t.Helper()
-	headers := map[string]string{
-		"Authorization":  "Bearer " + apiToken,
-		"Content-Type":   contentType,
-		"X-Filename-B64": base64.RawURLEncoding.EncodeToString([]byte(filename)),
-		"X-Visibility":   visibility,
-	}
+	kind := ""
 	if allowedKinds != "" {
-		headers["X-Allowed-Kinds"] = allowedKinds
+		kind = strings.TrimSpace(strings.Split(allowedKinds, ",")[0])
 	}
-	return e.request(t, http.MethodPost, "/media/api/v1/media", headers, content)
+	response, payload := e.serviceCreateUpload(
+		t, int64(len(content)), filename, visibility, kind, nextUploadIdempotencyKey(),
+	)
+	if response.StatusCode != http.StatusCreated {
+		return response, payload
+	}
+	uploadID := uploadIDFromPayload(t, payload)
+	digest := sha256.Sum256(content)
+	response, payload = e.request(t, http.MethodPut, "/media/uploads/"+uploadID+"/chunks/0", map[string]string{
+		"Authorization":       "Bearer " + apiToken,
+		"Content-Type":        "application/octet-stream",
+		"Upload-Chunk-SHA256": hex.EncodeToString(digest[:]),
+	}, content)
+	if response.StatusCode != http.StatusOK {
+		return response, payload
+	}
+	response, payload = e.request(t, http.MethodPost, "/media/uploads/"+uploadID+"/complete",
+		map[string]string{"Authorization": "Bearer " + apiToken}, nil)
+	if response.StatusCode != http.StatusAccepted && response.StatusCode != http.StatusOK {
+		return response, payload
+	}
+	return e.waitForUploadAsset(t, uploadID)
 }
 
 func (e *env) putReference(t *testing.T, namespace, key, assetID string, payload any) (*http.Response, []byte) {
@@ -79,22 +204,20 @@ func TestUploadRejectsUnknownVisibility(t *testing.T) {
 	for _, visibility := range []string{"Private", "pubic", "public,private"} {
 		t.Run(visibility, func(t *testing.T) {
 			response, payload := e.upload(t, samplePDF, "application/pdf", "doc.pdf", visibility, "")
-			if response.StatusCode != http.StatusBadRequest || decode(t, payload)["error"] != "invalid_visibility" {
+			if response.StatusCode != http.StatusBadRequest || decode(t, payload)["error"] != "validation_error" {
 				t.Fatalf("visibility %q = %d %s", visibility, response.StatusCode, payload)
 			}
 		})
 	}
 }
 
-func TestUploadRejectsInvalidFilenameEncoding(t *testing.T) {
+func TestUploadRejectsInvalidFilename(t *testing.T) {
 	e := newEnv(t)
-	response, payload := e.request(t, http.MethodPost, "/media/api/v1/media", map[string]string{
-		"Authorization":  "Bearer " + apiToken,
-		"Content-Type":   "application/pdf",
-		"X-Filename-B64": "not valid base64!",
-	}, samplePDF)
-	if response.StatusCode != http.StatusBadRequest {
-		t.Fatalf("invalid filename encoding = %d %s", response.StatusCode, payload)
+	response, payload := e.serviceCreateUpload(
+		t, int64(len(samplePDF)), "../doc.pdf", "public", "", nextUploadIdempotencyKey(),
+	)
+	if response.StatusCode != http.StatusBadRequest || decode(t, payload)["error"] != "validation_error" {
+		t.Fatalf("invalid filename = %d %s", response.StatusCode, payload)
 	}
 }
 
@@ -239,7 +362,11 @@ func TestMissingOriginalReturns404(t *testing.T) {
 	assetID := media["id"].(string)
 	blobID := media["blobId"].(string)
 	e.referenceAsset(t, assetID)
-	original, err := e.server.storage.OriginalPath(blobID, "pdf")
+	blob, err := e.server.db.GetBlob(context.Background(), blobID)
+	if err != nil || blob == nil {
+		t.Fatalf("get blob = %+v, %v", blob, err)
+	}
+	original, err := e.server.storage.AbsDataPath(blob.OriginalPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,245 +622,6 @@ func TestSharedBlobKeepsPerAssetVisibility(t *testing.T) {
 	}
 	if response, _ := e.request(t, http.MethodGet, privateURL, nil, nil); response.StatusCode != http.StatusNotFound {
 		t.Fatalf("capability read after last asset = %d", response.StatusCode)
-	}
-}
-
-func metadataHeader(values map[string]string) string {
-	parts := []string{}
-	for key, value := range values {
-		parts = append(parts, key+" "+base64.StdEncoding.EncodeToString([]byte(value)))
-	}
-	return strings.Join(parts, ",")
-}
-
-func (e *env) tusCreate(t *testing.T, token string, length int, metadata map[string]string) (*http.Response, string) {
-	t.Helper()
-	if metadata == nil {
-		metadata = map[string]string{"filename": "tus.pdf", "visibility": "public"}
-	}
-	headers := map[string]string{
-		"Tus-Resumable":   "1.0.0",
-		"Upload-Length":   strconv.Itoa(length),
-		"Upload-Metadata": metadataHeader(metadata),
-		"Authorization":   "Upload " + token,
-	}
-	response, _ := e.request(t, http.MethodPost, "/media/uploads", headers, nil)
-	return response, response.Header.Get("Location")
-}
-
-func TestTusUploads(t *testing.T) {
-	e := newEnv(t)
-	grant := e.uploadToken(1024*1024, "public", "")
-
-	response, location := e.tusCreate(t, grant, len(samplePDF), nil)
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("create = %d", response.StatusCode)
-	}
-	if !strings.HasPrefix(location, "/media/uploads/") {
-		t.Fatalf("location = %q", location)
-	}
-	id := strings.TrimPrefix(location, "/media/uploads/")
-
-	response, payload := e.request(t, http.MethodPatch, location, map[string]string{
-		"Tus-Resumable": "1.0.0",
-		"Upload-Offset": "0",
-		"Content-Type":  "application/offset+octet-stream",
-		"Authorization": "Upload " + grant,
-	}, samplePDF)
-	if response.StatusCode != http.StatusNoContent {
-		t.Fatalf("patch = %d %s", response.StatusCode, payload)
-	}
-	if assetID := response.Header.Get("X-Media-Asset-Id"); len(assetID) != 64 {
-		t.Fatalf("completion asset header = %q", assetID)
-	}
-	if response.Header.Get("X-Media-Kind") != "document" ||
-		response.Header.Get("X-Media-Mime") != "application/pdf" ||
-		response.Header.Get("X-Media-Ext") != "pdf" {
-		t.Fatalf("completion headers = %v", response.Header)
-	}
-	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id+".info")); !os.IsNotExist(err) {
-		t.Fatalf("tus metadata should be cleaned, err = %v", err)
-	}
-	// Ingest succeeded, but under the reference-first model an upload is not
-	// live until the app references it.
-	count, _, err := e.server.db.CountMedia(context.Background())
-	if err != nil || count != 1 {
-		t.Fatalf("ingested asset count = %d, %v", count, err)
-	}
-	_, payload = e.api(t, http.MethodGet, "/media/api/v1/media", nil)
-	items := decode(t, payload)["items"].([]any)
-	if len(items) != 0 {
-		t.Fatalf("unreferenced tus upload must not appear in the list: %v", items)
-	}
-
-	// The capability is bound to the first upload it created.
-	response, _ = e.tusCreate(t, grant, 4, nil)
-	if response.StatusCode != http.StatusForbidden {
-		t.Fatalf("grant reuse = %d", response.StatusCode)
-	}
-
-	// A different capability cannot touch an upload it did not create.
-	other := e.uploadToken(1024*1024, "public", "")
-	response, _ = e.request(t, http.MethodHead, location, map[string]string{
-		"Tus-Resumable": "1.0.0",
-		"Authorization": "Upload " + other,
-	}, nil)
-	if response.StatusCode != http.StatusForbidden {
-		t.Fatalf("grant mismatch = %d", response.StatusCode)
-	}
-
-	response, _ = e.request(t, http.MethodPost, "/media/uploads", map[string]string{
-		"Tus-Resumable": "1.0.0",
-		"Authorization": "Upload " + other,
-	}, nil)
-	if response.StatusCode != http.StatusLengthRequired {
-		t.Fatalf("missing length = %d", response.StatusCode)
-	}
-	response, _ = e.request(t, http.MethodPost, "/media/uploads", map[string]string{
-		"Tus-Resumable": "1.0.0",
-		"Upload-Length": "99999999",
-		"Authorization": "Upload " + other,
-	}, nil)
-	if response.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized = %d", response.StatusCode)
-	}
-
-	// Visibility must be present in metadata and match the claim.
-	privateGrant := e.uploadToken(1024*1024, "private", "")
-	response, _ = e.tusCreate(t, privateGrant, 4, map[string]string{"filename": "tus.pdf", "visibility": "public"})
-	if response.StatusCode != http.StatusForbidden {
-		t.Fatalf("visibility mismatch = %d", response.StatusCode)
-	}
-	response, _ = e.tusCreate(t, privateGrant, 4, map[string]string{"filename": "tus.pdf"})
-	if response.StatusCode != http.StatusForbidden {
-		t.Fatalf("missing visibility = %d", response.StatusCode)
-	}
-
-	// A kind claim must be declared and must match the sniffed kind.
-	imageGrant := e.uploadToken(1024*1024, "public", "image")
-	response, _ = e.tusCreate(t, imageGrant, 4, map[string]string{"filename": "tus.pdf", "visibility": "public"})
-	if response.StatusCode != http.StatusForbidden {
-		t.Fatalf("missing kind = %d", response.StatusCode)
-	}
-	response, imageLocation := e.tusCreate(t, imageGrant, len(samplePDF),
-		map[string]string{"filename": "tus.pdf", "visibility": "public", "kind": "image"})
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("kind create = %d", response.StatusCode)
-	}
-	response, _ = e.request(t, http.MethodPatch, imageLocation, map[string]string{
-		"Tus-Resumable": "1.0.0",
-		"Upload-Offset": "0",
-		"Content-Type":  "application/offset+octet-stream",
-		"Authorization": "Upload " + imageGrant,
-	}, samplePDF)
-	if response.StatusCode != http.StatusUnsupportedMediaType {
-		t.Fatalf("kind mismatch ingest = %d", response.StatusCode)
-	}
-
-	// Expired capabilities fail closed on every tus request.
-	expired := e.auth.Sign("media_upload", map[string]any{"max_bytes": float64(1024), "visibility": "public"}, func(claims *authkitjwt.Claims) {
-		now := time.Now()
-		claims.IssuedAt = now.Add(-2 * time.Minute).Unix()
-		claims.NotBefore = claims.IssuedAt
-		claims.ExpiresAt = now.Add(-time.Minute).Unix()
-	})
-	response, _ = e.tusCreate(t, expired, 4, nil)
-	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expired capability = %d", response.StatusCode)
-	}
-
-	// The live upload size cap is lower than the claim and still wins.
-	large := e.uploadToken(2*1024*1024, "public", "")
-	response, _ = e.tusCreate(t, large, 1024*1024+1, nil)
-	if response.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("live size cap = %d", response.StatusCode)
-	}
-}
-
-func TestTusCleansInfoWhenIngestFails(t *testing.T) {
-	e := newEnv(t)
-	grant := e.uploadToken(1024*1024, "public", "")
-	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>`)
-
-	response, location := e.tusCreate(t, grant, len(svg), nil)
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("create = %d", response.StatusCode)
-	}
-	id := strings.TrimPrefix(location, "/media/uploads/")
-
-	response, payload := e.request(t, http.MethodPatch, location, map[string]string{
-		"Tus-Resumable": "1.0.0",
-		"Upload-Offset": "0",
-		"Content-Type":  "application/offset+octet-stream",
-		"Authorization": "Upload " + grant,
-	}, svg)
-	if response.StatusCode == http.StatusNoContent {
-		t.Fatalf("svg ingest should fail: %d %s", response.StatusCode, payload)
-	}
-	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id+".info")); !os.IsNotExist(err) {
-		t.Fatalf("failed ingest must remove the .info file (no retry path exists): %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(e.cfg.TusDir, id)); !os.IsNotExist(err) {
-		t.Fatalf("failed ingest must leave no source bytes behind: %v", err)
-	}
-}
-
-func TestTusExpirationSweep(t *testing.T) {
-	e := newEnv(t)
-	grant := e.uploadToken(1024*1024, "public", "")
-	response, location := e.tusCreate(t, grant, 4, nil)
-	if response.StatusCode != http.StatusCreated {
-		t.Fatalf("create = %d", response.StatusCode)
-	}
-	id := strings.TrimPrefix(location, "/media/uploads/")
-	infoPath := filepath.Join(e.cfg.TusDir, id+".info")
-	old := time.Now().Add(-48 * time.Hour)
-	if err := os.Chtimes(infoPath, old, old); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.server.db.BackdateUploadSessionCreated(context.Background(), id, old); err != nil {
-		t.Fatal(err)
-	}
-
-	response, payload := e.api(t, http.MethodPost, "/media/api/v1/maintenance/gc", nil)
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("gc = %d %s", response.StatusCode, payload)
-	}
-	body := decode(t, payload)
-	if body["removedUploads"].(float64) < 1 {
-		t.Fatalf("removedUploads = %v", body["removedUploads"])
-	}
-	if _, ok := body["removedSessions"]; !ok {
-		t.Fatalf("removedSessions missing: %v", body)
-	}
-	if _, err := os.Stat(infoPath); !os.IsNotExist(err) {
-		t.Fatalf("expired info file remains: %v", err)
-	}
-}
-
-func TestInternalUploadLimits(t *testing.T) {
-	e := newEnv(t)
-
-	oversized := make([]byte, 1024*1024+1)
-	response, _ := e.upload(t, oversized, "application/octet-stream", "big.bin", "public", "")
-	if response.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("streamed oversized = %d", response.StatusCode)
-	}
-
-	jsonBody := []byte(`{"padding":"` + strings.Repeat("x", 1024*1024) + `"}`)
-	response, _ = e.upload(t, jsonBody, "application/json", "body.json", "public", "")
-	if response.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("json oversized = %d", response.StatusCode)
-	}
-
-	response, _ = e.upload(t, []byte(`{}`), "application/json", "body.json", "public", "")
-	if response.StatusCode != http.StatusUnsupportedMediaType {
-		t.Fatalf("buffered json = %d", response.StatusCode)
-	}
-
-	response, _ = e.upload(t, samplePDF, "application/pdf", "doc.pdf", "public", "video")
-	if response.StatusCode != http.StatusUnsupportedMediaType {
-		t.Fatalf("allowed kinds = %d", response.StatusCode)
 	}
 }
 

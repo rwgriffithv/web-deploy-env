@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 const (
@@ -98,21 +99,25 @@ func scanAudience(row interface{ Scan(dest ...any) error }) (*Audience, error) {
 		groupID           sql.NullString
 		membershipVersion sql.NullInt64
 		targetCount       sql.NullInt64
-		sealedAt          sql.NullInt64
-		sentAt            sql.NullInt64
+		sealedAt          sql.NullTime
+		sentAt            sql.NullTime
 		messageID         sql.NullString
+		createdAt         time.Time
+		updatedAt         time.Time
 	)
 	if err := row.Scan(
 		&audience.ID, &audience.SourceApp, &clientKey, &audience.Kind,
 		&groupID, &membershipVersion, &audience.State, &targetCount,
-		&audience.CreatedByAuthSub, &audience.CreatedAt, &sealedAt, &sentAt,
-		&audience.UpdatedAt, &audience.EntryCount, &messageID,
+		&audience.CreatedByAuthSub, &createdAt, &sealedAt, &sentAt,
+		&updatedAt, &audience.EntryCount, &messageID,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	audience.CreatedAt = createdAt.Unix()
+	audience.UpdatedAt = updatedAt.Unix()
 	if clientKey.Valid {
 		value := clientKey.String
 		audience.ClientKey = &value
@@ -129,12 +134,8 @@ func scanAudience(row interface{ Scan(dest ...any) error }) (*Audience, error) {
 		value := int(targetCount.Int64)
 		audience.TargetCount = &value
 	}
-	if sealedAt.Valid {
-		audience.SealedAt = ptrInt(sealedAt.Int64)
-	}
-	if sentAt.Valid {
-		audience.SentAt = ptrInt(sentAt.Int64)
-	}
+	audience.SealedAt = nullableTimeUnix(sealedAt)
+	audience.SentAt = nullableTimeUnix(sentAt)
 	if messageID.Valid {
 		value := messageID.String
 		audience.MessageID = &value
@@ -144,7 +145,7 @@ func scanAudience(row interface{ Scan(dest ...any) error }) (*Audience, error) {
 
 func loadAudienceQ(ctx context.Context, q queryer, sourceApp, createdByAuthSub, id string) (*Audience, error) {
 	audience, err := scanAudience(q.QueryRowContext(ctx,
-		audienceSelect+` WHERE a.id = ? AND a.source_app = ? AND a.created_by_auth_sub = ?`,
+		audienceSelect+` WHERE a.id = $1 AND a.source_app = $2 AND a.created_by_auth_sub = $3`,
 		id, sourceApp, createdByAuthSub))
 	if err != nil {
 		return nil, err
@@ -157,7 +158,7 @@ func loadAudienceQ(ctx context.Context, q queryer, sourceApp, createdByAuthSub, 
 
 func loadAudienceByClientKeyQ(ctx context.Context, q queryer, sourceApp, createdByAuthSub, clientKey string) (*Audience, error) {
 	audience, err := scanAudience(q.QueryRowContext(ctx,
-		audienceSelect+` WHERE a.source_app = ? AND a.created_by_auth_sub = ? AND a.client_key = ?`,
+		audienceSelect+` WHERE a.source_app = $1 AND a.created_by_auth_sub = $2 AND a.client_key = $3`,
 		sourceApp, createdByAuthSub, clientKey))
 	if err != nil {
 		return nil, err
@@ -213,7 +214,7 @@ func (s *Store) CreateOrGetAudience(ctx context.Context, input CreateAudienceInp
 			var open int
 			if err := tx.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM audiences
-				 WHERE source_app = ? AND created_by_auth_sub = ?
+				 WHERE source_app = $1 AND created_by_auth_sub = $2
 				   AND kind = 'explicit' AND state IN ('collecting', 'sealed')`,
 				input.SourceApp, input.CreatedByAuthSub,
 			).Scan(&open); err != nil {
@@ -231,9 +232,9 @@ func (s *Store) CreateOrGetAudience(ctx context.Context, input CreateAudienceInp
 			 (id, source_app, client_key, kind, group_id, membership_version,
 			  state, target_count, created_by_auth_sub, created_at,
 			  sealed_at, sent_at, updated_at)
-			 VALUES (?, ?, ?, 'explicit', NULL, NULL, 'collecting', NULL, ?, ?, NULL, NULL, ?)`,
+			 VALUES ($1, $2, $3, 'explicit', NULL, NULL, 'collecting', NULL, $4, $5, NULL, NULL, $6)`,
 			audienceID, input.SourceApp, nullString(input.ClientKey),
-			input.CreatedByAuthSub, now, now,
+			input.CreatedByAuthSub, unixTimestamp(now), unixTimestamp(now),
 		)
 		if err != nil {
 			_ = tx.Rollback()
@@ -293,15 +294,15 @@ func (s *Store) AddAudienceEntries(ctx context.Context, input AudienceEntriesInp
 			continue
 		}
 		seen[authSub] = true
-		var exists int
+		var exists bool
 		if err := tx.QueryRowContext(ctx,
 			`SELECT EXISTS (
-				SELECT 1 FROM audience_entries WHERE audience_id = ? AND auth_sub = ?
+				SELECT 1 FROM audience_entries WHERE audience_id = $1 AND auth_sub = $2
 			)`, audience.ID, authSub,
 		).Scan(&exists); err != nil {
 			return nil, err
 		}
-		if exists == 1 {
+		if exists {
 			unchanged++
 			continue
 		}
@@ -323,9 +324,9 @@ func (s *Store) AddAudienceEntries(ctx context.Context, input AudienceEntriesInp
 	for _, authSub := range toInsert {
 		res, err := tx.ExecContext(ctx,
 			`INSERT INTO audience_entries (audience_id, auth_sub, added_at)
-			 VALUES (?, ?, ?)
+			 VALUES ($1, $2, $3)
 			 ON CONFLICT(audience_id, auth_sub) DO NOTHING`,
-			audience.ID, authSub, now,
+			audience.ID, authSub, unixTimestamp(now),
 		)
 		if err != nil {
 			return nil, err
@@ -342,9 +343,9 @@ func (s *Store) AddAudienceEntries(ctx context.Context, input AudienceEntriesInp
 	}
 	if added > 0 {
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE audiences SET updated_at = ?
-			 WHERE id = ? AND source_app = ? AND created_by_auth_sub = ?`,
-			now, audience.ID, input.SourceApp, input.CreatedByAuthSub,
+			`UPDATE audiences SET updated_at = $1
+			 WHERE id = $2 AND source_app = $3 AND created_by_auth_sub = $4`,
+			unixTimestamp(now), audience.ID, input.SourceApp, input.CreatedByAuthSub,
 		); err != nil {
 			return nil, err
 		}
@@ -392,9 +393,9 @@ func (s *Store) SealAudience(ctx context.Context, input AudienceSealInput) (*Aud
 		}
 		res, err := tx.ExecContext(ctx,
 			`UPDATE audiences
-			 SET state = 'sealed', target_count = ?, sealed_at = ?, updated_at = ?
-			 WHERE id = ? AND source_app = ? AND created_by_auth_sub = ? AND state = 'collecting'`,
-			count, now, now, audience.ID, input.SourceApp, input.CreatedByAuthSub,
+			 SET state = 'sealed', target_count = $1, sealed_at = $2, updated_at = $3
+			 WHERE id = $4 AND source_app = $5 AND created_by_auth_sub = $6 AND state = 'collecting'`,
+			count, unixTimestamp(now), unixTimestamp(now), audience.ID, input.SourceApp, input.CreatedByAuthSub,
 		)
 		if err != nil {
 			return nil, err
@@ -428,7 +429,7 @@ func (s *Store) DeleteAudience(ctx context.Context, sourceApp, createdByAuthSub,
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx,
 		`DELETE FROM audiences
-		 WHERE id = ? AND source_app = ? AND created_by_auth_sub = ? AND state IN ('collecting', 'sealed')`,
+		 WHERE id = $1 AND source_app = $2 AND created_by_auth_sub = $3 AND state IN ('collecting', 'sealed')`,
 		id, sourceApp, createdByAuthSub,
 	)
 	if err != nil {
@@ -502,9 +503,9 @@ func (s *Store) SendAudienceMessage(ctx context.Context, input AudienceMessageIn
 	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE audiences
-		 SET state = 'sent', sealed_at = COALESCE(sealed_at, ?), sent_at = ?, updated_at = ?
-		 WHERE id = ? AND source_app = ? AND created_by_auth_sub = ? AND state = 'sealed'`,
-		now, now, now, audience.ID, input.SourceApp, input.SenderAuthSub,
+		 SET state = 'sent', sealed_at = COALESCE(sealed_at, $1), sent_at = $2, updated_at = $3
+		 WHERE id = $4 AND source_app = $5 AND created_by_auth_sub = $6 AND state = 'sealed'`,
+		unixTimestamp(now), unixTimestamp(now), unixTimestamp(now), audience.ID, input.SourceApp, input.SenderAuthSub,
 	)
 	if err != nil {
 		return nil, err

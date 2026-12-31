@@ -196,7 +196,7 @@ func SeedTx(ctx context.Context, tx *sql.Tx, seeds map[string]string) error {
 	pending := map[string]string{}
 	for _, def := range definitions {
 		var existing string
-		err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, def.Key).Scan(&existing)
+		err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = $1`, def.Key).Scan(&existing)
 		switch {
 		case err == nil:
 			if _, err := strconv.Atoi(existing); err != nil {

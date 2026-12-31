@@ -155,7 +155,7 @@ func TestListReferencesFiltersSearchAndTags(t *testing.T) {
 	// original_name as the display value.
 	var original, search string
 	if err := db.db.QueryRow(
-		`SELECT original_name, search_name FROM assets WHERE id = ?`, asset1.ID,
+		`SELECT original_name, search_name FROM assets WHERE id = $1`, asset1.ID,
 	).Scan(&original, &search); err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestListReferencesFiltersSearchAndTags(t *testing.T) {
 	}
 	var secondOriginal, secondSearch string
 	if err := db.db.QueryRow(
-		`SELECT original_name, search_name FROM assets WHERE id = ?`, asset3.ID,
+		`SELECT original_name, search_name FROM assets WHERE id = $1`, asset3.ID,
 	).Scan(&secondOriginal, &secondSearch); err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestListReferencesFiltersSearchAndTags(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.db.QueryRow(
-		`SELECT search_name FROM assets WHERE id = ?`, admitAsset,
+		`SELECT search_name FROM assets WHERE id = $1`, admitAsset,
 	).Scan(&search); err != nil {
 		t.Fatal(err)
 	}

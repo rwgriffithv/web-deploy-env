@@ -320,10 +320,7 @@ func retryableStartupError(err error) bool {
 		return true
 	}
 	var connectErr *pgconn.ConnectError
-	if errors.As(err, &connectErr) {
-		return true
-	}
-	return false
+	return errors.As(err, &connectErr)
 }
 
 func (s *Store) healthLoop() {

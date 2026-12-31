@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 // ErrAddressChanged marks a verification update displaced by a newer address.
@@ -30,33 +31,31 @@ type AddressUpsertInput struct {
 func scanEmailAddress(row interface{ Scan(dest ...any) error }) (*EmailAddress, error) {
 	var (
 		address        EmailAddress
-		verifiedAt     sql.NullInt64
+		verifiedAt     sql.NullTime
 		hash           sql.NullString
-		expiresAt      sql.NullInt64
-		lastVerifiedAt sql.NullInt64
+		expiresAt      sql.NullTime
+		lastVerifiedAt sql.NullTime
+		createdAt      time.Time
+		updatedAt      time.Time
 	)
 	if err := row.Scan(
 		&address.AuthSub, &address.Address, &verifiedAt, &hash, &expiresAt,
-		&lastVerifiedAt, &address.CreatedAt, &address.UpdatedAt,
+		&lastVerifiedAt, &createdAt, &updatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	if verifiedAt.Valid {
-		address.VerifiedAt = ptrInt(verifiedAt.Int64)
-	}
+	address.VerifiedAt = nullableTimeUnix(verifiedAt)
 	if hash.Valid {
 		value := hash.String
 		address.VerificationHash = &value
 	}
-	if expiresAt.Valid {
-		address.VerificationExpiresAt = ptrInt(expiresAt.Int64)
-	}
-	if lastVerifiedAt.Valid {
-		address.LastVerificationAt = ptrInt(lastVerifiedAt.Int64)
-	}
+	address.VerificationExpiresAt = nullableTimeUnix(expiresAt)
+	address.LastVerificationAt = nullableTimeUnix(lastVerifiedAt)
+	address.CreatedAt = createdAt.Unix()
+	address.UpdatedAt = updatedAt.Unix()
 	return &address, nil
 }
 
@@ -65,7 +64,7 @@ const addressColumns = `auth_sub, address, verified_at, verification_hash,
 
 func (s *Store) GetAddress(ctx context.Context, authSub string) (*EmailAddress, error) {
 	return scanEmailAddress(s.db.QueryRowContext(ctx,
-		`SELECT `+addressColumns+` FROM email_addresses WHERE auth_sub = ?`, authSub))
+		`SELECT `+addressColumns+` FROM email_addresses WHERE auth_sub = $1`, authSub))
 }
 
 // UpsertAddressAndEnqueueVerification replaces the subject's address with an
@@ -84,7 +83,7 @@ func (s *Store) UpsertAddressAndEnqueueVerification(ctx context.Context, input A
 	defer func() { _ = tx.Rollback() }()
 
 	existing, err := scanEmailAddress(tx.QueryRowContext(ctx,
-		`SELECT `+addressColumns+` FROM email_addresses WHERE auth_sub = ?`, input.AuthSub))
+		`SELECT `+addressColumns+` FROM email_addresses WHERE auth_sub = $1`, input.AuthSub))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -102,9 +101,9 @@ func (s *Store) UpsertAddressAndEnqueueVerification(ctx context.Context, input A
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE email_jobs
 		 SET state = 'skipped', skip_reason = 'address_changed', to_address = NULL,
-		     verification_url = NULL, updated_at = ?
-		 WHERE auth_sub = ? AND purpose = 'verification' AND state = 'pending'`,
-		input.Now, input.AuthSub,
+		     verification_url = NULL, updated_at = $1
+		 WHERE auth_sub = $2 AND purpose = 'verification' AND state = 'pending'`,
+		unixTimestamp(input.Now), input.AuthSub,
 	); err != nil {
 		return nil, nil, err
 	}
@@ -117,7 +116,7 @@ func (s *Store) UpsertAddressAndEnqueueVerification(ctx context.Context, input A
 		`INSERT INTO email_addresses
 		 (auth_sub, address, verified_at, verification_hash, verification_expires_at,
 		  last_verification_at, created_at, updated_at)
-		 VALUES (?, ?, NULL, ?, ?, ?, ?, ?)
+		 VALUES ($1, $2, NULL, $3, $4, $5, $6, $7)
 		 ON CONFLICT(auth_sub) DO UPDATE SET
 		   address = excluded.address,
 		   verified_at = NULL,
@@ -125,8 +124,8 @@ func (s *Store) UpsertAddressAndEnqueueVerification(ctx context.Context, input A
 		   verification_expires_at = excluded.verification_expires_at,
 		   last_verification_at = excluded.last_verification_at,
 		   updated_at = excluded.updated_at`,
-		input.AuthSub, input.Address, input.VerificationHash, input.ExpiresAt,
-		input.Now, createdAt, input.Now,
+		input.AuthSub, input.Address, input.VerificationHash, unixTimestamp(input.ExpiresAt),
+		unixTimestamp(input.Now), unixTimestamp(createdAt), unixTimestamp(input.Now),
 	); err != nil {
 		return nil, nil, err
 	}
@@ -150,7 +149,7 @@ func (s *Store) UpsertAddressAndEnqueueVerification(ctx context.Context, input A
 		return nil, nil, err
 	}
 	address, err := scanEmailAddress(s.db.QueryRowContext(ctx,
-		`SELECT `+addressColumns+` FROM email_addresses WHERE auth_sub = ?`, input.AuthSub))
+		`SELECT `+addressColumns+` FROM email_addresses WHERE auth_sub = $1`, input.AuthSub))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -162,11 +161,11 @@ func (s *Store) UpsertAddressAndEnqueueVerification(ctx context.Context, input A
 func (s *Store) ConfirmAddress(ctx context.Context, authSub, tokenHash string, now int64) (bool, error) {
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE email_addresses
-		 SET verified_at = ?, verification_hash = NULL, verification_expires_at = NULL,
-		     updated_at = ?
-		 WHERE auth_sub = ? AND verification_hash = ? AND verified_at IS NULL
-		   AND verification_expires_at IS NOT NULL AND verification_expires_at > ?`,
-		now, now, authSub, tokenHash, now,
+		 SET verified_at = $1, verification_hash = NULL, verification_expires_at = NULL,
+		     updated_at = $2
+		 WHERE auth_sub = $3 AND verification_hash = $4 AND verified_at IS NULL
+		   AND verification_expires_at IS NOT NULL AND verification_expires_at > $5`,
+		unixTimestamp(now), unixTimestamp(now), authSub, tokenHash, unixTimestamp(now),
 	)
 	if err != nil {
 		return false, err
@@ -183,7 +182,7 @@ func (s *Store) ConfirmAddress(ctx context.Context, authSub, tokenHash string, n
 // skipped by the worker when revalidated.
 func (s *Store) RemoveAddress(ctx context.Context, authSub string) (bool, error) {
 	result, err := s.db.ExecContext(ctx,
-		`DELETE FROM email_addresses WHERE auth_sub = ?`, authSub)
+		`DELETE FROM email_addresses WHERE auth_sub = $1`, authSub)
 	if err != nil {
 		return false, err
 	}

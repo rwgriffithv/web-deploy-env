@@ -41,6 +41,39 @@ func TestDatabaseURLRequired(t *testing.T) {
 	}
 }
 
+func TestIssuerRequired(t *testing.T) {
+	for _, value := range []string{"", "   "} {
+		env := baseAuthEnv()
+		env["AUTH_ISSUER"] = value
+		if _, err := Load(getenv(env)); err == nil {
+			t.Fatalf("expected AUTH_ISSUER error for %q", value)
+		}
+	}
+	env := baseAuthEnv()
+	delete(env, "AUTH_ISSUER")
+	if _, err := Load(getenv(env)); err == nil {
+		t.Fatal("expected AUTH_ISSUER error when unset")
+	}
+}
+
+func TestIssuerCanonicalOrigin(t *testing.T) {
+	for _, value := range []string{
+		"HTTPS://Example.TEST/",
+		"https://example.test:443",
+		"https://example.test",
+	} {
+		env := baseAuthEnv()
+		env["AUTH_ISSUER"] = value
+		cfg, err := Load(getenv(env))
+		if err != nil {
+			t.Fatalf("AUTH_ISSUER=%q: %v", value, err)
+		}
+		if cfg.Issuer != "https://example.test" {
+			t.Fatalf("AUTH_ISSUER=%q normalized to %q", value, cfg.Issuer)
+		}
+	}
+}
+
 func TestLoadValues(t *testing.T) {
 	env := baseAuthEnv()
 	env["AUTH_PORT"] = " 9091 "
@@ -66,9 +99,12 @@ func TestInvalidValues(t *testing.T) {
 		{"AUTH_PORT": "not-a-port"},
 		{"LOG_LEVEL": "verbose"},
 		{"DATABASE_MAX_OPEN_CONNS": "0"},
+		{"AUTH_ISSUER": ""},
 		{"AUTH_ISSUER": "/auth"},
 		{"AUTH_ISSUER": "https://example.com/auth"},
 		{"AUTH_ISSUER": "ftp://example.com"},
+		{"AUTH_ISSUER": "https://example.com?query"},
+		{"AUTH_ISSUER": "https://user:pass@example.com"},
 	}
 	for _, overrides := range cases {
 		env := baseAuthEnv()

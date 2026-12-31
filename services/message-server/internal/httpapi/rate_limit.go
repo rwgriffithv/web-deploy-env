@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"math"
 	"net/http"
 	"time"
 
@@ -19,14 +18,6 @@ func (s *Server) nowTime() time.Time {
 }
 
 func (s *Server) nowUnix() int64 { return s.nowTime().Unix() }
-
-func secondsUntil(at, now time.Time) int {
-	seconds := at.Sub(now).Seconds()
-	if seconds <= 0 {
-		return 0
-	}
-	return int(math.Ceil(seconds))
-}
 
 func (s *Server) hitBucketed(ctx context.Context, scope, key string, limit int) (store.RateLimitResult, error) {
 	window := s.settings.Get("rate_limit_window_seconds")

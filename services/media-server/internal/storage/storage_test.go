@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-const sampleHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const (
+	sampleHash  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sampleToken = "0123456789abcdef0123456789abcdef"
+)
 
 func newStorage(t *testing.T) *FileStorage {
 	t.Helper()
@@ -31,26 +34,32 @@ func TestIsValidHash(t *testing.T) {
 	}
 }
 
-func TestShardedPaths(t *testing.T) {
+func TestTokenUniquePathsAndValidation(t *testing.T) {
 	storage := newStorage(t)
-	original, err := storage.OriginalPath(sampleHash, "png")
+	original, err := storage.OriginalTokenPath(sampleHash, "png", sampleToken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := filepath.Join(storage.BaseDir(), "originals", "aa", "aa", sampleHash+".png")
+	want := filepath.ToSlash(filepath.Join("originals", "aa", "aa", sampleHash+"."+sampleToken+".png"))
 	if original != want {
 		t.Fatalf("original path = %q, want %q", original, want)
 	}
-	variant, err := storage.DerivativePath(sampleHash, "thumb", "avif")
+	staged, published, err := storage.DerivativeTokenPaths(sampleHash, "thumb", "avif", sampleToken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = filepath.Join(storage.BaseDir(), "derivatives", "aa", "aa", sampleHash, "thumb.avif")
-	if variant != want {
-		t.Fatalf("variant path = %q, want %q", variant, want)
+	if !strings.Contains(staged, ".staged") || !strings.Contains(published, sampleToken) ||
+		!strings.HasPrefix(published, "derivatives/aa/aa/"+sampleHash+"/") {
+		t.Fatalf("derivative token paths = %q %q", staged, published)
 	}
-	if _, err := storage.OriginalPath("../../etc/passwd", "png"); err == nil {
-		t.Fatal("expected invalid hash error")
+	for _, candidate := range []struct{ hash, ext, token string }{
+		{"../../etc/passwd", "png", sampleToken},
+		{sampleHash, "../png", sampleToken},
+		{sampleHash, "png", "../escape"},
+	} {
+		if _, err := storage.OriginalTokenPath(candidate.hash, candidate.ext, candidate.token); err == nil {
+			t.Fatalf("invalid token path accepted: %+v", candidate)
+		}
 	}
 }
 
@@ -69,24 +78,25 @@ func TestHashFile(t *testing.T) {
 	}
 }
 
-func TestPutFromTempAndRemove(t *testing.T) {
+func TestPublishTempAndRemove(t *testing.T) {
 	storage := newStorage(t)
 	temp := storage.CreateTempPath(".bin")
-	if err := os.WriteFile(temp, []byte("bytes"), 0o644); err != nil {
+	if err := os.WriteFile(temp, []byte("bytes"), 0o660); err != nil {
 		t.Fatal(err)
 	}
-	destination, err := storage.OriginalPath(sampleHash, "bin")
+	rel, err := storage.OriginalTokenPath(sampleHash, "bin", sampleToken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.PutFromTemp(temp, destination); err != nil {
+	destination, err := storage.AbsDataPath(rel)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !storage.Exists(destination) {
-		t.Fatal("destination missing")
+	if err := storage.PublishTemp(temp, rel); err != nil {
+		t.Fatal(err)
 	}
-	if storage.Exists(temp) {
-		t.Fatal("temp should be moved")
+	if !storage.Exists(destination) || storage.Exists(temp) {
+		t.Fatal("publish did not rename temp to destination")
 	}
 	if err := storage.Remove(destination); err != nil {
 		t.Fatal(err)
@@ -96,7 +106,50 @@ func TestPutFromTempAndRemove(t *testing.T) {
 	}
 }
 
-func TestRemoveStaleTempFilesSkipsTus(t *testing.T) {
+func TestCommitScratchTempAndPublishStaged(t *testing.T) {
+	storage := newStorage(t)
+	uploadID := "0123456789abcdef0123456789abcdef"
+	token := "fedcba9876543210fedcba9876543210"
+	tempRel, err := storage.UploadTempRel(uploadID, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tempAbs, _ := storage.AbsTmpPath(tempRel)
+	if err := os.MkdirAll(filepath.Dir(tempAbs), 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tempAbs, []byte("chunk"), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	committedRel, err := storage.UploadScratchRel(uploadID, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.CommitScratchTemp(tempAbs, committedRel); err != nil {
+		t.Fatal(err)
+	}
+	committedAbs, _ := storage.AbsTmpPath(committedRel)
+	if !storage.Exists(committedAbs) || storage.Exists(tempAbs) {
+		t.Fatal("commit scratch did not rename token file")
+	}
+	stagedRel, publishedRel, err := storage.DerivativeTokenPaths(sampleHash, "thumb", "webp", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.PublishTemp(committedAbs, stagedRel); err != nil {
+		t.Fatal(err)
+	}
+	stagedAbs, _ := storage.AbsDataPath(stagedRel)
+	publishedAbs, _ := storage.AbsDataPath(publishedRel)
+	if err := storage.PublishStaged(stagedAbs, publishedAbs); err != nil {
+		t.Fatal(err)
+	}
+	if !storage.Exists(publishedAbs) || storage.Exists(stagedAbs) {
+		t.Fatal("publish staged did not rename to published path")
+	}
+}
+
+func TestRemoveStaleTempFilesAndProtection(t *testing.T) {
 	storage := newStorage(t)
 	stale := storage.CreateTempPath(".upload")
 	active := storage.CreateTempPath(".upload")
@@ -105,69 +158,57 @@ func TestRemoveStaleTempFilesSkipsTus(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Join(storage.TmpDir(), "tus"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	tusFile := filepath.Join(storage.TmpDir(), "tus", "upload-1")
-	if err := os.WriteFile(tusFile, []byte("in progress"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	old := time.Now().Add(-48 * time.Hour)
-	for _, file := range []string{stale, tusFile} {
-		if err := os.Chtimes(file, old, old); err != nil {
-			t.Fatal(err)
-		}
-	}
-	removed, failed, err := storage.RemoveStaleTempFiles(time.Now().Add(-24 * time.Hour))
-	if err != nil {
+	if err := os.Chtimes(stale, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if removed != 1 || failed != 0 {
-		t.Fatalf("removed = %d, failed = %d, want 1/0", removed, failed)
+	removed, failed, err := storage.RemoveStaleTempFiles(time.Now().Add(-24*time.Hour), nil)
+	if err != nil || removed != 1 || failed != 0 {
+		t.Fatalf("removed=%d failed=%d err=%v", removed, failed, err)
 	}
-	if !storage.Exists(active) || !storage.Exists(tusFile) {
-		t.Fatal("active or tus file was removed")
+	if !storage.Exists(active) || storage.Exists(stale) {
+		t.Fatal("unexpected stale temp removal result")
+	}
+	// Protected name must survive.
+	protected := storage.CreateTempPath(".upload")
+	if err := os.WriteFile(protected, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(protected, old, old); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(protected)
+	removed, _, err = storage.RemoveStaleTempFiles(time.Now().Add(-24*time.Hour), func(rel string) bool {
+		return rel == name
+	})
+	if err != nil || removed != 0 || !storage.Exists(protected) {
+		t.Fatalf("protected removal: removed=%d err=%v", removed, err)
 	}
 }
 
-func TestRelPathsAndAbsPathRejectEscapes(t *testing.T) {
+func TestAbsPathRejectsEscapes(t *testing.T) {
 	storage := newStorage(t)
-	original, err := storage.OriginalRelPath(sampleHash, "png")
-	if err != nil {
-		t.Fatal(err)
-	}
-	absolute, err := storage.AbsPath(original)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, _ := storage.OriginalPath(sampleHash, "png")
-	if absolute != want {
-		t.Fatalf("abs path = %q, want %q", absolute, want)
-	}
-	variant, err := storage.DerivativeRelPath(sampleHash, "lg", "webp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := storage.AbsPath(variant); err != nil {
-		t.Fatalf("variant rel path should resolve: %v", err)
-	}
 	for _, candidate := range []string{"../outside", "/etc/passwd", "..", "."} {
 		if _, err := storage.AbsPath(candidate); err == nil {
 			t.Fatalf("abs path accepted escape %q", candidate)
+		}
+		if _, err := storage.AbsTmpPath(candidate); err == nil {
+			t.Fatalf("tmp path accepted escape %q", candidate)
 		}
 	}
 }
 
 func TestRemoveFileAndSyncPrunesHashDirectories(t *testing.T) {
 	storage := newStorage(t)
-	destination, err := storage.OriginalPath(sampleHash, "png")
+	rel, err := storage.OriginalTokenPath(sampleHash, "png", sampleToken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+	destination, _ := storage.AbsDataPath(rel)
+	if err := os.MkdirAll(filepath.Dir(destination), 0o770); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(destination, []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(destination, []byte("x"), 0o660); err != nil {
 		t.Fatal(err)
 	}
 	if err := storage.RemoveFileAndSync(destination); err != nil {
@@ -196,7 +237,6 @@ func TestOwnedPathModesHaveNoWorldBits(t *testing.T) {
 			t.Fatalf("%s mode = %o has world bits", dir, info.Mode().Perm())
 		}
 	}
-
 	temp := storage.CreateTempPath(".bin")
 	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o660)
 	if err != nil {
@@ -209,13 +249,11 @@ func TestOwnedPathModesHaveNoWorldBits(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	destination, err := storage.OriginalPath(sampleHash, "bin")
-	if err != nil {
+	rel, _ := storage.OriginalTokenPath(sampleHash, "bin", sampleToken)
+	if err := storage.PublishTemp(temp, rel); err != nil {
 		t.Fatal(err)
 	}
-	if err := storage.PutFromTemp(temp, destination); err != nil {
-		t.Fatal(err)
-	}
+	destination, _ := storage.AbsDataPath(rel)
 	info, err := os.Stat(destination)
 	if err != nil {
 		t.Fatal(err)
@@ -223,58 +261,15 @@ func TestOwnedPathModesHaveNoWorldBits(t *testing.T) {
 	if info.Mode().Perm()&0o007 != 0 {
 		t.Fatalf("original mode = %o has world bits", info.Mode().Perm())
 	}
-	for _, dir := range []string{
-		filepath.Dir(destination),
-		filepath.Dir(filepath.Dir(destination)),
-	} {
-		info, err := os.Stat(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Mode().Perm()&0o007 != 0 {
-			t.Fatalf("shard directory %s mode = %o has world bits", dir, info.Mode().Perm())
-		}
-	}
-
-	source := filepath.Join(t.TempDir(), "source")
-	if err := os.WriteFile(source, []byte("copy"), 0o660); err != nil {
-		t.Fatal(err)
-	}
-	copyDir := filepath.Join(t.TempDir(), "nested")
-	if err := os.MkdirAll(copyDir, 0o770); err != nil {
-		t.Fatal(err)
-	}
-	copyDestination := filepath.Join(copyDir, "copy")
-	if err := storage.copyAcrossDevices(source, copyDestination); err != nil {
-		t.Fatal(err)
-	}
-	info, err = os.Stat(copyDestination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm()&0o007 != 0 {
-		t.Fatalf("copied file mode = %o has world bits", info.Mode().Perm())
-	}
 }
 
-func TestHashLocksAreReentrantPerShard(t *testing.T) {
-	locks := NewHashLocks()
-	unlock := locks.Lock(sampleHash)
-	done := make(chan struct{})
-	go func() {
-		next := locks.Lock(sampleHash)
-		next()
-		close(done)
-	}()
-	select {
-	case <-done:
-		t.Fatal("the same hash lock was acquired concurrently")
-	case <-time.After(20 * time.Millisecond):
+func TestVerifyPublishFilesystemProbe(t *testing.T) {
+	storage := newStorage(t)
+	probe, err := storage.VerifyPublishFilesystem()
+	if err != nil {
+		t.Fatalf("probe: %v", err)
 	}
-	unlock()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("the waiting lock was not released")
+	if probe.ModTime.IsZero() || probe.Device == 0 {
+		t.Fatalf("probe = %+v", probe)
 	}
 }

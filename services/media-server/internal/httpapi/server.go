@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,8 +31,7 @@ import (
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/token"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/transcode"
-	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/tus"
-	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/uploadguard"
+	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/uploads"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/variants"
 )
 
@@ -45,10 +43,8 @@ type Server struct {
 	settings *settings.Store
 	variants *variants.Generator
 	ingest   *ingest.Service
-	tus      *tus.Service
-	guard    *uploadguard.Guard
+	uploads  *uploads.Service
 	counters *metrics.Counters
-	locks    *storage.HashLocks
 	flight   *singleflight.Flight
 	runner   *maintenance.Runner
 	jobs     *jobs.Runner
@@ -69,7 +65,8 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 		return nil, errors.New("capability verifier is required")
 	}
 	fileStorage := storage.New(cfg.DataDir, cfg.TmpDir)
-	if err := fileStorage.Init(); err != nil {
+	probe, err := fileStorage.VerifyPublishFilesystem()
+	if err != nil {
 		return nil, err
 	}
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -85,7 +82,10 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetDeletionPlanner(fileStorage)
+	if err := verifyClockSkew(context.Background(), db, probe); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	policy, err := settings.NewWithOptions(context.Background(), db, map[string]int{
 		"max_upload_mb": int(cfg.MaxUploadBytes / (1024 * 1024)),
 	}, cfg.SettingsSeeds, settings.Options{Logger: logger})
@@ -95,26 +95,15 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	}
 	counters := &metrics.Counters{}
 	sem := semaphore.New()
-	locks := storage.NewHashLocks()
 	engine := transcode.NewEngine()
-	ingestService := ingest.New(fileStorage, db, cfg, policy, sem, locks, engine)
+	ingestService := ingest.New(fileStorage, db, cfg, policy, sem, engine)
 	ingestService.SetLogger(logger)
-	guard := uploadguard.New(db, policy)
-	tusService, err := tus.New(cfg, db, fileStorage, policy, ingestService, counters, guard, verifier, logger)
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := tusService.ReconcileStartup(context.Background()); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
+	uploadService := uploads.New(cfg, db, fileStorage, policy, ingestService, counters, verifier, logger)
 	jobRunner := jobs.New(jobs.Deps{
 		DB:       db,
 		Storage:  fileStorage,
 		Engine:   engine,
 		Settings: policy,
-		Locks:    locks,
 		Logger:   logger,
 	})
 	ingestService.SetNotifier(func(kind store.MediaKind) {
@@ -132,12 +121,10 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 		db:            db,
 		storage:       fileStorage,
 		settings:      policy,
-		variants:      variants.NewGenerator(fileStorage, db, cfg.MaxPixels, policy, sem, counters, locks),
+		variants:      variants.NewGenerator(fileStorage, db, cfg.MaxPixels, policy, sem, counters),
 		ingest:        ingestService,
-		tus:           tusService,
-		guard:         guard,
+		uploads:       uploadService,
 		counters:      counters,
-		locks:         locks,
 		flight:        &singleflight.Flight{},
 		jobs:          jobRunner,
 		engine:        engine,
@@ -151,12 +138,32 @@ func New(cfg config.Config, verifier authcap.ServiceVerifier) (*Server, error) {
 	return s, nil
 }
 
+const maxStartupFilesystemSkew = 5 * time.Second
+
+func verifyClockSkew(ctx context.Context, db *store.Store, probe storage.ProbeResult) error {
+	now, err := db.Now(ctx)
+	if err != nil {
+		return err
+	}
+	skew := now.Sub(probe.ModTime)
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > maxStartupFilesystemSkew {
+		return fmt.Errorf("database/filesystem clock skew %s exceeds %s", skew, maxStartupFilesystemSkew)
+	}
+	return nil
+}
+
 func (s *Server) SetLogger(logger *slog.Logger) {
 	if logger != nil {
 		s.logger = logger
 		s.ingest.SetLogger(logger)
 		if s.jobs != nil {
 			s.jobs.SetLogger(logger)
+		}
+		if s.uploads != nil {
+			s.uploads.SetLogger(logger)
 		}
 	}
 }
@@ -172,14 +179,13 @@ func (s *Server) Capabilities() transcode.Capabilities {
 // loop. The worker runs even when gc_interval_hours=0.
 func (s *Server) StartMaintenance(ctx context.Context) {
 	s.runner = maintenance.Start(ctx, maintenance.Deps{
-		DB:                   s.db,
-		Storage:              s.storage,
-		Settings:             s.settings,
-		Flight:               s.flight,
-		Locks:                s.locks,
-		SweepUploads:         s.tus.SweepUploads,
-		AuthClockSkewSeconds: s.cfg.AuthClockSkewSeconds,
-		Logger:               s.logger,
+		DB:                      s.db,
+		Storage:                 s.storage,
+		Settings:                s.settings,
+		Flight:                  s.flight,
+		SweepUploads:            s.uploads.SweepUploads,
+		UploadTerminalRetention: s.cfg.UploadTerminalRetention,
+		Logger:                  s.logger,
 	}, s.logger)
 }
 
@@ -236,6 +242,12 @@ func (s *Server) WaitHandlers(ctx context.Context) bool {
 }
 
 // CloseDB closes the PostgreSQL pool. Callers must ensure workers and handlers are done.
+func (s *Server) StopUploads() {
+	if s.uploads != nil {
+		s.uploads.Stop()
+	}
+}
+
 func (s *Server) CloseDB() error {
 	if s.settings != nil {
 		s.settings.Close()
@@ -253,6 +265,7 @@ func (s *Server) wakeDeletions() {
 // cancel workers, and close the PostgreSQL pool.
 func (s *Server) Close() error {
 	s.StopMaintenance()
+	s.StopUploads()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = s.ShutdownJobs(ctx)
@@ -318,14 +331,6 @@ func (s *Server) withRateLimit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mux.ServeHTTP(w, r)
-}
-
-func secondsUntil(at time.Time) int {
-	seconds := time.Until(at).Seconds()
-	if seconds < 0 {
-		return 0
-	}
-	return int(math.Ceil(seconds))
 }
 
 type handlerFunc func(http.ResponseWriter, *http.Request) error
@@ -433,13 +438,12 @@ func (s *Server) routes() {
 		}),
 	})
 
-	uploads := s.tus.Handler()
-	s.mux.Handle("/media/uploads", uploads)
-	s.mux.Handle("/media/uploads/", uploads)
+	uploadHandler := s.uploads.Handler()
+	s.mux.Handle("/media/uploads", uploadHandler)
+	s.mux.Handle("/media/uploads/", uploadHandler)
 
 	s.route("/media/api/v1/media", map[string]http.HandlerFunc{
-		http.MethodGet:  s.mgmt(s.listMedia),
-		http.MethodPost: s.mgmt(s.uploadMedia),
+		http.MethodGet: s.mgmt(s.listMedia),
 	})
 	s.route("/media/api/v1/media/{mediaId}", map[string]http.HandlerFunc{
 		http.MethodGet:    s.mgmt(s.getMedia),

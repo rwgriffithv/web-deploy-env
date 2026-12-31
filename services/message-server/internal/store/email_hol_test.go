@@ -13,7 +13,7 @@ func seedEmailAddress(t *testing.T, s *Store, authSub, address string) {
 		`INSERT INTO email_addresses
 		 (auth_sub, address, verified_at, verification_hash, verification_expires_at,
 		  last_verification_at, created_at, updated_at)
-		 VALUES (?, ?, NULL, ?, 9999999999, NULL, 0, 0)
+		 VALUES ($1, $2, NULL, $3, to_timestamp(9999999999), NULL, to_timestamp(0), to_timestamp(0))
 		 ON CONFLICT(auth_sub) DO UPDATE SET
 		   address = excluded.address,
 		   verified_at = NULL,

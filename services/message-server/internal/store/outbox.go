@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 )
 
 // OutboxSummaryMaxRows caps rows used to compute delivery summary counts.
@@ -90,7 +91,7 @@ func (s *Store) GetOutboxDetail(ctx context.Context, sourceApp, senderPrincipal 
 	defer func() { _ = tx.Rollback() }()
 	message, err := scanMessage(tx.QueryRowContext(ctx,
 		`SELECT `+messageColumns+` FROM messages
-		 WHERE id = ? AND source_app = ? AND sender_principal = ?`,
+		 WHERE id = $1 AND source_app = $2 AND sender_principal = $3`,
 		query.MessageID, sourceApp, senderPrincipal,
 	))
 	if err != nil {
@@ -124,7 +125,7 @@ func (s *Store) GetOutboxDetail(ctx context.Context, sourceApp, senderPrincipal 
 		err := tx.QueryRowContext(ctx,
 			`SELECT id, label, display_name, content_protection,
 			        post_policy, member_visibility
-			 FROM groups WHERE id = ?`,
+			 FROM groups WHERE id = $1`,
 			*message.GroupID,
 		).Scan(&ref.ID, &ref.Label, &ref.DisplayName,
 			&ref.ContentProtection, &ref.PostPolicy, &ref.MemberVisibility)
@@ -151,17 +152,18 @@ func (s *Store) GetOutboxDetail(ctx context.Context, sourceApp, senderPrincipal 
 	if err != nil {
 		return nil, err
 	}
-	deliveryClauses := []string{"message_id = ?"}
+	deliveryClauses := []string{"message_id = $1"}
 	deliveryArgs := []any{message.ID}
 	if hasCursor {
-		deliveryClauses = append(deliveryClauses, "seq > ?")
 		deliveryArgs = append(deliveryArgs, query.DeliveriesCursor.Seq)
+		deliveryClauses = append(deliveryClauses,
+			fmt.Sprintf("seq > $%d", len(deliveryArgs)))
 	}
 	deliveryArgs = append(deliveryArgs, query.DeliveriesLimit+1)
 	rows, err := tx.QueryContext(ctx,
 		`SELECT `+deliveryColumns+` FROM deliveries
-		 WHERE `+joinClauses(deliveryClauses)+`
-		 ORDER BY seq ASC LIMIT ?`,
+		 WHERE `+joinClauses(deliveryClauses)+
+			fmt.Sprintf(` ORDER BY seq ASC LIMIT $%d`, len(deliveryArgs)),
 		deliveryArgs...,
 	)
 	if err != nil {
@@ -191,7 +193,7 @@ func (s *Store) GetOutboxDetail(ctx context.Context, sourceApp, senderPrincipal 
 
 	var count int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM deliveries WHERE message_id = ?`, message.ID,
+		`SELECT COUNT(*) FROM deliveries WHERE message_id = $1`, message.ID,
 	).Scan(&count); err != nil {
 		return nil, err
 	}
@@ -203,7 +205,7 @@ func (s *Store) GetOutboxDetail(ctx context.Context, sourceApp, senderPrincipal 
 				COALESCE(SUM(CASE WHEN deleted_at IS NULL AND state = 'read' THEN 1 ELSE 0 END), 0),
 				COALESCE(SUM(CASE WHEN deleted_at IS NULL AND state = 'archived' THEN 1 ELSE 0 END), 0),
 				COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0)
-			 FROM deliveries WHERE message_id = ?`,
+			 FROM deliveries WHERE message_id = $1`,
 			message.ID,
 		).Scan(&summary.Unread, &summary.Read, &summary.Archived, &summary.Deleted)
 		if err != nil {

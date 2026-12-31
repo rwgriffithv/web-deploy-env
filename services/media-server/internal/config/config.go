@@ -26,7 +26,6 @@ type Config struct {
 	Port     int
 	DataDir  string
 	TmpDir   string
-	TusDir   string
 	APIToken string
 	// DatabaseURL is the only PostgreSQL connection configuration. TLS/SSL and
 	// endpoint differences are deployment values carried in the DSN, never
@@ -53,10 +52,14 @@ type Config struct {
 	StripMetadata bool
 	LogLevel      string
 	SettingsSeeds map[string]string
-	// TusPatchStallTimeout aborts a PATCH body with no progress for this long.
-	// TusPatchMaxDuration bounds the total lifetime of one PATCH lock hold.
-	TusPatchStallTimeout time.Duration
-	TusPatchMaxDuration  time.Duration
+	// Upload protocol bounds and coordination settings (MEDIA_UPLOAD_*).
+	UploadChunkBytes         int64
+	UploadStallTimeout       time.Duration
+	UploadRequestMaxDuration time.Duration
+	UploadFinishMaxDuration  time.Duration
+	UploadLeaseTTL           time.Duration
+	UploadSessionTTL         time.Duration
+	UploadTerminalRetention  time.Duration
 }
 
 var defaultVariants = []VariantConfig{
@@ -251,10 +254,6 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	tusDir, err := filepath.Abs(stringEnv(getenv, "MEDIA_TUS_DIR", filepath.Join(tmpDir, "tus")))
-	if err != nil {
-		return Config{}, err
-	}
 	databaseURL := strings.TrimSpace(getenv("DATABASE_URL"))
 	if databaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
@@ -271,8 +270,8 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	if lockMax < 1 {
-		return Config{}, fmt.Errorf("DATABASE_LOCK_MAX_CONNS must be a positive integer")
+	if lockMax < 8 {
+		return Config{}, fmt.Errorf("DATABASE_LOCK_MAX_CONNS must be at least 8 (2 maintenance + 6 request reserve slots)")
 	}
 	connMaxLifetime, err := durationEnv(getenv, "DATABASE_CONN_MAX_LIFETIME", 5*time.Minute)
 	if err != nil {
@@ -286,11 +285,34 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	stallTimeout, err := durationEnv(getenv, "MEDIA_TUS_PATCH_STALL_TIMEOUT", 30*time.Second)
+	chunkBytes, err := intEnv(getenv, "MEDIA_UPLOAD_CHUNK_BYTES", 8*1024*1024)
 	if err != nil {
 		return Config{}, err
 	}
-	maxDuration, err := durationEnv(getenv, "MEDIA_TUS_PATCH_MAX_DURATION", 5*time.Minute)
+	if chunkBytes > 32*1024*1024 {
+		return Config{}, fmt.Errorf("MEDIA_UPLOAD_CHUNK_BYTES must be at most %d", 32*1024*1024)
+	}
+	stallTimeout, err := durationEnv(getenv, "MEDIA_UPLOAD_STALL_TIMEOUT", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	requestMaxDuration, err := durationEnv(getenv, "MEDIA_UPLOAD_REQUEST_MAX_DURATION", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	finishMaxDuration, err := durationEnv(getenv, "MEDIA_UPLOAD_FINISH_MAX_DURATION", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	leaseTTL, err := durationEnv(getenv, "MEDIA_UPLOAD_LEASE_TTL", 60*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	sessionTTL, err := durationEnv(getenv, "MEDIA_UPLOAD_SESSION_TTL", 24*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	terminalRetention, err := durationEnv(getenv, "MEDIA_UPLOAD_TERMINAL_RETENTION", 24*time.Hour)
 	if err != nil {
 		return Config{}, err
 	}
@@ -330,7 +352,6 @@ func Load(getenv func(string) string) (Config, error) {
 		Port:                      port,
 		DataDir:                   dataDir,
 		TmpDir:                    tmpDir,
-		TusDir:                    tusDir,
 		APIToken:                  strings.TrimSpace(getenv("MEDIA_API_TOKEN")),
 		DatabaseURL:               databaseURL,
 		DatabaseMaxOpenConns:      maxOpen,
@@ -351,8 +372,13 @@ func Load(getenv func(string) string) (Config, error) {
 		AllowedMime:               allowed,
 		StripMetadata:             stripMetadata,
 		LogLevel:                  logLevel,
-		TusPatchStallTimeout:      stallTimeout,
-		TusPatchMaxDuration:       maxDuration,
+		UploadChunkBytes:          int64(chunkBytes),
+		UploadStallTimeout:        stallTimeout,
+		UploadRequestMaxDuration:  requestMaxDuration,
+		UploadFinishMaxDuration:   finishMaxDuration,
+		UploadLeaseTTL:            leaseTTL,
+		UploadSessionTTL:          sessionTTL,
+		UploadTerminalRetention:   terminalRetention,
 		SettingsSeeds: map[string]string{
 			"rate_limit_public":              trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PUBLIC"),
 			"rate_limit_private":             trimmedEnv(getenv, "MEDIA_RATE_LIMIT_PRIVATE"),
@@ -365,7 +391,6 @@ func Load(getenv func(string) string) (Config, error) {
 			"max_upload_mb":                  trimmedEnv(getenv, "MEDIA_MAX_UPLOAD_MB"),
 			"max_total_gb":                   trimmedEnv(getenv, "MEDIA_MAX_TOTAL_GB"),
 			"private_url_ttl":                trimmedEnv(getenv, "MEDIA_PRIVATE_URL_TTL"),
-			"upload_grant_max_ttl":           trimmedEnv(getenv, "MEDIA_UPLOAD_GRANT_MAX_TTL"),
 			"transform_concurrency":          trimmedEnv(getenv, "MEDIA_TRANSFORM_CONCURRENCY"),
 			"transform_queue":                trimmedEnv(getenv, "MEDIA_TRANSFORM_QUEUE"),
 			"video_transcode_concurrency":    trimmedEnv(getenv, "MEDIA_VIDEO_TRANSCODE_CONCURRENCY"),
@@ -377,18 +402,16 @@ func Load(getenv func(string) string) (Config, error) {
 			"video_max_short_edge":           trimmedEnv(getenv, "MEDIA_VIDEO_MAX_SHORT_EDGE"),
 			"audio_max_duration_seconds":     trimmedEnv(getenv, "MEDIA_AUDIO_MAX_DURATION_SECONDS"),
 			"unreferenced_retention_days":    trimmedEnv(getenv, "MEDIA_UNREFERENCED_RETENTION_DAYS"),
-			"tus_expiration_hours":           trimmedEnv(getenv, "MEDIA_TUS_EXPIRATION_HOURS"),
 			"orphan_grace_hours":             trimmedEnv(getenv, "MEDIA_ORPHAN_GRACE_HOURS"),
-			"temp_file_grace_hours":          trimmedEnv(getenv, "MEDIA_TEMP_FILE_GRACE_HOURS"),
 			"upload_sessions_per_subject":    trimmedEnv(getenv, "MEDIA_UPLOAD_SESSIONS_PER_SUBJECT"),
 			"upload_sessions_total":          trimmedEnv(getenv, "MEDIA_UPLOAD_SESSIONS_TOTAL"),
 			"upload_stream_concurrency":      trimmedEnv(getenv, "MEDIA_UPLOAD_STREAM_CONCURRENCY"),
+			"upload_finish_concurrency":      trimmedEnv(getenv, "MEDIA_UPLOAD_FINISH_CONCURRENCY"),
 			"upload_rate_mb_per_min":         trimmedEnv(getenv, "MEDIA_UPLOAD_RATE_MB_PER_MIN"),
 			"upload_rate_burst_mb":           trimmedEnv(getenv, "MEDIA_UPLOAD_RATE_BURST_MB"),
 			"upload_service_sessions":        trimmedEnv(getenv, "MEDIA_UPLOAD_SERVICE_SESSIONS"),
 			"upload_service_rate_mb_per_min": trimmedEnv(getenv, "MEDIA_UPLOAD_SERVICE_RATE_MB_PER_MIN"),
 			"upload_service_rate_burst_mb":   trimmedEnv(getenv, "MEDIA_UPLOAD_SERVICE_RATE_BURST_MB"),
-			"upload_session_retention_hours": trimmedEnv(getenv, "MEDIA_UPLOAD_SESSION_RETENTION_HOURS"),
 			"gc_interval_hours":              trimmedEnv(getenv, "MEDIA_GC_INTERVAL_HOURS"),
 		},
 	}, nil

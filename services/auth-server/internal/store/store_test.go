@@ -19,8 +19,6 @@ func openTest(t *testing.T) *Store {
 	return s
 }
 
-func ptr[T any](value T) *T { return &value }
-
 func TestStoreHonorsCanceledContext(t *testing.T) {
 	s := openTest(t)
 	ctx, cancel := context.WithCancel(context.Background())

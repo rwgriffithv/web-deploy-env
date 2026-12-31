@@ -776,7 +776,7 @@ func TestSkippedAtInsertNotificationHasNoPayload(t *testing.T) {
 	wantNoEmailPayload(t, disabledJob)
 	var toNull, urlNull int
 	if err := s.db.QueryRow(
-		`SELECT to_address IS NULL, verification_url IS NULL FROM email_jobs WHERE id = ?`,
+		`SELECT to_address IS NULL, verification_url IS NULL FROM email_jobs WHERE id = $1`,
 		disabledJob.ID,
 	).Scan(&toNull, &urlNull); err != nil {
 		t.Fatal(err)

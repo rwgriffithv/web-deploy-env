@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -141,13 +143,15 @@ func scanGroup(row interface{ Scan(dest ...any) error }) (*Group, error) {
 		group             Group
 		clientKey         sql.NullString
 		clientRequestHash sql.NullString
-		deletedAt         sql.NullInt64
+		createdAt         time.Time
+		updatedAt         time.Time
+		deletedAt         sql.NullTime
 	)
 	if err := row.Scan(
 		&group.ID, &group.SourceApp, &group.Label, &group.DisplayName,
 		&group.ContentProtection, &group.PostPolicy, &group.MemberVisibility,
 		&group.MemberLimit, &group.MembershipVersion, &group.CreatedByAuthSub,
-		&clientKey, &clientRequestHash, &group.CreatedAt, &group.UpdatedAt,
+		&clientKey, &clientRequestHash, &createdAt, &updatedAt,
 		&deletedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -155,6 +159,9 @@ func scanGroup(row interface{ Scan(dest ...any) error }) (*Group, error) {
 		}
 		return nil, err
 	}
+	group.CreatedAt = createdAt.Unix()
+	group.UpdatedAt = updatedAt.Unix()
+	group.DeletedAt = nullableTimeUnix(deletedAt)
 	if clientKey.Valid {
 		value := clientKey.String
 		group.ClientKey = &value
@@ -162,9 +169,6 @@ func scanGroup(row interface{ Scan(dest ...any) error }) (*Group, error) {
 	if clientRequestHash.Valid {
 		value := clientRequestHash.String
 		group.ClientRequestHash = &value
-	}
-	if deletedAt.Valid {
-		group.DeletedAt = ptrInt(deletedAt.Int64)
 	}
 	return &group, nil
 }
@@ -181,7 +185,7 @@ func activeRole(ctx context.Context, q queryer, groupID, authSub string) (*strin
 	var role string
 	err := q.QueryRowContext(ctx,
 		`SELECT role FROM group_memberships
-		 WHERE group_id = ? AND auth_sub = ? AND removed_version IS NULL`,
+		 WHERE group_id = $1 AND auth_sub = $2 AND removed_version IS NULL`,
 		groupID, authSub,
 	).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -197,7 +201,7 @@ func countActiveMembers(ctx context.Context, q queryer, groupID string) (int, er
 	var count int
 	err := q.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM group_memberships
-		 WHERE group_id = ? AND removed_version IS NULL`, groupID,
+		 WHERE group_id = $1 AND removed_version IS NULL`, groupID,
 	).Scan(&count)
 	return count, err
 }
@@ -238,7 +242,7 @@ func requireGroupOwner(ctx context.Context, q queryer, groupID, actor, scope str
 
 func loadGroupByID(ctx context.Context, q queryer, sourceApp, groupID string) (*Group, error) {
 	group, err := scanGroup(q.QueryRowContext(ctx,
-		`SELECT `+groupColumns+` FROM groups WHERE id = ? AND source_app = ?`,
+		`SELECT `+groupColumns+` FROM groups WHERE id = $1 AND source_app = $2`,
 		groupID, sourceApp,
 	))
 	if err != nil {
@@ -360,7 +364,7 @@ func (s *Store) createGroupRecord(ctx context.Context, input CreateGroupInput,
 	if input.ClientKey != nil {
 		existing, err := scanGroup(tx.QueryRowContext(ctx,
 			`SELECT `+groupColumns+` FROM groups
-			 WHERE source_app = ? AND created_by_auth_sub = ? AND client_key = ?`,
+			 WHERE source_app = $1 AND created_by_auth_sub = $2 AND client_key = $3`,
 			input.SourceApp, input.ActorAuthSub, *input.ClientKey,
 		))
 		if err != nil {
@@ -404,11 +408,11 @@ func (s *Store) createGroupRecord(ctx context.Context, input CreateGroupInput,
 		  post_policy, member_visibility, member_limit, membership_version,
 		  created_by_auth_sub, client_key, client_request_hash, created_at,
 		  updated_at, deleted_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL)`,
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, NULL)`,
 		groupID, input.SourceApp, input.Label, input.DisplayName,
 		input.ContentProtection, input.PostPolicy, input.MemberVisibility,
 		input.MemberLimit, input.ActorAuthSub, nullString(input.ClientKey),
-		nullString(clientRequestHash), now, now,
+		nullString(clientRequestHash), unixTimestamp(now), unixTimestamp(now),
 	)
 	if err != nil {
 		if input.ClientKey != nil && IsUniqueViolation(err) {
@@ -432,8 +436,8 @@ func (s *Store) createGroupRecord(ctx context.Context, input CreateGroupInput,
 			`INSERT INTO group_memberships
 			 (group_id, auth_sub, role, added_version, removed_version,
 			  added_by_auth_sub, added_at, removed_at)
-			 VALUES (?, ?, ?, 1, NULL, ?, ?, NULL)`,
-			groupID, member, roles[member], input.ActorAuthSub, now,
+			 VALUES ($1, $2, $3, 1, NULL, $4, $5, NULL)`,
+			groupID, member, roles[member], input.ActorAuthSub, unixTimestamp(now),
 		); err != nil {
 			return nil, err
 		}
@@ -476,28 +480,33 @@ func (s *Store) GetGroup(ctx context.Context, sourceApp, groupID, actor, scope s
 
 // ListGroups returns groups visible to the caller with (created_at, id) keyset paging.
 func (s *Store) ListGroups(ctx context.Context, sourceApp, actor, scope string, includeDeleted bool, limit int, cursor *Cursor) ([]Group, *Cursor, error) {
-	clauses := []string{"g.source_app = ?"}
+	clauses := []string{"g.source_app = $1"}
 	args := []any{sourceApp}
 	if !includeDeleted {
 		clauses = append(clauses, "g.deleted_at IS NULL")
 	}
 	if scope != GroupScopeAll {
-		clauses = append(clauses, `EXISTS (
+		ph := len(args) + 1
+		clauses = append(clauses, fmt.Sprintf(`EXISTS (
 			SELECT 1 FROM group_memberships gm
-			WHERE gm.group_id = g.id AND gm.auth_sub = ?
+			WHERE gm.group_id = g.id AND gm.auth_sub = $%d
 			  AND gm.removed_version IS NULL
-		)`)
+		)`, ph))
 		args = append(args, actor)
 	}
 	if cursor != nil {
-		clauses = append(clauses, "(g.created_at < ? OR (g.created_at = ? AND g.id < ?))")
-		args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.ID)
+		ph := len(args) + 1
+		clauses = append(clauses, fmt.Sprintf(
+			"(g.created_at < $%d OR (g.created_at = $%d AND g.id < $%d))",
+			ph, ph+1, ph+2))
+		args = append(args, unixTimestamp(cursor.CreatedAt), unixTimestamp(cursor.CreatedAt), cursor.ID)
 	}
+	limitIdx := len(args) + 1
 	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+prefixedGroupColumns("g")+` FROM groups g
 		 WHERE `+strings.Join(clauses, " AND ")+`
-		 ORDER BY g.created_at DESC, g.id DESC LIMIT ?`,
+		 ORDER BY g.created_at DESC, g.id DESC LIMIT $`+itoa(limitIdx),
 		args...,
 	)
 	if err != nil {
@@ -593,9 +602,9 @@ func (s *Store) PatchGroup(ctx context.Context, input PatchGroupInput) (*Group, 
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE groups
-		 SET display_name = ?, post_policy = ?, member_limit = ?, updated_at = ?
-		 WHERE id = ? AND deleted_at IS NULL`,
-		displayName, postPolicy, memberLimit, input.Now, group.ID,
+		 SET display_name = $1, post_policy = $2, member_limit = $3, updated_at = $4
+		 WHERE id = $5 AND deleted_at IS NULL`,
+		displayName, postPolicy, memberLimit, unixTimestamp(input.Now), group.ID,
 	); err != nil {
 		return nil, err
 	}
@@ -632,8 +641,8 @@ func (s *Store) DeleteGroup(ctx context.Context, input DeleteGroupInput) (*Group
 	}
 	if group.DeletedAt == nil {
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE groups SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-			input.Now, input.Now, group.ID,
+			`UPDATE groups SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
+			unixTimestamp(input.Now), unixTimestamp(input.Now), group.ID,
 		); err != nil {
 			return nil, err
 		}

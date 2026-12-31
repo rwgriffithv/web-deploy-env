@@ -5,10 +5,11 @@ package config
 
 import (
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/origin"
 )
 
 // JSONBodyLimit is the only body type this service accepts.
@@ -66,14 +67,12 @@ func intEnv(getenv Getenv, name string, fallback int) (int, error) {
 	return value, nil
 }
 
-func validateIssuer(raw string) error {
-	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
-		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery ||
-		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return fmt.Errorf("AUTH_ISSUER must be an http(s) origin without path, query, or fragment")
+func validateIssuer(raw string) (string, error) {
+	issuer, err := origin.Normalize(raw)
+	if err != nil {
+		return "", fmt.Errorf("AUTH_ISSUER must be an http(s) origin without path, query, or fragment")
 	}
-	return nil
+	return issuer, nil
 }
 
 func Load(getenv Getenv) (Config, error) {
@@ -105,11 +104,12 @@ func Load(getenv Getenv) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	issuer := strings.TrimRight(stringEnv(getenv, "AUTH_ISSUER", "http://auth:8082"), "/")
-	if issuer == "" {
-		return Config{}, fmt.Errorf("AUTH_ISSUER must not be empty")
+	rawIssuer := strings.TrimSpace(getenv("AUTH_ISSUER"))
+	if rawIssuer == "" {
+		return Config{}, fmt.Errorf("AUTH_ISSUER is required")
 	}
-	if err := validateIssuer(issuer); err != nil {
+	issuer, err := validateIssuer(rawIssuer)
+	if err != nil {
 		return Config{}, err
 	}
 	logLevel, err := logLevelEnv(getenv)

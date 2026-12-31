@@ -6,7 +6,7 @@ import (
 
 func validateReplyTo(ctx context.Context, q queryer, sourceApp, threadID, rootMessageID, actor, targetID string) error {
 	target, err := scanMessage(q.QueryRowContext(ctx,
-		`SELECT `+messageColumns+` FROM messages WHERE id = ? AND source_app = ?`,
+		`SELECT `+messageColumns+` FROM messages WHERE id = $1 AND source_app = $2`,
 		targetID, sourceApp,
 	))
 	if err != nil {
@@ -58,7 +58,7 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 		return existing, nil
 	}
 	root, err := scanMessage(tx.QueryRowContext(ctx,
-		`SELECT `+messageColumns+` FROM messages WHERE id = ? AND source_app = ?`,
+		`SELECT `+messageColumns+` FROM messages WHERE id = $1 AND source_app = $2`,
 		input.RootMessageID, input.SourceApp,
 	))
 	if err != nil {
@@ -158,7 +158,7 @@ func (s *Store) CreateThread(ctx context.Context, input CreateThreadInput) (*Con
 		}
 		rows, err := tx.QueryContext(ctx,
 			`SELECT recipient_auth_sub FROM deliveries
-			 WHERE message_id = ? AND deleted_at IS NULL ORDER BY recipient_auth_sub ASC`, root.ID)
+			 WHERE message_id = $1 AND deleted_at IS NULL ORDER BY recipient_auth_sub ASC`, root.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -258,14 +258,14 @@ func messageVisibleTo(ctx context.Context, q queryer, message *Message, actor st
 	if message.SenderAuthSub != nil && *message.SenderAuthSub == actor {
 		return true, nil
 	}
-	var exists int
+	var exists bool
 	err := q.QueryRowContext(ctx,
 		`SELECT EXISTS (
 			SELECT 1 FROM deliveries
-			WHERE message_id = ? AND recipient_auth_sub = ? AND deleted_at IS NULL
+			WHERE message_id = $1 AND recipient_auth_sub = $2 AND deleted_at IS NULL
 		)`, message.ID, actor,
 	).Scan(&exists)
-	return exists == 1, err
+	return exists, err
 }
 
 // SendThreadMessage posts a flat reply in an existing thread.
@@ -319,15 +319,15 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 			return nil, ErrGroupPostForbidden
 		}
 	} else {
-		var member int
+		var member bool
 		if err := tx.QueryRowContext(ctx,
 			`SELECT EXISTS (
-				SELECT 1 FROM thread_members WHERE thread_id = ? AND auth_sub = ?
+				SELECT 1 FROM thread_members WHERE thread_id = $1 AND auth_sub = $2
 			)`, thread.ID, input.SenderAuthSub,
 		).Scan(&member); err != nil {
 			return nil, err
 		}
-		if member == 0 {
+		if !member {
 			return nil, ErrNotFound
 		}
 	}
@@ -453,7 +453,7 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE threads SET updated_at = ? WHERE id = ?`, now, thread.ID,
+		`UPDATE threads SET updated_at = $1 WHERE id = $2`, unixTimestamp(now), thread.ID,
 	); err != nil {
 		return nil, err
 	}
@@ -479,7 +479,7 @@ func (s *Store) SendThreadMessage(ctx context.Context, input ThreadMessageInput)
 
 func loadThreadParticipants(ctx context.Context, q queryer, threadID string) ([]string, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT auth_sub FROM thread_members WHERE thread_id = ? ORDER BY auth_sub ASC`, threadID)
+		`SELECT auth_sub FROM thread_members WHERE thread_id = $1 ORDER BY auth_sub ASC`, threadID)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"time"
 )
 
 const (
@@ -58,17 +60,19 @@ func scanFanoutJob(row interface{ Scan(dest ...any) error }) (*FanoutJob, error)
 	var (
 		job           FanoutJob
 		cursorAuthSub sql.NullString
-		nextAttemptAt sql.NullInt64
-		leasedUntil   sql.NullInt64
+		nextAttemptAt sql.NullTime
+		leasedUntil   sql.NullTime
 		claimToken    sql.NullString
 		lastError     sql.NullString
-		failedAt      sql.NullInt64
-		completedAt   sql.NullInt64
+		failedAt      sql.NullTime
+		completedAt   sql.NullTime
+		createdAt     time.Time
+		updatedAt     time.Time
 	)
 	if err := row.Scan(
 		&job.MessageID, &cursorAuthSub, &job.DeliveredCount, &job.State,
 		&job.Attempts, &nextAttemptAt, &leasedUntil, &claimToken, &lastError,
-		&job.CreatedAt, &job.UpdatedAt, &failedAt, &completedAt,
+		&createdAt, &updatedAt, &failedAt, &completedAt,
 		&job.AudienceID, &job.AudienceKind, &job.GroupID, &job.MembershipVersion, &job.TargetCount,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -76,12 +80,14 @@ func scanFanoutJob(row interface{ Scan(dest ...any) error }) (*FanoutJob, error)
 		}
 		return nil, err
 	}
+	job.CreatedAt = createdAt.Unix()
+	job.UpdatedAt = updatedAt.Unix()
 	if cursorAuthSub.Valid {
 		value := cursorAuthSub.String
 		job.CursorAuthSub = &value
 	}
-	job.NextAttemptAt = nullInt64Ptr(nextAttemptAt)
-	job.LeasedUntil = nullInt64Ptr(leasedUntil)
+	job.NextAttemptAt = nullableTimeUnix(nextAttemptAt)
+	job.LeasedUntil = nullableTimeUnix(leasedUntil)
 	if claimToken.Valid {
 		value := claimToken.String
 		job.ClaimToken = &value
@@ -90,14 +96,14 @@ func scanFanoutJob(row interface{ Scan(dest ...any) error }) (*FanoutJob, error)
 		value := lastError.String
 		job.LastError = &value
 	}
-	job.FailedAt = nullInt64Ptr(failedAt)
-	job.CompletedAt = nullInt64Ptr(completedAt)
+	job.FailedAt = nullableTimeUnix(failedAt)
+	job.CompletedAt = nullableTimeUnix(completedAt)
 	return &job, nil
 }
 
 func getFanoutJobQ(ctx context.Context, q queryer, messageID string) (*FanoutJob, error) {
 	return scanFanoutJob(q.QueryRowContext(ctx,
-		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+` WHERE fj.message_id = ?`,
+		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+` WHERE fj.message_id = $1`,
 		messageID,
 	))
 }
@@ -117,8 +123,8 @@ func (s *Store) ReclaimExpiredFanoutJobs(ctx context.Context, now int64, maxAtte
 	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(ctx,
 		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+`
-		 WHERE fj.state = 'sending' AND (fj.leased_until IS NULL OR fj.leased_until <= ?)`,
-		now,
+		 WHERE fj.state = 'sending' AND (fj.leased_until IS NULL OR fj.leased_until <= $1)`,
+		unixTimestamp(now),
 	)
 	if err != nil {
 		return 0, err
@@ -141,10 +147,10 @@ func (s *Store) ReclaimExpiredFanoutJobs(ctx context.Context, now int64, maxAtte
 		if job.Attempts < maxAttempts {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE fanout_jobs
-				 SET state = 'pending', next_attempt_at = ?, leased_until = NULL,
-				     claim_token = NULL, updated_at = ?
-				 WHERE message_id = ? AND state = 'sending'`,
-				now, now, job.MessageID,
+				 SET state = 'pending', next_attempt_at = $1, leased_until = NULL,
+				     claim_token = NULL, updated_at = $2
+				 WHERE message_id = $3 AND state = 'sending'`,
+				unixTimestamp(now), unixTimestamp(now), job.MessageID,
 			); err != nil {
 				return 0, err
 			}
@@ -152,11 +158,11 @@ func (s *Store) ReclaimExpiredFanoutJobs(ctx context.Context, now int64, maxAtte
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE fanout_jobs
-			 SET state = 'failed', failed_at = ?, next_attempt_at = NULL,
+			 SET state = 'failed', failed_at = $1, next_attempt_at = NULL,
 			     leased_until = NULL, claim_token = NULL,
-			     last_error = 'lease_expired', updated_at = ?
-			 WHERE message_id = ? AND state = 'sending'`,
-			now, now, job.MessageID,
+			     last_error = 'lease_expired', updated_at = $2
+			 WHERE message_id = $3 AND state = 'sending'`,
+			unixTimestamp(now), unixTimestamp(now), job.MessageID,
 		); err != nil {
 			return 0, err
 		}
@@ -177,9 +183,9 @@ func (s *Store) ClaimNextFanoutJob(ctx context.Context, now int64, maxAttempts i
 	job, err := scanFanoutJob(tx.QueryRowContext(ctx,
 		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+`
 		 WHERE fj.state = 'pending' AND fj.next_attempt_at IS NOT NULL
-		   AND fj.next_attempt_at <= ? AND fj.attempts < ?
+		   AND fj.next_attempt_at <= $1 AND fj.attempts < $2
 		 ORDER BY fj.next_attempt_at ASC, fj.created_at ASC, fj.message_id ASC LIMIT 1`,
-		now, maxAttempts,
+		unixTimestamp(now), maxAttempts,
 	))
 	if err != nil {
 		return nil, err
@@ -191,10 +197,10 @@ func (s *Store) ClaimNextFanoutJob(ctx context.Context, now int64, maxAttempts i
 	lease := now + FanoutLeaseSeconds
 	result, err := tx.ExecContext(ctx,
 		`UPDATE fanout_jobs
-		 SET state = 'sending', attempts = attempts + 1, claim_token = ?,
-		     leased_until = ?, next_attempt_at = NULL, updated_at = ?
-		 WHERE message_id = ? AND state = 'pending' AND attempts = ?`,
-		token, lease, now, job.MessageID, job.Attempts,
+		 SET state = 'sending', attempts = attempts + 1, claim_token = $1,
+		     leased_until = $2, next_attempt_at = NULL, updated_at = $3
+		 WHERE message_id = $4 AND state = 'pending' AND attempts = $5`,
+		token, unixTimestamp(lease), unixTimestamp(now), job.MessageID, job.Attempts,
 	)
 	if err != nil {
 		return nil, err
@@ -207,7 +213,7 @@ func (s *Store) ClaimNextFanoutJob(ctx context.Context, now int64, maxAttempts i
 		return nil, nil
 	}
 	claimed, err := scanFanoutJob(tx.QueryRowContext(ctx,
-		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+` WHERE fj.message_id = ?`,
+		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+` WHERE fj.message_id = $1`,
 		job.MessageID,
 	))
 	if err != nil {
@@ -243,9 +249,9 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 	defer func() { _ = tx.Rollback() }()
 	lease := now + FanoutLeaseSeconds
 	cas, err := tx.ExecContext(ctx,
-		`UPDATE fanout_jobs SET leased_until = ?, updated_at = ?
-		 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
-		lease, now, messageID, claimToken,
+		`UPDATE fanout_jobs SET leased_until = $1, updated_at = $2
+		 WHERE message_id = $3 AND state = 'sending' AND claim_token = $4`,
+		unixTimestamp(lease), unixTimestamp(now), messageID, claimToken,
 	)
 	if err != nil {
 		return result, err
@@ -283,7 +289,7 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 
 	var senderAuthSub sql.NullString
 	if err := tx.QueryRowContext(ctx,
-		`SELECT sender_auth_sub FROM messages WHERE id = ?`,
+		`SELECT sender_auth_sub FROM messages WHERE id = $1`,
 		messageID,
 	).Scan(&senderAuthSub); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -302,12 +308,12 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 		rows, err = tx.QueryContext(ctx,
 			`SELECT gm.auth_sub
 			 FROM group_memberships gm
-			 WHERE gm.group_id = ?
-			   AND gm.added_version <= ?
-			   AND (gm.removed_version IS NULL OR gm.removed_version > ?)
-			   AND (? IS NULL OR gm.auth_sub > ?)
-			   AND (? IS NULL OR gm.auth_sub <> ?)
-			 ORDER BY gm.auth_sub ASC LIMIT ?`,
+			 WHERE gm.group_id = $1
+			   AND gm.added_version <= $2
+			   AND (gm.removed_version IS NULL OR gm.removed_version > $3)
+			   AND ($4::text IS NULL OR gm.auth_sub > $5)
+			   AND ($6::text IS NULL OR gm.auth_sub <> $7)
+			 ORDER BY gm.auth_sub ASC LIMIT $8`,
 			job.GroupID, job.MembershipVersion, job.MembershipVersion,
 			nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
 			nullString(ptrFromNullString(senderAuthSub)), nullString(ptrFromNullString(senderAuthSub)),
@@ -317,9 +323,9 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 		rows, err = tx.QueryContext(ctx,
 			`SELECT ae.auth_sub
 			 FROM audience_entries ae
-			 WHERE ae.audience_id = ?
-			   AND (? IS NULL OR ae.auth_sub > ?)
-			 ORDER BY ae.auth_sub ASC LIMIT ?`,
+			 WHERE ae.audience_id = $1
+			   AND ($2::text IS NULL OR ae.auth_sub > $3)
+			 ORDER BY ae.auth_sub ASC LIMIT $4`,
 			job.AudienceID,
 			nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
 			limit,
@@ -357,9 +363,9 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 			`INSERT INTO deliveries
 			 (id, message_id, recipient_auth_sub, state, read_at, archived_at,
 			  deleted_at, created_at, updated_at)
-			 VALUES (?, ?, ?, 'unread', NULL, NULL, NULL, ?, ?)
+			 VALUES ($1, $2, $3, 'unread', NULL, NULL, NULL, $4, $5)
 			 ON CONFLICT(message_id, recipient_auth_sub) DO NOTHING`,
-			deliveryID, messageID, recipient, now, now,
+			deliveryID, messageID, recipient, unixTimestamp(now), unixTimestamp(now),
 		)
 		if err != nil {
 			return result, err
@@ -379,10 +385,10 @@ func (s *Store) ProcessFanoutBatch(ctx context.Context, messageID, claimToken st
 	lastAuthSub := recipients[len(recipients)-1]
 	res, err := tx.ExecContext(ctx,
 		`UPDATE fanout_jobs
-		 SET cursor_auth_sub = ?, delivered_count = delivered_count + ?,
-		     leased_until = ?, updated_at = ?
-		 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
-		lastAuthSub, inserted, lease, now, messageID, claimToken,
+		 SET cursor_auth_sub = $1, delivered_count = delivered_count + $2,
+		     leased_until = $3, updated_at = $4
+		 WHERE message_id = $5 AND state = 'sending' AND claim_token = $6`,
+		lastAuthSub, inserted, unixTimestamp(lease), unixTimestamp(now), messageID, claimToken,
 	)
 	if err != nil {
 		return result, err
@@ -415,7 +421,7 @@ func ptrFromNullString(value sql.NullString) *string {
 func RemainingFanoutSnapshot(ctx context.Context, q queryer, job *FanoutJob) (int, error) {
 	var senderAuthSub sql.NullString
 	if err := q.QueryRowContext(ctx,
-		`SELECT sender_auth_sub FROM messages WHERE id = ?`,
+		`SELECT sender_auth_sub FROM messages WHERE id = $1`,
 		job.MessageID,
 	).Scan(&senderAuthSub); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -428,11 +434,11 @@ func RemainingFanoutSnapshot(ctx context.Context, q queryer, job *FanoutJob) (in
 	if job.AudienceKind == AudienceKindGroup {
 		err = q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM group_memberships gm
-			 WHERE gm.group_id = ?
-			   AND gm.added_version <= ?
-			   AND (gm.removed_version IS NULL OR gm.removed_version > ?)
-			   AND (? IS NULL OR gm.auth_sub > ?)
-			   AND (? IS NULL OR gm.auth_sub <> ?)`,
+			 WHERE gm.group_id = $1
+			   AND gm.added_version <= $2
+			   AND (gm.removed_version IS NULL OR gm.removed_version > $3)
+			   AND ($4::text IS NULL OR gm.auth_sub > $5)
+			   AND ($6::text IS NULL OR gm.auth_sub <> $7)`,
 			job.GroupID, job.MembershipVersion, job.MembershipVersion,
 			nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
 			nullString(ptrFromNullString(senderAuthSub)), nullString(ptrFromNullString(senderAuthSub)),
@@ -440,8 +446,8 @@ func RemainingFanoutSnapshot(ctx context.Context, q queryer, job *FanoutJob) (in
 	} else {
 		err = q.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM audience_entries ae
-			 WHERE ae.audience_id = ?
-			   AND (? IS NULL OR ae.auth_sub > ?)`,
+			 WHERE ae.audience_id = $1
+			   AND ($2::text IS NULL OR ae.auth_sub > $3)`,
 			job.AudienceID,
 			nullString(job.CursorAuthSub), nullString(job.CursorAuthSub),
 		).Scan(&count)
@@ -459,9 +465,9 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 	}
 	defer func() { _ = tx.Rollback() }()
 	cas, err := tx.ExecContext(ctx,
-		`UPDATE fanout_jobs SET leased_until = ?, updated_at = ?
-		 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
-		now+FanoutLeaseSeconds, now, messageID, claimToken,
+		`UPDATE fanout_jobs SET leased_until = $1, updated_at = $2
+		 WHERE message_id = $3 AND state = 'sending' AND claim_token = $4`,
+		unixTimestamp(now+FanoutLeaseSeconds), unixTimestamp(now), messageID, claimToken,
 	)
 	if err != nil {
 		return "", false, err
@@ -488,11 +494,11 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 		if job.DeliveredCount >= job.TargetCount {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE fanout_jobs
-				 SET state = 'failed', failed_at = ?, completed_at = NULL,
+				 SET state = 'failed', failed_at = $1, completed_at = NULL,
 				     leased_until = NULL, claim_token = NULL,
-				     last_error = 'target_mismatch', updated_at = ?
-				 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
-				now, now, messageID, claimToken,
+				     last_error = 'target_mismatch', updated_at = $2
+				 WHERE message_id = $3 AND state = 'sending' AND claim_token = $4`,
+				unixTimestamp(now), unixTimestamp(now), messageID, claimToken,
 			); err != nil {
 				return "", false, err
 			}
@@ -508,17 +514,17 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 	}
 	var deliveryCount int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM deliveries WHERE message_id = ?`, messageID,
+		`SELECT COUNT(*) FROM deliveries WHERE message_id = $1`, messageID,
 	).Scan(&deliveryCount); err != nil {
 		return "", false, err
 	}
 	if job.DeliveredCount == job.TargetCount && deliveryCount == job.TargetCount {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE fanout_jobs
-			 SET state = 'complete', completed_at = ?, leased_until = NULL,
-			     claim_token = NULL, last_error = NULL, updated_at = ?
-			 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
-			now, now, messageID, claimToken,
+			 SET state = 'complete', completed_at = $1, leased_until = NULL,
+			     claim_token = NULL, last_error = NULL, updated_at = $2
+			 WHERE message_id = $3 AND state = 'sending' AND claim_token = $4`,
+			unixTimestamp(now), unixTimestamp(now), messageID, claimToken,
 		); err != nil {
 			return "", false, err
 		}
@@ -529,11 +535,11 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE fanout_jobs
-		 SET state = 'failed', failed_at = ?, completed_at = NULL,
+		 SET state = 'failed', failed_at = $1, completed_at = NULL,
 		     leased_until = NULL, claim_token = NULL,
-		     last_error = 'snapshot_mismatch', updated_at = ?
-		 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
-		now, now, messageID, claimToken,
+		     last_error = 'snapshot_mismatch', updated_at = $2
+		 WHERE message_id = $3 AND state = 'sending' AND claim_token = $4`,
+		unixTimestamp(now), unixTimestamp(now), messageID, claimToken,
 	); err != nil {
 		return "", false, err
 	}
@@ -546,19 +552,19 @@ func (s *Store) FinishFanoutIfExhausted(ctx context.Context, messageID, claimTok
 // RetryOrFailFanoutJob applies a transient failure with a claim-token CAS.
 func (s *Store) RetryOrFailFanoutJob(ctx context.Context, messageID, claimToken, errorCode string, attempts, maxAttempts int, nextAttemptAt, now int64) (string, error) {
 	state := FanoutStatePending
-	var next any = nextAttemptAt
+	var next any = unixTimestamp(nextAttemptAt)
 	var failedAt any = nil
 	if attempts >= maxAttempts {
 		state = FanoutStateFailed
 		next = nil
-		failedAt = now
+		failedAt = unixTimestamp(now)
 	}
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE fanout_jobs
-		 SET state = ?, next_attempt_at = ?, leased_until = NULL,
-		     claim_token = NULL, last_error = ?, failed_at = ?, updated_at = ?
-		 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
-		state, next, errorCode, failedAt, now, messageID, claimToken,
+		 SET state = $1, next_attempt_at = $2, leased_until = NULL,
+		     claim_token = NULL, last_error = $3, failed_at = $4, updated_at = $5
+		 WHERE message_id = $6 AND state = 'sending' AND claim_token = $7`,
+		state, next, errorCode, failedAt, unixTimestamp(now), messageID, claimToken,
 	)
 	if err != nil {
 		return "", err
@@ -578,11 +584,11 @@ func (s *Store) RetryOrFailFanoutJob(ctx context.Context, messageID, claimToken,
 func (s *Store) ReleaseFanoutJob(ctx context.Context, messageID, claimToken string, nextAttemptAt, now int64) error {
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE fanout_jobs
-		 SET state = 'pending', next_attempt_at = ?,
+		 SET state = 'pending', next_attempt_at = $1,
 		     attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-		     leased_until = NULL, claim_token = NULL, updated_at = ?
-		 WHERE message_id = ? AND state = 'sending' AND claim_token = ?`,
-		nextAttemptAt, now, messageID, claimToken,
+		     leased_until = NULL, claim_token = NULL, updated_at = $2
+		 WHERE message_id = $3 AND state = 'sending' AND claim_token = $4`,
+		unixTimestamp(nextAttemptAt), unixTimestamp(now), messageID, claimToken,
 	)
 	if err != nil {
 		return err
@@ -607,18 +613,21 @@ func (s *Store) ListFanoutJobs(ctx context.Context, state string, limit int, cur
 			state != FanoutStateComplete && state != FanoutStateFailed {
 			return nil, nil, ErrInvalidRequest
 		}
-		clauses = append(clauses, "fj.state = ?")
 		args = append(args, state)
+		clauses = append(clauses, fmt.Sprintf("fj.state = $%d", len(args)))
 	}
 	if cursor != nil {
-		clauses = append(clauses, "(fj.created_at < ? OR (fj.created_at = ? AND fj.message_id < ?))")
-		args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.MessageID)
+		createdAt := unixTimestamp(cursor.CreatedAt)
+		args = append(args, createdAt, createdAt, cursor.MessageID)
+		clauses = append(clauses, fmt.Sprintf(
+			"(fj.created_at < $%d OR (fj.created_at = $%d AND fj.message_id < $%d))",
+			len(args)-2, len(args)-1, len(args)))
 	}
 	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+fanoutJobColumns+` FROM `+fanoutJobFrom+`
-		 WHERE `+joinClauses(clauses)+`
-		 ORDER BY fj.created_at DESC, fj.message_id DESC LIMIT ?`,
+		 WHERE `+joinClauses(clauses)+
+			fmt.Sprintf(` ORDER BY fj.created_at DESC, fj.message_id DESC LIMIT $%d`, len(args)),
 		args...,
 	)
 	if err != nil {
@@ -664,13 +673,13 @@ func insertEmailJobIgnoreConflict(ctx context.Context, tx *sql.Tx, job EmailJob)
 		 (id, purpose, auth_sub, delivery_id, to_address, verification_url,
 		  state, skip_reason, attempts, next_attempt_at, leased_until, sent_at,
 		  claim_token, last_error, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		 ON CONFLICT(delivery_id) WHERE delivery_id IS NOT NULL DO NOTHING`,
 		job.ID, job.Purpose, job.AuthSub, nullString(job.DeliveryID), nullString(job.ToAddress),
 		nullString(job.VerificationURL), job.State, nullString(job.SkipReason),
-		job.Attempts, nullInt(job.NextAttemptAt), nullInt(job.LeasedUntil),
-		nullInt(job.SentAt), nullString(job.ClaimToken), nullString(job.LastError),
-		job.CreatedAt, job.UpdatedAt,
+		job.Attempts, nullableUnixTimestamp(job.NextAttemptAt), nullableUnixTimestamp(job.LeasedUntil),
+		nullableUnixTimestamp(job.SentAt), nullString(job.ClaimToken), nullString(job.LastError),
+		unixTimestamp(job.CreatedAt), unixTimestamp(job.UpdatedAt),
 	)
 	return err
 }

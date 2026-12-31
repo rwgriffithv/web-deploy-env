@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/origin"
 )
 
 // Env is an environment lookup. The boolean reports whether the variable is
@@ -151,30 +153,14 @@ func secondsEnv(env Env, name string, fallback, minValue, maxValue int) (time.Du
 	return time.Duration(value) * time.Second, nil
 }
 
-func canonicalOrigin(scheme, host string) string {
-	scheme = strings.ToLower(scheme)
-	host = strings.ToLower(host)
-	if (scheme == "http" && strings.HasSuffix(host, ":80")) ||
-		(scheme == "https" && strings.HasSuffix(host, ":443")) {
-		host = host[:strings.LastIndex(host, ":")]
-	}
-	return scheme + "://" + host
-}
-
 // originEnv validates an absolute HTTP(S) origin with no path, query, or
 // fragment and returns its canonical URL.origin form.
 func originEnv(name, raw string) (string, error) {
-	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
-	if raw == "" {
-		return "", fmt.Errorf("%s is required", name)
+	normalized, err := origin.Normalize(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", name, err)
 	}
-	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
-		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
-		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return "", fmt.Errorf("%s must be an absolute http(s) origin with no path, query, or fragment", name)
-	}
-	return canonicalOrigin(parsed.Scheme, parsed.Host), nil
+	return normalized, nil
 }
 
 // absoluteURLEnv validates an absolute HTTP(S) URL with no query, fragment, or
@@ -188,17 +174,6 @@ func absoluteURLEnv(name, raw string) (string, error) {
 		return "", fmt.Errorf("%s must be an absolute http(s) URL with no query, fragment, or credentials", name)
 	}
 	return raw, nil
-}
-
-// insideDir reports whether path is strictly inside dir. The backup volume and
-// the no-persistence assertion cover dir, so the database must live under it.
-func insideDir(dir, path string) bool {
-	rel, err := filepath.Rel(dir, path)
-	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
-		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	return true
 }
 
 // trimmedEnv normalizes a raw setting seed at the environment boundary, so the

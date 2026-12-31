@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/origin"
 )
 
 // JSONBodyLimit bounds JSON request bodies (1 MiB).
@@ -100,38 +102,21 @@ func trimmedEnv(getenv func(string) string, name string) string {
 	return strings.TrimSpace(getenv(name))
 }
 
-func canonicalOrigin(scheme, host string) string {
-	scheme = strings.ToLower(scheme)
-	host = strings.ToLower(host)
-	if (scheme == "http" && strings.HasSuffix(host, ":80")) ||
-		(scheme == "https" && strings.HasSuffix(host, ":443")) {
-		host = host[:strings.LastIndex(host, ":")]
-	}
-	return scheme + "://" + host
-}
-
 func originEnv(name, raw string) (string, error) {
-	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
-	if raw == "" {
-		return "", fmt.Errorf("%s is required", name)
+	normalized, err := origin.Normalize(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", name, err)
 	}
-	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
-		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" ||
-		parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return "", fmt.Errorf("%s must be an absolute http(s) origin with no path, query, or fragment", name)
-	}
-	// Canonicalize like the app's PUBLIC_ORIGIN: lowercase scheme/host and omit an
-	// explicit default port so equivalent operator spellings compare equal.
-	return canonicalOrigin(parsed.Scheme, parsed.Host), nil
+	return normalized, nil
 }
 
 // URLOrigin returns the canonical origin for an absolute HTTP(S) URL.
 func URLOrigin(parsed *url.URL) string {
-	if parsed == nil {
+	normalized, err := origin.FromURL(parsed)
+	if err != nil {
 		return ""
 	}
-	return canonicalOrigin(parsed.Scheme, parsed.Host)
+	return normalized
 }
 
 func absoluteURLEnv(name, raw string) (string, error) {

@@ -2,8 +2,10 @@
 # piper-phonemize, and DB-backed config.
 #
 # Build context is web-deploy-env/ so the sibling go-authkit replace directive
-# under services/ resolves. Models are fetched and checksum-verified at build time; the running
-# container never downloads them.
+# under services/ resolves. The builder is the shared development base (Go
+# toolchain copied from web-deploy-go-toolchain) and the runtime is the common
+# Go service base. Models are fetched and checksum-verified at build time; the
+# running container never downloads them.
 ARG IMAGE_REGISTRY=local
 
 FROM ${IMAGE_REGISTRY}/web-deploy-dev-base:latest AS builder

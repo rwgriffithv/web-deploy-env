@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 )
 
@@ -13,7 +14,7 @@ func (s *Store) moderationWarningSummaryQ(ctx context.Context, q queryer, authSu
 		        COALESCE(SUM(CASE WHEN acknowledged_at IS NULL AND revoked_at IS NULL THEN 1 ELSE 0 END), 0),
 		        COALESCE(SUM(CASE WHEN acknowledged_at IS NOT NULL THEN 1 ELSE 0 END), 0),
 		        COALESCE(SUM(CASE WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END), 0)
-		 FROM moderation_warnings WHERE auth_sub = ?`, authSub,
+		 FROM moderation_warnings WHERE auth_sub = $1`, authSub,
 	).Scan(&summary.Total, &summary.Active, &summary.Acknowledged, &summary.Revoked)
 	return summary, err
 }
@@ -33,7 +34,7 @@ func (s *Store) ModerationUserSummary(ctx context.Context, authSub string, now i
 	err = s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*),
 		        COALESCE(SUM(CASE WHEN acknowledged_at IS NULL AND revoked_at IS NULL THEN 1 ELSE 0 END), 0)
-		 FROM moderation_warnings WHERE auth_sub = ?`, authSub,
+		 FROM moderation_warnings WHERE auth_sub = $1`, authSub,
 	).Scan(&summary.TotalWarnings, &summary.UnacknowledgedWarnings)
 	if err != nil {
 		return ModerationUserSummary{}, err
@@ -73,7 +74,7 @@ func (s *Store) ModerationUserDetail(ctx context.Context, authSub string, now in
 	defer func() { _ = tx.Rollback() }()
 	ban, err := scanModerationBan(tx.QueryRowContext(ctx,
 		`SELECT `+moderationBanColumns+` FROM moderation_bans
-		 WHERE auth_sub = ? AND banned_until > ?`, authSub, now))
+		 WHERE auth_sub = $1 AND banned_until > $2`, authSub, unixTimestamp(now)))
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +84,7 @@ func (s *Store) ModerationUserDetail(ctx context.Context, authSub string, now in
 	}
 	rows, err := tx.QueryContext(ctx,
 		`SELECT `+moderationWarningColumns+` FROM moderation_warnings
-		 WHERE auth_sub = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
+		 WHERE auth_sub = $1 ORDER BY created_at DESC, id DESC LIMIT $2`,
 		authSub, MaxAdminWarningList,
 	)
 	if err != nil {
@@ -188,7 +189,7 @@ func (s *Store) ModerationDirectory(ctx context.Context, query ModerationDirecto
 ),
 ban_rows AS (
   SELECT auth_sub, banned_until, reason, issued_by, issued_at, updated_at,
-         CASE WHEN banned_until > ? THEN 1 ELSE 0 END AS is_active
+         CASE WHEN banned_until > $1 THEN 1 ELSE 0 END AS is_active
   FROM moderation_bans
 ),
 ban_events AS (
@@ -227,7 +228,7 @@ combined AS (
 )`
 
 	where := " WHERE 1 = 1"
-	args := []any{now}
+	args := []any{unixTimestamp(now)}
 	switch query.BanStatus {
 	case "active":
 		where += " AND ban_active = 1"
@@ -241,15 +242,16 @@ combined AS (
 		where += " AND unack_warnings = 0"
 	}
 	if query.MinWarnings > 0 {
-		where += " AND total_warnings >= ?"
+		where += fmt.Sprintf(" AND total_warnings >= $%d", len(args)+1)
 		args = append(args, query.MinWarnings)
 	}
 	if query.AuthSubs != nil {
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(query.AuthSubs)), ",")
-		where += " AND auth_sub IN (" + placeholders + ")"
+		placeholders := make([]string, 0, len(query.AuthSubs))
 		for _, authSub := range query.AuthSubs {
+			placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)+1))
 			args = append(args, authSub)
 		}
+		where += " AND auth_sub IN (" + strings.Join(placeholders, ",") + ")"
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -281,11 +283,13 @@ combined AS (
 	if query.Direction == "desc" {
 		direction = "DESC"
 	}
+	limitIdx := len(args) + 1
+	offsetIdx := len(args) + 2
 	dataSQL := directoryCTE + ` SELECT auth_sub, ban_active, banned_until, reason, issued_by, issued_at, updated_at,
        unack_warnings, total_warnings, last_warning_at, last_banned_at
   FROM combined` + where +
-		` ORDER BY (` + sortColumn + ` IS NULL) ASC, ` + sortColumn + ` ` + direction + `, auth_sub ASC
-  LIMIT ? OFFSET ?`
+		fmt.Sprintf(` ORDER BY (%s IS NULL) ASC, %s %s, auth_sub ASC
+  LIMIT $%d OFFSET $%d`, sortColumn, sortColumn, direction, limitIdx, offsetIdx)
 	dataArgs := append(append([]any{}, args...), query.Limit, query.Offset)
 	rows, err := tx.QueryContext(ctx, dataSQL, dataArgs...)
 	if err != nil {
@@ -295,13 +299,13 @@ combined AS (
 		var (
 			user          ModerationDirectoryUser
 			banActive     int
-			bannedUntil   sql.NullInt64
+			bannedUntil   sql.NullTime
 			reason        sql.NullString
 			issuedBy      sql.NullString
-			issuedAt      sql.NullInt64
-			updatedAt     sql.NullInt64
-			lastWarningAt sql.NullInt64
-			lastBannedAt  sql.NullInt64
+			issuedAt      sql.NullTime
+			updatedAt     sql.NullTime
+			lastWarningAt sql.NullTime
+			lastBannedAt  sql.NullTime
 		)
 		if err := rows.Scan(
 			&user.AuthSub, &banActive, &bannedUntil, &reason, &issuedBy, &issuedAt, &updatedAt,
@@ -314,10 +318,14 @@ combined AS (
 		if banActive == 1 && bannedUntil.Valid {
 			ban := &ModerationBan{
 				AuthSub:     user.AuthSub,
-				BannedUntil: bannedUntil.Int64,
+				BannedUntil: bannedUntil.Time.Unix(),
 				IssuedBy:    issuedBy.String,
-				IssuedAt:    issuedAt.Int64,
-				UpdatedAt:   updatedAt.Int64,
+			}
+			if issuedAt.Valid {
+				ban.IssuedAt = issuedAt.Time.Unix()
+			}
+			if updatedAt.Valid {
+				ban.UpdatedAt = updatedAt.Time.Unix()
 			}
 			if reason.Valid {
 				value := reason.String
@@ -325,14 +333,8 @@ combined AS (
 			}
 			user.ActiveBan = ban
 		}
-		if lastWarningAt.Valid {
-			value := lastWarningAt.Int64
-			user.LastWarningAt = &value
-		}
-		if lastBannedAt.Valid {
-			value := lastBannedAt.Int64
-			user.LastBannedAt = &value
-		}
+		user.LastWarningAt = nullableTimeUnix(lastWarningAt)
+		user.LastBannedAt = nullableTimeUnix(lastBannedAt)
 		page.Users = append(page.Users, user)
 	}
 	if err := rows.Err(); err != nil {

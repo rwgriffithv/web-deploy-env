@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 )
 
 // Thread is a durable standalone or group-bound thread view. ContentProtection
@@ -60,19 +62,23 @@ const threadColumns = `id, source_app, group_id, label, root_message_id,
 
 func scanThread(row interface{ Scan(dest ...any) error }) (*Thread, error) {
 	var (
-		thread  Thread
-		groupID sql.NullString
-		label   sql.NullString
+		thread    Thread
+		groupID   sql.NullString
+		label     sql.NullString
+		createdAt time.Time
+		updatedAt time.Time
 	)
 	if err := row.Scan(
 		&thread.ID, &thread.SourceApp, &groupID, &label, &thread.RootMessageID,
-		&thread.CreatedByAuthSub, &thread.CreatedAt, &thread.UpdatedAt,
+		&thread.CreatedByAuthSub, &createdAt, &updatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	thread.CreatedAt = createdAt.Unix()
+	thread.UpdatedAt = updatedAt.Unix()
 	if groupID.Valid {
 		value := groupID.String
 		thread.GroupID = &value
@@ -86,7 +92,7 @@ func scanThread(row interface{ Scan(dest ...any) error }) (*Thread, error) {
 
 func loadThreadByID(ctx context.Context, q queryer, sourceApp, threadID string) (*Thread, error) {
 	thread, err := scanThread(q.QueryRowContext(ctx,
-		`SELECT `+threadColumns+` FROM threads WHERE id = ? AND source_app = ?`,
+		`SELECT `+threadColumns+` FROM threads WHERE id = $1 AND source_app = $2`,
 		threadID, sourceApp,
 	))
 	if err != nil {
@@ -100,7 +106,7 @@ func loadThreadByID(ctx context.Context, q queryer, sourceApp, threadID string) 
 
 func loadThreadByRoot(ctx context.Context, q queryer, sourceApp, rootMessageID string) (*Thread, error) {
 	return scanThread(q.QueryRowContext(ctx,
-		`SELECT `+threadColumns+` FROM threads WHERE source_app = ? AND root_message_id = ?`,
+		`SELECT `+threadColumns+` FROM threads WHERE source_app = $1 AND root_message_id = $2`,
 		sourceApp, rootMessageID,
 	))
 }
@@ -113,7 +119,7 @@ func deriveThreadProtection(ctx context.Context, q queryer, thread *Thread) (*st
 	found := false
 	if thread.GroupID != nil {
 		err := q.QueryRowContext(ctx,
-			`SELECT content_protection FROM groups WHERE id = ?`, *thread.GroupID,
+			`SELECT content_protection FROM groups WHERE id = $1`, *thread.GroupID,
 		).Scan(&value)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -126,7 +132,7 @@ func deriveThreadProtection(ctx context.Context, q queryer, thread *Thread) (*st
 	var rootProtection sql.NullString
 	err := q.QueryRowContext(ctx,
 		`SELECT content_protection FROM messages
-		 WHERE id = ? AND source_app = ?`, thread.RootMessageID, thread.SourceApp,
+		 WHERE id = $1 AND source_app = $2`, thread.RootMessageID, thread.SourceApp,
 	).Scan(&rootProtection)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -139,7 +145,7 @@ func deriveThreadProtection(ctx context.Context, q queryer, thread *Thread) (*st
 		var earliest sql.NullString
 		err := q.QueryRowContext(ctx,
 			`SELECT content_protection FROM messages
-			 WHERE thread_id = ? AND source_app = ?
+			 WHERE thread_id = $1 AND source_app = $2
 			 ORDER BY seq ASC LIMIT 1`, thread.ID, thread.SourceApp,
 		).Scan(&earliest)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -158,7 +164,7 @@ func deriveThreadProtection(ctx context.Context, q queryer, thread *Thread) (*st
 	}
 	rows, err := q.QueryContext(ctx,
 		`SELECT DISTINCT content_protection FROM messages
-		 WHERE thread_id = ? AND source_app = ?`, thread.ID, thread.SourceApp)
+		 WHERE thread_id = $1 AND source_app = $2`, thread.ID, thread.SourceApp)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +187,7 @@ func deriveThreadProtection(ctx context.Context, q queryer, thread *Thread) (*st
 func threadReplyCount(ctx context.Context, q queryer, threadID string) (int, error) {
 	var count int
 	err := q.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM messages WHERE thread_id = ?`, threadID).Scan(&count)
+		`SELECT COUNT(*) FROM messages WHERE thread_id = $1`, threadID).Scan(&count)
 	return count, err
 }
 
@@ -231,10 +237,10 @@ func threadHasVisibleMessage(ctx context.Context, q queryer, threadID, actor str
 	err := q.QueryRowContext(ctx,
 		`SELECT EXISTS (
 			SELECT 1 FROM messages m
-			WHERE m.thread_id = ? AND (
-				m.sender_auth_sub = ? OR EXISTS (
+			WHERE m.thread_id = $1 AND (
+				m.sender_auth_sub = $2 OR EXISTS (
 					SELECT 1 FROM deliveries d
-					WHERE d.message_id = m.id AND d.recipient_auth_sub = ? AND d.deleted_at IS NULL
+					WHERE d.message_id = m.id AND d.recipient_auth_sub = $3 AND d.deleted_at IS NULL
 				)
 			)
 		)`, threadID, actor, actor,
@@ -249,7 +255,7 @@ func threadBaseAccess(ctx context.Context, q queryer, thread *Thread, actor stri
 	var participant int
 	if err := q.QueryRowContext(ctx,
 		`SELECT EXISTS (
-			SELECT 1 FROM thread_members WHERE thread_id = ? AND auth_sub = ?
+			SELECT 1 FROM thread_members WHERE thread_id = $1 AND auth_sub = $2
 		)`, thread.ID, actor,
 	).Scan(&participant); err != nil {
 		return false, err
@@ -293,7 +299,7 @@ func (s *Store) IsThreadParticipant(ctx context.Context, threadID, authSub strin
 	var exists int
 	err := s.db.QueryRowContext(ctx,
 		`SELECT EXISTS (
-			SELECT 1 FROM thread_members WHERE thread_id = ? AND auth_sub = ?
+			SELECT 1 FROM thread_members WHERE thread_id = $1 AND auth_sub = $2
 		)`, threadID, authSub,
 	).Scan(&exists)
 	return exists == 1, err
@@ -302,27 +308,27 @@ func (s *Store) IsThreadParticipant(ctx context.Context, threadID, authSub strin
 func deliveryProjectionFor(ctx context.Context, q queryer, messageID, actor string) (*DeliveryProjection, error) {
 	var (
 		item       DeliveryProjection
-		readAt     sql.NullInt64
-		archivedAt sql.NullInt64
+		readAt     sql.NullTime
+		archivedAt sql.NullTime
+		createdAt  time.Time
+		updatedAt  time.Time
 	)
 	err := q.QueryRowContext(ctx,
 		`SELECT id, state, read_at, archived_at, created_at, updated_at
 		 FROM deliveries
-		 WHERE message_id = ? AND recipient_auth_sub = ? AND deleted_at IS NULL`,
+		 WHERE message_id = $1 AND recipient_auth_sub = $2 AND deleted_at IS NULL`,
 		messageID, actor,
-	).Scan(&item.ID, &item.State, &readAt, &archivedAt, &item.CreatedAt, &item.UpdatedAt)
+	).Scan(&item.ID, &item.State, &readAt, &archivedAt, &createdAt, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if readAt.Valid {
-		item.ReadAt = ptrInt(readAt.Int64)
-	}
-	if archivedAt.Valid {
-		item.ArchivedAt = ptrInt(archivedAt.Int64)
-	}
+	item.CreatedAt = createdAt.Unix()
+	item.UpdatedAt = updatedAt.Unix()
+	item.ReadAt = nullableTimeUnix(readAt)
+	item.ArchivedAt = nullableTimeUnix(archivedAt)
 	return &item, nil
 }
 
@@ -365,27 +371,30 @@ func (s *Store) ListGroupMessages(ctx context.Context, sourceApp, groupID, actor
 			return nil, nil, ErrNotFound
 		}
 	}
-	clauses := []string{"m.source_app = ?", "m.group_id = ?"}
+	clauses := []string{"m.source_app = $1", "m.group_id = $2"}
 	args := []any{sourceApp, groupID}
 	if scope != GroupScopeAll {
-		clauses = append(clauses, `(m.sender_auth_sub = ? OR EXISTS (
+		ph := len(args) + 1
+		clauses = append(clauses, fmt.Sprintf(`(m.sender_auth_sub = $%d OR EXISTS (
 			SELECT 1 FROM deliveries d
-			WHERE d.message_id = m.id AND d.recipient_auth_sub = ? AND d.deleted_at IS NULL
-		))`)
+			WHERE d.message_id = m.id AND d.recipient_auth_sub = $%d AND d.deleted_at IS NULL
+		))`, ph, ph+1))
 		args = append(args, actor, actor)
 	}
 	if cursor != nil {
 		if cursor.Seq <= 0 {
 			return nil, nil, ErrInvalidCursor
 		}
-		clauses = append(clauses, "m.seq < ?")
+		ph := len(args) + 1
+		clauses = append(clauses, fmt.Sprintf("m.seq < $%d", ph))
 		args = append(args, cursor.Seq)
 	}
+	limitIdx := len(args) + 1
 	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+prefixedMessageColumns("m")+` FROM messages m
 		 WHERE `+strings.Join(clauses, " AND ")+`
-		 ORDER BY m.seq DESC LIMIT ?`,
+		 ORDER BY m.seq DESC LIMIT $`+itoa(limitIdx),
 		args...,
 	)
 	if err != nil {
@@ -453,27 +462,30 @@ func (s *Store) ListThreadMessages(ctx context.Context, sourceApp, threadID, act
 			return nil, nil, ErrNotFound
 		}
 	}
-	clauses := []string{"m.source_app = ?", "m.thread_id = ?"}
+	clauses := []string{"m.source_app = $1", "m.thread_id = $2"}
 	args := []any{sourceApp, threadID}
 	if scope != GroupScopeAll {
-		clauses = append(clauses, `(m.sender_auth_sub = ? OR EXISTS (
+		ph := len(args) + 1
+		clauses = append(clauses, fmt.Sprintf(`(m.sender_auth_sub = $%d OR EXISTS (
 			SELECT 1 FROM deliveries d
-			WHERE d.message_id = m.id AND d.recipient_auth_sub = ? AND d.deleted_at IS NULL
-		))`)
+			WHERE d.message_id = m.id AND d.recipient_auth_sub = $%d AND d.deleted_at IS NULL
+		))`, ph, ph+1))
 		args = append(args, actor, actor)
 	}
 	if cursor != nil {
 		if cursor.Seq <= 0 {
 			return nil, nil, ErrInvalidCursor
 		}
-		clauses = append(clauses, "m.seq > ?")
+		ph := len(args) + 1
+		clauses = append(clauses, fmt.Sprintf("m.seq > $%d", ph))
 		args = append(args, cursor.Seq)
 	}
+	limitIdx := len(args) + 1
 	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+prefixedMessageColumns("m")+` FROM messages m
 		 WHERE `+strings.Join(clauses, " AND ")+`
-		 ORDER BY m.seq ASC LIMIT ?`,
+		 ORDER BY m.seq ASC LIMIT $`+itoa(limitIdx),
 		args...,
 	)
 	if err != nil {
@@ -543,17 +555,18 @@ func (s *Store) ListThreadParticipants(ctx context.Context, sourceApp, threadID,
 	if thread.GroupID != nil {
 		return nil, nil, ErrInvalidRequest
 	}
-	clauses := []string{"thread_id = ?"}
+	clauses := []string{"thread_id = $1"}
 	args := []any{threadID}
 	if cursorAuthSub != nil {
-		clauses = append(clauses, "auth_sub > ?")
+		clauses = append(clauses, "auth_sub > $2")
 		args = append(args, *cursorAuthSub)
 	}
+	limitIdx := len(args) + 1
 	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT auth_sub, added_at FROM thread_members
 		 WHERE `+strings.Join(clauses, " AND ")+`
-		 ORDER BY auth_sub ASC LIMIT ?`,
+		 ORDER BY auth_sub ASC LIMIT $`+itoa(limitIdx),
 		args...,
 	)
 	if err != nil {
@@ -562,10 +575,14 @@ func (s *Store) ListThreadParticipants(ctx context.Context, sourceApp, threadID,
 	defer func() { _ = rows.Close() }()
 	items := []ThreadParticipant{}
 	for rows.Next() {
-		var item ThreadParticipant
-		if err := rows.Scan(&item.AuthSub, &item.AddedAt); err != nil {
+		var (
+			item    ThreadParticipant
+			addedAt time.Time
+		)
+		if err := rows.Scan(&item.AuthSub, &addedAt); err != nil {
 			return nil, nil, err
 		}
+		item.AddedAt = addedAt.Unix()
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {

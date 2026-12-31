@@ -2,10 +2,8 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	_ "embed"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -31,6 +29,9 @@ type DBConfig struct {
 	ConnMaxLifetime   time.Duration
 	ConnMaxIdleTime   time.Duration
 	HealthCheckPeriod time.Duration
+	// InstanceID identifies this media replica on durable leases and lock
+	// reserve connections. Empty derives hostname-pid.
+	InstanceID string
 }
 
 func (c DBConfig) withDefaults() DBConfig {
@@ -62,7 +63,6 @@ type Store struct {
 	config     DBConfig
 	connConfig *pgx.ConnConfig
 	locks      *LockManager
-	planner    DeletionPlanner
 
 	healthMu   sync.Mutex
 	healthConn *pgx.Conn
@@ -110,7 +110,7 @@ func OpenWithInit(
 		_ = db.Close()
 		return nil, fmt.Errorf("connect database: %w", err)
 	}
-	locks, err := NewLockManager(cfg.URL, cfg.LockMaxConns)
+	locks, err := NewLockManager(cfg.URL, cfg.LockMaxConns, cfg.InstanceID)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -208,10 +208,12 @@ func (s *Store) DB() *sql.DB { return s.db }
 // Locks exposes the bounded lock reserve.
 func (s *Store) Locks() *LockManager { return s.locks }
 
-// SetDeletionPlanner wires the file layout used by purge transactions. It is
-// set once at startup, before any request can purge an asset.
-func (s *Store) SetDeletionPlanner(planner DeletionPlanner) {
-	s.planner = planner
+// InstanceID returns the application-level replica identity.
+func (s *Store) InstanceID() string {
+	if s.locks == nil {
+		return ""
+	}
+	return s.locks.InstanceID()
 }
 
 // ConnectListener opens one dedicated pgx connection outside the request pool
@@ -227,19 +229,6 @@ type SettingsSnapshot struct {
 	Version int64
 	Digest  string
 	Values  map[string]string
-}
-
-func settingsDigest(values map[string]string) string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	h := sha256.New()
-	for _, key := range keys {
-		fmt.Fprintf(h, "%s=%s\n", key, values[key])
-	}
-	return hex.EncodeToString(h.Sum(nil))
 }
 
 // LoadSettingsSnapshot reads the version and settings rows in one

@@ -3,9 +3,11 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/derivatives"
 	"github.com/rwgriffithv/web-deploy-env/services/media-server/internal/store"
@@ -26,18 +28,30 @@ func (e *env) insertVideoFixture(t *testing.T, assetID, blobID string, visibilit
 			VideoCodec: plan.VideoCodec, AudioCodec: plan.AudioCodec,
 		})
 	}
+	posterFiles := map[string]string{}
 	for _, format := range derivatives.ImageFormats {
 		size := posterSize
+		_, published, err := e.server.storage.DerivativeTokenPaths(
+			blobID, "poster", string(format), fmt.Sprintf("postertoken%s", format),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		posterFiles[string(format)] = published
 		rows = append(rows, store.NewDerivative{
 			Variant: "poster", Format: string(format), Role: "poster", Status: "ready",
 			Mime: derivatives.ImageMIME(format), Width: &posterWidth, Height: &posterHeight,
-			DurationMs: &duration, Size: &size,
+			DurationMs: &duration, Size: &size, PublishedPath: &published,
 		})
+	}
+	originalRel, err := e.server.storage.OriginalTokenPath(blobID, "mp4", "originaltoken1")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if _, err := e.server.db.AdmitIngest(context.Background(), store.IngestRequest{
 		Blob: store.NewBlob{
 			ID: blobID, Mime: "video/mp4", Ext: "mp4", Size: 1000, Kind: store.KindVideo,
-			Width: &width, Height: &height, DurationMs: &duration,
+			Width: &width, Height: &height, DurationMs: &duration, OriginalPath: originalRel,
 		},
 		Asset: store.NewAsset{
 			ID: assetID, BlobID: blobID, OriginalName: "clip.mp4", Visibility: visibility,
@@ -47,47 +61,63 @@ func (e *env) insertVideoFixture(t *testing.T, assetID, blobID string, visibilit
 	}); err != nil {
 		t.Fatal(err)
 	}
-	original, err := e.server.storage.OriginalPath(blobID, "mp4")
+	original, err := e.server.storage.AbsDataPath(originalRel)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.writeStored(t, original, []byte("video-source"))
-	for _, format := range derivatives.ImageFormats {
-		path, err := e.server.storage.DerivativePath(blobID, "poster", string(format))
+	for format, rel := range posterFiles {
+		path, err := e.server.storage.AbsDataPath(rel)
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.writeStored(t, path, []byte("poster-"+string(format)))
+		e.writeStored(t, path, []byte("poster-"+format))
 	}
 }
 
 func (e *env) publishReady(t *testing.T, blobID, variant, format, mime string) store.DerivativeRow {
 	t.Helper()
-	claimed, err := e.server.db.ClaimDerivative(context.Background(), "video", 3)
+	ctx := context.Background()
+	claimed, err := e.server.db.ClaimDerivativeForOwner(
+		ctx, "video", 3, "httpapi-test", time.Minute,
+		func(blobID, claimToken, v, f string) (string, string, error) {
+			return e.server.storage.DerivativeTokenPaths(blobID, v, f, claimToken)
+		},
+	)
 	if err != nil || claimed == nil {
 		t.Fatalf("claim %s/%s = %+v, %v", variant, format, claimed, err)
 	}
 	if claimed.Variant != variant || claimed.Format != format {
 		t.Fatalf("claimed %s/%s, want %s/%s", claimed.Variant, claimed.Format, variant, format)
 	}
+	if claimed.StagedPath == nil || claimed.PublishedPath == nil || claimed.ClaimToken == nil {
+		t.Fatalf("claimed paths missing: %+v", claimed)
+	}
+	stagedAbs, err := e.server.storage.AbsDataPath(*claimed.StagedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishedAbs, err := e.server.storage.AbsDataPath(*claimed.PublishedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.writeStored(t, stagedAbs, []byte("encoded-"+variant))
+	if err := e.server.storage.PublishStaged(stagedAbs, publishedAbs); err != nil {
+		t.Fatal(err)
+	}
 	width, height := 1280, 720
 	duration := int64(5000)
 	size := int64(1234)
-	if err := e.server.db.PublishDerivative(context.Background(), store.PublishDerivativeRequest{
+	if err := e.server.db.MarkDerivativeReady(ctx, store.MarkDerivativeReadyRequest{
 		ID: claimed.ID, BlobID: blobID, ClaimToken: *claimed.ClaimToken,
 		Mime: mime, Width: &width, Height: &height, DurationMs: &duration, Size: size,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	row, err := e.server.db.GetDerivative(context.Background(), blobID, variant, format)
+	row, err := e.server.db.GetDerivative(ctx, blobID, variant, format)
 	if err != nil || row == nil || row.Status != "ready" {
 		t.Fatalf("published row = %+v, %v", row, err)
 	}
-	path, err := e.server.storage.DerivativePath(blobID, variant, format)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.writeStored(t, path, []byte("encoded-"+variant))
 	return *row
 }
 

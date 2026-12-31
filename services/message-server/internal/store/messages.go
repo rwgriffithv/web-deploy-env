@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 )
 
 const (
@@ -149,12 +151,13 @@ func scanMessage(row interface{ Scan(dest ...any) error }) (*Message, error) {
 		groupID      sql.NullString
 		threadID     sql.NullString
 		replyTo      sql.NullString
+		createdAt    time.Time
 	)
 	if err := row.Scan(
 		&message.Seq, &message.ID, &message.SourceApp, &message.SenderPrincipal, &senderSub,
 		&message.SenderKind, &displayName, &message.ContentProtection,
 		&message.ContentEnvelope, &notification, &message.RequestHash,
-		&message.IdempotencyKey, &message.CreatedAt, &groupID, &threadID, &replyTo,
+		&message.IdempotencyKey, &createdAt, &groupID, &threadID, &replyTo,
 		&message.RecipientLimit,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -162,6 +165,7 @@ func scanMessage(row interface{ Scan(dest ...any) error }) (*Message, error) {
 		}
 		return nil, err
 	}
+	message.CreatedAt = createdAt.Unix()
 	if senderSub.Valid {
 		value := senderSub.String
 		message.SenderAuthSub = &value
@@ -195,29 +199,27 @@ const deliveryColumns = `seq, id, message_id, recipient_auth_sub, state, read_at
 func scanDelivery(row interface{ Scan(dest ...any) error }) (*Delivery, error) {
 	var (
 		delivery   Delivery
-		readAt     sql.NullInt64
-		archivedAt sql.NullInt64
-		deletedAt  sql.NullInt64
+		readAt     sql.NullTime
+		archivedAt sql.NullTime
+		deletedAt  sql.NullTime
+		createdAt  time.Time
+		updatedAt  time.Time
 	)
 	if err := row.Scan(
 		&delivery.Seq, &delivery.ID, &delivery.MessageID, &delivery.RecipientAuthSub,
 		&delivery.State, &readAt, &archivedAt, &deletedAt,
-		&delivery.CreatedAt, &delivery.UpdatedAt,
+		&createdAt, &updatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	if readAt.Valid {
-		delivery.ReadAt = ptrInt(readAt.Int64)
-	}
-	if archivedAt.Valid {
-		delivery.ArchivedAt = ptrInt(archivedAt.Int64)
-	}
-	if deletedAt.Valid {
-		delivery.DeletedAt = ptrInt(deletedAt.Int64)
-	}
+	delivery.ReadAt = nullableTimeUnix(readAt)
+	delivery.ArchivedAt = nullableTimeUnix(archivedAt)
+	delivery.DeletedAt = nullableTimeUnix(deletedAt)
+	delivery.CreatedAt = createdAt.Unix()
+	delivery.UpdatedAt = updatedAt.Unix()
 	return &delivery, nil
 }
 
@@ -225,19 +227,13 @@ func insertDelivery(ctx context.Context, tx *sql.Tx, delivery Delivery) error {
 	_, err := tx.ExecContext(ctx,
 		`INSERT INTO deliveries
 		 (id, message_id, recipient_auth_sub, state, read_at, archived_at, deleted_at, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		delivery.ID, delivery.MessageID, delivery.RecipientAuthSub, delivery.State,
-		nullInt(delivery.ReadAt), nullInt(delivery.ArchivedAt), nullInt(delivery.DeletedAt),
-		delivery.CreatedAt, delivery.UpdatedAt,
+		nullableUnixTimestamp(delivery.ReadAt), nullableUnixTimestamp(delivery.ArchivedAt),
+		nullableUnixTimestamp(delivery.DeletedAt), unixTimestamp(delivery.CreatedAt),
+		unixTimestamp(delivery.UpdatedAt),
 	)
 	return err
-}
-
-func nullInt(value *int64) any {
-	if value == nil {
-		return nil
-	}
-	return *value
 }
 
 func nullString(value *string) any {
@@ -247,19 +243,10 @@ func nullString(value *string) any {
 	return *value
 }
 
-func ptrInt(value int64) *int64 { return &value }
-
-func boolInt(value bool) int {
-	if value {
-		return 1
-	}
-	return 0
-}
-
 func (s *Store) existingSendResult(ctx context.Context, q queryer, sourceApp, principal, key, hash string, now int64) (*SendResult, error) {
 	message, err := scanMessage(q.QueryRowContext(ctx,
 		`SELECT `+messageColumns+` FROM messages
-		 WHERE source_app = ? AND sender_principal = ? AND idempotency_key = ?`,
+		 WHERE source_app = $1 AND sender_principal = $2 AND idempotency_key = $3`,
 		sourceApp, principal, key,
 	))
 	if err != nil {
@@ -270,7 +257,7 @@ func (s *Store) existingSendResult(ctx context.Context, q queryer, sourceApp, pr
 			return nil, ErrIdempotencyConflict
 		}
 		deliveries, err := queryDeliveries(ctx, q,
-			`SELECT `+deliveryColumns+` FROM deliveries WHERE message_id = ? ORDER BY seq ASC`,
+			`SELECT `+deliveryColumns+` FROM deliveries WHERE message_id = $1 ORDER BY seq ASC`,
 			message.ID,
 		)
 		if err != nil {
@@ -281,9 +268,9 @@ func (s *Store) existingSendResult(ctx context.Context, q queryer, sourceApp, pr
 	var tombstoneHash string
 	err = q.QueryRowContext(ctx,
 		`SELECT request_hash FROM idempotency_tombstones
-		 WHERE source_app = ? AND sender_principal = ? AND idempotency_key = ?
-		   AND expires_at > ?`,
-		sourceApp, principal, key, now,
+		 WHERE source_app = $1 AND sender_principal = $2 AND idempotency_key = $3
+		   AND expires_at > $4`,
+		sourceApp, principal, key, unixTimestamp(now),
 	).Scan(&tombstoneHash)
 	if err == nil {
 		if tombstoneHash != hash {
@@ -361,11 +348,11 @@ func (s *Store) SendMessage(ctx context.Context, input SendInput) (*SendResult, 
 		  sender_display_name, content_protection, content_envelope,
 		  notification_path, request_hash, idempotency_key, created_at,
 		  recipient_limit)
-		 VALUES (?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES ($1, $2, $3, NULL, $4, NULL, $5, $6, $7, $8, $9, $10, $11)`,
 		input.ID, input.SourceApp, input.SenderPrincipal,
 		SenderKindService, input.ContentProtection, input.ContentEnvelope,
 		nullString(input.NotificationPath), input.RequestHash,
-		input.IdempotencyKey, input.Now, len(input.Recipients),
+		input.IdempotencyKey, unixTimestamp(input.Now), len(input.Recipients),
 	)
 	if err != nil {
 		if IsUniqueViolation(err) {
@@ -387,16 +374,17 @@ func (s *Store) SendMessage(ctx context.Context, input SendInput) (*SendResult, 
 		 (id, source_app, client_key, kind, group_id, membership_version,
 		  state, target_count, created_by_auth_sub, created_at,
 		  sealed_at, sent_at, updated_at)
-		 VALUES (?, ?, NULL, 'explicit', NULL, NULL, 'sent', ?, ?, ?, ?, ?, ?)`,
+		 VALUES ($1, $2, NULL, 'explicit', NULL, NULL, 'sent', $3, $4, $5, $6, $7, $8)`,
 		audienceID, input.SourceApp, len(input.Recipients),
-		"service:api", input.Now, input.Now, input.Now, input.Now,
+		"service:api", unixTimestamp(input.Now), unixTimestamp(input.Now),
+		unixTimestamp(input.Now), unixTimestamp(input.Now),
 	); err != nil {
 		return nil, err
 	}
 	for _, recipient := range input.Recipients {
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO audience_entries (audience_id, auth_sub, added_at)
-			 VALUES (?, ?, ?)`, audienceID, recipient, input.Now,
+			 VALUES ($1, $2, $3)`, audienceID, recipient, unixTimestamp(input.Now),
 		); err != nil {
 			return nil, err
 		}
@@ -406,8 +394,9 @@ func (s *Store) SendMessage(ctx context.Context, input SendInput) (*SendResult, 
 		 (message_id, audience_id, cursor_auth_sub, delivered_count,
 		  state, attempts, next_attempt_at, leased_until, claim_token,
 		  last_error, created_at, updated_at, failed_at, completed_at)
-		 VALUES (?, ?, NULL, ?, 'complete', 0, NULL, NULL, NULL, NULL, ?, ?, NULL, ?)`,
-		input.ID, audienceID, len(input.Recipients), input.Now, input.Now, input.Now,
+		 VALUES ($1, $2, NULL, $3, 'complete', 0, NULL, NULL, NULL, NULL, $4, $5, NULL, $6)`,
+		input.ID, audienceID, len(input.Recipients), unixTimestamp(input.Now),
+		unixTimestamp(input.Now), unixTimestamp(input.Now), unixTimestamp(input.Now),
 	); err != nil {
 		return nil, err
 	}
@@ -418,8 +407,8 @@ func (s *Store) SendMessage(ctx context.Context, input SendInput) (*SendResult, 
 			`INSERT INTO deliveries
 			 (id, message_id, recipient_auth_sub, state, read_at, archived_at,
 			  deleted_at, created_at, updated_at)
-			 VALUES (?, ?, ?, 'unread', NULL, NULL, NULL, ?, ?)`,
-			deliveryID, input.ID, recipient, input.Now, input.Now,
+			 VALUES ($1, $2, $3, 'unread', NULL, NULL, NULL, $4, $5)`,
+			deliveryID, input.ID, recipient, unixTimestamp(input.Now), unixTimestamp(input.Now),
 		); err != nil {
 			return nil, err
 		}
@@ -460,12 +449,12 @@ func queryDeliveries(ctx context.Context, q queryer, query string, args ...any) 
 
 func (s *Store) GetMessage(ctx context.Context, id string) (*Message, error) {
 	return scanMessage(s.db.QueryRowContext(ctx,
-		`SELECT `+messageColumns+` FROM messages WHERE id = ?`, id))
+		`SELECT `+messageColumns+` FROM messages WHERE id = $1`, id))
 }
 
 func (s *Store) GetDeliveriesForMessage(ctx context.Context, messageID string) ([]Delivery, error) {
 	return queryDeliveries(ctx, s.db,
-		`SELECT `+deliveryColumns+` FROM deliveries WHERE message_id = ? ORDER BY seq ASC`,
+		`SELECT `+deliveryColumns+` FROM deliveries WHERE message_id = $1 ORDER BY seq ASC`,
 		messageID,
 	)
 }
@@ -481,25 +470,28 @@ const inboxSelect = `SELECT
 
 func scanInboxRow(row interface{ Scan(dest ...any) error }) (*InboxRow, error) {
 	var (
-		delivery     Delivery
-		readAt       sql.NullInt64
-		archivedAt   sql.NullInt64
-		deletedAt    sql.NullInt64
-		message      Message
-		senderSub    sql.NullString
-		displayName  sql.NullString
-		notification sql.NullString
-		groupID      sql.NullString
-		threadID     sql.NullString
-		replyTo      sql.NullString
+		delivery        Delivery
+		readAt          sql.NullTime
+		archivedAt      sql.NullTime
+		deletedAt       sql.NullTime
+		deliveryCreated time.Time
+		deliveryUpdated time.Time
+		message         Message
+		senderSub       sql.NullString
+		displayName     sql.NullString
+		notification    sql.NullString
+		groupID         sql.NullString
+		threadID        sql.NullString
+		replyTo         sql.NullString
+		messageCreated  time.Time
 	)
 	if err := row.Scan(
 		&delivery.Seq, &delivery.ID, &delivery.MessageID, &delivery.RecipientAuthSub, &delivery.State,
-		&readAt, &archivedAt, &deletedAt, &delivery.CreatedAt, &delivery.UpdatedAt,
+		&readAt, &archivedAt, &deletedAt, &deliveryCreated, &deliveryUpdated,
 		&message.Seq, &message.ID, &message.SourceApp, &message.SenderPrincipal, &senderSub,
 		&message.SenderKind, &displayName, &message.ContentProtection,
 		&message.ContentEnvelope, &notification, &message.RequestHash,
-		&message.IdempotencyKey, &message.CreatedAt, &groupID, &threadID, &replyTo,
+		&message.IdempotencyKey, &messageCreated, &groupID, &threadID, &replyTo,
 		&message.RecipientLimit,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -507,15 +499,12 @@ func scanInboxRow(row interface{ Scan(dest ...any) error }) (*InboxRow, error) {
 		}
 		return nil, err
 	}
-	if readAt.Valid {
-		delivery.ReadAt = ptrInt(readAt.Int64)
-	}
-	if archivedAt.Valid {
-		delivery.ArchivedAt = ptrInt(archivedAt.Int64)
-	}
-	if deletedAt.Valid {
-		delivery.DeletedAt = ptrInt(deletedAt.Int64)
-	}
+	delivery.ReadAt = nullableTimeUnix(readAt)
+	delivery.ArchivedAt = nullableTimeUnix(archivedAt)
+	delivery.DeletedAt = nullableTimeUnix(deletedAt)
+	delivery.CreatedAt = deliveryCreated.Unix()
+	delivery.UpdatedAt = deliveryUpdated.Unix()
+	message.CreatedAt = messageCreated.Unix()
 	if senderSub.Valid {
 		value := senderSub.String
 		message.SenderAuthSub = &value
@@ -544,7 +533,7 @@ func scanInboxRow(row interface{ Scan(dest ...any) error }) (*InboxRow, error) {
 }
 
 func (s *Store) ListInbox(ctx context.Context, recipientAuthSub, stateFilter string, limit int, cursor *SeqCursor) ([]InboxRow, *SeqCursor, error) {
-	clauses := []string{"d.recipient_auth_sub = ?", "d.deleted_at IS NULL"}
+	clauses := []string{"d.recipient_auth_sub = $1", "d.deleted_at IS NULL"}
 	args := []any{recipientAuthSub}
 	switch stateFilter {
 	case "active":
@@ -559,12 +548,12 @@ func (s *Store) ListInbox(ctx context.Context, recipientAuthSub, stateFilter str
 		if cursor.Seq <= 0 {
 			return nil, nil, ErrInvalidCursor
 		}
-		clauses = append(clauses, "d.seq < ?")
 		args = append(args, cursor.Seq)
+		clauses = append(clauses, fmt.Sprintf("d.seq < $%d", len(args)))
 	}
 	args = append(args, limit+1)
 	query := inboxSelect + " WHERE " + strings.Join(clauses, " AND ") +
-		" ORDER BY d.seq DESC LIMIT ?"
+		fmt.Sprintf(" ORDER BY d.seq DESC LIMIT $%d", len(args))
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, nil, err
@@ -592,7 +581,7 @@ func (s *Store) ListInbox(ctx context.Context, recipientAuthSub, stateFilter str
 
 func (s *Store) GetInboxDelivery(ctx context.Context, recipientAuthSub, deliveryID string) (*InboxRow, error) {
 	row, err := scanInboxRow(s.db.QueryRowContext(ctx,
-		inboxSelect+` WHERE d.id = ? AND d.recipient_auth_sub = ? AND d.deleted_at IS NULL`,
+		inboxSelect+` WHERE d.id = $1 AND d.recipient_auth_sub = $2 AND d.deleted_at IS NULL`,
 		deliveryID, recipientAuthSub,
 	))
 	if err != nil {
@@ -615,7 +604,7 @@ func (s *Store) UpdateInboxState(ctx context.Context, recipientAuthSub, delivery
 	defer func() { _ = tx.Rollback() }()
 	delivery, err := scanDelivery(tx.QueryRowContext(ctx,
 		`SELECT `+deliveryColumns+` FROM deliveries
-		 WHERE id = ? AND recipient_auth_sub = ? AND deleted_at IS NULL`,
+		 WHERE id = $1 AND recipient_auth_sub = $2 AND deleted_at IS NULL`,
 		deliveryID, recipientAuthSub,
 	))
 	if err != nil {
@@ -659,14 +648,15 @@ func (s *Store) UpdateInboxState(ctx context.Context, recipientAuthSub, delivery
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE deliveries SET state = ?, read_at = ?, archived_at = ?, updated_at = ?
-		 WHERE id = ? AND recipient_auth_sub = ? AND deleted_at IS NULL`,
-		target, nullInt(readAt), nullInt(archivedAt), now, deliveryID, recipientAuthSub,
+		`UPDATE deliveries SET state = $1, read_at = $2, archived_at = $3, updated_at = $4
+		 WHERE id = $5 AND recipient_auth_sub = $6 AND deleted_at IS NULL`,
+		target, nullableUnixTimestamp(readAt), nullableUnixTimestamp(archivedAt),
+		unixTimestamp(now), deliveryID, recipientAuthSub,
 	); err != nil {
 		return nil, err
 	}
 	updated, err := scanDelivery(tx.QueryRowContext(ctx,
-		`SELECT `+deliveryColumns+` FROM deliveries WHERE id = ?`, deliveryID))
+		`SELECT `+deliveryColumns+` FROM deliveries WHERE id = $1`, deliveryID))
 	if err != nil {
 		return nil, err
 	}
@@ -678,9 +668,9 @@ func (s *Store) UpdateInboxState(ctx context.Context, recipientAuthSub, delivery
 
 func (s *Store) SoftDeleteDelivery(ctx context.Context, recipientAuthSub, deliveryID string, now int64) error {
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE deliveries SET deleted_at = ?, updated_at = ?
-		 WHERE id = ? AND recipient_auth_sub = ? AND deleted_at IS NULL`,
-		now, now, deliveryID, recipientAuthSub,
+		`UPDATE deliveries SET deleted_at = $1, updated_at = $2
+		 WHERE id = $3 AND recipient_auth_sub = $4 AND deleted_at IS NULL`,
+		unixTimestamp(now), unixTimestamp(now), deliveryID, recipientAuthSub,
 	)
 	if err != nil {
 		return err
@@ -696,16 +686,19 @@ func (s *Store) SoftDeleteDelivery(ctx context.Context, recipientAuthSub, delive
 }
 
 func (s *Store) ListOutbox(ctx context.Context, sourceApp, senderPrincipal string, limit int, cursor *Cursor) ([]Message, *Cursor, error) {
-	clauses := []string{"source_app = ?", "sender_principal = ?"}
+	clauses := []string{"source_app = $1", "sender_principal = $2"}
 	args := []any{sourceApp, senderPrincipal}
 	if cursor != nil {
-		clauses = append(clauses, "(created_at < ? OR (created_at = ? AND id < ?))")
-		args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.ID)
+		createdAt := unixTimestamp(cursor.CreatedAt)
+		args = append(args, createdAt, createdAt, cursor.ID)
+		clauses = append(clauses, fmt.Sprintf(
+			"(created_at < $%d OR (created_at = $%d AND id < $%d))",
+			len(args)-2, len(args)-1, len(args)))
 	}
 	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+messageColumns+` FROM messages WHERE `+strings.Join(clauses, " AND ")+
-			` ORDER BY created_at DESC, id DESC LIMIT ?`,
+			fmt.Sprintf(` ORDER BY created_at DESC, id DESC LIMIT $%d`, len(args)),
 		args...,
 	)
 	if err != nil {
