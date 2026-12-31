@@ -66,11 +66,18 @@ export/mount/fsync/ownership/UID/NTP checks from every declared node through
 pinned probe Pods, clock skew <= 5 s, registry TCP reachability, key-host
 permissions/node selector, role-host metadata, namespace/secrets/initdb
 ConfigMap, static StorageClasses/PV, and host timer verification/installation
-when run on `backup-timer-host`. There is no separate preflight or
-restore-drill script; lifecycle and helper libraries own all checks.
+when run on `backup-timer-host`. It also builds the toolkit base images in
+dependency order (`web-deploy-ts-base`, `web-deploy-go-toolchain`,
+`web-deploy-go-base`, `web-deploy-dev-base`) into the local Docker daemon;
+pass `--force` after pulling toolkit changes to rebuild existing bases. There is
+no separate preflight or restore-drill script; lifecycle and helper libraries
+own all checks.
 
-`k3s-deploy.sh` must run on the declared `backup-timer-host`. It resolves
-digest-pinned image references from the local registry, applies the PGO
+`k3s-deploy.sh` must run on the declared `backup-timer-host`. It builds the
+toolkit bases in dependency order under the fleet `imageRegistry` (then service,
+ops-tools, app, and caddy images consume those registry-relative bases and push
+their digests), resolves digest-pinned image references from the local registry,
+applies the PGO
 `PostgresCluster` + pgBackRest NFS repository (script is the single schedule
 and retention owner; PGO auto-schedule/expire is disabled), runs the
 DB/role-only initdb Job from `docker/initdb/01-provision.sh`, rolls out the
@@ -89,8 +96,21 @@ confirmation; there is no migration or compatibility path.
   with roles `auth_app`, `media_app`, `message_app`, `speech_app`, `app_app`.
   `docker/initdb/01-provision.sh` is the single owner of DB/role provisioning.
 - Shared media root is a static Retain RWX NFS PV mounted at `/var/lib/media`
-  with sibling durable `data/` and scratch `tmp/`; scratch `tmp/`/`tmp/tus/` is
-  excluded from backups and never wiped on rollout.
+  with sibling durable `data/` and scratch `tmp/`; scratch `tmp/` (including
+  token upload work directories) is excluded from backups and never wiped on
+  rollout. The rendered PV must mount with
+  `nfsvers=4.1,hard,timeo=600,retrans=2,actimeo=0,lookupcache=none` (no soft
+  mount or pod-local cache fallback). Every media pod checks the observed
+  mount options, runs a token-unique same-filesystem
+  create/fsync/rename/fsync-dir/unlink probe across `tmp/` and `data/`, and
+  compares DB time to the probe mtime within 5 s before becoming ready; any
+  mismatch fails closed and the pod neither serves nor mutates media. A hard
+  mount can block filesystem syscalls during an NFS server outage; readiness,
+  PostgreSQL lease/token fencing, and operator recovery are the safety path.
+  `k3s-bootstrap.sh` also runs concurrent pinned probe Pods on every declared
+  node that publish and cross-read token-unique files on both NFS exports and
+  clean up only their own token files; any missing peer file, collision, owner
+  mismatch, or clock skew >5 s fails rollout.
 - The local pinned registry serves every deployment image by exact digest;
   registry hostPath data is archived during backup with the registry in
   no-restart read-only maintenance mode and restored by quiesce -> staged

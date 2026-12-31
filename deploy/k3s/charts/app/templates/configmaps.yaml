@@ -21,3 +21,10 @@ data:
 {{- $val := index $.Values.caddy.snippets $svc }}
   {{ $svc }}.caddy: {{ include "webdeploy.required" (dict "msg" (printf "caddy.snippets.%s is required" $svc) "value" $val) | quote }}
 {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "webdeploy.required" (dict "msg" "caddy.edgePolicyConfigMap is required" "value" .Values.caddy.edgePolicyConfigMap) }}
+data:
+  edge-policy.caddy: {{ .Files.Get "files/edge-policy.caddy" | quote }}

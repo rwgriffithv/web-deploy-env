@@ -1,3 +1,8 @@
+# deploy/compose/services/speech.yml
+#
+# The Speech Server (STT/phrases/interrupt/TTS; internal backend network;
+# PostgreSQL-backed settings/profiles; Caddy exposes the public
+# recognition/synthesis/assets routes).
 services:
   speech:
     build:
@@ -9,9 +14,15 @@ services:
     restart: unless-stopped
     mem_limit: "${SPEECH_MEM_LIMIT:-2g}"
     cpus: "${SPEECH_CPUS:-2.0}"
-    logging: *default-logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     labels:
-      <<: *deployment-labels
+      com.web-deploy-env.deployment: "${DEPLOYMENT_NAME}"
+      com.web-deploy-env.domain: "${DOMAIN}"
+      com.web-deploy-env.managed: "true"
       com.web-deploy-env.role: "speech"
     env_file:
       - .env.speech
@@ -47,5 +58,3 @@ services:
       # 2 min DDL/seed + 30 s preconditions + 5 min native model warm-up.
       start_period: 10m
     stop_grace_period: 25s
-
-  # The Auth Server (identity only; apps own roles/permissions)

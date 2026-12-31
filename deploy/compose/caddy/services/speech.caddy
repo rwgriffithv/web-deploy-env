@@ -10,7 +10,6 @@
 	handle /speech/* {
 		reverse_proxy speech:{$SPEECH_PORT:8083} {
 			flush_interval -1
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
+			import edge_proxy_headers
 		}
 	}

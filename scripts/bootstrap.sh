@@ -30,6 +30,9 @@ source "${SUBMODULE_DIR}/scripts/lib/data-dir.sh"
 # shellcheck source=lib/docker.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/docker.sh"
+# shellcheck source=lib/base-images.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/base-images.sh"
 # shellcheck source=lib/host-guard.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/host-guard.sh"
@@ -88,9 +91,10 @@ Usage: bootstrap.sh [options]
 Options:
   --copy              Replace toolkit symlinks with project-owned copies
   --symlink           Symlink templates from the submodule (default)
-  --force             Force overwrite existing templates / rebuild base images
-                      (never overwrites env files, data, Dockerfile, or
-                      Caddyfile.app)
+  --force             Force overwrite existing templates / rebuild the
+                      toolkit base images (ts-base, go-toolchain, go-base,
+                      dev-base; never overwrites env files, data, Dockerfile,
+                      or Caddyfile.app)
 EOF
             exit 0
             ;;
@@ -116,23 +120,9 @@ IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
 
 # Local base images are latest-only. There is no image version tag and no
 # release process: after pulling toolkit updates, rerun bootstrap.sh --force.
-DEFAULT_TS_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-ts-base:latest"
-build_image_if_needed "app base image" "${DEFAULT_TS_BASE_IMAGE}" \
-    "${SUBMODULE_DIR}/docker/Dockerfile.ts-base" "${SUBMODULE_DIR}"
-
-# Go service runtime base (never the Node app image).
-DEFAULT_GO_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-go-base:latest"
-build_image_if_needed "Go service base image" "${DEFAULT_GO_BASE_IMAGE}" \
-    "${SUBMODULE_DIR}/docker/Dockerfile.go-base" "${SUBMODULE_DIR}"
-
-# Development/toolchain base (TS + Go + libvips). Built from the app base and
-# never deployed. The media service uses it as its cgo builder, and parent
-# devcontainers may inherit it. The name is fixed and registry-relative;
-# IMAGE_REGISTRY relocates it. Consumers own any custom base they choose.
-DEV_BASE_REF="${IMAGE_REGISTRY}/web-deploy-dev-base:latest"
-build_image_if_needed "development base image" "${DEV_BASE_REF}" \
-    "${SUBMODULE_DIR}/docker/Dockerfile.dev-base" "${SUBMODULE_DIR}" \
-    --build-arg IMAGE_REGISTRY="${IMAGE_REGISTRY}"
+# Order: ts-base, go-toolchain, go-base, then dev-base (which consumes ts-base
+# and copies the Go toolchain from go-toolchain).
+build_toolkit_base_images "${SUBMODULE_DIR}" "${IMAGE_REGISTRY}"
 
 ########################################
 # Create data directories
@@ -158,9 +148,9 @@ if ! HOST_AUTH_KEY_DIR="$(validate_or_fail HOST_AUTH_KEY_DIR "$HOST_AUTH_KEY_DIR
     fail "Refusing to use HOST_AUTH_KEY_DIR as a key directory."
 fi
 
-# Shared media filesystem: durable data/ and ephemeral tmp/ (including tus)
-# are siblings under one host root. Scratch is not wiped on deployment.
-mkdir -p "${HOST_MEDIA_DATA_DIR}/data" "${HOST_MEDIA_DATA_DIR}/tmp/tus"
+# Shared media filesystem: durable data/ and disposable scratch tmp/ are
+# siblings under one host root. Scratch is not wiped on ordinary deployment.
+mkdir -p "${HOST_MEDIA_DATA_DIR}/data" "${HOST_MEDIA_DATA_DIR}/tmp"
 mkdir -p "${HOST_AUTH_KEY_DIR}" "${HOST_POSTGRES_DATA_DIR}"
 
 set_data_permissions() {

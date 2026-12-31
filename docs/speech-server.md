@@ -46,8 +46,8 @@ by [`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 ### Protection route classes
 
-Speech uses the shared limiter described in
-[Service Protection](service-protection.md#shared-limiter) for class-prefixed
+Speech uses the PostgreSQL-shared protection state described in
+[Service Protection](service-protection.md#shared-postgresql-protection-state) for class-prefixed
 per-IP flood buckets on the three edge route families:
 
 | Class | Routes |
@@ -123,10 +123,14 @@ Different `phrase_profile` claims on the interrupt and phrases capabilities are
 valid on one connection; each purpose pins its own profile snapshot.
 
 The server echoes only `speech.v1`. Capabilities are reusable while active but
-not concurrently: the server atomically claims every presented JTI and returns
-`capability_in_use` if another connection holds one. Release on close, idle
-timeout, or duration expiry; reconnect-after-close is allowed until expiry. A
-restart clears the in-memory registry.
+not concurrently: the server atomically claims every presented JTI and its
+global/per-subject session cap in PostgreSQL (`capability_claims`,
+`session_cap_global`, `session_cap_subjects`) and returns `capability_in_use`
+if another live lease holds one. Claims carry a database-time lease renewed by
+heartbeat; release on close, idle timeout, or duration expiry, and expired
+leases are reclaimed under the row lock. Reconnect-after-close is allowed
+until expiry. A process restart does not clear durable claims or session caps;
+an abandoned lease becomes reclaimable after its lease expiry.
 
 The handshake fails before the upgrade with a JSON error: an over-limit
 pre-upgrade request is `429 rate_limited` (checked before origin and capability
@@ -480,22 +484,24 @@ line, because `bootstrap.sh` never rewrites an existing env file.
   `min(claim.max_requests, live settings.tts_max_requests)`; lowering the live
   ceiling clamps an existing token's remaining budget on its next request, and
   raising it allows up to the new ceiling subject to prior admitted use.
-  Budgets are in-memory and reset on restart.
+  Budgets and subject-rate windows are stored in PostgreSQL
+  (`rate_limit_buckets`) from token expiry/window time and are shared across
+  replicas; they persist across process restart until expiry and cleanup.
 - Per-subject aggregate TTS request rate is a fixed-window limit from the live
   `tts_requests_per_minute_per_subject` setting, independent of JTI. There is no
   separate per-JTI rate window; the per-JTI lease budget and per-subject rate
   cover distinct concerns.
-- The synthesis gate checks the per-subject window and per-JTI budget under one
-  mutex and increments both only when both pass; any rejection consumes
-  neither. The gate runs only after origin, authentication, body validation,
-  and synthesis capacity admission, so IP/origin/auth/body/busy rejections
-  consume neither the subject rate nor the JTI budget. The subject-rate and
-  JTI-budget maps are independently bounded by the live
-  `rate_limit_max_entries` setting, with expired cleanup and eviction that never
-  drops the current caller's entry.
+- `store.ChargeSynthesis` checks the per-subject window and per-JTI budget in
+  one PostgreSQL transaction against database time and increments both only
+  when both pass; any rejection consumes neither. It runs only after origin,
+  authentication, body validation, and synthesis capacity admission, so
+  IP/origin/auth/body/busy rejections consume neither the subject rate nor the
+  JTI budget. Expired bucket rows are removed by the bounded leader cleanup.
 - Synthesis concurrency is one (`SPEECH_TTS_MAX_CONCURRENCY=1`) with a bounded
-  wait queue (`SPEECH_TTS_QUEUE_DEPTH`); a request that finds the queue full
-  returns `503 {"error":"tts_busy"}` with `Retry-After: 1`. The generation
+  wait queue (`SPEECH_TTS_QUEUE_DEPTH`) per process; this admission slot is a
+  pod-local capacity gate and therefore scales with the rendered replica count.
+  A request that finds the queue full returns `503 {"error":"tts_busy"}` with
+  `Retry-After: 1`. The generation
   timeout is 120 seconds after admission, and a stalled client is aborted by a
   30-second write-idle timeout.
 - The response streams framed Opus (20 ms, 48 kHz mono, 24 kbps, complexity 5,
@@ -557,10 +563,13 @@ Runtime configuration is environment-only and split by ownership:
   `DATABASE_URL`/pool bounds for the `speech` logical database.
 
 The PostgreSQL logical database `speech` (role `speech_app`) stores settings,
-phrase profiles, and current-shape schema/seed-gate state. It contains no
-audio, transcripts, TTS input text, sessions, or users; speech counters are in
-memory and reset on restart. There is no `SPEECH_DATA_DIR`/`SPEECH_DB_PATH`
-or SQLite file; startup initializes the current schema under an advisory lock.
+phrase profiles, current-shape schema/seed-gate state, and durable protection
+coordination rows: `rate_limit_buckets`, `capability_claims`,
+`session_cap_global`, and `session_cap_subjects`. It contains no audio,
+transcripts, TTS input text, or user records. These coordination rows persist
+across restart and are shared across replicas. There is no
+`SPEECH_DATA_DIR`/`SPEECH_DB_PATH` or SQLite file; startup initializes the
+current schema under an advisory lock.
 See the [repository README](../README.md) for runtime permissions and
 [backup-restore.md](backup-restore.md) for PostgreSQL backup/restore.
 
@@ -811,8 +820,8 @@ has only one active mode/ASR stream at a time.
 ## Related documents
 
 - [Deployment README](../README.md) — service topology, env ownership, backup.
-- [Service Protection](service-protection.md) — shared protection layers,
-  limiter, process-state reset, and operator checks.
+- [Service Protection](service-protection.md) — protection layers,
+  PostgreSQL-shared state, pod-local capacity gates, and operator checks.
 - [Service Exposure Model](service-exposure.md) — edge-public,
   capability-gated, and backend-only classes and rationale.
 - [Deploy script](deploy-script.md) — seed and health stages.

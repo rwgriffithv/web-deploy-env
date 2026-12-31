@@ -37,23 +37,37 @@ source "${SCRIPT_DIR}/lib/backup-config.sh"
 # shellcheck source=lib/host-timer.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/host-timer.sh"
+# shellcheck source=lib/docker.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/docker.sh"
+# shellcheck source=lib/base-images.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/base-images.sh"
 
 usage() {
     cat <<'EOF'
-Usage: k3s-bootstrap.sh [--values FILE]
+Usage: k3s-bootstrap.sh [--values FILE] [--force]
 
 Prepares the K3s fleet namespace, non-secret configuration, runtime Secrets,
-role->host metadata, and verifies storage/registry/NTP/key-host prerequisites.
+role->host metadata, builds the toolkit base images in dependency order, and
+verifies storage/registry/NTP/key-host prerequisites. --force rebuilds
+existing toolkit base images.
 EOF
 }
 
 VALUES_ARG=""
+FORCE_OVERWRITE=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --values)
             [[ $# -ge 2 ]] || fail "--values requires a file path."
             VALUES_ARG="$2"
             shift
+            ;;
+        --force)
+            # Consumed by build_image_if_needed in lib/docker.sh.
+            # shellcheck disable=SC2034
+            FORCE_OVERWRITE=true
             ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $1" ;;
@@ -65,6 +79,13 @@ k3s_runtime_init "$VALUES_ARG"
 k3s_ops_require_values
 k3s_ops_require_cluster_tools
 require_host "K3s bootstrap"
+require_docker
+
+K3S_IMAGE_REGISTRY="$(k3s_image_registry "$VALUES_FILE")"
+[[ -n "$K3S_IMAGE_REGISTRY" ]] || K3S_IMAGE_REGISTRY="${REGISTRY_HOST}:5000/web-deploy"
+K3S_IMAGE_REGISTRY="${K3S_IMAGE_REGISTRY%/}"
+info "Building toolkit base images in dependency order (registry: ${K3S_IMAGE_REGISTRY})..."
+build_toolkit_base_images "${SUBMODULE_DIR}" "${K3S_IMAGE_REGISTRY}"
 
 KUBECTL=("$KUBECTL_BIN")
 "${KUBECTL[@]}" version --client >/dev/null 2>&1 || fail "kubectl is not usable (${KUBECTL_BIN})."
@@ -224,6 +245,12 @@ probe_image="${K3S_PROBE_IMAGE:-}"
 if [[ ! "$probe_image" =~ @sha256:[0-9a-f]{64}$ ]]; then
     fail "K3S_PROBE_IMAGE must be a digest-pinned image reference (for example registry.example/probe@sha256:...); unpinned external images are not allowed in bootstrap probe Pods. The image must include sh, bash, timeout, stat, date, sync, touch, and rm."
 fi
+probe_run_id="$(printf '%s-%s-%s' "$(date +%s)" "$$" "${RANDOM:-0}")"
+media_probe_hosts=()
+while IFS= read -r host; do
+    [[ -n "$host" ]] && media_probe_hosts+=("$host")
+done <<<"$declared_hosts"
+
 probe_node() {
     local node="$1" role="$2"
     local pod
@@ -238,16 +265,53 @@ probe_node() {
             [[ -n "$uid_gid" ]] || uid_gid="1000:1000"
             probe_uid="${uid_gid%%:*}"
             probe_gid="${uid_gid##*:}"
+            local own_file=".media-bootstrap-probe-${probe_run_id}-${node}"
+            local peer_checks=""
+            local peer
+            for peer in "${media_probe_hosts[@]}"; do
+                peer_checks+="while [ ! -f '/probe/data/.media-bootstrap-probe-${probe_run_id}-${peer}' ]; do
+  if [ \"\$(date +%s)\" -ge \"\$deadline\" ]; then echo 'missing cross-node media probe ${peer}'; exit 1; fi
+  sleep 1
+done
+read -r peer_value < '/probe/data/.media-bootstrap-probe-${probe_run_id}-${peer}' || { echo 'unreadable cross-node media probe ${peer}'; exit 1; }
+[ \"\$peer_value\" = '${probe_run_id}-${peer}' ] || { echo 'mismatched cross-node media probe ${peer}'; exit 1; }
+"
+            done
             check_script="set -eu
 test -d /probe/data || { echo 'missing media data directory'; exit 1; }
-test -d /probe/tmp/tus || { echo 'missing media tmp/tus directory'; exit 1; }
-touch /probe/data/.probe-\$\$ && sync /probe/data/.probe-\$\$ && rm -f /probe/data/.probe-\$\$
+test -d /probe/tmp || { echo 'missing media tmp directory'; exit 1; }
 test \"\$(stat -c '%u:%g' /probe/data)\" = '${uid_gid}' || { echo \"media export owner mismatch: \$(stat -c '%u:%g' /probe/data)\"; exit 1; }
+printf '%s\n' '${probe_run_id}-${node}' > '/probe/data/${own_file}'
+sync '/probe/data/${own_file}'
+touch /probe/tmp/.probe-\$\$ && sync /probe/tmp/.probe-\$\$ && rm -f /probe/tmp/.probe-\$\$
+deadline=\$(( \$(date +%s) + 60 ))
+${peer_checks}sync /probe/data
 echo \"NODE_EPOCH=\$(date +%s)\""
             mount_yaml="    - name: probe
       nfs:
         server: ${MEDIA_HOST}
         path: ${MEDIA_EXPORT_DIR}
+"
+            ;;
+        media-cleanup)
+            uid_gid="$(k3s_uid_gid "$VALUES_FILE" media)"
+            [[ -n "$uid_gid" ]] || uid_gid="1000:1000"
+            probe_uid="${uid_gid%%:*}"
+            probe_gid="${uid_gid##*:}"
+            local own_file=".media-bootstrap-probe-${probe_run_id}-${node}"
+            check_script="set -eu
+test -f '/probe/data/${own_file}' || { echo 'missing own media probe file'; exit 1; }
+rm -f '/probe/data/${own_file}'
+sync /probe/data
+echo 'cleaned ${own_file}'"
+            mount_paths_yaml="            - name: probe
+              mountPath: /probe/data
+              readOnly: false
+"
+            mount_yaml="    - name: probe
+      nfs:
+        server: ${MEDIA_HOST}
+        path: ${MEDIA_EXPORT_DIR}/data
 "
             ;;
         backup)
@@ -356,9 +420,29 @@ YAML
     fi
 }
 
+# Publish/cross-read media probe files on all declared nodes concurrently so
+# each pod waits for every peer's token file; cleanup then runs on each
+# owner node before backup/registry/key probes complete bootstrap.
+media_probe_failed=0
+media_probe_pids=()
+for host in "${media_probe_hosts[@]}"; do
+    probe_node "$host" media >"${work}/media-probe-${host}.log" 2>&1 &
+    media_probe_pids+=("$!")
+done
+for index in "${!media_probe_pids[@]}"; do
+    pid="${media_probe_pids[$index]}"
+    host="${media_probe_hosts[$index]}"
+    if ! wait "$pid"; then
+        media_probe_failed=1
+        cat "${work}/media-probe-${host}.log" >&2 || true
+    fi
+done
+(( media_probe_failed == 0 )) || fail "Multi-node media probe failed; repair the shared export/visibility prerequisite and rerun k3s-bootstrap.sh."
+for host in "${media_probe_hosts[@]}"; do
+    probe_node "$host" media-cleanup
+done
 while IFS= read -r host; do
     [[ -n "$host" ]] || continue
-    probe_node "$host" media
     probe_node "$host" backup
     probe_node "$host" registry
 done <<<"$declared_hosts"

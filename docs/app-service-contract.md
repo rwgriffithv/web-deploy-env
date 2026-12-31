@@ -39,14 +39,24 @@ are:
 | `APP_SERVER_PORT` | Listening port passed to `app`/`caddy`; Caddy proxies to `app:${APP_SERVER_PORT}`. No `PORT`/`APP_PORT` aliases exist. |
 | `APP_DEV_BASE_IMAGE` | Registry-relative build-stage base (parent Dockerfile consumes it). |
 | `APP_PROD_BASE_IMAGE` | Registry-relative `prod` runtime base. Compose's default targets the Go runtime base, so a Node/Next parent using `templates/Dockerfile.ts` must override it to the TypeScript base documented in [`deploy/compose/.env.example`](../deploy/compose/.env.example). |
-| `GO_IMAGE` | Full Go builder image reference passed to the app build. |
-| `CADDY_IMAGE` | Full Caddy base image reference passed to the caddy build. |
+| `GO_TOOLCHAIN_IMAGE` | Registry-relative Go build toolchain image (`web-deploy-go-toolchain:latest` by default), prefixed by `IMAGE_REGISTRY` in Go build stages. A parent needing a different Go toolchain overrides this with its own registry-relative toolchain image or owns its Dockerfile/base and pins. `GO_IMAGE` was removed with no compatibility alias. |
+| `CADDY_IMAGE` | Full Caddy base image reference passed to the caddy build; its default is owned by `deploy/service-catalog.json`. |
 
-Base image names are registry-relative only where noted; `IMAGE_REGISTRY`
-remains the single registry prefix for toolkit-relative images. Toolkit base
-pins live in `docker/Dockerfile.ts-base`, `docker/Dockerfile.go-base`, `docker/Dockerfile.dev-base`,
-and the Dockerfile templates; `setup-host.sh` pre-caches the Compose literal
-images plus the template `CADDY_IMAGE` base.
+`APP_DEV_BASE_IMAGE`, `APP_PROD_BASE_IMAGE`, and `GO_TOOLCHAIN_IMAGE` are
+registry-relative; `IMAGE_REGISTRY` remains the single registry prefix for
+toolkit-relative images. Toolkit version owners are `docker/Dockerfile.ts-base`
+(Node `NODE_VERSION`), `docker/Dockerfile.go-toolchain` (Go `GO_VERSION` and
+`web-deploy-go-toolchain:latest`), `docker/Dockerfile.go-base` (Debian 13
+trixie runtime), and `docker/Dockerfile.dev-base` (inherits `web-deploy-ts-base`
+and copies `/usr/local/go` from the Go toolchain image). `deploy/service-catalog.json`
+owns external/base references (`postgres`, `cloudflared`, and the Caddy base);
+templates, Compose, Helm, and remote-dev keep checked derived literals. There is
+no central `versions.json`; `scripts/check-image-lineage.sh` verifies owners,
+lineage/copy stages, derived literals, build order, and CI tool pins. The only
+`prod` runtime bases are `web-deploy-ts-base` (Node) and `web-deploy-go-base`
+(Go); `docker/Dockerfile.ops-tools` inherits `web-deploy-go-base`.
+`setup-host.sh` pre-caches the Compose literal images plus the template
+`CADDY_IMAGE` base after building the toolkit bases in dependency order.
 
 ## Caddy Contract
 
@@ -113,11 +123,13 @@ to every app build; a Node/Next parent must therefore override
 ### Selection and Bootstrap
 
 `bootstrap.sh` symlinks `docker-compose.yml`, `Caddyfile`, `.dockerignore`, and
-utility scripts, and builds the local base images. For `Dockerfile` it never
-overwrites or removes an existing symlink or parent-owned regular file (even
-with `--force`); it creates a default symlink to `templates/Dockerfile.ts`
-(or copies it with `--copy`) only when no root `Dockerfile` exists. Select a
-template by committing a tracked relative symlink such as:
+utility scripts, and builds the local base images in dependency order
+(`web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`,
+`web-deploy-dev-base`). For `Dockerfile` it never overwrites or removes an
+existing symlink or parent-owned regular file (even with `--force`); it creates
+a default symlink to `templates/Dockerfile.ts` (or copies it with `--copy`) only
+when no root `Dockerfile` exists. Select a template by committing a tracked
+relative symlink such as:
 
 ```bash
 ln -s web-deploy-env/templates/Dockerfile.vite-go Dockerfile

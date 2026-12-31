@@ -1,5 +1,6 @@
-# Common runtime base for Go backend services (auth-server, media-server,
-# speech-server, message-server).
+# Common Debian runtime base for Go backend services (auth-server,
+# media-server, speech-server, message-server) and the ops-tools helper image.
+# Single owner of the toolkit's pinned Debian runtime base (trixie).
 # Deliberately separate from docker/Dockerfile.ts-base, which is the Node/TypeScript
 # app image: Go services need no Node runtime. Auth and message ship static
 # binaries; media and speech add their native runtime libraries in their own

@@ -6,6 +6,8 @@
 #   ./deploy.sh          — full build + deploy
 #   ./deploy.sh --skip-build — quick restart using existing images
 #
+# Hook functions below are invoked indirectly by scripts/lib/schema-reset.sh.
+# shellcheck disable=SC2317
 set -euo pipefail
 
 # Resolve the real script directory so the committed helper is found when this
@@ -49,15 +51,33 @@ source "${SCRIPT_DIR}/lib/backup-config.sh"
 # shellcheck source=lib/host-timer.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/host-timer.sh"
+# shellcheck source=lib/state.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/state.sh"
+# shellcheck source=lib/lifecycle-lock.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/lifecycle-lock.sh"
+# shellcheck source=lib/backup-state.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/backup-state.sh"
+# shellcheck source=lib/schema-reset.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/schema-reset.sh"
+
+# Capture the shell-only confirmation before .env is loaded; env-file values
+# for RESET_SCHEMAS_CONFIRM are never accepted.
+SHELL_RESET_SCHEMAS_CONFIRM="${RESET_SCHEMAS_CONFIRM:-}"
 
 # Anchor relative paths (.env, data/, backups/) to the parent project root even
 # when this script is invoked through a symlink or from another directory.
 PROJECT_DIR="$(project_root "${BASH_SOURCE[0]}")"
+CATALOG="${SUBMODULE_DIR}/deploy/service-catalog.json"
 pushd "$PROJECT_DIR" >/dev/null
-trap 'popd >/dev/null 2>&1 || true' EXIT
+trap 'lifecycle_lock_release; popd >/dev/null 2>&1 || true' EXIT
 
 # Load .env without overriding values already set in the shell.
 load_env .env
+RESET_SCHEMAS_CONFIRM="$SHELL_RESET_SCHEMAS_CONFIRM"
 
 ########################################
 # Parse Arguments
@@ -156,6 +176,11 @@ compose_cmd=(
 )
 info "Using: ${compose_cmd[*]}"
 
+# Serialize deploy/reset/backup/restore for this deployment.
+if ! lifecycle_lock_acquire "${PROJECT_DIR}/.state" "$DEPLOYMENT_NAME"; then
+    fail "Another lifecycle operation is running for deployment '${DEPLOYMENT_NAME}' (lock: $(lifecycle_lock_path "${PROJECT_DIR}/.state" "$DEPLOYMENT_NAME"))."
+fi
+
 ########################################
 # Build
 ########################################
@@ -196,61 +221,68 @@ fi
 ########################################
 
 if [[ -n "$RESET_SCHEMAS" ]]; then
-    declare -A DB_FOR_SERVICE=(
-        [auth]=auth [media]=media [message]=message [speech]=speech [app]=app
-    )
-    IFS=',' read -r -a reset_targets <<<"$RESET_SCHEMAS"
-    (( ${#reset_targets[@]} > 0 )) || fail "--reset-schemas requires at least one target."
-    reset_dbs=()
-    for target in "${reset_targets[@]}"; do
-        [[ -n "$target" ]] || fail "--reset-schemas contains an empty target."
-        [[ -n "${DB_FOR_SERVICE[$target]:-}" ]] ||
-            fail "Unknown --reset-schemas target '${target}' (allowed: auth,media,message,speech,app)."
-        reset_dbs+=("${DB_FOR_SERVICE[$target]}")
-    done
+    mapfile -t compose_service_list < <(printf '%s\n' "$compose_services_output" | sed '/^$/d')
+    present_reset_db_services="$(backup_db_services "$CATALOG" \
+        "${compose_service_list[@]}" postgres app)" || fail "Unable to derive reset targets from catalog."
+    # shellcheck disable=SC2034 # consumed by sourced schema-reset.sh hooks
+    RESET_SHELL_CONFIRM="$SHELL_RESET_SCHEMAS_CONFIRM"
+    # shellcheck disable=SC2034 # consumed by sourced schema-reset.sh hooks
+    RESET_DEPLOYMENT_NAME="$DEPLOYMENT_NAME"
+    RESET_STATE_ROOT="${PROJECT_DIR}/.state"
+    schema_reset_parse_targets "$CATALOG" "$RESET_SCHEMAS" "$present_reset_db_services" ||
+        fail "--reset-schemas target validation failed."
 
-    running="$(docker ps --filter "label=com.web-deploy-env.deployment=${DEPLOYMENT_NAME}" --format '{{.Names}}')"
-    if [[ -n "$running" ]]; then
-        fail "Cannot reset schemas while deployment '${DEPLOYMENT_NAME}' has running containers: ${running//$'
-'/, }. Stop it first with ./down.sh."
-    fi
-
-    info "Breaking-schema reset targets: ${reset_targets[*]} (logical DBs: ${reset_dbs[*]})."
+    info "Breaking-schema reset targets: ${RESET_TARGETS_ARR[*]} (logical DBs: ${RESET_DATABASES_ARR[*]})."
     info "This drops/recreates ONLY those logical databases via docker/initdb; media, keys, backups, and other DBs are preserved."
-    if [[ -z "${RESET_SCHEMAS_CONFIRM:-}" ]]; then
-        printf 'Type exactly "reset %s" to confirm: ' "${reset_targets[*]}"
-        read -r confirmation || fail "No confirmation received; --reset-schemas aborted."
-        [[ "$confirmation" == "reset ${reset_targets[*]}" ]] ||
-            fail "Confirmation did not match; --reset-schemas aborted."
-    else
-        [[ "$RESET_SCHEMAS_CONFIRM" == "reset ${reset_targets[*]}" ]] ||
-            fail "RESET_SCHEMAS_CONFIRM did not match; --reset-schemas aborted."
-    fi
 
-    # Bring up only PostgreSQL and wait for its healthcheck.
-    "${compose_cmd[@]}" up -d --wait --wait-timeout 180 postgres ||
-        fail "PostgreSQL did not become healthy; schema reset aborted without dropping databases."
-
-    for db in "${reset_dbs[@]}"; do
+    reset_assert_stopped() {
+        local running
+        running="$(docker ps --filter "label=com.web-deploy-env.deployment=${DEPLOYMENT_NAME}" --format '{{.Names}}')"
+        if [[ -n "$running" ]]; then
+            printf 'schema reset: cannot reset while deployment %q has running containers: %s. Stop it first with ./down.sh.\n' \
+                "$DEPLOYMENT_NAME" "${running//$'\n'/, }" >&2
+            return 1
+        fi
+        return 0
+    }
+    reset_prepare_primary() {
+        "${compose_cmd[@]}" up -d --wait --wait-timeout 180 postgres ||
+            { printf 'schema reset: PostgreSQL did not become healthy.\n' >&2; return 1; }
+    }
+    reset_primary_ready() {
+        local state
+        state="$("${compose_cmd[@]}" ps --all --format '{{.Service}}|{{.State}}|{{.Health}}' 2>/dev/null |
+            awk -F'|' '$1 == "postgres" { print $2 "|" $3; exit }' || true)"
+        [[ "$state" == "running|healthy" ]] || {
+            printf 'schema reset: PostgreSQL health state is %s, expected running|healthy.\n' "${state:-unknown}" >&2
+            return 1
+        }
+        return 0
+    }
+    reset_run_pre_backup() {
+        BACKUP_PRERESET=true BACKUP_OFFLINE=true "${SCRIPT_DIR}/backup.sh"
+    }
+    reset_drop_db() {
+        local db="$1"
         info "Dropping and recreating logical database '${db}'..."
         "${compose_cmd[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
-            -c "DROP DATABASE IF EXISTS \"${db}\" WITH (FORCE);" ||
-            fail "Failed to drop database '${db}'."
-    done
-    # Re-run the single initdb owner to recreate the missing logical DBs/roles.
-    "${compose_cmd[@]}" exec -T postgres bash /docker-entrypoint-initdb.d/01-provision.sh ||
-        fail "initdb owner failed to recreate reset databases."
+            -c "DROP DATABASE IF EXISTS \"${db}\" WITH (FORCE);" || {
+            printf 'schema reset: failed to drop database %q.\n' "$db" >&2
+            return 1
+        }
+    }
+    reset_run_initdb() {
+        "${compose_cmd[@]}" exec -T postgres bash /docker-entrypoint-initdb.d/01-provision.sh || {
+            printf 'schema reset: initdb owner failed to recreate reset databases.\n' >&2
+            return 1
+        }
+    }
+    reset_record_path() {
+        schema_reset_default_record_path "$RESET_STATE_ROOT"
+    }
 
-    mkdir -p "${PROJECT_DIR}/.state"
-    reset_record="${PROJECT_DIR}/.state/reset-schemas-$(date -u +%Y%m%dT%H%M%SZ).log"
-    {
-        printf 'deployment=%s\n' "$DEPLOYMENT_NAME"
-        printf 'targets=%s\n' "${reset_targets[*]}"
-        printf 'databases=%s\n' "${reset_dbs[*]}"
-        printf 'recorded_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    } >"$reset_record"
-    chmod 600 "$reset_record"
-    success "Schema reset complete; record: ${reset_record}"
+    schema_reset_orchestrate || fail "--reset-schemas aborted; partial state is recorded in ${RESET_RECORD_PATH:-${RESET_STATE_ROOT}}."
+    success "Schema reset complete; record: ${RESET_RECORD_PATH}"
     exit 0
 fi
 

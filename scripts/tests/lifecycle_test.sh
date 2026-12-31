@@ -6,7 +6,8 @@
 # - backup is online/no-outage, runs pg_dump for present DB services, copies
 #   durable media data/ excluding tmp/, and captures an encrypted key archive;
 # - restore verifies manifest/checksums/release pairing, restores PostgreSQL,
-#   durable media, and keys, then starts the deployment through deploy.sh.
+#   durable media, and keys offline, leaves the deployment down, and never
+#   starts application services or runs deploy/seed.
 #
 # Docker, systemctl, and age are stubbed; no daemon or network is required.
 set -euo pipefail
@@ -61,8 +62,9 @@ JSON
 
 setup_project() {
     local dir="$1"
-    mkdir -p "$dir/web-deploy-env" "$dir/bin"
+    mkdir -p "$dir/web-deploy-env/deploy" "$dir/bin"
     cp -a "$ROOT/scripts" "$dir/web-deploy-env/scripts"
+    cp -a "$ROOT/deploy/service-catalog.json" "$dir/web-deploy-env/deploy/service-catalog.json"
     cat >"$dir/docker-compose.yml" <<'YAML'
 services: {}
 YAML
@@ -192,7 +194,7 @@ run_in_project() {
 # seed against present backends, then starts the full stack.
 full="$tmp_dir/deploy-full"
 setup_project "$full"
-mkdir -p "$full/data/media/data" "$full/data/media/tmp/tus" "$full/data/postgres" "$full/data/auth-keys"
+mkdir -p "$full/data/media/data" "$full/data/media/tmp" "$full/data/postgres" "$full/data/auth-keys"
 write_keys "$full/data/auth-keys"
 full_services=$'postgres\napp\nauth\nmedia\nspeech\nmessage\nseed\ncaddy\ntunnel'
 run_in_project "$full" "$full_services" \
@@ -250,9 +252,9 @@ assert_not_contains "$missing/docker.log" "up -d" "missing data dir"
 # (excluding tmp/), and age-encrypted key archive with manifest/content.
 backup_proj="$tmp_dir/backup-full"
 setup_project "$backup_proj"
-mkdir -p "$backup_proj/data/media/data/originals" "$backup_proj/data/media/tmp/tus" "$backup_proj/data/auth-keys" "$backup_proj/data/postgres"
+mkdir -p "$backup_proj/data/media/data/originals" "$backup_proj/data/media/tmp/uploads" "$backup_proj/data/auth-keys" "$backup_proj/data/postgres"
 printf 'durable media\n' >"$backup_proj/data/media/data/originals/original.txt"
-printf 'scratch only\n' >"$backup_proj/data/media/tmp/tus/upload.part"
+printf 'scratch only\n' >"$backup_proj/data/media/tmp/uploads/upload.part"
 write_keys "$backup_proj/data/auth-keys"
 backup_services=$'postgres\napp\nauth\nmedia\nspeech\nmessage\ncaddy\ntunnel'
 restore_services=$'postgres\napp\nauth\nmedia\nspeech\nmessage\nseed\ncaddy\ntunnel'
@@ -346,11 +348,13 @@ fi
 assert_file_contains "$badmarker_proj/out" "Invalid prior backup id" "invalid prior id rejection"
 [[ -f "$badmarker_proj/outside/keep.txt" ]] || fail_test "invalid prior id must not delete paths outside backups"
 
-# restore: restores DBs, durable media data, and keys, then starts services.
+# restore: offline data-only replacement of DBs, durable media data, and keys;
+# never starts application services or runs deploy/seed, and leaves the stack down.
 restore_proj="$tmp_dir/restore-full"
 setup_project "$restore_proj"
-mkdir -p "$restore_proj/data/media/data/originals" "$restore_proj/data/media/tmp/tus" "$restore_proj/data/auth-keys" "$restore_proj/data/postgres" "$restore_proj/identity"
+mkdir -p "$restore_proj/data/media/data/originals" "$restore_proj/data/media/tmp/uploads" "$restore_proj/data/auth-keys" "$restore_proj/data/postgres" "$restore_proj/identity"
 printf 'old media\n' >"$restore_proj/data/media/data/originals/old.txt"
+printf 'old scratch\n' >"$restore_proj/data/media/tmp/uploads/stale.part"
 printf 'old key\n' >"$restore_proj/data/auth-keys/kid-active.pem"
 cp -a "$backup_proj/backups" "$restore_proj/backups"
 printf 'AGE-SECRET-KEY-TEST\n' >"$restore_proj/identity/identity.txt"
@@ -362,14 +366,51 @@ run_in_project "$restore_proj" "$restore_services" \
     fail_test "restore did not restore durable media"
 [[ ! -e "$restore_proj/data/media/data/originals/old.txt" ]] ||
     fail_test "restore must replace prior durable media"
+[[ -d "$restore_proj/data/media/tmp" ]] || fail_test "restore did not recreate disposable scratch root"
+[[ -z "$(find "$restore_proj/data/media/tmp" -mindepth 1 -print -quit)" ]] ||
+    fail_test "restore must clear prior media scratch"
 [[ "$(cat "$restore_proj/data/auth-keys/kid-active.pem")" == "PRIVATE KEY TEST" ]] ||
     fail_test "restore did not restore auth key file"
 [[ ! -e "$restore_proj/.state/restore-target.json" ]] || fail_test "restore marker not cleared"
 assert_file_contains "$restore_proj/docker.log" "pg_restore" "restore db"
+assert_file_contains "$restore_proj/docker.log" "up -d --wait --wait-timeout 300 postgres" "offline restore provisions only postgres"
+assert_file_contains "$restore_proj/docker.log" "stop postgres" "offline restore stops temporary postgres"
+assert_not_contains "$restore_proj/docker.log" "up -d --wait --wait-timeout 300 auth" "restore must not start auth"
+assert_not_contains "$restore_proj/docker.log" "--profile seed run --rm seed" "restore must not run seed"
+assert_not_contains "$restore_proj/docker.log" "deploy.sh" "restore must not call deploy"
 assert_file_contains "$restore_proj/out" "Verified release pairing" "restore release pairing"
-assert_file_contains "$restore_proj/out" "Restore complete" "restore complete"
-assert_file_contains "$restore_proj/docker.log" "up -d --wait --wait-timeout 300 auth" "restore auth start before deploy"
-assert_file_contains "$restore_proj/docker.log" "--profile seed run --rm seed" "restore deployment seed"
+assert_file_contains "$restore_proj/out" "Offline data-only restore complete" "restore complete"
+assert_file_contains "$restore_proj/out" "Deployment remains down" "restore leaves deployment down"
+[[ -f "$restore_proj/.state/restore-report-${DEPLOYMENT_NAME:-}-${backup_id}.json" ]] ||
+    ls "$restore_proj/.state"/restore-report-*"${backup_id}".json >/dev/null 2>&1 ||
+    fail_test "restore report not written"
+
+# restore: refuse when the target deployment is already running.
+running_proj="$tmp_dir/restore-running"
+setup_project "$running_proj"
+mkdir -p "$running_proj/data/media/data" "$running_proj/data/auth-keys" "$running_proj/identity"
+cp -a "$backup_proj/backups" "$running_proj/backups"
+printf 'AGE-SECRET-KEY-TEST\n' >"$running_proj/identity/identity.txt"
+printf '\nAGE_IDENTITY_FILE=%s\n' "$running_proj/identity/identity.txt" >>"$running_proj/.env"
+if env -u WEB_DEPLOY_SYSTEMD_DIR -u SYSTEMCTL_BIN -u REMOTE_CONTAINERS -u CODESPACES \
+    PATH="$running_proj/bin:$PATH" HOME="$running_proj/home" \
+    LIFECYCLE_TEST_SERVICES="$restore_services" \
+    LIFECYCLE_TEST_STUB_LOG="$running_proj/docker.log" \
+    LIFECYCLE_DOCKER_RUNNING="restore-running-media-1" \
+    bash "$running_proj/web-deploy-env/scripts/restore.sh" "$backup_id" --yes >"$running_proj/out" 2>&1; then
+    fail_test "restore should refuse a running target deployment"
+fi
+assert_file_contains "$running_proj/out" "is running" "running-target refusal"
+assert_not_contains "$running_proj/docker.log" "pg_restore" "running-target refusal must fail before touching data"
+
+# restore: explicit selection is required; implicit newest is unsupported.
+noarg_proj="$tmp_dir/restore-noarg"
+setup_project "$noarg_proj"
+if run_in_project "$noarg_proj" "$restore_services" \
+    bash "$noarg_proj/web-deploy-env/scripts/restore.sh" --yes >"$noarg_proj/out" 2>&1; then
+    fail_test "restore without an explicit backup selection should fail"
+fi
+assert_file_contains "$noarg_proj/out" "explicitly selected backup" "explicit selection required"
 
 # restore: tampered artifact checksum fails before touching targets.
 tamper_proj="$tmp_dir/restore-tamper"

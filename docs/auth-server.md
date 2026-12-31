@@ -152,7 +152,7 @@ Only a few values are deployment environment:
 | Variable | Owner | Meaning |
 |---|---|---|
 | `AUTH_API_TOKEN` | `.env` | Management/seed credential. Rotate deliberately. |
-| `AUTH_ISSUER` | `.env.auth` (optional) | `iss` value; defaults to the internal service URL. Set the public origin when external verifiers validate tokens. Must be an `http`/`https` origin with no path, query, fragment, or userinfo; malformed values fail startup. |
+| `AUTH_ISSUER` | `.env.auth` / Compose / K3s (required) | `iss` value, set to the canonical public origin (Compose derives `https://${DOMAIN}`; K3s uses `publicOrigin`). Must be an `http`/`https` origin with no path, query, fragment, or userinfo; canonicalization lowercases scheme/host and omits default ports. Missing, empty, or malformed values fail startup; there is no internal fallback. Everything now uses one issuer, so changing it is a stop-all cutover that requires one-time re-login. |
 | `AUTH_KEY_DIR` | `.env.auth` / container env | Required key directory; no derived default. Compose fixes `/app/data/auth/keys`; K3s uses the provisioned Secret/emptyDir copy. |
 | `HOST_AUTH_KEY_DIR` | `.env` (host only) | Compose bind-mount source for the key directory (default `./data/auth-keys`); never passed to services. |
 | `DATABASE_URL` | `.env` -> Compose/K3s Secret | PostgreSQL DSN for role `auth_app` database `auth`. |
@@ -896,8 +896,8 @@ not trusted.
 
 ### Protection route classes and error contract
 
-Fixed-window buckets use the shared limiter described in
-[Service Protection](service-protection.md#shared-limiter), with the tracked
+Fixed-window buckets use the PostgreSQL-shared protection state described in
+[Service Protection](service-protection.md#shared-postgresql-protection-state), with the tracked
 entry bound read live from auth's settings store on every hit. Concrete
 setting keys, defaults, and ranges are owned by
 [`services/auth-server/internal/settings/settings.go`](../services/auth-server/internal/settings/settings.go),
@@ -982,7 +982,7 @@ The healthcheck subcommand is used by Compose:
 
 The service reads `AUTH_HOST`/`AUTH_PORT`, `DATABASE_URL`, generic
 `DATABASE_MAX_OPEN_CONNS`/`DATABASE_MAX_IDLE_CONNS`/`DATABASE_LOCK_MAX_CONNS`,
-`AUTH_KEY_DIR`, `AUTH_ISSUER`, `AUTH_API_TOKEN`, and `LOG_LEVEL`. All other
+`AUTH_KEY_DIR`, `AUTH_ISSUER` (required, canonical public origin), `AUTH_API_TOKEN`, and `LOG_LEVEL`. All other
 policy is DB-backed. Local tests use `TEST_DATABASE_URL`; lifecycle tests skip
 when it is unset. Provision local keys with `./server keys provision ...`
 before starting the server; there is no SQLite path or self-initialized key

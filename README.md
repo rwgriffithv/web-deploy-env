@@ -70,10 +70,10 @@ scratch). There is no SQLite database or per-service database file.
 
 | Service | Image | Networks | Purpose |
 |---------|-------|----------|---------|
-| **tunnel** | `cloudflare/cloudflared` (tag pinned in `deploy/compose/docker-compose.yml`) | frontend only | Outbound-only connection to Cloudflare edge |
-| **caddy** | Build from `Dockerfile` target `caddy` (pinned `CADDY_IMAGE` base; default in [`deploy/compose/.env.example`](deploy/compose/.env.example)) | frontend + backend | Security gateway — shared edge routes, reverse proxy, security headers, network isolation; imports parent-owned `Caddyfile.app` |
+| **tunnel** | `cloudflare/cloudflared` (external ref owned by `deploy/service-catalog.json`; derived literal in Compose) | frontend only | Outbound-only connection to Cloudflare edge |
+| **caddy** | Build from `Dockerfile` target `caddy` (pinned `CADDY_IMAGE` base owned by `deploy/service-catalog.json`; derived default in [`deploy/compose/.env.example`](deploy/compose/.env.example)) | frontend + backend | Security gateway — shared edge routes, reverse proxy, security headers, network isolation; imports parent-owned `Caddyfile.app` |
 | **app** | Build from `Dockerfile` target `prod` | backend only | Application server implementing the app-service contract (`/app/start`, `/app/healthcheck`, `/app/seed`) on `APP_SERVER_PORT`; isolated from the internet |
-| **media** | Build from `services/media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, tus uploads, capability-gated private reads |
+| **media** | Build from `services/media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, active-active chunk uploads, capability-gated private reads |
 | **auth** | Build from `docker/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=services/auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
 | **speech** | Build from `services/speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
 | **message** | Build from `docker/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=services/message-server` (Go) | backend + egress | Opaque-envelope inbox/outbox, durable groups/flat threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, recipient notification preferences, optional metadata-only notification email with double opt-in address verification, durable email job queue, and backend-only capability/service-token API; no Caddy route, no content key. `egress` carries outbound SMTP only and is not published |
@@ -88,7 +88,7 @@ Caddy publishes **no host ports**: the Cloudflare Tunnel is the sole ingress. Fo
 Which routes are edge-public, capability-gated, or backend-only — and why — is
 documented once in [Service Exposure Model](docs/service-exposure.md). The
 service docs link to it instead of restating the taxonomy. Protection layers,
-the shared limiter, process-state reset assumptions, and the service
+PostgreSQL-shared protection state, pod-local capacity gates, and the service
 protection matrix are documented once in
 [Service Protection](docs/service-protection.md); service docs own their
 published route classes and error contracts.
@@ -147,9 +147,15 @@ Each service owns its schema and initializes the current shape itself. There
 is no migration framework or compatibility logic: breaking schema changes use
 the guarded operator reset owner (`./deploy.sh --reset-schemas <list>` for
 Compose and `k3s-deploy.sh --reset-schemas <list>` for K3s) with stopped
-workloads and explicit confirmation; it drops/recreates only the named logical
-databases via `docker/initdb`, preserves other DBs/media/keys/backups, and
-records the reset. Restore only a backup that matches the current shape.
+workloads and unified confirmation (interactive exact `reset <targets>` or
+shell-only `RESET_SCHEMAS_CONFIRM="reset <targets>"`; non-TTY without it fails
+closed and env-file values are ignored). Reset takes a pre-reset backup
+(aborting if it fails), drops/recreates only the named logical databases via
+the single initdb owner, preserves other DBs/media/keys/backups, and writes a
+mode-600 state record under `.state/`. Restore only a backup that matches the
+current shape and treats restore as offline data-only replacement: the
+deployment must already be down, an existing backup must be selected
+explicitly, and restore never starts/stops/scales services or runs seed.
 Service-specific schema and breaking-change details live in each service doc:
 [auth](docs/auth-server.md), [media](docs/media-server.md),
 [speech](docs/speech-server.md), and [message](docs/message-server.md).
@@ -186,7 +192,7 @@ parent-project/
 │   ├── postgres/           # HOST_POSTGRES_DATA_DIR: PostgreSQL data volume
 │   ├── media/              # HOST_MEDIA_DATA_DIR: shared root (./data/media:/app/data/media)
 │   │   ├── data/           # MEDIA_DATA_DIR: durable originals/derivatives (backed up)
-│   │   └── tmp/            # MEDIA_TMP_DIR: scratch + tmp/tus (never backed up)
+│   │   └── tmp/            # MEDIA_TMP_DIR: upload/scratch work (never backed up)
 │   └── auth-keys/          # HOST_AUTH_KEY_DIR: Ed25519 keys (0700 dir, 0600 files)
 ├── backups/                # Backup snapshots (outside Docker volume)
 ├── .env                    # Compose interpolation + service env files (.env.app, .env.seed, .env.media, .env.auth, .env.speech, .env.message)
@@ -280,9 +286,9 @@ jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
 | --- | --- |
 | **Configuration** | Host setup/bootstrap, PostgreSQL DB/role provisioning, Compose default deployment, and opt-in K3s fleet (`docs/k3s-fleet.md`). |
 | **Templates** | Stack-neutral `deploy/compose/Caddyfile` + route snippets, `deploy/compose/docker-compose.yml` + service fragments, parent app Dockerfile catalog (`templates/Dockerfile.ts`, `templates/Dockerfile.vite-go`, `docker/Dockerfile.go-service`), and `.dockerignore`. See [App Service Contract](docs/app-service-contract.md). |
-| **Media service** | Shared media file server (`services/media-server/`): content-addressed storage, image/video/audio derivatives with durable workers and manifest API, tus uploads, capability-gated private reads. |
+| **Media service** | Shared media file server (`services/media-server/`): token-named content storage, image/video/audio derivatives with durable workers and manifest API, PostgreSQL-coordinated chunk uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`services/auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
-| **Auth library** | Shared Go backend library (`services/go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, a bounded auth API client, and the process-local fixed-window rate limiter for services consuming `auth-server`. |
+| **Auth library** | Shared Go backend library (`services/go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. Service protection limits are owned by each service's PostgreSQL store. |
 | **Speech service** | Shared speech server (`services/speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
 | **Message service** | Shared message server (`services/message-server/`): backend-only opaque-envelope inbox/outbox, durable groups/flat threads, send-time explicit audiences, fan-out worker, recipient notification preferences, metadata-only notification email over optional verified SMTP, durable email job queue, sealed cursor pagination, normalized block-word moderation, manual warnings, and messaging-scoped bans with admin controls, and capability/service-token API (contract revision 3, five purposes: `message_box`, `message_send`, `message_notifications`, `message_group_manage`, `message_moderation`). |
 | **Deployment** | Multi-stage build and container orchestration logic. |
@@ -395,22 +401,21 @@ and selection steps.
 |------|--------|
 | 1 | **OS check** — Requires Debian or Ubuntu |
 | 2 | **Verify Docker and Compose** — Checks `docker`, the daemon, and the Compose v2 plugin; exits if missing |
-| 3 | **Cache images** — Pre-pulls the literal images declared in `deploy/compose/docker-compose.yml` (`caddy`, `cloudflared`, `postgres`) plus the pinned `CADDY_IMAGE` base from the Dockerfile template catalog for faster deploys (`--force` re-pulls them) |
-| 4 | **Host backup timer** — When `.env` exists and systemd unit access is available (root, writable unit dir, or `WEB_DEPLOY_SYSTEMD_DIR`/`SYSTEMCTL_BIN` override), renders/enables the backup timer; otherwise warns and defers installation to `deploy.sh` on a host with systemd access |
+| 3 | **Build toolkit bases** — Builds `web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, then `web-deploy-dev-base` from the owner Dockerfiles in dependency order (`--force` rebuilds existing images) |
+| 4 | **Cache images** — Pre-pulls the literal images declared in `deploy/compose/docker-compose.yml` (`caddy`, `cloudflared`, `postgres`) plus the pinned `CADDY_IMAGE` base from the Dockerfile template catalog for faster deploys (`--force` re-pulls them) |
+| 5 | **Host backup timer** — When `.env` exists and systemd unit access is available (root, writable unit dir, or `WEB_DEPLOY_SYSTEMD_DIR`/`SYSTEMCTL_BIN` override), renders/enables the backup timer; otherwise warns and defers installation to `deploy.sh` on a host with systemd access |
 
 #### `bootstrap.sh`
 
 | Step | Action |
 |------|--------|
 | 1 | **Project-root resolution** — Resolves the project root from the invocation path; running from the submodule or a subdirectory is supported |
-| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `docker/Dockerfile.ts-base` (runtime version owned there; skips if already exists; use `--force` after Dockerfile changes) |
-| 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `docker/Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
-| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `docker/Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps + PostgreSQL client tools; used by the media and speech builders and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
-| 5 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR` (left for the container entrypoint to own on first boot), `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/tus/` with `1000:1000` ownership/modes), and the mode-`0700` `HOST_AUTH_KEY_DIR` exist |
-| 6 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
-| 7 | **Generate secrets/DSNs** — Creates any missing shared/service secret, PostgreSQL password, and per-service `DATABASE_URL` in the file that owns it (idempotent) |
-| 8 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates a default template only when missing |
-| 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, `restore.sh`, and `setup-host.sh` to project root |
+| 2 | **Build toolkit base images in dependency order** — Builds `web-deploy-ts-base` (Node owner `Dockerfile.ts-base`), `web-deploy-go-toolchain` (Go owner `Dockerfile.go-toolchain`), `web-deploy-go-base` (Debian runtime owner `Dockerfile.go-base`), then `web-deploy-dev-base` (inherits ts-base, copies Go from go-toolchain, adds native build deps and PostgreSQL client tools; used by media/speech builders and devcontainers, never deployed). All are `${IMAGE_REGISTRY:-local}/...:latest`; skips existing images unless `--force` is passed after owner/Dockerfile changes |
+| 3 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR` (left for the container entrypoint to own on first boot), `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/` with `1000:1000` ownership/modes), and the mode-`0700` `HOST_AUTH_KEY_DIR` exist |
+| 4 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
+| 5 | **Generate secrets/DSNs** — Creates any missing shared/service secret, PostgreSQL password, and per-service `DATABASE_URL` in the file that owns it (idempotent) |
+| 6 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates a default template only when missing |
+| 7 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, `restore.sh`, and `setup-host.sh` to project root |
 
 > **Important:** These scripts run on the **host machine**, not inside a devcontainer.
 > They verify Docker/Compose, pull and build images, and symlink infrastructure
@@ -524,9 +529,10 @@ git submodule update --remote
 
 Local base images use `:latest` only; there are no image version tags and no
 release process. Pulling an update is a manual operation: review what changed
-and run `bootstrap.sh --force` so the TS, Go, and dev bases are rebuilt from the
-current Dockerfiles. Without `--force`, existing images are reused and
-Dockerfile changes do not take effect.
+and run `bootstrap.sh --force` so `web-deploy-ts-base`,
+`web-deploy-go-toolchain`, `web-deploy-go-base`, and `web-deploy-dev-base` are
+rebuilt from the current owner Dockerfiles in dependency order. Without
+`--force`, existing images are reused and Dockerfile changes do not take effect.
 
 This non-destructive update refreshes your infrastructure symlinks while
 leaving your project-specific data and `.env` configuration untouched.
@@ -537,25 +543,48 @@ Templates copied with `--copy` are project-owned and are only replaced with
 
 The shared audit and update workflow is owned by
 [`agent-dev-env/skills/update-dependencies/SKILL.md`](../agent-dev-env/skills/update-dependencies/SKILL.md).
-This map lists `web-deploy-env`-owned pin locations and checks; the owning files
-hold the version values. Infrastructure images (`cloudflare/cloudflared` in
-`deploy/compose/docker-compose.yml`; `caddy` base via the `CADDY_IMAGE` arg in the
-Dockerfile templates) are pinned to version tags; they do not auto-update, and
-`setup-host.sh` derives its pre-cache list from the Compose literal images plus
-the template `CADDY_IMAGE` default. Locally
-built bases (`web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-dev-base`) are
-`:latest` only; they do not self-update, so run `bootstrap.sh --force` after pulling
-changes or editing a Dockerfile. The devcontainer is Dockerless: image builds,
-deploys, and host checks are operator-run.
+Image lineage follows `docs/deployment-strategy.md`: each toolchain version has
+one owner at the Dockerfile/image that builds it, and external upstream images
+have one owner in `deploy/service-catalog.json`. There is no central
+`versions.json`; `scripts/check-image-lineage.sh` (with source-mutation coverage
+in `scripts/tests/image_lineage_test.sh`) verifies the owners, inheritance/copy
+stages, registry-relative toolkit refs, derived literals, build order, and CI
+tool pins.
 
-| Pin class | Authoritative owner(s) | Mirrors / references | Agent audit / operator verification |
+- **Node:** `docker/Dockerfile.ts-base` owns `NODE_VERSION` and builds
+  `web-deploy-ts-base:latest`; the app template and development base consume it
+  through `APP_*_BASE_IMAGE`/`APP_DEV_BASE_IMAGE`.
+- **Go:** `docker/Dockerfile.go-toolchain` owns `GO_VERSION` and builds
+  `web-deploy-go-toolchain:latest`; `Dockerfile.dev-base` copies
+  `/usr/local/go` from it, and Go builder stages consume it via
+  registry-relative `GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest`
+  (`GO_IMAGE` was removed with no alias). The Go runtime base
+  `docker/Dockerfile.go-base` owns the dated Debian 13 trixie runtime tag and
+  stays toolchain-free; `Dockerfile.ops-tools` inherits it.
+- **External deployed images:** `deploy/service-catalog.json` owns `postgres`,
+  `cloudflared`, and the Caddy base reference; Compose, Helm, templates, and
+  remote-dev keep explicit derived literals checked against it.
+- **Parent derived declarations:** parent `.nvmrc`, package `engines.node`,
+  `server/go.mod`, and CI Node/Go pins are checked copies of the toolkit owners
+  by the parent toolchain check; a parent needing different versions owns its
+  Dockerfile/base and pins (including a registry-relative `GO_TOOLCHAIN_IMAGE`).
+
+Locally built bases (`web-deploy-ts-base`, `web-deploy-go-toolchain`,
+`web-deploy-go-base`, `web-deploy-dev-base`) are `:latest` only and do not
+self-update; build them in that dependency order. Run `bootstrap.sh --force`
+after pulling changes or editing an owner Dockerfile. `setup-host.sh` derives
+its pre-cache list from the Compose literal images plus the template
+`CADDY_IMAGE` default. The devcontainer is Dockerless: image builds, deploys,
+and host checks are operator-run.
+
+| Owner / class | Authoritative owner(s) | Derived declarations / checks | Agent audit / operator verification |
 |---|---|---|---|
-| Node/TypeScript base | `docker/Dockerfile.ts-base` (`NODE_VERSION`) | Coupled owners: parent `.nvmrc`/`package.json`; this README's build/lifecycle references; `.github/workflows/ci.yml` verifies base runtime against `NODE_VERSION`; parent README/AGENTS and `docs/architecture/` references (see parent map) | Run `npm run check:node` and parent checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
-| Go toolchain | `go-authkit`, `auth-server`, `media-server`, `message-server`, `speech-server` `go.mod` files; `docker/Dockerfile.dev-base` (`GO_VERSION`); `docker/Dockerfile.go-service` (`GO_IMAGE`) | `agent-dev-env/remote-dev/go.mod` and `agent-dev-env/remote-dev/Dockerfile` Go pins; `.github/workflows/ci.yml` `go-version` pins; `docs/deployment-strategy.md`, `docs/message-server.md`, `docs/go-authkit.md` references | Run `gofmt -l .` plus `go vet`, `staticcheck`, `go test -race`, and `go build` per module with `GOWORK=off` (speech with its documented tags) in the devcontainer; operator rebuilds bases/images and runs host checks. |
+| Node/TypeScript toolchain | `docker/Dockerfile.ts-base` (`NODE_VERSION`) | App/dev template bases and CI images verify the baked Node runtime; parent `.nvmrc`/`package.json`/CI are checked derived declarations | Run `npm run check:node` and parent checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
+| Go toolchain | `docker/Dockerfile.go-toolchain` (`GO_VERSION`) | `Dockerfile.dev-base` copies `/usr/local/go`; `Dockerfile.go-service`, app templates, service builders, and remote-dev consume `GO_TOOLCHAIN_IMAGE`; CI pins its Go version from the owner | Run `gofmt -l .` plus `go vet`, `staticcheck`, `go test -race`, and `go build` per module with `GOWORK=off` (speech with its documented tags); operator rebuilds `web-deploy-go-toolchain` and dependent images and runs host checks. |
 | Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files | Local `go-authkit` replace in each service `go.mod`; no committed workspace (see below) | Audit with `GOWORK=off go list -m -u all` and `govulncheck ./...` where available per module; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
-| Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian base); `docker/Dockerfile.ts-base`; `docker/Dockerfile.dev-base`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (app image bases and `CADDY_IMAGE`/`GO_IMAGE` args); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | Parent `docs/architecture/node-runtime.md`; `docs/deployment-strategy.md`; `docs/app-service-contract.md`; CI `images` job checks | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract; keep deployment/host tooling out of development bases. |
-| Infrastructure/deployment images | `deploy/compose/docker-compose.yml` (`caddy`, `cloudflare/cloudflared`) | `agent-dev-env/remote-dev/docker-compose.yml`; README service table; `agent-dev-env/remote-dev/README.md` command example and docs references (`scripts/tests/docker_test.sh` fixture is test data, not an owner) | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. Update the README tables and references with the tag change. |
-| CI tools and actions | `.github/workflows/ci.yml` action tags and `staticcheck` install pins | Staticcheck must match `agent-dev-env/.devcontainer/base/Dockerfile` (the devcontainer is the source of truth) | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
+| Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian runtime owner); `docker/Dockerfile.ts-base`; `docker/Dockerfile.dev-base`; `docker/Dockerfile.ops-tools`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (app bases, `GO_TOOLCHAIN_IMAGE`, `CADDY_IMAGE`); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | `docs/deployment-strategy.md` (lineage catalog); `docs/app-service-contract.md`; `scripts/check-image-lineage.sh`; CI `images` job builds in lineage order and verifies Node/Go/Debian versions | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract; keep deployment/host tooling out of development bases. |
+| External deployed images | `deploy/service-catalog.json` (`postgres`, `cloudflared`, Caddy base) | Compose/Helm/templates/remote-dev derived literals; `scripts/check-image-lineage.sh` verifies derived refs | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. |
+| CI tools and actions | `.github/workflows/ci.yml` action tags, workflow `GO_VERSION`, `staticcheck`, Helm, and yq install pins | `scripts/check-image-lineage.sh` rejects floating installer/latest fetches and checks duplicated tool versions | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
 | External data artifacts (speech models) | `services/speech-server/models.lock`; `services/speech-server/models/NOTICE-*` | `docs/speech-server.md`; Compose speech resource profile | **Report-only** in the dependency workflow: investigate and report candidates only; never edit here. An actual update requires a separate `design-change` with quality, checksum, license/NOTICE, resource-profile, and host voice evaluation. |
 | Unpinned system packages | Runtime/base Dockerfiles (for example media/speech apt packages) and Debian bases | CI `images` job | Report as base-image refresh items only; do not add version pins. Verify via operator/CI image builds and host deploy smoke. |
 
@@ -589,8 +618,8 @@ The toolkit exposes standard commands to the project root:
 
 * **Deploy:** `./deploy.sh` (Builds the app, runs the one-shot seed job when present, and starts the containers)
 * **Down:** `./down.sh` (Stops the containers)
-* **Backup:** `./backup.sh` (Online/no-outage backup: PostgreSQL `pg_dump` of the five logical DBs, durable media `data/` only, and `age`-encrypted auth keys under a media hold; configurable `BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`; see [docs/backup-restore.md](docs/backup-restore.md))
-* **Restore:** `./restore.sh` (Verifies manifest/checksums/release pairing, restores PostgreSQL/media/keys to clean targets while stopped, then starts the deployment and runs report-only reconciliation; see [docs/backup-restore.md](docs/backup-restore.md))
+* **Backup:** `./backup.sh` (Online/no-outage backup of selected logical DBs, durable media `data/` only, and `age`-encrypted auth keys under a media hold; enforces the shared pre/post-capture free-space formula and configurable `BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`; see [docs/backup-restore.md](docs/backup-restore.md))
+* **Restore:** `./restore.sh <manifest-or-backup-id>` (Strict offline data-only replacement requiring an already stopped deployment and explicit existing backup; verifies manifest/unique inventory/checksums/key era/release pairing, replaces only selected PostgreSQL/media/keys under lock+marker, records report-only reconciliation, never starts/stops/scales services or runs seed, and leaves the deployment down; see [docs/backup-restore.md](docs/backup-restore.md))
 
 ---
 
@@ -609,7 +638,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 
 * **`docs/client-ip.md`**: The deployment's client-IP trust model (single source of truth for header handling across app, media, speech, message, auth, and Caddy).
 * **`docs/service-exposure.md`**: The deployment's service-exposure model (single source of truth for public, capability-gated, and backend-only APIs, their credentials, per-service rationale, and the review checklist).
-* **`docs/service-protection.md`**: The deployment's service-protection architecture (layer responsibilities, shared limiter and capability-verification references, container resource-cap standard, process-state reset assumptions, per-service protection matrix, and operator verification checklist).
+* **`docs/service-protection.md`**: The deployment's service-protection architecture (layer responsibilities, PostgreSQL-shared protection and capability-verification references, container resource-cap standard, pod-local capacity-gate semantics, per-service protection matrix, and operator verification checklist).
 * **`docs/service-logging.md`**: Deployment wiring and concrete event names for the shared backend logging standards (service env files, remote-dev forwarding, retention, and HTTP/domain events).
 * **`docs/client-assets.md`**: Which services ship browser JavaScript, the per-service decision, and the test for adding another.
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.

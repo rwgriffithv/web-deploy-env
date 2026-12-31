@@ -25,6 +25,9 @@ source "${SCRIPT_DIR}/lib/logging.sh"
 # shellcheck source=lib/docker.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/docker.sh"
+# shellcheck source=lib/base-images.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/base-images.sh"
 # shellcheck source=lib/host-guard.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/host-guard.sh"
@@ -57,7 +60,8 @@ while [[ $# -gt 0 ]]; do
 Usage: setup-host.sh [options]
 
 Options:
-  --force       Re-pull cached images even when they already exist
+  --force       Re-pull cached images and rebuild toolkit base images even
+                when they already exist
   --help        Show this help message
 EOF
             exit 0
@@ -94,6 +98,25 @@ success "Docker installed and daemon reachable."
 
 require_compose
 success "Docker Compose v2 plugin available."
+
+PROJECT_DIR="$(project_root "${SCRIPT_DIR}/setup-host.sh")"
+if [[ "$PROJECT_DIR" == "$SUBMODULE_DIR" || "$PROJECT_DIR" == "$SUBMODULE_DIR"/* ]]; then
+    PROJECT_DIR="$(dirname -- "$SUBMODULE_DIR")"
+fi
+if [[ -f "${PROJECT_DIR}/.env" ]]; then
+    # shellcheck disable=SC1091
+    load_env "${PROJECT_DIR}/.env"
+fi
+
+########################################
+# Build Toolkit Base Images
+########################################
+
+# Build in dependency order: ts-base, go-toolchain, go-base, dev-base. Base
+# image names are registry-relative and :latest only; --force rebuilds them.
+IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
+info "Building toolkit base images (Force: ${FORCE_OVERWRITE})..."
+build_toolkit_base_images "${SUBMODULE_DIR}" "${IMAGE_REGISTRY}"
 
 ########################################
 # Pre-cache Images
@@ -139,13 +162,7 @@ done
 # Host Backup Timer / Prerequisites (Compose)
 ########################################
 
-PROJECT_DIR="$(project_root "${SCRIPT_DIR}/setup-host.sh")"
-if [[ "$PROJECT_DIR" == "$SUBMODULE_DIR" || "$PROJECT_DIR" == "$SUBMODULE_DIR"/* ]]; then
-    PROJECT_DIR="$(dirname -- "$SUBMODULE_DIR")"
-fi
 if [[ -f "${PROJECT_DIR}/.env" ]]; then
-    # shellcheck disable=SC1091
-    load_env "${PROJECT_DIR}/.env"
     backup_config_init || fail "Invalid backup configuration in ${PROJECT_DIR}/.env."
     if [[ -w "$(host_timer_unit_dir)" || -n "${WEB_DEPLOY_SYSTEMD_DIR:-}" || -n "${SYSTEMCTL_BIN:-}" ]]; then
         (

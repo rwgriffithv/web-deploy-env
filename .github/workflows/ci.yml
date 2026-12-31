@@ -7,6 +7,9 @@ on:
 env:
   # Every Go module is tested standalone; never use a workspace in CI.
   GOWORK: "off"
+  # Single CI owner for the Go version; derived from docker/Dockerfile.go-toolchain
+  # and verified by scripts/check-image-lineage.sh.
+  GO_VERSION: "1.27.5"
 
 jobs:
   shellcheck:
@@ -43,16 +46,29 @@ jobs:
       - name: Test app-service contract and templates
         run: bash scripts/tests/template_test.sh
 
+  image-lineage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Check image lineage and derived declarations
+        run: bash scripts/check-image-lineage.sh
+      - name: Test image lineage source-mutation coverage
+        run: bash scripts/tests/image_lineage_test.sh
+
   images:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Build Node/TypeScript base
         run: docker build -t local/web-deploy-ts-base:latest -f docker/Dockerfile.ts-base .
+      - name: Build Go toolchain image
+        run: docker build -t local/web-deploy-go-toolchain:latest -f docker/Dockerfile.go-toolchain .
       - name: Build Go service base
         run: docker build -t local/web-deploy-go-base:latest -f docker/Dockerfile.go-base .
       - name: Build development base
         run: docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f docker/Dockerfile.dev-base .
+      - name: Build ops-tools helper image
+        run: docker build -t local/web-deploy-ops-tools:latest --build-arg IMAGE_REGISTRY=local -f docker/Dockerfile.ops-tools .
       - name: Build media image
         run: docker build -t local/media:trixie-ci -f services/media-server/Dockerfile .
       - name: Build speech release image
@@ -71,9 +87,19 @@ jobs:
           test -n "$node_version"
           test "$(docker run --rm --entrypoint node local/web-deploy-ts-base:latest --version)" = "v${node_version}"
           test "$(docker run --rm --entrypoint node local/web-deploy-dev-base:latest --version)" = "v${node_version}"
+      - name: Verify the Go toolchain in the owner and development base
+        run: |
+          go_version="$(sed -nE 's/^ARG GO_VERSION=([^[:space:]]+).*$/\1/p' docker/Dockerfile.go-toolchain)"
+          test -n "$go_version"
+          test "$(docker run --rm --entrypoint go local/web-deploy-go-toolchain:latest version | awk '{print $3}')" = "go${go_version}"
+          test "$(docker run --rm --entrypoint go local/web-deploy-dev-base:latest version | awk '{print $3}')" = "go${go_version}"
+          if docker run --rm --entrypoint sh local/web-deploy-go-base:latest -c 'command -v go >/dev/null 2>&1'; then
+            echo "web-deploy-go-base must stay a toolchain-free runtime base" >&2
+            exit 1
+          fi
       - name: Verify the Debian release in the bases
         run: |
-          for image in local/web-deploy-ts-base:latest local/web-deploy-dev-base:latest local/web-deploy-go-base:latest; do
+          for image in local/web-deploy-ts-base:latest local/web-deploy-go-toolchain:latest local/web-deploy-go-base:latest local/web-deploy-dev-base:latest local/web-deploy-ops-tools:latest; do
             test "$(docker run --rm --entrypoint sh "$image" -c '. /etc/os-release; printf %s "$VERSION_ID"')" = "13"
           done
 
@@ -138,7 +164,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
-          go-version: '1.27.5'
+          go-version: ${{ env.GO_VERSION }}
           cache: false
       - name: Format
         run: test -z "$(gofmt -l .)"
@@ -177,7 +203,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
-          go-version: '1.27.5'
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: services/media-server/go.sum
       # govips is CGO and needs libvips headers; the aomenc plugin provides the AVIF
       # encoder used by tests and production, and ffmpeg drives video/audio poster
@@ -220,7 +246,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
-          go-version: '1.27.5'
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: services/auth-server/go.sum
       - name: Format
         run: test -z "$(gofmt -l .)"
@@ -259,7 +285,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
-          go-version: '1.27.5'
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: services/message-server/go.sum
       - name: Format
         run: test -z "$(gofmt -l .)"
@@ -299,7 +325,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
-          go-version: '1.27.5'
+          go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: services/speech-server/go.sum
       # Opus decode and TTS encode use cgo; sherpa-onnx ships prebuilt
       # libraries through its Go module.
@@ -335,22 +361,58 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-client
-          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash -s -- --version v3.16.2
+          mkdir -p /tmp/helm
+          curl -fsSL "https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
+          tar -xzf /tmp/helm.tar.gz -C /tmp/helm
+          sudo install -m 0755 /tmp/helm/linux-amd64/helm /usr/local/bin/helm
           curl -fsSL "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64" -o /tmp/yq
           sudo install -m 0755 /tmp/yq /usr/local/bin/yq
       - name: Validate Caddy configuration with the shared route owners
         run: |
           docker run --rm \
-            -e DOMAIN=parity.example.test \
+            -e DOMAIN=starter.example.invalid \
             -e APP_SERVER_PORT=3000 -e MEDIA_PORT=8081 -e AUTH_PORT=8082 \
             -e SPEECH_PORT=8083 -e MEDIA_MAX_UPLOAD_MB=100 \
             -v "$PWD/deploy/compose/Caddyfile:/etc/caddy/Caddyfile:ro" \
             -v "$PWD/deploy/compose/caddy/services:/etc/caddy/services:ro" \
+            -v "$PWD/deploy/compose/caddy/snippets:/etc/caddy/snippets:ro" \
             -v "$PWD/scripts/tests/fixtures/Caddyfile.app:/etc/caddy/Caddyfile.app:ro" \
             caddy:2.11.9-alpine caddy validate --config /etc/caddy/Caddyfile
-      - name: Run deployment parity check
-        env:
-          PARITY_CADDYFILE_APP: ${{ github.workspace }}/scripts/tests/fixtures/Caddyfile.app
-        run: bash scripts/check-deploy-parity.sh
+      - name: Run deployment parity check against a real project root
+        run: |
+          project="$RUNNER_TEMP/parity-project"
+          rm -rf "$project"
+          mkdir -p "$project"
+          ln -s "$PWD" "$project/web-deploy-env"
+          ln -s web-deploy-env/deploy/compose/docker-compose.yml "$project/docker-compose.yml"
+          ln -s web-deploy-env/deploy/compose/Caddyfile "$project/Caddyfile"
+          cp scripts/tests/fixtures/Caddyfile.app "$project/Caddyfile.app"
+          cat >"$project/.env" <<'ENV'
+          DOMAIN=starter.example.invalid
+          TUNNEL_TOKEN=parity-test-token
+          DEPLOYMENT_NAME=parity-test
+          POSTGRES_PASSWORD=parity-test-postgres
+          AUTH_DB_PASSWORD=parity-test-auth
+          MEDIA_DB_PASSWORD=parity-test-media
+          MESSAGE_DB_PASSWORD=parity-test-message
+          SPEECH_DB_PASSWORD=parity-test-speech
+          APP_DB_PASSWORD=parity-test-app
+          AUTH_DATABASE_URL=postgres://auth_app:parity-test-auth@postgres:5432/auth?sslmode=disable
+          MEDIA_DATABASE_URL=postgres://media_app:parity-test-media@postgres:5432/media?sslmode=disable
+          MESSAGE_DATABASE_URL=postgres://message_app:parity-test-message@postgres:5432/message?sslmode=disable
+          SPEECH_DATABASE_URL=postgres://speech_app:parity-test-speech@postgres:5432/speech?sslmode=disable
+          APP_DATABASE_URL=postgres://app_app:parity-test-app@postgres:5432/app?sslmode=disable
+          AUTH_API_TOKEN=parity-test-auth-token
+          MEDIA_API_TOKEN=parity-test-media-token
+          MESSAGE_API_TOKEN=parity-test-message-token
+          SPEECH_API_TOKEN=parity-test-speech-token
+          MESSAGE_CONTENT_KEY=parity-test-message-content-key-000000
+          ENV
+          for name in app seed media auth speech message; do : >"$project/.env.${name}"; done
+          chmod 600 "$project"/.env "$project"/.env.*
+          PARITY_ROOT="$PWD" \
+          PARITY_PROJECT_DIR="$project" \
+          PARITY_CADDYFILE_APP="$project/Caddyfile.app" \
+            bash scripts/check-deploy-parity.sh
       - name: Test parity mutation self-tests
         run: bash scripts/tests/parity_test.sh

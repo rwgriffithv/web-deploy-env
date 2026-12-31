@@ -8,7 +8,9 @@
 #
 # Compose passes APP_PROD_BASE_IMAGE (default: web-deploy-go-base:latest, which
 # suits the Vue/Vite + Go template). A Node app using this template MUST set
-# APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest in its .env or build args.
+# APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest in its .env or build args. The
+# Node runtime version is owned by docker/Dockerfile.ts-base and consumed
+# through that toolkit base image; this template declares no Node literal.
 #
 # Targets:
 #   build   Node build stage (npm ci, npm run build, optional build:seed)

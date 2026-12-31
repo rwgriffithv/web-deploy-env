@@ -4,7 +4,7 @@ This document is the authoritative owner for backup/restore ordering, the
 manifest and catalog shape, schedule/retention configuration and numeric
 defaults, per-service RPO/RTO targets, restores/drills, and the reason behind
 the online/no-outage design. Compose (`scripts/backup.sh`/`restore.sh`) and
-K3s (`scripts/k3s-backup.sh`/`restore.sh`) implement the same contract.
+K3s (`scripts/k3s-backup.sh`/`k3s-restore.sh`) implement the same contract.
 
 ## Principles
 
@@ -39,7 +39,7 @@ timer, never by service configuration. Authoritative template comments live in
 | --- | --- | --- |
 | `BACKUP_PERIOD` | `24h` | Simple positive duration `Nh` or `Nd` (for example `12h`, `7d`). Unset/empty uses `24h`. Literal `off` disables automatic backups and fleet WAL archiving (`archive_mode=off`), and removes/stops/disables the host timer. Zero/negative/unknown units/cron expressions are rejected. |
 | `BACKUP_RETENTION_DAYS` | `7` | Positive integer age limit applied to complete base backup sets (database base/dump + co-captured media/registry/key archives, manifests, catalog entries). Key-operation entries are co-retained with their paired bases. |
-| `BACKUP_MAX_BYTES` | `107374182400` (100 GiB) | Positive integer dedicated backup-space quota. Free-space thresholds are also enforced before/after capture. The newest complete restorable set is never pruned; if the quota would require deleting it, backup fails loudly. |
+| `BACKUP_MAX_BYTES` | `107374182400` (100 GiB) | Positive integer dedicated backup-space quota. Pre-capture and post-capture free-space checks are enforced by `scripts/lib/backup-state.sh` (formula below). The newest complete restorable set is never pruned; if the quota would require deleting it, backup fails loudly. |
 | `BACKUP_DIR` | `./backups` | Compose host backup root. K3s uses the backup NFS export paths from values. |
 | `BACKUP_DRY_RUN` | `false` | Compose dry run; writes nothing. |
 | `AUTH_KEY_ARCHIVE_RECIPIENT` | unset | Offline `age` public recipient used to encrypt the auth signing-key archive. Required for auth key operations/backup. |
@@ -65,10 +65,37 @@ The host timer uses `OnBootSec` catch-up and `OnUnitActiveSec` rendered from
 scheduled trigger that finds a run active logs and skips; a manual invocation
 reports a clear already-running error. `off` stops/disables/removes the units.
 
+### Free-space formula
+
+Both Compose `backup.sh` and K3s `k3s-backup.sh` call the same
+`scripts/lib/backup-state.sh` helper before and after capture; the K3s helper Job
+only reports free bytes and durable media size. `K3S_BACKUP_MIN_FREE_BYTES` was
+removed (there is one 1 GiB reserve owner).
+
+- `estimated_new_set_bytes` is the newest complete backup set size when one
+  exists (manifest artifact sizes plus referenced key-archive/catalog and
+  manifest metadata), or otherwise the sum of live `pg_database_size` for the
+  selected databases plus durable media `data/` size plus 64 MiB manifest/key
+  overhead.
+- Pre-capture: fail closed before any capture when
+  `estimated_new_set_bytes > BACKUP_MAX_BYTES`, or when
+  `free_bytes < estimated_new_set_bytes + 1 GiB`.
+- Post-capture: fail closed before writing the manifest when
+  `free_bytes < 1 GiB`; the incomplete set is discarded on rerun.
+- The check runs before the media destructive-cleanup hold and before any
+  artifact capture. Tests may stub the filesystem or use the helper directly;
+  constrained targets fail fast without producing a manifest.
+
 ## Manifest and catalog model
 
 Every full backup writes one immutable manifest atomically last under
-`manifests/<backupId>.json`:
+`manifests/<backupId>.json`. Manifests are current-shape only; `serviceInventory`
+and `schemaInventory` must contain unique service IDs (no duplicates), match
+each other, and contain only services selected by the deployment. Pre-fix
+duplicate-manifest backups are explicitly unsupported (breaking; no
+compatibility parse/normalizer). Subset backups capture/restore only selected
+services: K3s still captures the core registry archive needed by the release,
+while media/key artifacts follow the selected services.
 
 - `backupId`, `windowId`, `captureTime` (from PostgreSQL clock time),
   `startedAt`, `completedAt`;
@@ -132,6 +159,8 @@ a rerun discards or restarts cleanly. This preserves every file referenced at
 
 ### Compose (`scripts/backup.sh`)
 
+0. Acquire the shared per-deployment lifecycle lock and enforce the pre-capture
+   free-space formula before acquiring the media hold or writing artifacts.
 1. Acquire the media destructive-cleanup hold via `docker compose exec media`.
 2. Record the database capture baseline from PostgreSQL clock time.
 3. Run online `pg_dump -Fc` for each present logical database (`auth`, `media`,
@@ -139,8 +168,9 @@ a rerun discards or restarts cleanly. This preserves every file referenced at
    time. Five sequential dumps are not one cross-database transaction; the
    accepted design is per-database RPO with documented cross-service drift
    covered by post-restore reconciliation/sign-off (B2 approved).
-4. Copy durable media `data/` online (`tar`/`rsync`); never `tmp/` or
-   `tmp/tus/`. Uploads/derivatives may continue and produce extra files.
+4. Copy durable media `data/` online (`tar`/`rsync`); never scratch `tmp/`.
+   Uploads/derivatives may continue and produce extra token-named files that
+   reconciliation reports after restore.
 5. Capture the auth signing-key archive (`keys.json` + private key files)
    encrypted with `age` to `AUTH_KEY_ARCHIVE_RECIPIENT`; serialize with key
    mutations using the shared key-operation lock; re-validate metadata hash and
@@ -150,6 +180,12 @@ a rerun discards or restarts cleanly. This preserves every file referenced at
 7. Write the manifest atomically last, then the immutable catalog entry.
 8. Release the media hold and apply retention.
 
+A guarded schema reset invokes the same backup script in an offline pre-reset
+checkpoint mode (`BACKUP_PRERESET=true BACKUP_OFFLINE=true`) while application
+workloads are stopped: it skips the media hold (no writers), captures the same
+selected DB/media/key artifacts and manifest, and aborts the reset on any
+failure. Routine backups remain online/no-outage.
+
 ### K3s (`scripts/k3s-backup.sh`)
 
 `k3s-backup.sh` runs on an operator admin host with `kubectl`/`helm` but does
@@ -158,17 +194,24 @@ short-lived one-shot helper Jobs from `deploy/k3s/jobs/` using the framework
 built local `docker/Dockerfile.ops-tools` image (tar/rsync/sha256/age; no
 Kubernetes client or DB credentials in the helper): static Retain PV/PVC mounts
 for the media RWX volume and backup NFS export, and `hostPath` `type: Directory`
-read-only mounts pinned by node selector for registry/key hosts. Key/restore
-hostPath writes run only in a pinned helper Job after auth is stopped by the
-script. Helper Jobs use `automountServiceAccountToken: false`, non-root,
+read-only mounts pinned by node selector for registry/key hosts. Restore key
+hostPath writes run only in a pinned helper Job against an already stopped
+deployment (restore never stops auth); the script never starts workloads.
+Helper Jobs use `automountServiceAccountToken: false`, non-root,
 read-only root filesystem, script-generated args/ConfigMap non-secret metadata
 only, `backoffLimit: 0`, bounded `activeDeadlineSeconds`/script wait timeout,
 and are deleted after log/result collection. The script verifies the rendered
 Job spec pins the expected host/paths and has no service-account token.
 
+The pre-capture free-space formula runs before capture and the post-capture
+reserve check runs before manifest metadata is written; these checks share the
+same `scripts/lib/backup-state.sh` helper as Compose.
+
 Sequence:
 
-1. Acquire media hold via media pod exec (600 s lease, 60 s renew).
+1. Acquire media hold via media pod exec (600 s lease, 60 s renew). In the
+   guarded-reset offline pre-reset checkpoint mode the hold is skipped because
+   application workloads are stopped (no writers).
 2. Run online pgBackRest base backup through the PGO-managed pod/repository;
    record recovery label/T. WAL archiving continues for PITR.
 3. Copy durable media `data/` online via helper Job; uploads continue.
@@ -183,72 +226,138 @@ Sequence:
 
 ## Restore
 
-Restore is same-shape disaster recovery only. Both restore scripts require the
-deployment to be stopped for live restore, verify the manifest and every
-artifact checksum/size, and print/enforce the recorded release/image-digest
-pairing before starting workloads. A target marker is written before touching
-targets; a rerun after interruption detects the marker, clears/replaces all
-target databases/media/keys for the same manifest, and removes the marker only
-after success.
+Restore is strictly **offline data-only replacement** (approved A13a). The
+operator must first stop the target deployment and explicitly select an
+existing backup manifest/backup ID on the command line; implicit newest
+selection is not supported. `restore.sh` and `k3s-restore.sh` never
+start/stop/scale/redeploy application workloads, never invoke deploy paths,
+never run seed, never verify or expose public traffic/JWKS, and leave the
+deployment down. Starting the stack afterward is a separate normal operator
+action (`deploy.sh`/`k3s-deploy.sh`) with its own startup/seed semantics.
 
-### Deterministic PITR selection (K3s)
+The scripts are minimal precondition + lock/marker + replacement steps:
 
-For target time `T`: choose pgBackRest target `T`; choose the newest full
-manifest with `captureTime <= T` for media and registry artifacts; choose the
-newest key archive catalog entry with `captureTime <= T`; choose the release
-digests recorded by that full manifest; verify all checksums. The default
-coherent joint restore point is a full-manifest capture time `C` with
-PostgreSQL restored to `T <= C` so media blobs, registry, keys, and DB state
-align. PITR to `T > C` (deeper DB recovery up to the ≤10 min archive window)
-is supported only with a reconciliation report and explicit operator sign-off
-for missing media, and does not change the coherent joint RPO claim. If no key
-archive `<= T`, a required KID is missing, or release pairing is absent,
-restore fails. Restoring to `T` reverts key rotations/revocations after `T`;
-re-run emergency rotation when policy requires it.
+1. Acquire the shared lifecycle lock (`lifecycle-<key>.lock`, mode 600) under
+   the form's documented state root. Refuse on lock conflict.
+2. Resolve the explicitly selected manifest and validate it strictly against
+   `deploy/service-catalog.json`: current-shape JSON, unique
+   `serviceInventory`/`schemaInventory` equality, matching `databases` entries
+   (Compose), exact expected artifacts for the selected service set (no
+   missing/extra/duplicate artifact paths), and required release/key fields.
+   Pre-fix duplicate-manifest backups fail closed with no normalization.
+3. Verify manifest sidecar checksum (if present), every artifact SHA-256/size,
+   and reject any extra unlisted artifact in the backup set.
+4. Refuse running targets: Compose refuses any running deployment container;
+   K3s refuses any running application workload pod or existing application
+   Deployment with `spec.replicas > 0` (including multi-replica targets).
+   Restore never stops them.
+5. Require deployment selection equality: the current deployment database-owning
+   service set (derived from the Compose model or K3s `composition.services`
+   plus core app) must exactly equal manifest `serviceInventory`; different
+   selections and multi-replica targets are refused.
+6. Verify release/digest pairing against the recorded release digests before
+   touching targets (Compose local images; K3s recorded image digests).
+7. Verify key archive era/KIDs before touching data: the referenced key catalog
+   entry and key archive checksum/size must verify, the archive must decrypt
+   with the offline identity, decrypted `keys.json` must have one active KID,
+   and every captured expected KID must be present with its matching private
+   key file. K3s selects the newest key catalog entry at/before the restore
+   target time and verifies decryptability in a pinned helper Job before any
+   target write. Wrong identity/corrupt archive/missing KID fails closed.
+8. Confirm the selected manifest (Compose `--yes` or interactive `y/N`; K3s
+   `--yes` or interactive `y/N`), then write the mode-600 restore report in
+   progress under the documented state root and write/verify the target
+   marker. A marker for a different backup/target conflicts and fails closed.
+9. Replace only the manifest's selected targets under the marker:
+   - Compose provisions only the PostgreSQL target temporarily, runs the single
+     current-shape `docker/initdb` owner, drops/recreates each selected logical
+     database, restores its `pg_restore` dump as the catalog-owned role, then
+     stops PostgreSQL before exit. Application services (auth/media/speech/
+     message/app/caddy/tunnel) are never started.
+   - K3s restores PostgreSQL offline through PGO pgBackRest to the manifest
+     capture time (or explicit `--target-time`, with `--accept-drift` required
+     for `T > capture`), then runs the pinned current-shape initdb Job. It does
+     not quiesce/restart the registry static pod or replace registry data;
+     the registry archive is verified as part of manifest integrity and release
+     digest pairing is checked against the current recorded release.
+   - Durable media `data/` is replaced only when `media` is selected; scratch
+     `tmp/` is never restored. Auth keys are replaced only when `auth` is
+     selected, with mode `0700` directories / `0600` files, at the selected key
+     archive era/KIDs.
+10. Run report-only reconciliation (`media-server reconcile --report` and
+    `scripts/reconcile-refs.sh` for selected services). Results are recorded in
+    the restore report; drift never gates a start path, never mutates restored
+    data, and never starts services. `--accept-drift` records operator
+    acknowledgement in the report.
+11. Remove the target marker only after all selected data replacement and
+    report-only reconcile have completed. The final report is mode 600. On any
+    precondition failure, running target, lock/marker conflict, checksum/key/
+    digest mismatch, or destructive step failure the script exits nonzero,
+    fails closed without best-effort success, keeps the marker and failed report
+    for rerun, and leaves application workloads down. A rerun with the same
+    manifest replaces the same selected targets idempotently (Compose drops/
+    recreates selected DBs; K3s repeats PGO/initdb/media/key replacement).
 
-### Ordering
+### Restore preconditions matrix
 
-1. Verify manifest, schema/service inventory, artifact checksums, key archive
-   decryptability (wrong recipient identity fails clearly), and release/digest
-   pairing.
-2. Compose: start PostgreSQL, run the single `docker/initdb` owner, drop and
-   recreate all five target logical databases, then `pg_restore` each present
-   dump (`--role=<service>_app`).
-   K3s: stop/disable the live registry and verify no writers; stage the
-   registry data-directory archive into a sibling directory on the same
-   filesystem, fsync, atomically swap, restart registry, verify every required
-   digest exists; then restore PostgreSQL (pgBackRest PITR) and media.
-3. Restore durable media `data/` only into a clean target (never `tmp/`).
-4. Restore auth keys into a clean target with mode `0700` / files `0600`.
-5. Start auth, verify, then start dependent services in the normal deploy
-   order. Compose invokes `deploy.sh --skip-build`; K3s resumes through
-   `k3s-deploy.sh`.
-6. Run report-only `media-server reconcile --report` and
-   `scripts/reconcile-refs.sh` cross-service reference reconciliation. A
-   non-empty report requires explicit operator sign-off (`--accept-drift` or
-   interactive confirmation) before exposing traffic. Reconcile never deletes
-   or repairs.
+| Precondition | Compose | K3s |
+| --- | --- | --- |
+| Deployment already down | No running labeled containers | No running app workload pods; no app Deployment with replicas > 0 |
+| Existing backup explicitly selected | Manifest path or backup ID argument required | Manifest path or backup ID argument required |
+| Deployment selection equality | Compose DB services == manifest `serviceInventory` | values selection + app == manifest `serviceInventory`; different selection/multi-replica refused |
+| Manifest/inventory | Unique inventory; current-shape; `databases` matches | Unique inventory; current-shape; physical PGO snapshot field present |
+| Artifacts | Exact expected dump + media set; SHA/size; no extra | Exact expected registry + selected media + key archive set; SHA/size; no extra |
+| Key era/KIDs | Referenced entry/archive SHA/size, decryptable, expected KIDs + active KID | Deterministic newest key entry <= target, preflight helper decrypt verifies expected KIDs + active KID |
+| Release/digest pairing | Local image digest matches manifest | Recorded current digest matches manifest (registry archive verified, registry not restarted) |
+| Lock/marker | Per-deployment lifecycle lock + marker | Per-namespace lifecycle lock + marker |
+| Running target | Refuse | Refuse |
 
-`media-server reconcile --report` streams hashes of durable `data/` files and
-compares size/hash/missing/orphan state with PostgreSQL metadata, printing
-JSON drift records plus a summary and exiting 0 clean / 1 drift.
+### Restore state, report, and lock contract
 
-`scripts/reconcile-refs.sh` is read-only and compares non-empty
-auth-subject references (`auth_sub` and `*_auth_sub` columns) in app, message,
-and media databases against `auth.users.sub`, reporting drift and exiting 1
-when drift exists.
+Compose state root is `<project>/.state`; K3s state root is
+`<web-deploy-env>/.state`. All records are mode 600 atomic JSON; lock files are
+mode 600 and acquired with `flock`.
+
+- Lock: `<state-root>/lifecycle-<key>.lock` where the key is `DEPLOYMENT_NAME`
+  (Compose) or `NAMESPACE` (K3s). Deploy, schema reset, backup, and restore all
+  acquire this shared lock.
+- Reset state record: `<state-root>/reset-schemas-<UTC-timestamp>.json` with
+  fields `deployment`, `targets`, `databases`, `started_at`, `status`
+  (`in-progress|failed|complete`), `failed_at`, `error`, `recorded_at`. It is
+  written `in-progress` before any drop, updated `failed` on failure/signal,
+  and updated `complete` on success; partial reruns are idempotent.
+- Restore target marker: `<state-root>/restore-target.json` (Compose) or
+  `<state-root>/restore-target-<namespace>.json` (K3s) with `backupId`,
+  `target`, `targetTime`, `startedAt`.
+- Restore report: `<state-root>/restore-report-<key>-<backupId>.json` with
+  `deployment`, `form`, `backupId`, `selectedServices`, `started_at`, `status`
+  (`in-progress|failed|complete`), `failed_at`, `error`, `reconcile`
+  (`media`, `refs`, `gating:false`), `driftAccepted`, `keyArchive`, `release`,
+  `recorded_at`. Failed/partial reports and markers remain for rerun/audit.
+
+### Fleet §6.8 delta (A13a)
+
+The approved fleet blueprint §6.8 described restore orchestration that stopped
+and restarted Kubernetes workloads and verified traffic/JWKS before exposure.
+This implementation supersedes that delta: restore is offline data-only.
+Target deployments must already be down and an existing backup explicitly
+selected; no service start/scale/redeploy, deploy invocation, seed run, JWKS/
+public-traffic check, or registry static-pod quiesce/restart occurs. Startup
+after restore is a separate operator action with normal deploy/seed semantics;
+restored media scratch/status/leases are reconciled report-only and the
+startup runbook owns any required scratch/expiry reconciliation before first
+start.
 
 ### K3s isolated restore drills
 
 `k3s-restore.sh --drill` uses a separate namespace, separate PVC/backup target
-paths, and a separate registry instance/data dir/port. It refuses any target
+paths, and separate registry instance/data dir/port. It refuses any target
 that equals live data or the live pinned registry hostPath. Drills verify
-registry digests, health/smoke, report-only media reconcile (including
-same-size hash drift) and cross-service reference reconcile, key pairing
-(wrong recipient fails), coherent joint restore `T <= media capture`,
-retention/space pruning with multi-version floor, online backup no-outage,
-media hold gate/expiry/multi-hold, RTO/RPO recording, PITR across a key
-rotation and a release boundary, and that old-shape backups are rejected.
+manifest/artifact integrity (registry archive included), key pairing (wrong
+recipient fails before target writes), selected-service subset restore,
+coherent joint restore `T <= media capture`, report-only reconcile recorded
+without gating, failed/interrupted rerun under marker, and that the deployment
+remains down and old-shape/duplicate-manifest backups are rejected.
 
 ## Per-service RPO/RTO targets
 

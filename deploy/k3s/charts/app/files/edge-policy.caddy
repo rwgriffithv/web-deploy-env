@@ -1,0 +1,29 @@
+# deploy/compose/caddy/snippets/edge-policy.caddy
+#
+# Shared Caddy edge policy owner. Imported by deploy/compose/Caddyfile and
+# verified by scripts/check-caddy-policy.sh and scripts/check-deploy-parity.sh.
+# Remote-dev keeps a byte-equal local derived copy plus its own form-local
+# header block for intentional differences (CSP/Referrer-Policy).
+#
+# Preserve Cloudflare's CF-Connecting-IP (the verified real client IP) for
+# every proxied upstream. Strip X-Forwarded-For explicitly: its leftmost entry
+# is client-controlled and services must never use it as identity. X-Client-IP
+# is an app-tier assertion, never an edge header.
+(edge_proxy_headers) {
+	header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
+	header_up -X-Client-IP
+	header_up -X-Forwarded-For
+}
+
+# Security headers shared by deployed forms. HSTS is safe here because
+# Cloudflare serves the HTTPS response; Caddy only sees HTTP from the tunnel.
+# A bare header block applies to every response. Form-specific CSP and
+# Referrer-Policy directives live in the local Caddyfile header block instead.
+(edge_security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(self), geolocation=()"
+	}
+}

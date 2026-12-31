@@ -8,7 +8,7 @@ their exact route tables and protocol details; this document owns the reason
 the boundary exists.
 
 Client-IP trust is a separate topic owned by [`client-ip.md`](client-ip.md).
-Protection layers, the shared limiter, process-state limits, and the service
+Protection layers, PostgreSQL-shared protection state, pod-local capacity gates, and the service
 matrix are owned by [`service-protection.md`](service-protection.md). Image and
 environment lineage is owned by [`deployment-strategy.md`](deployment-strategy.md).
 

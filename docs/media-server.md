@@ -54,15 +54,16 @@ as one coordinated cutover with no concurrent writes from another version.
    variables; their defaults are owned by
    [`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
-   The response `token` is a short-lived `cap+jwt` capability. Send it to media as `?cap=<token>` for a private read or as `Authorization: Upload <token>` for tus. The app never signs tokens and never stores media signing keys.
+   The response `token` is a short-lived `cap+jwt` capability. Send it to media as `?cap=<token>` for a private read or as `Authorization: Upload <token>` on the first-party chunk upload routes. The app never signs tokens and never stores media signing keys.
 
 The management API is only reachable from other containers on the `backend` network. It is deliberately not routed through Caddy.
 
-The internal upload endpoint (`POST /media/api/v1/media`) takes the original filename in `X-Filename-B64`: the UTF-8 bytes encoded with base64url (RFC 4648 §5, no padding). This keeps non-Latin names intact because HTTP header values are byte-oriented and Fetch/undici rejects raw values above U+00FF. An absent or empty header stores `upload`. Invalid base64 returns `400 invalid_filename_encoding`. The request body is streamed as file bytes regardless of `Content-Type` (which is advisory); the service sniffs and probes the real type, so JSON and text files are ordinary documents.
-
-It also accepts an optional `X-Allowed-Kinds` header. Absence (zero header field values) means unrestricted. When present, it must be exactly one comma-separated field value whose tokens are lowercase `image`, `video`, `audio`, or `document`, with only ASCII SP/HTAB around tokens; duplicates are deduplicated preserving first occurrence. An empty/whitespace/only-commas value, empty token, uppercase or unknown token, or multiple header field values returns `400 invalid_allowed_kinds`. Syntax is validated after route credential admission and before the upload ID, stream guard, body pacing, upload-session admission, temp file, or any storage work. The resolved content kind is then enforced during ingest (probe precedes the kind check for media) before final storage, so a mislabeled document is rejected without leaving an orphan behind.
-
-`X-Visibility` sets the stored asset visibility: `public` (the default when absent) or `private`. Any other value returns `400 invalid_visibility`; the endpoint does not fall back to public.
+Uploads use one first-party, offset-addressed chunk protocol for both capability
+(browser/app-issued) and internal service-principal callers; see
+[Uploads](#uploads-offset-addressed-chunk-protocol). The old Tus endpoint and
+`POST /media/api/v1/media` streaming route are removed, with no dual protocol.
+The JSON create body carries `length`, `filename`, `visibility`, and optional
+`kind`; all validation and state live in the upload service and PostgreSQL.
 
 ## Exposure
 
@@ -86,8 +87,9 @@ deployment; they are not a security boundary between mutually untrusted web
 apps. Run separate deployments (separate auth, data, and edge) for that. See
 [Deployment Identity](deployment-identity.md).
 
-**Browser client:** none. Playback uses native media elements and uploads use
-the official tus client; see [Browser Client Assets](client-assets.md).
+**Browser client:** none shipped by this service. Playback uses native media
+elements and uploads use the parent app's first-party chunk uploader built on
+`fetch`/XHR and WebCrypto SHA-256; see [Browser Client Assets](client-assets.md).
 
 ## Architecture
 
@@ -97,7 +99,7 @@ The service lives in this repository rather than a separate submodule because it
 Caddy
   /media/public/*   -> media:${MEDIA_PORT}   (public reads, immutable cache)
   /media/private/*  -> media:${MEDIA_PORT}   (capability-gated reads)
-  /media/uploads*   -> media:${MEDIA_PORT}   (tus, requires upload capability)
+  /media/uploads*   -> media:${MEDIA_PORT}   (first-party chunk upload protocol)
   /media/api/*      -> 404         (internal only)
   app routes        -> app:${APP_SERVER_PORT} (parent Caddyfile.app policy)
 ```
@@ -105,10 +107,10 @@ Caddy
 Port defaults are owned by [`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 - `media` joins only the `backend` network (no internet access).
-- Go (`net/http`) + libvips via govips (cgo) + one ffmpeg/ffprobe adapter (`internal/transcode`) + PostgreSQL (`pgx/v5`). No Redis. Multiple replicas are supported: tus upload leases/locks, derivative/deletion claims with fencing tokens, quota/byte-rate accounting, settings caches (`LISTEN/NOTIFY` invalidation + fresh row-lock writes), backup holds, and maintenance leader leases are coordinated in PostgreSQL using database time; file deletion runs in coordinated background workers with durable outbox rows.
+- Go (`net/http`) + libvips via govips (cgo) + one ffmpeg/ffprobe adapter (`internal/transcode`) + PostgreSQL (`pgx/v5`). No Redis. Multiple replicas are active-active: upload sessions, append/finish leases, token-fenced locks, derivative/deletion claims, byte-rate accounting, settings caches (`LISTEN/NOTIFY` invalidation + fresh row-lock writes), backup holds, publication intents, startup filesystem/clock probes, and the single maintenance leader are coordinated in PostgreSQL using database time; file deletion runs in coordinated background workers with durable outbox rows.
 - `internal/derivatives` is the single owner of format/MIME/codec/filename tables, deterministic derivative plans, quality presets, and manifest projection. `ingest`, `variants`, `transcode`, `jobs`, `serve`, and `httpapi` consume that package rather than keeping duplicate format tables.
 - Synchronous image sanitize, lazy image variants, poster encoding, and ingest validation share one bounded transform semaphore/queue (`transform_concurrency`/`transform_queue`). Slow video and audio transcodes run in separate durable worker classes with independent concurrency and queue caps.
-- Capability handlers verify through a narrow verifier port (`internal/authcap`) backed by the shared `services/go-authkit/verifier`: media passes its service contract and explicit `media` audience, the shared verifier validates paired `user:`/`client:` identities and claims, and media maps its invalid/unavailable classes to `401 invalid_capability` / `503 auth_unavailable`. Local JWKS verification is the default and the current contract is TTL-only (`revocable:false`, `requireIntrospection:false`); a purpose can opt into introspection in the contract, and the shared verifier constructor then requires `AUTH_VERIFIER_CLIENT_SECRET`. Local verification does not check session liveness; TTL and the live capability lifetime caps are the revocation control. See [go-authkit.md](go-authkit.md).
+- Capability handlers verify through a narrow verifier port (`internal/authcap`) backed by the shared `services/go-authkit/verifier`: media passes its service contract and explicit `media` audience, the shared verifier validates paired `user:`/`client:` identities and claims, and media maps capability verification failures to `401 invalid_capability` (read routes) or the upload taxonomy's `401 capability_invalid|capability_expired` and `503 auth_unavailable`. Local JWKS verification is the default and the current contract is TTL-only (`revocable:false`, `requireIntrospection:false`); a purpose can opt into introspection in the contract, and the shared verifier constructor then requires `AUTH_VERIFIER_CLIENT_SECRET`. Local verification does not check session liveness; TTL and the live capability lifetime caps are the revocation control. See [go-authkit.md](go-authkit.md).
 - Management `Bearer` and upload `Upload` credentials are parsed with shared `services/go-authkit/httpauth` semantics (single `Authorization` field value, ASCII SP/HTAB OWS, case-insensitive scheme, visible-ASCII opaque credential, constant-time secret comparison); service route mappings remain media-owned.
 - Runs as the `developer` user (UID 1000), like the other containers.
 
@@ -123,9 +125,9 @@ local cluster state with the same host/NFS permission boundary.
 
 The service calls `syscall.Umask(0o007)` before storage or worker
 initialization. Service-created owned directories use `0770` and owned files
-use `0660` (`originals`/`derivatives`/`tmp`, tus directory, upload temp, copy
-destination, and image transform outputs); AVIF temp files use the stricter
-`0600`. Auth keys remain under auth's tighter `0700`/`0600` policy. Bootstrap
+use `0660` (`originals`/`derivatives`/`tmp`, upload temp, work directories, copy
+destination, and image transform outputs); token work directories use `0700`
+and AVIF temp files use the stricter `0600`. Auth keys remain under auth's tighter `0700`/`0600` policy. Bootstrap
 and restore own re-applying mode alignment to existing host paths; code
 performs no migration or permission rewriting of pre-existing files.
 
@@ -141,20 +143,31 @@ split into explicit durable `data/` and scratch `tmp/` roots:
 ```text
 HOST_MEDIA_DATA_DIR/          # Compose bind / K3s shared RWX volume
   data/                       # MEDIA_DATA_DIR: durable, backed up, immutable
-    originals/ab/cd/<sha256>.<ext>
-    derivatives/ab/cd/<sha256>/<file_name>
+    originals/ab/cd/<sha256>.<token>.<ext>
+    derivatives/ab/cd/<sha256>/<variant>.<format>.<token>[.staged]
   tmp/                        # MEDIA_TMP_DIR: scratch, excluded from backups
-    tus/                      # MEDIA_TUS_DIR: resumable upload scratch
+    uploads/<uploadId>/<token>[.tmp]
+    work/<token>/...
 ```
 
-Scratch (`tmp/`, `tmp/tus/`) is never backed up and is not wiped on rollout, so
-in-flight tus uploads can resume across a rolling update; workers use
-token-unique staged paths and publish content-addressed files atomically with
-fsync before metadata CAS. `MEDIA_DATA_DIR`, `MEDIA_TMP_DIR`, and
-`MEDIA_TUS_DIR` are deployment-owned generic paths (different values in
-Compose vs K3s volumes); the service has no PVC/NFS awareness. Tus PATCH
-progress/max-duration bounds are `MEDIA_TUS_PATCH_STALL_TIMEOUT` (30 s) and
-`MEDIA_TUS_PATCH_MAX_DURATION` (5 min).
+`MEDIA_DATA_DIR` and `MEDIA_TMP_DIR` are deployment-owned generic paths
+(different values in Compose vs K3s volumes); the service has no PVC/NFS
+awareness. Every durable and scratch mutation uses a token-unique path and the
+publish sequence write -> hash -> fsync file -> rename within the verified
+filesystem -> fsync parent directory -> fenced metadata CAS. Durable
+publications reserve a `pending_publications` intent before the rename and
+consume it in the metadata transaction; derivative claims reserve
+`staged_path`/`published_path` before creating files. Cross-device rename is an
+error; there is no copy fallback. `data/` and `tmp/` must be on the same
+filesystem (same NFS export in K3s) with the mount options documented in
+[k3s-fleet.md](k3s-fleet.md).
+
+Startup on every pod verifies observed mount options, runs a same-filesystem
+create/fsync/rename/fsync-dir/unlink probe across `tmp/` and `data/`, and
+checks PostgreSQL clock skew against the probe file mtime within 5 s. Any
+failure is fail-closed: readiness fails and media refuses to mutate or serve.
+Scratch is disposable and is cleared on schema/protocol cutover and restore;
+restored in-flight upload rows cannot complete after the schema/scratch reset.
 
 ### Backup, restore, and reconciliation CLIs
 
@@ -162,10 +175,12 @@ The media image exposes two deployment-agnostic subcommands reachable through
 the normal container config/DB credentials:
 
 - `backup-hold acquire|renew|release --hold-id ID --owner OWNER [--ttl SECONDS]`
-  owns a `backup_holds` row (default 600 s TTL). Acquisition waits for in-flight
-  unlink batches under the cleanup gate and commits before the backup records
-  its DB point; GC/unlink batches take the shared gate lock and re-check for
-  any unexpired hold inside the deletion-claim transaction (multiple holds
+  owns a `backup_holds` row (default 600 s TTL). Acquisition takes the cleanup
+  gate exclusively with a bounded lock wait (30 s; timeout returns retryable
+  `backup_hold_timeout`), commits before the backup records its DB point, and
+  renews before expiry; if renewal fails the backup aborts fail-closed.
+  GC/unlink batches take the shared gate lock in bounded batches and re-check
+  for any unexpired hold immediately before each unlink (multiple holds
   allowed). Release deletes only the caller's hold row. A killed backup's hold
   expires and normal cleanup resumes.
 - `reconcile --report` is report-only (never deletes/repairs): it streams
@@ -179,17 +194,18 @@ acquire a hold, dump/base-backup PostgreSQL, then copy `data/` only (never
 `tmp/`). See [Backup & Restore](backup-restore.md) for manifest/catalog,
 retention, and restore ordering.
 
-Derivative file names are fixed by `internal/derivatives`:
+Logical derivative names are fixed by `internal/derivatives` (stored paths add
+a claim-token segment):
 
 - Images: `<variant>.<format>` for configured variants (`thumb`, `sm`, `md`, `lg` by default) and formats `avif`, `webp`, `jpg`.
 - Video posters: `poster.avif`, `poster.webp`, `poster.jpg` (one still width, generated synchronously at ingest).
 - Video outputs: `av1.webm` (AV1 + Opus, primary) and `h264.mp4` (H.264 + AAC-LC, fallback, `+faststart`).
 - Audio outputs: `opus.opus` (Ogg Opus, `audio/ogg`, primary) and `aac.m4a` (AAC-LC M4A, `audio/mp4`, fallback).
 
-Only `ready` derivative rows own files; `pending`, `running`, and `failed` rows own none. Published outputs are validated with `ffprobe` before the ready row commits. Output names match the strict derivatives allowlist (no user-controlled paths). Maintenance reconciles derivative storage: invalid-path derivative files and unowned derivative files are removed regardless of mtime, missing ready files are marked `failed` with diagnostics, and temp leftovers past the temp grace are removed.
+Only `ready` derivative rows own files; `pending`, `running`, and `failed` rows own none. Published outputs are validated with `ffprobe` before the ready row commits. Manifest/API file names remain the logical allowlisted names while rows carry their token-unique `published_path`. Missing referenced files are diagnosed/marked failed, never silently repaired at a deterministic path; any new attempt claims a new token path. Unreferenced durable files are removed only after the orphan grace by maintenance under the cleanup gate, and scratch/temp leftovers are removed after the scratch grace.
 
 - Local-disk storage is the design. An S3-compatible backend behind the storage interface (Garage, SeaweedFS, R2, …) is a possible future option, deliberately not chosen today — neither promised nor planned; revisit only if a deployment needs off-host media storage.
-- Identical bytes deduplicate to one **blob** (`originals/<sha256>.<ext>`), and share one derivative set/rows, while every upload records its own **asset** row. Visibility and lifecycle belong to the asset, so the same bytes can be referenced both publicly and privately.
+- Identical bytes deduplicate to one **blob** (token-named path `originals/<sha256[0:2]>/<sha256[2:4]>/<sha256>.<token>.<ext>`), and share one derivative set/rows, while every upload records its own **asset** row. Visibility and lifecycle belong to the asset, so the same bytes can be referenced both publicly and privately.
 - Files are immutable once written, so public derivative reads are served with `Cache-Control: public, max-age=31536000, immutable`.
 - Every service logical database is backed up online (`pg_dump` on Compose, pgBackRest base+WAL on K3s) with durable media copied under the backup hold; see [Backup and Restore](backup-restore.md).
 
@@ -212,20 +228,23 @@ environment seed names and mapping by
 and first-boot seed examples by
 [`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example). The
 definitions cover transform/transcode concurrency and queue admission, video
-and audio ingest caps, tus expiration, upload session and byte pacing for the
-capability and internal service profiles, and terminal upload-session
-retention.
+and audio ingest caps, active upload-session caps, stream/finish concurrency,
+and byte-pacing buckets for the capability and internal service profiles.
+Upload protocol deadlines, session TTL, lease TTL, and terminal retention are
+environment-owned `MEDIA_UPLOAD_*` bounds documented in
+[`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example) and
+[`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 The settings API reports each setting's effective default/range and unit. Upload limits use two fixed, code-owned profiles: capability subjects (keyed by the verified `grant.Subject`) and the fixed internal principal `service:management`. There is no configurable principal-pattern matching or per-principal override; service-profile values never alter capability limits, and buckets are independent.
 
 `MEDIA_MAX_UPLOAD_MB` appears in two files with two scopes:
 
 - `.env` holds the **Caddy edge cap** for `/media/uploads*`. Compose forwards it to Caddy only.
-- `.env.media` holds the **media service cap** and seeds the `max_upload_mb` setting. The media service enforces it for tus and the internal API.
+- `.env.media` holds the **media service cap** and seeds the `max_upload_mb` setting. The media service enforces it for every chunk upload create, for both capability and service-principal callers.
 
 The two settings are independent; the effective limit is the more restrictive of the two. Changing the `.env.media` value does not rewrite a value already stored in the database; the settings API reports the effective maximum. Change an initialized deployment through the settings API or the admin Media page, not the env file.
 
-Two body limits apply inside the media service: JSON and form bodies are capped at 1 MiB, while file bytes stream through the upload routes and are bounded by the upload cap (`MEDIA_MAX_UPLOAD_MB` / `max_upload_mb`) and the Caddy edge cap. File bytes must go through the streamed/tus routes, never a JSON body.
+Two body limits apply inside the media service: JSON and form bodies are capped at 1 MiB (`413 payload_too_large`), while file bytes stream through the chunk upload routes one `Content-Length`-bounded chunk at a time and are bounded by the upload cap (`MEDIA_MAX_UPLOAD_MB` / `max_upload_mb`), the per-session `chunkSize`, and the Caddy edge cap. File bytes must go through the chunk routes, never a JSON body.
 
 Capability verification configuration:
 
@@ -233,7 +252,7 @@ Capability verification configuration:
 - `AUTH_JWKS_URL` optionally overrides the internal JWKS URL. The default is `${AUTH_SERVICE_URL}/auth/api/v1/jwks.json`, not the issuer-derived `jwksUrl`.
 - `MEDIA_AUTH_CLOCK_SKEW_SECONDS` defaults to `60` (range 0–300).
 - `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. Set the same value in `.env.seed`; the deployment seed fails before registration when a purpose requires introspection and the verifier secret is absent, and the shared verifier constructor fails at startup if a purpose requires introspection without the secret. The current media contract is TTL-only and verifies locally; non-empty optional secrets are still accepted for future contract flips. Shared verifier semantics are documented in [go-authkit.md](go-authkit.md).
-- The read lifetime cap is the live `private_url_ttl` setting. The upload lifetime cap is `upload_grant_max_ttl`. Terminal upload-session rows (including consumed capability `jti` bindings) are retained for `max(upload_session_retention_hours, upload_grant_max_ttl + MEDIA_AUTH_CLOCK_SKEW_SECONDS) + 1 s`; active rows are never removed by retention. Environment values seed these settings on first boot; the database wins afterwards. Lowering either TTL cap immediately invalidates already-issued tokens whose original lifetime exceeds the new cap, even before their `exp`.
+- The read lifetime cap is the live `private_url_ttl` setting. Upload capabilities use the fixed create-time lifetime invariant below; there is no separate live upload-grant TTL setting. Terminal upload-session rows (including their idempotency-key and capability bindings) are retained for `MEDIA_UPLOAD_TERMINAL_RETENTION` (default 24 h) after the terminal state and never before `capability_expires_at + 1 h`; active and finishing rows are never removed by retention. Lowering the read TTL cap immediately invalidates already-issued read tokens whose original lifetime exceeds it, even before their `exp`.
 
 Media starts and serves public reads even when auth is down. Capability-protected operations fail closed with `503 auth_unavailable` when issuer/JWKS discovery, a required refresh/failure cooldown, or introspection is unavailable; malformed, wrong-purpose/scope/identity, or invalid claim tokens map to `401 invalid_capability` (or existing scope/claim errors). No `Retry-After` header is added for auth unavailability. Expired keys are never served; a warm, unexpired JWKS cache continues to verify until it expires. See [go-authkit.md](go-authkit.md).
 
@@ -253,29 +272,57 @@ image_pipeline_unavailable` otherwise). Optional HDR tone-map filters
 ### Schema
 
 `blobs` hold immutable content facts (canonical MIME/extension, size, kind,
-nullable width/height/duration_ms). `assets` hold upload instances, the
-displayed `original_name`, a derived `search_name` key, and
-visibility/lifecycle timestamps; `search_name` is computed on every asset insert
-path from the displayed `original_name` through the shared `internal/textnorm`
-package (NFC, Cc/Zl/Zp mapped to spaces, Unicode whitespace trimmed/collapsed to
-ASCII space, full Unicode case-folded) and is never exposed on the wire.
-`asset_refs` holds app-owned references and an opaque JSON payload.
-`tags` holds namespace-scoped tag definitions (`id` constrained to 64
-lowercase hex characters, `namespace`, display `name`, full case-folded
-`normalized_name`, `created_at`, `updated_at`, unique `(namespace,
+nullable width/height/duration_ms, and unique token-unique `original_path`).
+`assets` hold upload instances, the displayed `original_name`, a derived
+`search_name` key, and visibility/lifecycle timestamps; `search_name` is
+computed on every asset insert path from the displayed `original_name` through
+the shared `internal/textnorm` package (NFC, Cc/Zl/Zp mapped to spaces,
+Unicode whitespace trimmed/collapsed to ASCII space, full Unicode case-folded)
+and is never exposed on the wire. `asset_refs` holds app-owned references and
+an opaque JSON payload. `tags` holds namespace-scoped tag definitions (`id`
+constrained to 64 lowercase hex characters, `namespace`, display `name`, full
+case-folded `normalized_name`, `created_at`, `updated_at`, unique `(namespace,
 normalized_name)` and unique `(id, namespace)`). `reference_tags` holds
 reference membership (`namespace`, `ref_key`, `tag_id`, `created_at`) with
 composite primary key and cascading foreign keys to `asset_refs` and `tags`
-plus `idx_reference_tags_tag(namespace, tag_id, ref_key)`. `derivatives` is the only
-owner of derivative plans/rows/file names/statuses; each row carries blob id,
-variant, format, role (`image`, `poster`, `video`, `audio`), status
+plus `idx_reference_tags_tag(namespace, tag_id, ref_key)`. `derivatives` is the
+only owner of derivative plans/rows/file names/statuses; each row carries blob
+id, variant, format, role (`image`, `poster`, `video`, `audio`), status
 (`pending`, `running`, `ready`, `failed`), MIME, video/audio codecs, nullable
-dimensions/duration/size, attempts, last error, claim token/timestamp, and
-timestamps. `upload_sessions` is the durable upload ledger: `upload_id`, nullable unique
-`grant_jti` (internal service uploads store `NULL`), principal, declared and
-received bytes, state (`active`, `completed`, `failed`, `aborted`, `expired`),
-and timestamps. `file_deletions` is the durable unlink outbox with kinds
-`original` and `derivative`; only ready rows enqueue derivative deletions.
+dimensions/duration/size, attempts, last error/failed_at, claim token/owner/
+timestamps/lease, token-unique `published_path` (unique when non-null and
+required when ready) and `staged_path` (unique when non-null), and timestamps.
+
+Upload coordination tables are current-shape and active-active:
+
+- `upload_sessions` — `upload_id` PK, `idempotency_key` NOT NULL UNIQUE,
+  nullable `grant_jti` (display/binding audit only; internal service uploads
+  store `NULL`), `principal`, `capability_issuer`, `capability_subject`,
+  `declared_bytes > 0`, `bytes_received <= declared_bytes`, state
+  (`active|finishing|completed|failed|aborted|expired`), `filename`,
+  `visibility`, `kind`, `chunk_size` snapshot, `finishing_at`,
+  `resume_attempts`, `failure_reason`, `completed_asset_id`, immutable
+  `expires_at`, `capability_expires_at`, and timestamps.
+- `upload_leases` — one row per upload while an operation holds a live lease:
+  `upload_id` PK, unique `claim_token`, `operation` (`append|finish`),
+  `holder_instance_id`, `holder_backend_pid`, `holder_backend_start`, DB-time
+  `lease_expires_at`, and `updated_at`. Every state-changing CAS checks token,
+  operation, and lease expiry; stale holders cannot commit.
+- `upload_chunks` — immutable committed chunk rows keyed by
+  `(upload_id, offset)` with `length > 0`, lowercase 64-hex `sha256`, unique
+  `file_name`, `claim_token`, `created_at`, cascading from the session.
+- `upload_byte_rates` — one token bucket per principal (`principal` PK,
+  `tokens >= 0`, `capacity`, `refill_per_second`, `updated_at`), snapshotted
+  capacity/rate on first use and refilled in PostgreSQL time under row locks.
+- `pending_publications` — `path` PK, `owner_lease_token`, `operation`,
+  DB-time `expires_at`, `created_at`; created before durable renames and
+  consumed by the metadata CAS.
+
+`file_deletions` is the durable unlink outbox with kinds `original` and
+`derivative`, token-fenced claim columns, attempts/last_error, and due
+`next_attempt_at`; only ready rows enqueue derivative deletions.
+`backup_holds` and `maintenance_status` remain the backup-hold and single-leader
+fence owners.
 
 ### Blobs, assets, and references
 
@@ -299,7 +346,7 @@ Reads and mutations address the **asset id**. A public read requires a live refe
 
 ### Visibility and public-media updates
 
-Visibility is an immutable property of an asset, fixed at ingest by `X-Visibility` or the tus upload capability/metadata. There is no management API or store path to change it. The public route checks `visibility=public`, and the private route requires a capability and does not re-check visibility. The metadata API can list/filter by visibility, but it only reflects the stored value.
+Visibility is an immutable property of an asset, fixed at ingest by the upload create `visibility` (a capability caller must match its capability's `visibility` claim). There is no management API or store path to change it. The public route checks `visibility=public`, and the private route requires a capability and does not re-check visibility. The metadata API can list/filter by visibility, but it only reflects the stored value.
 
 - **Same bytes, independent assets.** Identical bytes deduplicate to one blob and derivative set, but each upload still creates a distinct random-id asset row with its own visibility and lifecycle. The same clip or image can therefore exist as both a public asset and a private asset without copying bytes. Asset ids are random, not hashes of the content.
 - **References do not carry visibility.** A reference is only an app-owned usage key. One asset may have many references across namespaces, and all of them inherit the asset's visibility. A public asset referenced by a private-context key such as `admin_background` is still anonymously readable at `/media/public/<assetId>/...` for as long as any reference keeps it live. Private delivery of that asset through `/media/private/...` uses a short-lived capability and `no-store`, but does not make the asset private. Use a private asset (and repoint the reference) when the content must not be public.
@@ -313,18 +360,18 @@ Visibility is an immutable property of an asset, fixed at ingest by `X-Visibilit
 1. Sniff magic bytes and check the allowlist; SVG and GIF are always rejected (`415`). **Images** (JPEG/PNG/WebP/AVIF) must decode within `max_pixels`. When `MEDIA_STRIP_METADATA=true` (default), they are sanitized (auto-rotate, metadata strip) into canonical bytes; when `false`, the original bytes are stored after dimension validation. Media/container inputs are probed through the ffmpeg/ffprobe adapter; kind is resolved by stream probe: audio-only MP4/M4A and WebM containers become `audio`, cover-art attached pictures are ignored, and audio-only QuickTime (`.mov`) is rejected.
 2. **Video** validation enforces a finite positive duration, orientation-aware display dimensions within `video_max_long_edge`/`video_max_short_edge`, and HDR policy. It extracts one frame to a lossless temp image (seek `MEDIA_POSTER_SEEK_MS` clamped to duration, retry at 0 if no frame), then encodes AVIF, WebP, and JPEG posters through the libvips raw processor under the transform gate before taking the blob hash lock. Poster width is `MEDIA_POSTER_WIDTH` capped at the frame width. Missing tools return `503 video_pipeline_unavailable`; extraction/encode failure returns `422 video_decode_failed`.
 3. **Audio** validation enforces a finite positive duration and runs full decode validation to null under the transform gate; corrupt audio returns `422 audio_decode_failed`, missing tools `503 audio_pipeline_unavailable`.
-4. Under the blob hash lock and one `BEGIN IMMEDIATE` transaction, the service deduplicates identical bytes to one blob/derivative set, checks per-class queue caps against pending+running output rows, checks storage quota, publishes originals/posters atomically, creates the asset, and plans derivative rows. Video plans `av1.webm` + `h264.mp4`; audio plans `opus.opus` + `aac.m4a`, both initially `pending`. Identical-byte re-upload creates a new asset and resets `failed` derivative rows to `pending` (attempts reset) subject to admission; there is no retry API. Queue-full admission returns `503 video_transcode_queue_full` or `audio_transcode_queue_full` before blob/poster commit; quota returns `507 storage_quota_exceeded`.
+4. All work runs in a token-unique scratch work directory; no filesystem operation occurs inside a database transaction or under row locks. The service reserves `pending_publications` intents for each token-unique durable target, writes/hashes/fsyncs each output, renames within the verified filesystem, and fsyncs the parent directory. One metadata transaction then verifies the live owned intents and file existence, reuses an existing verified blob/ready poster file or CAS-repairs a missing path with a new token path (the losing concurrent publisher removes only its own unreferenced file), checks per-class queue caps against pending+running output rows and storage quota, creates the asset, updates derivative rows, and consumes the intents. Video plans `av1.webm` + `h264.mp4`; audio plans `opus.opus` + `aac.m4a`, initially `pending`. Identical-byte re-upload creates a new asset and can reset `failed` derivative rows to `pending` (attempts reset) subject to admission; there is no retry API. Queue-full admission returns `503 video_transcode_queue_full` or `audio_transcode_queue_full` before metadata commit; quota maps to `507 storage_quota_exceeded`.
 
 ### Async video/audio workers
 
-- Separate ticker/wake worker classes run for `video` and `audio`; each class caps active jobs at its live concurrency setting (bounded by 8) and claims rows with short `BEGIN IMMEDIATE` transactions. Work runs outside database transactions.
+- Separate worker classes run for `video` and `audio`; each class caps active jobs at its live concurrency setting (bounded by 8) and claims rows with short PostgreSQL transactions using `FOR UPDATE SKIP LOCKED` plus token-fenced leases. Work runs outside database transactions; claims record a 60 s DB-time lease, heartbeat every 15–20 s, and reserve token-unique staged/published paths before creating files.
 - Generation priority claims fast fallback first (`h264` before `av1`; `aac` before `opus`) so a playable fallback appears first. Manifest delivery order is intentionally independent and modern-first (`av1` then `h264`; `opus` then `aac`).
-- `attempts` increments on claim and stops at 3. Deterministic failures are terminal `failed`; interrupted `running` rows are reset to `pending` on graceful shutdown or startup crash recovery (or marked `failed` at the attempt cap). A panic is recovered and marks the row failed.
+- `attempts` increments on claim and stops at 5. Failures release under the current token with exponential backoff to `pending`; rows at the attempt cap become terminal `failed` with `last_error`/`failed_at` so poison inputs cannot loop forever. Lease-expired `running` rows are reclaimable by a new token; there is no startup/shutdown reset of interrupted claims, and stale workers cannot publish, overwrite, or complete after takeover. A panic is recovered and marks the row failed.
 - **Video transcodes:** input autorotates (ffmpeg default), deinterlaces interlaced inputs with `yadif`, tone-maps HDR to SDR via `zscale`+`tonemap` when available (otherwise rejects `video_hdr_unsupported`), fits display aspect inside an orientation-aware 1920×1080 box (long edge ≤1920, short edge ≤1080, no upscale), rounds both axes down to even values, squares pixels with `setsar=1`, caps frame rate at 30 only when the source exceeds 30 fps, and outputs `yuv420p`. H.264 MP4 uses libx264 `veryfast` CRF 23 with optional AAC-LC 128k stereo 48 kHz and `+faststart`; AV1 WebM uses libsvtav1 preset 8 CRF 32 with optional Opus 96k stereo 48 kHz. Streams are mapped explicitly; attached pictures/subtitles/data, metadata, and chapters are stripped.
 - **Audio transcodes:** map the selected audio stream, strip video/metadata/chapters, and encode Ogg Opus 96k stereo 48 kHz or AAC-LC M4A 128k stereo 48 kHz with `+faststart`.
-- Every output is `ffprobe`-validated (codec, container, dimensions, audio channel/rate, finite duration, non-empty) before publishing. Outputs are written to a temp file, fsynced/renamed into content-addressed derivative storage under the blob hash lock, quota-checked, and committed as `ready` with a claim-token/row-identity ABA check. Over-quota output marks the row `failed` without publishing a file.
+- Every output is `ffprobe`-validated (codec, container, dimensions, audio channel/rate, finite duration, non-empty) before publishing. Outputs are written to the claimed staged path, fsynced, renamed to the claimed token-unique published path, and committed as `ready` with a claim-token/row-identity ABA check and quota check. Over-quota output marks the row `failed` without publishing a file; a stale token never deletes or overwrites a winner's path.
 - All ffmpeg/ffprobe calls use argv arrays (no shell), minimal environment (`PATH`, `LC_ALL=C`, `HOME=/tmp`, `TMPDIR=/tmp`), local-file protocol whitelist, fixed thread caps, capped stderr, and context timeouts: probe ≤15 s, poster extraction ≤15 s, ingest/audio validation ≤30 s, audio job ≤5 min, video job ≤30 min. Duration caps are media-content limits enforced at ingest; wall-clock caps bound every subprocess.
-- Ordered shutdown stops new HTTP acceptance, cancels workers/ffmpeg children, waits for workers, drains/force-closes HTTP and waits for handlers, and closes PostgreSQL only when safe; if handlers cannot drain it skips DB close and exits non-zero. Interrupted claims are recovered by lease expiry/fencing rather than destructive startup resets.
+- Ordered shutdown stops new HTTP acceptance, cancels workers/ffmpeg children in their process groups, waits for workers, drains/force-closes HTTP and waits for handlers, and closes PostgreSQL only when safe; if handlers cannot drain it skips DB close and exits non-zero. Interrupted claims are recovered by lease expiry/fencing rather than destructive startup resets.
 
 ## API
 
@@ -361,41 +408,212 @@ A private read requires a `cap+jwt` capability issued by auth for the `media` au
 
 > **Expected log noise:** video clients routinely open a request and cancel it once they have enough data (preload, seeking, or navigation to another page). Reverse proxies then log `aborting with incomplete response` and `connection reset by peer`, and a tunnel logs `stream … canceled by remote with error code 0` (`error code 0` is a normal cancellation). These are client-side cancellations, not media failures. A genuine range problem looks different: the request completes with `200` and the full file is transferred again — which is why responses carry a strong ETag that `If-Range` can match.
 
-### Uploads (tus 1.0)
+### Uploads (offset-addressed chunk protocol)
+
+The service exposes one active-active upload protocol for both capability
+(browser/app-issued) and internal service-principal callers. There is no Tus
+handler, `memorylocker`, `.info` metadata, or second streaming API.
 
 ```
-POST   /media/uploads        create      (Authorization: Upload <capability>)
-PATCH  /media/uploads/:id    append      (Authorization: Upload <capability>)
-HEAD   /media/uploads/:id    offset
-DELETE /media/uploads/:id    abort
+POST   /media/uploads                       create or idempotently return a session
+GET    /media/uploads/{id}                  status (JSON body)
+HEAD   /media/uploads/{id}                  same status headers, no body
+PUT    /media/uploads/{id}/chunks/{offset}  append one chunk at the committed boundary
+POST   /media/uploads/{id}/complete         request asynchronous completion
+DELETE /media/uploads/{id}                  abort an active session
 ```
 
-The `Upload` scheme is unchanged for tus clients; its value is now a `media_upload` capability from auth. The capability carries `max_bytes`, a required `visibility` (`public`/`private`), and an optional `kind` (`image`, `video`, `audio`, `document`).
+Only these methods/forms are routed under `/media/uploads`; Tus `PATCH`/`OPTIONS`
+and any unknown method or subroute return `405` with `Allow` and
+`{ "error": "method_not_allowed" }`. Unknown or malformed upload ids return
+`404 upload_not_found`. All upload responses set `Cache-Control: no-store`.
 
-Upload metadata (`Upload-Metadata`): `filename`, required `visibility`, and optional `kind`.
+**Credentials and binding.** Send either `Authorization: Upload <media_upload
+capability JWT>` or `Authorization: Bearer <MEDIA_API_TOKEN>` (service
+principal `service:management`). The capability carries `max_bytes`, required
+`visibility` (`public`/`private`), and optional `kind` (`image`, `video`,
+`audio`, `document`). Media verifies signature/issuer/audience/time/claims
+through the shared verifier on every operation before acquiring a lock or
+touching state; an expired capability returns `401 capability_expired`, other
+invalid/missing credentials `401 capability_invalid`, and auth unavailability
+`503 auth_unavailable`.
 
-- Media rejects a length above the lower of the claim's `max_bytes` and the live `max_upload_mb` setting (`413 upload_too_large`).
-- `visibility` must be present and must equal the claim; `kind`, when claimed, must be present and match. A mismatch returns `403 upload_claim_mismatch` before ingest. The claimed kind is also enforced against the resolved sniffed/probed kind during ingest (`415 unsupported_media_kind`).
-- The capability is verified on every create/PATCH/HEAD/DELETE request. Its `jti` is claimed by the first upload it creates and bound to that upload; reuse returns `403 upload_grant_reused`, and a different/absent binding on an existing upload returns `403 upload_grant_mismatch`.
-- A capability must cover the whole upload session. Resuming after expiry requires a fresh upload, not a silently extended token. An active session at or past `tus_expiration_hours` (measured from `created_at`), or a session already marked `expired`, returns `410 upload_expired`; terminal `completed`/`failed`/`aborted` rows return `404 not_found`.
-- Admission enforces three durable caps before the tus resource is created: `upload_sessions_per_subject` per capability `grant.Subject` (`429 too_many_active_uploads`, bounded `Retry-After`), `upload_sessions_total` (`503 upload_capacity_exhausted`, bounded `Retry-After`), and storage quota including other active reservations (`507 storage_quota_exceeded`). The internal route uses the fixed `service:management` profile (`upload_service_sessions`; `429` with `Retry-After: 1`). Expired-by-time rows stop counting immediately even while a deferred transition or in-flight request keeps their state `active`.
-- Byte transfers share `upload_stream_concurrency` nonblocking slots; a full slot returns `503 upload_capacity_exhausted` with `Retry-After: 1` before any session row is inserted for creation-with-upload. Body reads are capped at 32 KiB and paced by a per-profile FIFO token bucket (`upload_rate_mb_per_min`/`upload_rate_burst_mb` for capability subjects, service values for internal uploads) with read-deadline refresh. HEAD, DELETE, and metadata-only POSTs take no stream slot and no tokens. The slot is released at body EOF/error before synchronous ingest.
-- Only `creation`, `creation-with-upload`, and `termination` are advertised. Any POST carrying `Upload-Concat` is rejected as `400 concatenation_unsupported`; concatenation and deferred length are not registered.
-- tusd uses a completion-safe in-memory locker: a competing same-upload request can interrupt an in-progress PATCH (`400 ERR_UPLOAD_INTERRUPTED`, resumable from the reported offset), but `requestRelease` is suppressed once the finish/ingest hook starts, so completion cannot be canceled mid-ingest. Lock acquisition waits up to 60 s (`500 ERR_LOCK_TIMEOUT` after that).
-- Failed creates burn the capability: if tusd cannot create the resource after the session row is inserted, the row is CASed `active -> failed`; retrying the same `jti` returns `403 upload_grant_reused`. Ingest failure CASes the session `failed`; successful ingest CASes `active -> completed` and releases its reservation atomically. DELETE transitions `active -> aborted` only after tusd returns `204`.
-- **Quota-squatting risk (accepted):** a capability client can create sessions declaring up to `max_upload_mb` and send zero bytes. The worst case is bounded by `upload_sessions_total × max_upload_mb` (12.8 GB at defaults) for at most `tus_expiration_hours` (1 h at defaults). No extra mitigation is implemented; expiry and the global session cap bound it.
-- Chunked uploads stay under Cloudflare's 100 MB per-request limit. On completion the file is validated, sanitized/probed, hashed, and stored; video posters are generated synchronously. Slow video/audio derivatives are enqueued behind the bounded worker classes.
-- Successful completion returns the created asset metadata as `X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. The asset is still unreferenced; the app publishes it by creating a reference through the management API.
-- A failed ingest removes both the source bytes and its `.info` metadata; there is no inspect/retry path, so the client must upload again. Abandoned uploads expire after `tus_expiration_hours` (default 1), measured from upload-session creation (`created_at`), not from the last chunk; an upload paused or resumed across that window can be reaped. Expiry and file removal require an exclusive per-upload claim, so an in-flight request is never expired or unlinked underneath; a request admitted before expiry may finish and complete. The maintenance sweep also removes terminal session files and orphan tus files (binaries or `.info` metadata without a session row) past the expiry window.
+Service callers must send a valid `Idempotency-Key` header
+(`[A-Za-z0-9._:-]{1,200}`). Capability callers use the capability JWT `jti` as
+the idempotency key; a supplied header must be absent or equal to that `jti`
+(otherwise `409 upload_claim_mismatch`). Create binds
+`(principal, capability issuer, capability subject, idempotency key,
+declared_bytes, visibility, normalized kind, normalized filename)`. Repeating an
+identical create returns `200` with the same session; changing any bound field
+returns `409 upload_claim_mismatch`, and no second session or quota charge is
+created. Only the binding-holder may read/mutate/delete a session; another
+principal or JTI receives `403 binding_mismatch`.
 
-Accepted input formats are images (JPEG, PNG, WebP, AVIF), video containers (MP4, WebM, QuickTime), audio (MP3, Ogg, WAV, audio-only WebM, MP4/M4A, FLAC), and documents on the built-in allowlist (PDF, plain text). `MEDIA_ALLOWED_MIME` overrides the allowlist but never permits SVG or GIF. Ingest errors are typed:
+Create requires `length > 0`, `filename`, `visibility`, and optional `kind`
+(JSON unknown fields are rejected). Filenames are NFC-normalized, control
+characters removed, trimmed, must not contain `/` or `\`, and are bounded to
+255 runes. Declared length above the lower of the capability `max_bytes` and
+the live `max_upload_mb` setting returns `413 length_exceeds_limit`; zero-byte
+uploads are rejected by design with `400 validation_error`. The service claims
+`capability_exp >= create time + MEDIA_UPLOAD_SESSION_TTL +
+MEDIA_UPLOAD_FINISH_MAX_DURATION + 5 min` using PostgreSQL time; a shorter
+capability returns `401 capability_ttl_too_short`. Service sessions derive that
+retention bound from PostgreSQL time.
 
-| Status | Error codes (examples) |
+**Status response** (create `201` first time / `200` idempotent, `GET` `200`,
+`HEAD` same headers with no body):
+
+```json
+{
+  "uploadId": "<32-lowercase-hex>",
+  "state": "active|finishing|completed|failed|aborted|expired",
+  "offset": 0,
+  "length": 123456,
+  "chunkSize": 8388608,
+  "expiresAt": "2026-12-31T12:00:00.000Z",
+  "assetId": "<64-hex, present when completed>",
+  "error": "reason, present when failed"
+}
+```
+
+`chunkSize` is server-owned (`MEDIA_UPLOAD_CHUNK_BYTES`, default 8 MiB, max
+32 MiB) and snapshotted on the session; `expiresAt` is immutable at create and
+equals the earlier of DB creation time plus `MEDIA_UPLOAD_SESSION_TTL` and the
+capability expiry. Activity never extends it.
+
+**Chunk PUT contract.** `Content-Length` is required in
+`1..chunkSize` and must not exceed the remaining declared bytes; transfer
+encoding / unknown length returns `411 length_required`, zero length `400
+validation_error`, and over-limit `413 length_exceeds_limit`. The body must be
+raw bytes with lowercase 64-hex `Upload-Chunk-SHA256` (missing/malformed/uppercase
+returns `400 validation_error`). `offset > committed` returns `409
+offset_mismatch` with the committed offset in the body. `offset < committed` is
+an idempotent metadata-only replay: it verifies the committed chunk at that
+exact offset has identical length and SHA-256 and that its file exists, then
+returns `200` with the current status without reading/charging a body. A
+mismatching replay or a new chunk with the wrong hash returns `422
+chunk_hash_mismatch`; bytes already streamed are charged, and committed-offset
+divergence increments `resume_attempts` (after 5 divergent attempts the session
+becomes terminal `failed` and later requests return `409 upload_terminal`).
+
+An accepted chunk reserves a pod-local stream slot
+(`upload_stream_concurrency`, default/max 4; exhaustion `503 storage_unavailable`
+with `Retry-After: 1`), then reserves the body length from the principal's
+PostgreSQL byte token bucket (`upload_rate_mb_per_min` /
+`upload_rate_burst_mb` for capability subjects, service values for
+`service:management`; insufficient tokens `429 rate_limited` with bounded
+`Retry-After`). The request acquires the per-upload advisory lock and an append
+lease (DB-time 60 s TTL, heartbeat every 15 s on the held reserve connection),
+then streams the body with a per-read stall deadline (`MEDIA_UPLOAD_STALL_TIMEOUT`)
+and overall request deadline (`MEDIA_UPLOAD_REQUEST_MAX_DURATION`) into a
+token-unique temp file under `tmp/uploads/<uploadId>/`. It hashes, fsyncs,
+renames to the token-unique committed scratch path, fsyncs the parent directory,
+and commits the chunk row and offset under the current lease token. Unread bytes
+are refunded on a failed/partial request; bytes read (including hash-mismatch
+attempts) stay charged. Concurrent replicas can never make bucket tokens
+negative or exceed capacity.
+
+**Completion and async finish.** `POST complete` with committed offset below
+declared length returns `409 upload_incomplete` with the committed offset;
+terminal states other than already-completed return `409 upload_terminal` with
+state; an expired active session returns `409 upload_expired`. A complete
+upload transitions `active -> finishing` and installs an immediately
+reclaimable finish lease marker, returning `202` with `state: "finishing"` and
+`Retry-After: 1`; repeats while finishing return `202`, and already-completed
+returns `200` with `assetId`. The short HTTP request never assembles or ingests
+bytes, so proxy disconnects cannot cancel an accepted completion.
+
+Each replica's finish worker scans `finishing` sessions (pod-local concurrency
+`upload_finish_concurrency`, default/max 2), takes the per-upload lock, claims or
+steals only an expired finish lease (DB-time TTL `MEDIA_UPLOAD_LEASE_TTL`,
+heartbeat + bounded budget `MEDIA_UPLOAD_FINISH_MAX_DURATION`), assembles
+committed chunks in offset order verifying length, SHA-256, and file existence
+in a token work directory, and runs the existing ingest/publish-metadata flow.
+Publication uses `pending_publications` intents and token-unique durable paths;
+the final transaction verifies the live finish token, consumes intents, creates
+or reuses blob/asset/poster/derivative rows, sets `state='completed'` plus
+`completed_asset_id`, and deletes the finish lease. A stale or budget-exceeded
+worker cannot commit; budget expiry marks `failed` (`finish_timeout`). Finish
+failures record `state='failed'` with the error reason in `error`; the client
+must start a new upload session (there is no inspect/retry endpoint).
+
+**DELETE semantics.** DELETE on an active unexpired session transitions it to
+`aborted` and returns `204`; lapsed active becomes `expired`; aborted/expired is
+idempotent `204`. Under the per-upload lock it clears committed chunk rows and
+removes their scratch files/directories; the terminal session row is retained
+for retention/audit. DELETE while `finishing` returns `409 upload_finishing`;
+DELETE on `completed` or `failed` returns `409 upload_terminal`. DELETE never
+deletes a completed accepted upload.
+
+**Operation x state matrix:**
+
+| State | GET/HEAD | PUT chunk | POST complete | DELETE |
+|---|---|---|---|---|
+| `active`, unexpired | `200` status | boundary append or idempotent replay; wrong offset `409`; lapsed `409 upload_expired` | start finishing if complete, else `409 upload_incomplete` | `204` → `aborted` |
+| `active`, lapsed `expires_at` | `200 state=expired` | `409 upload_expired` | `409 upload_expired` | `204` idempotent (`expired`) |
+| `finishing` | `200 state=finishing` | `409 upload_finishing` | `202` while finishing | `409 upload_finishing` |
+| `completed` | `200` with `assetId` | `409 upload_terminal` | `200` same status | `409 upload_terminal` |
+| `failed` | `200` with `error` | `409 upload_terminal` | `409 upload_terminal` | `409 upload_terminal` |
+| `aborted`/`expired` | `200` terminal state | `409 upload_terminal` | `409 upload_terminal` | `204` idempotent |
+| unknown id / wrong binding | `404 upload_not_found` / `403 binding_mismatch` | same | same | same |
+
+**Admission limits and quota.** Admission runs in one transaction under global
+and per-principal advisory locks and counts only `active` (unexpired) and
+`finishing` sessions:
+
+- Per-principal active-session cap: `upload_sessions_per_subject` for
+  capability subjects, `upload_service_sessions` for `service:management`
+  (`429 rate_limited`, `Retry-After` 1–300).
+- Global active-session cap: `upload_sessions_total` (`503 storage_unavailable`,
+  `Retry-After` 1–300).
+- Storage quota: existing usage plus live session reservations plus new
+  `declared_bytes` against the live `max_total_gb` setting (`507 storage_full`,
+  `Retry-After: 1`).
+
+Terminal rows stop counting immediately; lapsed active rows stop counting even
+before the sweep transitions them. The same protocol is used by the parent Go
+app server for service uploads; it sends `Authorization: Bearer
+<MEDIA_API_TOKEN>` and a caller-supplied `Idempotency-Key`.
+
+**Error taxonomy.** Mutation errors use `{ "error": "..." }` with optional
+`state`/`offset` fields and `Cache-Control: no-store`:
+
+| Status | Codes |
+|---|---|
+| `400` | `validation_error`, JSON `payload_too_large` (1 MiB body cap) |
+| `401` | `capability_invalid`, `capability_expired`, `capability_ttl_too_short` |
+| `403` | `binding_mismatch` |
+| `404` | `upload_not_found` |
+| `405` | `method_not_allowed` (with `Allow`) |
+| `409` | `upload_claim_mismatch`, `offset_mismatch`, `upload_incomplete`, `upload_finishing`, `upload_terminal`, `upload_expired` |
+| `411` | `length_required` |
+| `413` | `length_exceeds_limit` |
+| `422` | `chunk_hash_mismatch` |
+| `429` | `rate_limited` (with `Retry-After`) |
+| `503` | `lock_busy`, `storage_unavailable`, `auth_unavailable` (capacity cases with `Retry-After`) |
+| `507` | `storage_full` (with `Retry-After`) |
+
+**Retention and cleanup.** Active and finishing sessions/chunks are never
+deleted. Abandoned active sessions expire at `expiresAt`; maintenance's 45 s
+drain pass expires lapsed rows without a live append lease and removes committed
+chunk rows/files plus session scratch directories for terminal sessions after a
+10-minute terminal grace under the per-upload lock. Terminal `upload_sessions`
+rows (including their unique idempotency binding) are purged by GC only after
+both `MEDIA_UPLOAD_TERMINAL_RETENTION` and `capability_expires_at + 1 h`, and
+never while any `upload_chunks` row remains. Uncommitted scratch files are
+removed by the temp sweep only after a 10-minute + 30-second grace and after
+rechecking they are not committed chunk files or under an active/finishing
+session directory. A failed upload's source/work files are removed; only the
+terminal session row remains until retention.
+
+Accepted input formats are images (JPEG, PNG, WebP, AVIF), video containers (MP4, WebM, QuickTime), audio (MP3, Ogg, WAV, audio-only WebM, MP4/M4A, FLAC), and documents on the built-in allowlist (PDF, plain text). `MEDIA_ALLOWED_MIME` overrides the allowlist but never permits SVG or GIF. Because ingestion runs asynchronously after `POST complete`, ingest failures transition the upload session to `failed` and record the reason in the status `error` field (the complete request already returned `202`):
+
+| Ingest failure class | Error reasons (examples) |
 |---|---|
 | `415` | `unsupported_media_type`, `unsupported_media_kind`, `invalid_image`, `unsupported_image` |
 | `422` | `image_too_large`, `video_too_long`, `video_too_large`, `video_hdr_unsupported`, `video_decode_failed`, `audio_too_long`, `audio_decode_failed` |
-| `503` | `image_pipeline_unavailable`, `video_pipeline_unavailable`, `audio_pipeline_unavailable`, `transform_queue_full`, `video_transcode_queue_full`, `audio_transcode_queue_full` (the three queue-full codes include minimum `Retry-After: 1`) |
-| `507` | `storage_quota_exceeded` |
+| `503` | `image_pipeline_unavailable`, `video_pipeline_unavailable`, `audio_pipeline_unavailable`, `transform_queue_full`, `video_transcode_queue_full`, `audio_transcode_queue_full`, queue/storage deferrals that retry under the finish lease until the finish budget expires |
+| `507` | `storage_quota_exceeded` (terminal failure reason) |
 
 ### Manifests (management API, service token)
 
@@ -577,7 +795,9 @@ contract the deployment seed copies into auth:
 
 The contract defines `media_read_asset`, `media_read_reference`,
 `media_read_namespace`, and `media_upload`. Read purposes default to 600 s and
-cap at 3600 s; upload defaults to 900 s and caps at 3600 s. All purposes verify
+cap at 3600 s; upload defaults to 90000 s (25 h) and caps at 172800 s (48 h) so callers can satisfy the
+`capability_exp >= create_time + MEDIA_UPLOAD_SESSION_TTL + MEDIA_UPLOAD_FINISH_MAX_DURATION + 5 min`
+invariant at default bounds. All purposes verify
 locally today; `requireIntrospection` is present so an operator can move a
 purpose to auth introspection, at which point the shared verifier constructor
 requires `AUTH_VERIFIER_CLIENT_SECRET`. All current purposes keep
@@ -609,18 +829,29 @@ The maintenance tasks are independent; one failure does not stop the others:
 |---|---|---|
 | Purge unreferenced assets | Never-referenced uploads after their grace; previously referenced assets after retention; blob metadata, derivative rows, and outbox rows (kinds `original`/`derivative`) commit in one transaction; only ready rows enqueue derivative deletions | `orphan_grace_hours`, `unreferenced_retention_days` |
 | Reclaim orphan blobs | Crash leftovers with no asset rows | `orphan_grace_hours` |
-| Drain file deletions | Retry durable unlinks with bounded backoff; cancel the unlink if the hash was re-ingested | outbox backoff |
-| Reconcile files | Walk originals and derivatives; remove invalid-path derivative files immediately and unowned derivative files regardless of mtime; remove original files with no blob row older than the grace | `orphan_grace_hours` |
-| Sweep uploads | Expire abandoned sessions, reconcile missing `.info` past a 60 s grace, and remove terminal/expired tus files under exclusive per-upload claims; orphan tus binaries or `.info` metadata without a session row are removed after the expiry window | `tus_expiration_hours` |
-| Sweep sessions | Delete terminal `upload_sessions` rows past `max(upload_session_retention_hours, upload_grant_max_ttl + clock skew) + 1 s`; active rows are never deleted | `upload_session_retention_hours` |
-| Sweep temp files | Abandoned non-tus temporary files | `temp_file_grace_hours` |
-| Diagnose missing files | Report live assets whose original is absent; mark ready derivative rows whose file is missing as `failed` with diagnostics; never deletes metadata | — |
+| Drain file deletions | Leader claims up to 100 due outbox rows under the shared cleanup gate; immediately rechecks the token, active backup hold, and metadata reference for each path, unlinks + fsyncs parent, then token-fenced completes; failures use backoff | outbox backoff |
+| Reconcile files | Walk token-named durable `data/` files; remove unreferenced files past the orphan grace in bounded batches under the shared cleanup gate after rechecking metadata/intent/deletion protection and backup holds; never rewrites or repairs a path deterministically | `orphan_grace_hours` |
+| Sweep uploads | Expire lapsed active sessions with no live append lease; remove committed chunks/files and session scratch for terminal sessions past a 10-minute grace under the per-upload lock; rows remain for retention | `MEDIA_UPLOAD_SESSION_TTL`, 10-minute cleanup grace |
+| Sweep sessions | Delete terminal `upload_sessions` rows (including idempotency-key bindings) only after `MEDIA_UPLOAD_TERMINAL_RETENTION` and `capability_expires_at + 1 h`, and only when no `upload_chunks` rows remain; active/finishing rows are never deleted | `MEDIA_UPLOAD_TERMINAL_RETENTION` |
+| Sweep temp files | Remove unreferenced `tmp/` files past the 10-minute + 30-second scratch grace in bounded batches under the shared cleanup gate after rechecking committed chunk/session protection and holds | fixed 10-minute scratch grace |
+| Diagnose missing files | Report live assets whose original is absent and ready derivative rows whose file is missing (marking derivative rows `failed` with diagnostics); never deletes metadata | — |
 
-The result reports `failedFiles`, `removedOrphanFiles`, `removedSessions`, `removedUploads`, and `missingFiles` (plus purged counts and removed files/temp). The upload sweep also runs on the deletion worker's 45 s cadence (immediately at startup and on each tick), so abandoned uploads do not wait for `gc_interval_hours`. `GET /media/api/v1/stats` exposes the last run, last success, failure count, derivative status counts/bytes, pending file deletions, and reference count. `POST /media/api/v1/maintenance/gc` remains available on the internal API for manual runs and returns partial results with errors.
+Every destructive task is skipped when the startup-validated filesystem/DB
+clock skew probe exceeds 5 s; all batch work is bounded to 30 s and checks the
+maintenance run token. The result reports `failedFiles`, `removedOrphanFiles`,
+`removedSessions`, `removedUploads`, and `missingFiles` (plus purged counts and
+removed files/temp). The upload sweep and deletion drain run on the deletion
+worker's 45 s cadence (immediately at startup and on each tick), so abandoned
+uploads and queued deletions do not wait for `gc_interval_hours`.
+`GET /media/api/v1/stats` exposes the last run, last success, failure count,
+derivative status counts/bytes, pending file deletions, and reference count.
+`POST /media/api/v1/maintenance/gc` remains available on the internal API for
+manual runs and returns partial results with errors. Manual and periodic runs
+share the single leader/run token; a concurrent run returns `409 already_running`.
 
 ### Durability
 
-Files are written and fsynced before metadata commits; metadata deletes commit before unlinks, which are recorded in the durable `file_deletions` outbox with claim tokens/heartbeats. Published content-addressed paths use token-unique staging then fsync + atomic publish + metadata CAS under per-blob/postgres locks; a crash leaves only unreferenced staged/orphan files that maintenance reaps. A missing-file diagnostic reports live assets without deleting rows so an operator can restore from backup or reconcile. Cleanup claims take the shared cleanup gate and re-check unexpired `backup_holds` inside the claim transaction so a backup copy never loses a referenced file.
+Files are written and fsynced before metadata commits; metadata deletes commit before unlinks, which are recorded in the durable `file_deletions` outbox with claim tokens/heartbeats. Every publish reserves a token-unique durable target (through `pending_publications` for originals/posters or `derivatives.staged_path`/`published_path` for derivatives), writes -> hashes -> fsyncs -> renames within the verified filesystem -> fsyncs the parent directory -> commits metadata with a fenced CAS that consumes the intent. There are no deterministic pre-CAS paths and no cross-device copy fallback; a crash leaves only unreferenced token/orphan files that maintenance reaps. Correctness never depends on pod clocks, process-local mutexes, POSIX/NFS locks, or filesystem mtime leases; PostgreSQL time and lease/run tokens fence every mutation. A missing-file diagnostic reports live assets without deleting rows so an operator can restore from backup or reconcile. Cleanup takes the shared cleanup gate, re-checks unexpired `backup_holds` and path protection immediately before each unlink, and backup holds acquire the exclusive gate with a bounded wait so a backup copy never loses a referenced file.
 
 ## Authentication Model
 
@@ -630,11 +861,11 @@ Three credential classes, each with a different holder and lifetime:
 |---|---|---|---|---|
 | Service token | `Authorization: Bearer <MEDIA_API_TOKEN>` | A trusted app/server process | Deployment | Yes |
 | Read capability | `?cap=<cap+jwt>` | The viewing client | Minutes | Yes, until expiry |
-| Upload capability | `Authorization: Upload <cap+jwt>` | The uploading client | Minutes | No — bound to one upload |
+| Upload capability | `Authorization: Upload <cap+jwt>` | The uploading client | Covers the whole upload session plus finish/retry window | No — bound to one session via JTI/idempotency key |
 
 - The **service token** authenticates a trusted backend to the management API, including contract registration, manifests, and reference writes. It is a deployment secret, not a user credential, and must never reach a browser.
 - A **read capability** is issued by auth after the app authorizes the user. It is scoped to an asset, a reference, or a namespace/prefix, and media enforces that scope on every read.
-- An **upload capability** is issued by auth after the app authorizes an upload. It carries a byte cap, required visibility, and optional kind; media compares those claims with the tus metadata and binds its `jti` to one upload.
+- An **upload capability** is issued by auth after the app authorizes an upload. It carries a byte cap, required visibility, and optional kind; media validates those claims at create, compares visibility/kind bindings, and binds its `jti` (as the session idempotency key) to one upload session. The service principal uses the same upload routes with `Authorization: Bearer <MEDIA_API_TOKEN>` and a caller-supplied `Idempotency-Key`.
 
 Only auth holds signing keys. Media delegates capability verification to the
 shared [`web-deploy-env/services/go-authkit`](go-authkit.md) `verifier` (explicit service
@@ -645,7 +876,8 @@ headers are parsed with shared `httpauth` semantics: one header field value,
 ASCII SP/HTAB OWS, case-insensitive scheme, visible-ASCII opaque credential,
 and constant-time secret comparison. Media maps management credential failures
 to `401 unauthorized` (or `503 api_token_not_configured` when unset) and upload
-credential failures to `401 capability_required`.
+credential failures to `401 capability_invalid`, `401 capability_expired`, or
+`503 auth_unavailable`.
 
 ## Recommended Web App Integration
 
@@ -655,10 +887,10 @@ credential failures to `401 capability_required`.
 4. **Choose visibility at ingest.** Upload public media for anything every visitor may see and private media for user-owned or restricted content. Visibility belongs to the asset and is enforced on the public read; the private route is capability-gated.
 5. **Serve public media by URL, private media by capability.** Public URLs are immutable and cacheable; private responses are `no-store`, so mint a short-lived capability just in time and share one grant per page/scope.
 6. **Do not proxy media bytes through your app** unless you need per-request authorization. Capabilities keep large transfers out of your application server.
-7. **Use tus for uploads that may exceed the edge limit.** Ask auth for a `media_upload` capability with the byte cap, visibility, and optional kind, then let the client send chunks.
+7. **Use the chunk upload protocol for uploads that may exceed the edge limit.** Ask auth for a `media_upload` capability with the byte cap, visibility, and optional kind, then let the client create a session, send `Content-Length`-bounded SHA-256 chunks at the server-advertised chunk size, complete, and poll `finishing` with bounded backoff. The parent app's first-party uploader implements create/chunk/status/complete/delete, resume, abort, and error mapping; there is no Tus client dependency.
 8. **Reference assets explicitly.** Persist an `asset_refs` key for every place the asset is used, with your own ownership/ACL fields in the opaque payload if useful. An upload without a reference is unpublished and expires. Replacing a reference is atomic; removing the last reference starts retention instead of deleting bytes immediately.
 9. **Fetch manifests server-side and validate them.** Use `GET /media/api/v1/manifests/:id` or the bounded batch endpoint, map the plan to `<picture>`, `<video>`, `<audio>`, or download UI, and pass private URL-builder callbacks that share one capability. Do not call the media management API from browser components.
-10. **Handle backpressure explicitly.** `429` (rate limit or `too_many_active_uploads`), `503` (transform/transcode queue full, `upload_capacity_exhausted`, pipeline unavailable, or auth unavailable), `507` (storage quota), `422` (validation/limits/HDR/decode), and `413` (too large) are expected states; show a clear error and respect `Retry-After` on 429/503 capacity errors rather than crashing the request.
+10. **Handle backpressure explicitly.** Upload `429 rate_limited` (request limiter, per-principal session caps, or byte bucket), `503 storage_unavailable`/`lock_busy`/`auth_unavailable`, `507 storage_full`, `409` state/offset conflicts, `422 chunk_hash_mismatch`/ingest reasons, and `413 length_exceeds_limit` are expected states; show a clear error and respect `Retry-After` on 429/503/507 rather than crashing the request. A `failed` upload requires a new session; resume from `GET` status for active sessions.
 11. **Rate-limit per user, not only per IP.** The media server enforces fixed-profile upload session and byte-rate limits keyed by the verified capability `Subject` (plus the fixed `service:management` internal profile), with no configurable per-principal patterns. Your app still authorizes uploads and applies its own per-user/per-account quotas; the media per-IP request limiter remains a flood backstop.
 
 A minimal server-side flow:
@@ -717,7 +949,7 @@ Browser delivery notes:
 | App | Per-IP fixed-window limits per route class (public/private/upload/api), keyed on the real client IP; tighter cost-based limits for settings writes and maintenance GC |
 | CPU/memory | Shared transform semaphore/queue for image/poster/ingest validation; isolated video/audio worker classes with live concurrency and queue caps; decode pixel cap; fixed thread caps; wall-clock subprocess timeouts |
 | Disk | Configurable storage quota checked at ingest admission and derivative publish; unreferenced-asset retention GC (single-flight: a concurrent run returns 409) |
-| Uploads | Short-lived single-upload capabilities bound to one tus upload; declared length required |
+| Uploads | Capability or service-auth session bound to one idempotency key; declared length required (zero-byte rejected); per-principal/global session caps, stream/finish slots, DB byte bucket, and bounded chunk/hash/offset retries |
 
 Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the app therefore share the app container's bucket, which is why the per-user capability-request limit in the app remains the meaningful per-user control (see Recommended integration). Tag and reference-tag endpoints share the `api` bucket; an exhausted bucket returns the existing `429 rate_limited` contract with `Cache-Control: no-store` and `Retry-After` and performs no tag/reference writes.
 
@@ -725,15 +957,15 @@ Tag/request bounds are code-owned: 64-rune tag names, raw and post-fold 128-code
 
 ### Protection route classes and response contract
 
-Media uses the shared limiter from
-[Service Protection](service-protection.md#shared-limiter) with class-prefixed
+Media uses the PostgreSQL-shared protection state from
+[Service Protection](service-protection.md#shared-postgresql-protection-state) with class-prefixed
 client keys:
 
 | Class | Routes |
 |---|---|
 | `public` | `/media/public/*` reads |
 | `private` | `/media/private/*` capability-gated reads |
-| `upload` | `/media/uploads*` tus routes |
+| `upload` | `/media/uploads*` first-party chunk upload routes |
 | `api` | Management/read routes and other `/media/api/*` calls |
 | `settings_write` | Settings requests other than GET/HEAD |
 | `gc` | Management maintenance GC |
@@ -755,18 +987,19 @@ documented cache headers. Success and refusal responses never emit
 
 - `429 rate_limited` carries `Cache-Control: no-store` and a computed
   whole-second ceiling `Retry-After` with a minimum of `1`.
-- Per-subject upload session caps return `429 too_many_active_uploads`
-  (capability subjects carry a bounded integer `Retry-After`; the internal
-  service profile returns `Retry-After: 1`). Global upload-session capacity
-  returns `503 upload_capacity_exhausted` with a bounded integer `Retry-After`;
-  stream-slot refusals return `503 upload_capacity_exhausted` with the
-  documented minimum backoff `Retry-After: 1`.
+- Upload per-principal session caps and byte-bucket refusals return
+  `429 rate_limited` with bounded `Retry-After`; global upload-session capacity
+  returns `503 storage_unavailable` with bounded `Retry-After`; stream-slot
+  refusals and lock contention return `503 storage_unavailable`/`lock_busy`
+  with `Retry-After: 1`; storage quota admission returns `507 storage_full`
+  with `Retry-After: 1`.
 - Shared transform/transcode queue-full responses (`503 transform_queue_full`,
   `video_transcode_queue_full`, and `audio_transcode_queue_full`) carry
   `Retry-After: 1` as a documented minimum backoff for a bounded queue, not a
   drain-time estimate.
 - Queues whose capacity is exhausted return `503`; storage quota returns
-  `507 storage_quota_exceeded`. Permanent pipeline/unavailable and dependency
+  `507 storage_quota_exceeded` (ingest/derivative) or `507 storage_full`
+  (upload admission). Permanent pipeline/unavailable and dependency
   unavailability responses do not carry `Retry-After`.
 
 Tune against a load test representative of your deployment (recommended for
@@ -784,11 +1017,11 @@ modern image policy).
 - **No media signing secret exists.** Media holds only public JWKS material (and an optional introspection client secret). Private keys stay in auth.
 - **Trust boundary:** one deployment is one trust domain. Media namespaces/references and capability scopes are caller-chosen labels within the deployment, not isolation between mutually untrusted web apps; use separate deployments for that. See [Deployment Identity](deployment-identity.md).
 - **At-rest boundary:** private media is access-controlled, not encrypted at rest by the service. Service-owned runtime modes (`0770` dirs/`0660` files, process umask `007`) keep world bits off newly created paths; host/volume/backup encryption is the at-rest encryption boundary. See [Runtime permissions and at-rest boundary](#runtime-permissions-and-at-rest-boundary) and [backup-restore.md](backup-restore.md).
-- Paths are derived from validated ids only; derivative file names come from the fixed allowlist; there are no user-controlled path segments.
+- Durable and scratch paths are token-unique under validated SHA-256/upload ids; derivative logical names come from the fixed allowlist and are stored with claim-token segments; no user-controlled path segment reaches the filesystem.
 
 ## Cloudflare limits
 
-- Request bodies: 100 MB (Free/Pro), 200 MB (Business), up to 5 GB (Enterprise). Use tus chunks below the limit.
+- Request bodies: 100 MB (Free/Pro), 200 MB (Business), up to 5 GB (Enterprise). Use the configured chunk size (8 MiB default, 32 MiB max) below the edge limit.
 - Cacheable responses: 512 MB on Free/Pro/Business.
 - Video and disproportionate large-file delivery are restricted by Cloudflare's terms for tunnel public hostnames; use a DNS-only hostname or private network route for large media.
 
@@ -796,13 +1029,13 @@ modern image policy).
 
 Run on the operator/CI host after a coordinated cutover with no concurrent writes from another version: deploy the updated `web-deploy-env` submodule and parent app together (wrapper apps update runtime request/response shapes and guards together; mixed versions are unsupported).
 
-1. **Current-shape reset:** stop the deployment, run the guarded reset for the `media` logical database (`deploy.sh --reset-schemas media` / `k3s-deploy.sh --reset-schemas media`), and for a blob-shape change clear the durable `data/` tree (destructive: wipes references, tags, and blobs). Redeploy and re-upload media/re-establish library and background references through app flows. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh PostgreSQL schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), and `reference_tags` (cascading composite FKs and `idx_reference_tags_tag`), and the tag tables start empty. No migration/backfill/legacy detection runs.
+1. **Current-shape reset / stop-all upload cutover:** stop app/capability issuance first (wait for app replicas zero), verify media has no active upload requests/replicas, then stop media; run the guarded reset for the `media` logical database (`deploy.sh --reset-schemas media` / `k3s-deploy.sh --reset-schemas media`), clear old/current scratch (`tmp/`), and for a blob-shape change clear the durable `data/` tree (destructive: wipes references, tags, and blobs). Start current media then current app together; there is no mixed protocol/schema. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh PostgreSQL schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), `reference_tags`, `upload_sessions`/`upload_leases`/`upload_chunks`/`upload_byte_rates`/`pending_publications`, and `derivatives.published_path`/`staged_path` with live claim columns; verify the tag tables start empty, startup mount/rename/fsync/skew probes pass, and `GET /media/uploads` with `OPTIONS`/`PATCH` returns `405` with `Allow`. No migration/backfill/legacy detection or dual protocol runs.
 2. **Tags:** through the admin UI/app-server API (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding reuse (`straße`/`STRASSE` returns the same tag with `200`, stable id/name/timestamps), stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, rename conflicts still `409 tag_name_conflict`, stable error codes, and that literal punctuation such as commas, semicolons, and colons are accepted in tag create/rename. Verify reference writes use ID-only `tagIds` (`PUT /refs` absent preserves, `[]` clears, array replaces; `PUT .../tags` requires `tagIds` and rejects missing/null/non-array; invalid/cross-namespace IDs → `invalid_tag_id`; >32 distinct → `too_many_tags`); verify failed writes roll back atomically and reference routes never create tags.
 3. **Reference search/filter:** tag a `library:` reference; search by folded/NFC filename (`assets.search_name`) and tag; filter by visibility and repeated `kind`; paginate with totals; verify display `originalName` is unchanged, strict malformed/repeated-parameter errors, present-empty rules, deterministic order, namespace-wide counts, and literal `instr` behavior for `%`, `_`, and `\`.
 4. **Uploads/picker:** upload public/private backgrounds and both library tabs through app flows; verify both asset insert paths derive `search_name`, strict same-visibility browse/upload, app-owned target reference writes clear tags (`tagIds: []`), picker uploads apply optional freeform `tagIds` to the new library entry while the target reference remains untagged, tag draft clears on success and remains on error, target selection/replacement, idempotent finalize/reconciliation with exact tag IDs (including timeout readback), rollback/cleanup/orphan behavior, Public/Private tab isolation, and no cross-visibility exposure.
 5. **Liveness:** delete a tag membership, delete a tag, and delete a library reference; verify references/assets/liveness follow reference rules only, tag-only replacements leave reference/asset timestamps unchanged, other references keep assets live, and retention/GC behavior is unchanged.
 6. **Privacy and exposure:** trigger success, expected validation failure, and forced failure; verify captured/operational logs contain no tag names, search text, or query strings, no service token reaches browser responses, no new public route exists (`/media/api/*` remains hidden; only existing media routes are exposed), and new app-server upload/finalize handlers enforce admin, same-origin, and bounded inputs.
-7. **Backup/restore:** verify online backup takes a media hold, includes the current-shape PostgreSQL dump/base and `data/` only (not `tmp/`/`tmp/tus/`), reconcile reports clean after same-shape restore, and drift requires operator sign-off (same-shape disaster recovery only; no old-shape restore path). Exercise `backup-hold` expiry/multi-hold and `reconcile --report` size/hash/missing/orphan detection.
+7. **Backup/restore:** verify online backup takes a media hold, includes the current-shape PostgreSQL dump/base and `data/` only (never scratch `tmp/`), reconcile reports clean after same-shape offline restore, and drift requires operator sign-off. Verify restore is offline data-only (deployment stays down, no service start/redeploy/seed), clears restored scratch, and fails closed on any missing/drifted file. Exercise `backup-hold` expiry/multi-hold/timeout, `reconcile --report` size/hash/missing/orphan detection, and the A13a no-start contract.
 
 ## Development
 
@@ -813,7 +1046,8 @@ DATABASE_URL=postgres://media_app:<password>@localhost:5432/media?sslmode=disabl
   GOWORK=off go run ./cmd/server   # or build and run ./server
 gofmt -l .
 GOWORK=off go vet ./...
-GOWORK=off go test -race ./...
+GOWORK=off go test -race ./...          # unit tests; PostgreSQL tests skip without TEST_DATABASE_URL
+TEST_DATABASE_URL=postgres://... GOWORK=off go test -race ./...  # full store/HTTP integration
 ```
 
 The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library plus the libheif AV1 encoder plugin (`libheif-plugin-aomenc`) at runtime for AVIF output. Video and audio need `ffmpeg` and `ffprobe` on `PATH` (Debian 13 ffmpeg 7.1.6 provides the required encoders/muxers/filters); the media runtime image installs them, and the shared development base includes them so local `GOWORK=off go test -race ./...` runs the real transcode integration tests. When tools are absent, affected ingest/transforms return typed `503 *_pipeline_unavailable` errors and the corresponding worker class stays disabled.

@@ -1,8 +1,8 @@
 # Service Protection
 
 This document owns the deployment's protection architecture: layer
-responsibilities, process-state assumptions, shared limiter and capability
-verification references, container resource-cap policy, per-service matrix, and
+responsibilities, process-state assumptions, PostgreSQL-shared protection and
+capability verification references, container resource-cap policy, per-service matrix, and
 operator verification checklist.
 
 Cross-service HTTP status/header semantics are owned by
@@ -27,25 +27,31 @@ is present, its integer ceiling semantics, and the absence of non-contract quota
 headers; each service doc states which of its routes and error codes produce
 those outcomes.
 
-## Shared limiter
+## Shared PostgreSQL protection state
 
-[`services/go-authkit/ratelimit`](../services/go-authkit/ratelimit/ratelimit.go) owns the
-process-local fixed-window bucket mechanics used across services:
+There is one protection model across deployment services: each service owns
+its current-shape PostgreSQL limiter, capability-claim, lease, and quota tables
+and executes its checks transactionally against database time. Shared
+fixed-window bucket mechanics live in each service's PostgreSQL store rather
+than a shared process-local Go limiter package:
 
-- callers provide the key, limit, window, live max-entries bound, and timestamp;
-- `Result` exposes only `Allowed` and `ResetAt`, so callers cannot accidentally
-  publish limit, remaining, or reset quota values;
-- `Reset` drops a bucket when a service clears it after a successful action;
-- inputs are normalized defensively, the sweep clock starts on the first hit,
-  and all time comes from the caller;
-- inserting at capacity removes expired entries first and then evicts other
-  entries while never evicting the caller's current bucket.
+- Auth stores its rate buckets and capability state in the auth database and
+  uses PostgreSQL transactions for live settings and refusal decisions.
+- Media stores its route-class rate limits, upload leases/chunks/byte-rate
+  accounting, derivative/deletion claims, backup holds, and maintenance leader
+  state in the media database.
+- Speech stores class-prefixed per-IP buckets, per-subject synthesis rates,
+  per-JTI synthesis lease budgets, and recognition session/capability claims
+  in the speech database. `store.ChargeSynthesis` atomically checks subject
+  rate and JTI budget; `store.ClaimSession` atomically enforces global and
+  per-subject session caps and unique JTI claims.
+- Message stores its principal/global request buckets, cooldowns, and durable
+  fan-out/email job leases in the message database.
 
-Auth, media, and message use it for their rate buckets. Speech uses it for its
-edge per-IP buckets and keeps its synthesis gate domain-owned because that gate
-atomically combines subject rate, per-JTI lease budget, token expiry, and
-synthesis admission. The shared limiter owns bucket mechanics only; callers own
-key composition, policy, and live settings reads.
+Live policy settings are read in or with the same PostgreSQL transaction,
+database time is authoritative for windows, expiry, and leases, and replicas
+share the resulting decisions. Each service's store package owns its concrete
+SQL; callers own key composition, policy mapping, and response envelopes.
 
 ## Shared capability verification
 
@@ -98,25 +104,31 @@ tests do not prove container caps.
 
 ## Process state and reset behavior
 
-- One instance of each service is assumed. Fixed-window rate buckets, login
-  failure tracking, synthesis lease budgets, per-connection claims, upload
-  stream slots/pacing, and in-memory concurrency/queue gates live in process
-  memory; they reset on restart and are not shared across replicas.
-- Durable PostgreSQL state persists across restart: policy settings, auth
-  sessions/keys, media upload-session caps, derivative queues and deletion
-  outbox, and message fan-out jobs/deliveries, email jobs, and verification
-  cooldown. Protection checks against those durable caps and queues continue
-  after restart; each service's startup recovery reclaims or fails interrupted
-  in-flight work as documented.
-- No distributed limiter, shared cache, or cross-replica quota guarantee is
-  claimed. Scaling a service horizontally would require a separate design for
-  global state and shared capacity.
-- Expiry/eviction bounds each in-memory map as documented by the owning service
-  so a stream of distinct keys cannot grow process memory without limit.
+- **Shared correctness state is PostgreSQL-owned.** Policy settings, fixed-window
+  rate buckets, login failure tracking, capability claims and session caps,
+  synthesis lease budgets, media upload leases/chunks/byte-rate accounting,
+  derivative/deletion claims, backup holds, and maintenance leader leases
+  persist across restarts and coordinate replicas using PostgreSQL time.
+  Restarting a replica does not reset these limits or claims; each service's
+  startup and maintenance paths reclaim or expire interrupted work as documented.
+- **Pod-local gates are capacity controls only.** Auth's password-work gate,
+  media's transform/transcode semaphores and queues plus stream slots/read
+  pacing buffers, speech's synthesis slot/queue and recognition engine/session
+  objects, and message worker concurrency are process-local. They reset on
+  restart, do not coordinate correctness across replicas, and multiply by the
+  rendered replica count: effective cluster capacity is
+  `rendered replicas × per-pod capacity`. The service catalog classifies each
+  gate as shared or pod-local and parity checks the replica-derived capacity
+  and connection-budget formulas.
+- **No silent cross-replica guarantee for pod-local capacity.** Horizontal
+  scaling increases aggregate local capacity rather than sharing it; live
+  concurrency or queue settings are bounded per pod. Shared durable limits
+  remain authoritative regardless of replica count.
+- Expiry/eviction and batch cleanup bounds live in each service's PostgreSQL
+  store so a stream of distinct keys cannot grow durable state without limit.
 
 ## Operator verification checklist
 
-- Run the shared limiter tests from `services/go-authkit/`: `GOWORK=off go test -race ./...`.
 - Run `GOWORK=off go test -race ./...` and, where established, `GOWORK=off go vet ./...`
   in each changed service.
 - Verify each changed service's documented allowed/refused boundaries, status

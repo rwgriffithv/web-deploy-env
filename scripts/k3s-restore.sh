@@ -2,34 +2,29 @@
 #
 # scripts/k3s-restore.sh
 #
-# Same-shape disaster recovery for the K3s fleet. Restore order is fixed:
-# verify manifest/artifact checksums and release pairing -> stop workloads ->
-# quiesce registry, stage/swap its data directory atomically, resume and verify
-# required digests -> restore PostgreSQL to the manifest capture time (or the
-# explicit PITR --target-time) through PGO pgBackRest -> restore durable media
-# data/ -> restore the age-encrypted auth key archive -> run report-only media
-# reconcile and cross-service reference reconciliation (non-empty requires
-# explicit sign-off) -> start auth first, verify, then dependent services.
-#
-# A target marker is written before touching any target; a rerun with the same
-# marker drops/recreates the five target databases and replaces media/key
-# targets before restoring the same manifest. The marker is removed only on
-# success. --drill requires a separate namespace and separate target
-# hostPaths/PVCs/registry instance, and refuses to touch live paths.
+# Strict offline data-only restore for the K3s fleet (approved A13a). The
+# target deployment must already be down and an explicitly selected existing
+# backup manifest is required. Restore verifies manifest/inventory/artifacts,
+# key-era/KID decryptability, and release/digest pairing before touching
+# targets, then replaces only the selected databases, durable media data/, and
+# auth keys under the shared lifecycle lock and target marker. It never
+# starts/stops/scales/redeploys application workloads, never calls deploy or
+# seed, never checks public traffic, and leaves the deployment down. It does
+# not quiesce or restart the registry static pod; report-only reconciliation
+# is recorded in the restore report and never gates restore or starts services.
 #
 set -euo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+CATALOG="${SUBMODULE_DIR}/deploy/service-catalog.json"
+ORIGINAL_DIR="$PWD"
 
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/logging.sh"
 # shellcheck source=lib/project-root.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/project-root.sh"
-# shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/env.sh"
 # shellcheck source=lib/host-guard.sh
@@ -44,16 +39,28 @@ source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-ops.sh"
-# shellcheck source=lib/k3s-registry.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-registry.sh"
 # shellcheck source=lib/backup-config.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/backup-config.sh"
+# shellcheck source=lib/catalog.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/catalog.sh"
+# shellcheck source=lib/state.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/state.sh"
+# shellcheck source=lib/lifecycle-lock.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/lifecycle-lock.sh"
+# shellcheck source=lib/backup-state.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/backup-state.sh"
+# shellcheck source=lib/services.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/services.sh"
 
 usage() {
     cat <<'USAGE'
-Usage: k3s-restore.sh [manifest-or-backup-id] [options]
+Usage: k3s-restore.sh <manifest-or-backup-id> [options]
 
 Options:
   --values FILE            Fleet values file (required for --drill)
@@ -63,14 +70,16 @@ Options:
   --age-identity-secret S  Namespace Secret holding age identity.txt (default
                            AGE_IDENTITY_SECRET or age-restore-identity)
   --yes                    Non-interactive confirmation of target overwrite
-  --accept-drift           Accept reconciliation drift / PITR target > capture
+  --accept-drift           Record operator acknowledgement for PITR target >
+                           manifest capture; reconcile itself is report-only
   --drill                  Isolated restore drill into a separate namespace and
                            separate PVCs/hostPaths/registry instance
   -h, --help               Show this help
 
-Manifest/artifact files must be available locally and on the fleet backup
-export. Helper Jobs read the backup export through the backup PVC; the operator
-host does not need node filesystem/NFS mounts.
+Restore is strictly offline data-only replacement: the target deployment must
+already be down and an explicit existing manifest/backup ID is required.
+Application workloads are never started, stopped, scaled, or redeployed, and
+the deployment remains down after restore.
 USAGE
 }
 
@@ -117,6 +126,9 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+[[ -n "$BACKUP_ARG" ]] ||
+    fail "k3s-restore.sh requires an explicitly selected backup manifest path or backup ID; implicit newest selection is not supported."
+
 LIVE_NS_ENV=""
 if [[ -f "${SUBMODULE_DIR}/../.env" ]]; then
     LIVE_NS_ENV="$(sed -nE 's/^[[:space:]]*K3S_NAMESPACE[[:space:]]*=[[:space:]]*//p' "${SUBMODULE_DIR}/../.env" | tail -n1 | tr -d '\r' | sed -E 's/^["'"'"']|["'"'"']$//g')"
@@ -132,10 +144,45 @@ require_host "K3s restore"
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required."
 command -v date >/dev/null 2>&1 || fail "date is required."
 
-BACKUP_REL_ROOT="${K3S_BACKUP_REL_ROOT:-backups}"
-BACKUP_DIR="${BACKUP_DIR:-${PROJECT_DIR}/backups}"
-mkdir -p "${STATE_DIR}/k3s/jobs"
-chmod 700 "${STATE_DIR}/k3s" "${STATE_DIR}/k3s/jobs"
+RESTORE_REPORT_FINALIZED=false
+RESTORE_ERROR=""
+REPORT_PATH=""
+STARTED_AT=""
+MARKER=""
+BACKUP_ID=""
+WRITING_RELEASE=""
+TARGET_TIME=""
+RELEASE_DIGEST_LINES=()
+MANIFEST_SERVICES=()
+SELECTED_SERVICES_NEWLINE=""
+key_entry_path=""
+key_artifact_rel=""
+MEDIA_RECONCILE="skipped"
+REFS_RECONCILE="skipped"
+
+write_report() {
+    local status="$1" failed_at="${2:-}" error="${3:-}"
+    [[ -n "$REPORT_PATH" ]] || return 0
+    state_write_restore_report "$REPORT_PATH" "$NAMESPACE" "k3s" \
+        "$BACKUP_ID" "${MANIFEST_SERVICES[*]}" "$status" "$STARTED_AT" \
+        "$failed_at" "$error" "$MEDIA_RECONCILE" "$REFS_RECONCILE" \
+        "${key_artifact_rel:-}" "$WRITING_RELEASE" "$ACCEPT_DRIFT" "$(state_utc_now)"
+}
+
+restore_fail() {
+    RESTORE_ERROR="$1"
+    fail "$1"
+}
+
+cleanup_restore() {
+    if [[ -n "$REPORT_PATH" && "$RESTORE_REPORT_FINALIZED" != "true" ]]; then
+        local message="${RESTORE_ERROR:-restore failed or interrupted; target marker retained for rerun}"
+        write_report "failed" "$(state_utc_now)" "$message" >/dev/null 2>&1 || true
+    fi
+    lifecycle_lock_release
+    popd >/dev/null 2>&1 || true
+}
+trap cleanup_restore EXIT
 
 # ---------------------------------------------------------------------------
 # Drill isolation guard: never touch the live namespace/paths/registry.
@@ -145,7 +192,6 @@ if [[ "$DRILL" == true ]]; then
     [[ -n "$NAMESPACE_ARG" ]] || fail "--drill requires an explicit --namespace distinct from the live namespace."
     default_values="${SUBMODULE_DIR}/deploy/k3s/values/starter-values.yaml"
     live_ns="${LIVE_NS_ENV}"
-    # Read the live namespace from the default live values/env when possible.
     live_values="${K3S_LIVE_VALUES_FILE:-$default_values}"
     [[ "$VALUES_FILE" != "$live_values" ]] ||
         fail "--drill refuses to use the live values file (${live_values}); provide a distinct drill values file."
@@ -182,8 +228,9 @@ if [[ "$DRILL" == true ]]; then
         fail "--drill requires a separate drill registry selector K3S_REGISTRY_POD_SELECTOR (not the live registry pod)."
     [[ -n "${K3S_REGISTRY_PORT:-}" && "${K3S_REGISTRY_PORT}" != "5000" ]] ||
         fail "--drill requires a separate drill registry port K3S_REGISTRY_PORT (not live port 5000)."
-    [[ "$AGE_IDENTITY_SECRET" != "age-restore-identity" || -n "${K3S_DRILL_AGE_IDENTITY_SECRET:-}" ]] ||
+    if [[ "$AGE_IDENTITY_SECRET" == "age-restore-identity" && -z "${K3S_DRILL_AGE_IDENTITY_SECRET:-}" ]]; then
         warn "Drill uses age identity Secret '${AGE_IDENTITY_SECRET}' in the drill namespace."
+    fi
     warn "Drill mode: target namespace ${NAMESPACE}, values ${VALUES_FILE}; live namespace/data/registry are refused."
 fi
 
@@ -196,37 +243,33 @@ fi
     fail "registry/auth-key host and paths are required in ${VALUES_FILE}."
 command -v "$KUBECTL_BIN" >/dev/null 2>&1 || fail "kubectl not found (${KUBECTL_BIN})."
 
+BACKUP_REL_ROOT="${K3S_BACKUP_REL_ROOT:-backups}"
+BACKUP_DIR="${BACKUP_DIR:-${PROJECT_DIR}/backups}"
+mkdir -p "${STATE_DIR}/k3s/jobs"
+chmod 700 "${STATE_DIR}/k3s" "${STATE_DIR}/k3s/jobs"
+
+if ! lifecycle_lock_acquire "$STATE_DIR" "$NAMESPACE"; then
+    fail "Another lifecycle operation is running for namespace '${NAMESPACE}' (lock: $(lifecycle_lock_path "$STATE_DIR" "$NAMESPACE"))."
+fi
+
 "$KUBECTL_BIN" -n "$NAMESPACE" get namespace "$NAMESPACE" >/dev/null 2>&1 ||
     fail "Target namespace ${NAMESPACE} does not exist. For a drill, provision the isolated namespace/rollout first."
 
+# Validate current deployment selection against catalog.
+mapfile -t CURRENT_SELECTION < <(k3s_composition_services "$VALUES_FILE")
+(( ${#CURRENT_SELECTION[@]} > 0 )) || fail "composition.services is empty in ${VALUES_FILE}."
+catalog_validate_selection "$CATALOG" "${CURRENT_SELECTION[@]}" ||
+    fail "composition.services in ${VALUES_FILE} is invalid."
+mapfile -t DEPLOYMENT_DB_SERVICES < <(backup_db_services "$CATALOG" app "${CURRENT_SELECTION[@]}") ||
+    fail "Unable to derive deployment database services from catalog."
+
 # ---------------------------------------------------------------------------
-# Resolve and validate manifest + artifact catalog.
+# Resolve and strictly validate the explicitly selected manifest.
 # ---------------------------------------------------------------------------
-if [[ -z "$BACKUP_ARG" ]]; then
-    shopt -s nullglob
-    candidates=("${BACKUP_DIR}"/manifests/full_*.json)
-    shopt -u nullglob
-    (( ${#candidates[@]} > 0 )) || fail "No current-shape K3s manifests found in ${BACKUP_DIR}/manifests."
-    if [[ -n "$TARGET_TIME_ARG" ]]; then
-        want_epoch="$(date -u -d "$TARGET_TIME_ARG" +%s 2>/dev/null || true)"
-        [[ "$want_epoch" =~ ^[0-9]+$ ]] || fail "Invalid --target-time '${TARGET_TIME_ARG}'."
-        BACKUP_FILE=""
-        best_epoch=-1
-        for candidate in "${candidates[@]}"; do
-            ct="$(sed -nE 's/.*"captureTime"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$candidate" | head -n1)"
-            ce="$(date -u -d "$ct" +%s 2>/dev/null || true)"
-            [[ "$ce" =~ ^[0-9]+$ ]] || continue
-            if (( ce <= want_epoch && ce > best_epoch )); then
-                best_epoch="$ce"
-                BACKUP_FILE="$candidate"
-            fi
-        done
-        [[ -n "$BACKUP_FILE" ]] || fail "No manifest has captureTime <= ${TARGET_TIME_ARG}."
-    else
-        BACKUP_FILE="$(printf '%s\n' "${candidates[@]}" | LC_ALL=C sort | tail -n1)"
-    fi
-elif [[ "$BACKUP_ARG" != /* && "$BACKUP_ARG" != */* && -f "${BACKUP_DIR}/manifests/${BACKUP_ARG}.json" ]]; then
+if [[ "$BACKUP_ARG" != /* && "$BACKUP_ARG" != */* && -f "${BACKUP_DIR}/manifests/${BACKUP_ARG}.json" ]]; then
     BACKUP_FILE="${BACKUP_DIR}/manifests/${BACKUP_ARG}.json"
+elif [[ "$BACKUP_ARG" != /* && -f "${ORIGINAL_DIR}/${BACKUP_ARG}" ]]; then
+    BACKUP_FILE="$(realpath -- "${ORIGINAL_DIR}/${BACKUP_ARG}")"
 elif [[ -f "$BACKUP_ARG" ]]; then
     BACKUP_FILE="$(realpath -- "$BACKUP_ARG")"
 else
@@ -234,23 +277,33 @@ else
 fi
 [[ -f "$BACKUP_FILE" ]] || fail "Backup manifest not found: ${BACKUP_FILE}"
 
-manifest_field() {
-    local field="$1"
-    sed -nE "s/.*\"${field}\"[[:space:]]*:[[:space:]]*\"?([^\",}]+)\"?.*/\1/p" "$BACKUP_FILE" | head -n1
-}
+backup_validate_manifest "$BACKUP_FILE" "$CATALOG" "k3s" ||
+    restore_fail "Restore refused: manifest validation failed."
 
-manifest_image_digests() {
-    sed -n '/"imageDigests"[[:space:]]*:[[:space:]]*{/,/}/p' "$BACKUP_FILE" |
-        grep -oE '"[A-Za-z0-9_-]+"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]{64}"' |
-        sed -E 's/^"([^"]+)"[[:space:]]*:[[:space:]]*"(sha256:[0-9a-f]{64})"$/\1 \2/'
-}
-BACKUP_ID="$(manifest_field backupId)"
-CAPTURE_TIME="$(manifest_field captureTime)"
-WRITING_RELEASE="$(manifest_field writingRelease)"
-[[ -n "$BACKUP_ID" && "$BACKUP_ID" == full_* ]] ||
-    fail "File '${BACKUP_FILE}' is not a current-shape K3s backup manifest (old archives are unsupported)."
-[[ -n "$CAPTURE_TIME" ]] || fail "Manifest is missing captureTime."
-[[ -n "$WRITING_RELEASE" ]] || fail "Manifest is missing writingRelease release/digest pairing."
+BACKUP_ID="$(state_json_get "$BACKUP_FILE" backupId)"
+CAPTURE_TIME="$(state_json_get "$BACKUP_FILE" captureTime)"
+WRITING_RELEASE="$(state_json_get "$BACKUP_FILE" writingRelease)"
+mapfile -t MANIFEST_SERVICES < <(state_json_get "$BACKUP_FILE" serviceInventory)
+SELECTED_SERVICES_NEWLINE="$(printf '%s\n' "${MANIFEST_SERVICES[@]}")"
+if [[ "$(printf '%s\n' "${MANIFEST_SERVICES[@]}")" != "$(printf '%s\n' "${DEPLOYMENT_DB_SERVICES[@]}")" ]]; then
+    restore_fail "Manifest serviceInventory (${MANIFEST_SERVICES[*]}) does not match the current deployment selection (${DEPLOYMENT_DB_SERVICES[*]}); different-selection restore is refused."
+fi
+mapfile -t RELEASE_DIGEST_LINES < <(state_helper manifest-digests "$BACKUP_FILE")
+(( ${#RELEASE_DIGEST_LINES[@]} > 0 )) || restore_fail "Manifest has no imageDigests entries for the recorded release pair."
+
+# Refuse running or multi-replica application targets before touching anything.
+running_workloads="$("$KUBECTL_BIN" -n "$NAMESPACE" get pods \
+    -l 'app.kubernetes.io/name in (app,caddy,tunnel,auth,media,message,speech)' \
+    --field-selector=status.phase=Running -o name 2>/dev/null || true)"
+if [[ -n "$running_workloads" ]]; then
+    restore_fail "Target namespace ${NAMESPACE} has running application workloads (${running_workloads//$'\n'/, }); stop the deployment before restoring."
+fi
+active_deployments="$("$KUBECTL_BIN" -n "$NAMESPACE" get deployments \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.replicas}{"\n"}{end}' 2>/dev/null |
+    awk '$1 ~ /^(app|caddy|tunnel|auth|media|message|speech)$/ && ($2 + 0) > 0 { print $1 "=" $2 }' || true)"
+if [[ -n "$active_deployments" ]]; then
+    restore_fail "Target namespace ${NAMESPACE} has running/multi-replica application deployments (${active_deployments//$'\n'/, }); deployment must already be down and multi-replica restore is refused."
+fi
 
 MANIFEST_DIR="$(dirname -- "$BACKUP_FILE")"
 if [[ "$MANIFEST_DIR" == */manifests ]]; then
@@ -261,262 +314,222 @@ fi
 if [[ -f "${BACKUP_FILE}.sha256" ]]; then
     expected="$(head -n1 "${BACKUP_FILE}.sha256" | cut -d' ' -f1)"
     actual="$(sha256sum "$BACKUP_FILE" | cut -d' ' -f1)"
-    [[ -n "$expected" && "$expected" == "$actual" ]] || fail "Manifest checksum verification failed."
+    [[ -n "$expected" && "$expected" == "$actual" ]] || restore_fail "Manifest checksum verification failed."
 fi
 
 # Target time selection and PITR guard.
 TARGET_TIME="${TARGET_TIME_ARG:-$CAPTURE_TIME}"
-[[ -n "$TARGET_TIME" ]] || fail "Target time is empty."
+[[ -n "$TARGET_TIME" ]] || restore_fail "Target time is empty."
 target_epoch="$(date -u -d "$TARGET_TIME" +%s 2>/dev/null || true)"
 capture_epoch="$(date -u -d "$CAPTURE_TIME" +%s 2>/dev/null || true)"
 [[ "$target_epoch" =~ ^[0-9]+$ && "$capture_epoch" =~ ^[0-9]+$ ]] ||
-    fail "Invalid restore target time '${TARGET_TIME}' (ISO-8601 expected)."
+    restore_fail "Invalid restore target time '${TARGET_TIME}' (ISO-8601 expected)."
 if (( target_epoch < capture_epoch )); then
-    fail "PITR target ${TARGET_TIME} is before manifest capture ${CAPTURE_TIME}; choose a manifest with captureTime <= target (omit the manifest argument to select automatically)."
+    restore_fail "PITR target ${TARGET_TIME} is before manifest capture ${CAPTURE_TIME}; choose a manifest with captureTime <= target."
 fi
 if (( target_epoch > capture_epoch )) && [[ "$ACCEPT_DRIFT" != true ]]; then
-    fail "PITR target ${TARGET_TIME} is after the media/registry/key capture ${CAPTURE_TIME}; rerun with --accept-drift after operator sign-off (missing media/registry for T > C)."
+    restore_fail "PITR target ${TARGET_TIME} is after the media/registry/key capture ${CAPTURE_TIME}; rerun with --accept-drift after operator sign-off (missing media/registry for T > C)."
 fi
 
-# The current Helm/state release digest pairing must match the manifest or
-# workloads would boot images not present in the restored registry.
-mapfile -t RELEASE_DIGEST_LINES < <(manifest_image_digests)
-RELEASE_DIGEST_COUNT="${#RELEASE_DIGEST_LINES[@]}"
-(( RELEASE_DIGEST_COUNT > 0 )) || fail "Manifest has no imageDigests entries for the recorded release pair."
+# Release/digest pairing: the current recorded release digests must match the
+# manifest before any target is touched.
 for line in "${RELEASE_DIGEST_LINES[@]}"; do
     svc="${line%% *}"
     want="${line#* }"
     have="$(k3s_ops_image_digest "$svc" 2>/dev/null || true)"
-    [[ -n "$have" ]] || fail "No recorded current image digest for ${svc}; run k3s-deploy.sh with the manifest's release digests before restoring."
+    [[ -n "$have" ]] || restore_fail "No recorded current image digest for ${svc}; run k3s-deploy.sh with the manifest's release digests before restoring."
     [[ "$have" == "$want" ]] ||
-        fail "Current recorded ${svc} digest ${have} does not match manifest release digest ${want}; redeploy/roll back Helm to the recorded release before restore."
+        restore_fail "Current recorded ${svc} digest ${have} does not match manifest release digest ${want}; redeploy/roll back Helm to the recorded release before restore."
 done
+log "Verified release pairing: ${WRITING_RELEASE} (${#RELEASE_DIGEST_LINES[@]} digests)."
 
-# Deterministic key catalog selection: choose the newest key-operation/full
-# key archive with captureTime <= target, not merely the manifest's original
-# archive, because rotations may occur after the base backup.
-catalog_entries=("${MANIFEST_ROOT}/catalog/entries"/*.json)
-[[ ${#catalog_entries[@]} -gt 0 ]] || fail "No key catalog entries found under ${MANIFEST_ROOT}/catalog/entries."
-KEY_ENTRY_PATH=""
-best_key_epoch=-1
-for entry in "${catalog_entries[@]}"; do
-    [[ -f "$entry" ]] || continue
-    etype="$(sed -nE 's/.*"entryType"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$entry" | head -n1)"
-    case "$etype" in key-archive|key-operation) ;; *) continue ;; esac
-    ct="$(sed -nE 's/.*"captureTime"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$entry" | head -n1)"
-    ce="$(date -u -d "$ct" +%s 2>/dev/null || true)"
-    [[ "$ce" =~ ^[0-9]+$ ]] || continue
-    if (( ce <= target_epoch && ce > best_key_epoch )); then
-        best_key_epoch="$ce"
-        KEY_ENTRY_PATH="$entry"
-    fi
-done
-[[ -n "$KEY_ENTRY_PATH" ]] || fail "No key archive catalog entry with captureTime <= target ${TARGET_TIME}."
-key_artifact_rel="$(sed -nE 's/.*"path":"([^"]+)".*/\1/p' "$KEY_ENTRY_PATH" | head -n1)"
-key_artifact_sha="$(sed -nE 's/.*"sha256":"([0-9a-f]{64})".*/\1/p' "$KEY_ENTRY_PATH" | head -n1)"
-key_artifact_size="$(sed -nE 's/.*"size":([0-9]+).*/\1/p' "$KEY_ENTRY_PATH" | head -n1)"
-[[ -n "$key_artifact_rel" && -n "$key_artifact_sha" && -n "$key_artifact_size" ]] ||
-    fail "Key catalog entry is missing artifact path/checksum/size."
-[[ "$key_artifact_rel" == artifacts/*/keys/* || "$key_artifact_rel" == artifacts/keys/* ]] ||
-    fail "Key archive path '${key_artifact_rel}' is not a key archive artifact."
-# Validate expected KIDs referenced by the selected catalog entry.
-mapfile -t EXPECTED_KIDS < <(sed -nE 's/.*"kids"[[:space:]]*:[[:space:]]*\[([^]]*)\].*/\1/p' "$KEY_ENTRY_PATH" | tr ',' '\n' | tr -d '" ' | sed '/^$/d')
-(( ${#EXPECTED_KIDS[@]} > 0 )) || fail "Selected key catalog entry has no KIDs."
-for kid in "${EXPECTED_KIDS[@]}"; do
-    [[ "$kid" =~ ^[A-Za-z0-9_-]+$ ]] || fail "Key catalog entry contains an invalid KID: ${kid}"
-done
+# Deterministic key archive selection and KID validation before touching data.
+EXPECTED_KIDS=()
+if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
+    shopt -s nullglob
+    catalog_entries=("${MANIFEST_ROOT}/catalog/entries"/*.json)
+    shopt -u nullglob
+    (( ${#catalog_entries[@]} > 0 )) || restore_fail "No key catalog entries found under ${MANIFEST_ROOT}/catalog/entries."
+    best_key_epoch=-1
+    for entry in "${catalog_entries[@]}"; do
+        [[ -f "$entry" ]] || continue
+        etype="$(state_json_get "$entry" entryType 2>/dev/null || true)"
+        case "$etype" in key-archive|key-operation) ;; *) continue ;; esac
+        ct="$(state_json_get "$entry" captureTime 2>/dev/null || true)"
+        ce="$(date -u -d "$ct" +%s 2>/dev/null || true)"
+        [[ "$ce" =~ ^[0-9]+$ ]] || continue
+        if (( ce <= target_epoch && ce > best_key_epoch )); then
+            best_key_epoch="$ce"
+            key_entry_path="$entry"
+        fi
+    done
+    [[ -n "$key_entry_path" ]] || restore_fail "No key archive catalog entry with captureTime <= target ${TARGET_TIME}."
+    key_artifact_info="$(state_helper artifact-info "$key_entry_path")" ||
+        restore_fail "Key catalog entry is missing artifact path/checksum/size."
+    IFS='|' read -r key_artifact_rel key_artifact_sha key_artifact_size <<<"$key_artifact_info"
+    [[ -n "$key_artifact_rel" && "$key_artifact_rel" != /* && "$key_artifact_rel" != *..* ]] ||
+        restore_fail "Key archive path '${key_artifact_rel}' is unsafe."
+    [[ "$key_artifact_sha" =~ ^[0-9a-f]{64}$ && "$key_artifact_size" =~ ^[0-9]+$ ]] ||
+        restore_fail "Key catalog entry artifact checksum/size is malformed."
+    mapfile -t EXPECTED_KIDS < <(state_json_get "$key_entry_path" kids)
+    (( ${#EXPECTED_KIDS[@]} > 0 )) || restore_fail "Selected key catalog entry has no KIDs."
+    for kid in "${EXPECTED_KIDS[@]}"; do
+        [[ "$kid" =~ ^[A-Za-z0-9_-]+$ ]] || restore_fail "Key catalog entry contains an invalid KID: ${kid}"
+    done
+fi
 
-# Parse manifest artifacts (relative to /backup/<backup root>/artifacts/<backupId>/).
-artifact_lines="$(grep -oE '\{"path":"[^"]+","sha256":"[0-9a-f]{64}","size":[0-9]+\}' "$BACKUP_FILE" || true)"
-[[ -n "$artifact_lines" ]] || fail "Manifest contains no verifiable artifact entries."
+# Parse manifest artifacts and enforce selected-service artifact contract.
+mapfile -t ART_LINES < <(state_helper manifest-artifacts "$BACKUP_FILE")
+(( ${#ART_LINES[@]} > 0 )) || restore_fail "Manifest contains no verifiable artifact entries."
 declare -a ART_RELS=()
 declare -a ART_SHAS=()
 declare -a ART_SIZES=()
-while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    rel="$(sed -nE 's/.*"path":"([^"]+)".*/\1/p' <<<"$line")"
-    sha="$(sed -nE 's/.*"sha256":"([0-9a-f]{64})".*/\1/p' <<<"$line")"
-    size="$(sed -nE 's/.*"size":([0-9]+).*/\1/p' <<<"$line")"
-    [[ -n "$rel" && -n "$sha" && -n "$size" ]] || fail "Malformed artifact entry in manifest: ${line}"
+for line in "${ART_LINES[@]}"; do
+    IFS='|' read -r rel sha size <<<"$line"
+    [[ -n "$rel" && "$sha" =~ ^[0-9a-f]{64}$ && "$size" =~ ^[0-9]+$ ]] ||
+        restore_fail "Malformed artifact entry in manifest: ${line}"
     ART_RELS+=("$rel")
     ART_SHAS+=("$sha")
     ART_SIZES+=("$size")
-done <<<"$artifact_lines"
-found_media=false
-found_registry=false
-for rel in "${ART_RELS[@]}"; do
-    [[ "$rel" == media/data.tar.gz ]] && found_media=true
-    [[ "$rel" == registry/data.tar.gz ]] && found_registry=true
 done
-[[ "$found_media" == true && "$found_registry" == true ]] ||
-    fail "Manifest is incomplete: media/data.tar.gz and registry/data.tar.gz are required for fleet restore."
-
-# Exact deployment/service inventory check.
-for req in auth media message speech app; do
-    grep -q "\"${req}\"" "$BACKUP_FILE" || fail "Manifest is missing service ${req} in its inventory."
-done
-
-log "Manifest ${BACKUP_ID} capture=${CAPTURE_TIME} target=${TARGET_TIME} release=${WRITING_RELEASE} (${RELEASE_DIGEST_COUNT} digests)."
+log "Manifest ${BACKUP_ID} capture=${CAPTURE_TIME} target=${TARGET_TIME} release=${WRITING_RELEASE} (${#RELEASE_DIGEST_LINES[@]} digests, ${#MANIFEST_SERVICES[@]} db services)."
 
 # ---------------------------------------------------------------------------
-# Artifact preflight in a pinned helper Job before touching targets.
+# Artifact preflight in pinned helper Jobs before touching targets.
 # ---------------------------------------------------------------------------
 HELPER_NODE="${K3S_HELPER_NODE:-$BACKUP_TIMER_HOST}"
 [[ -n "$HELPER_NODE" ]] || HELPER_NODE="$(k3s_host_with_role "$VALUES_FILE" k3s-control-plane | head -n1)"
-[[ -n "$HELPER_NODE" ]] || fail "Could not resolve a cluster node for restore helper Jobs."
+[[ -n "$HELPER_NODE" ]] || restore_fail "Could not resolve a cluster node for restore helper Jobs."
 BACKUP_HELPER_NODE="$HELPER_NODE"
 MEDIA_HELPER_NODE="$(k3s_host_with_role "$VALUES_FILE" nfs-media-export || true)"
 [[ -n "$MEDIA_HELPER_NODE" ]] || MEDIA_HELPER_NODE="$HELPER_NODE"
 
 verify_helpers_available() {
-    k3s_ops_image_ref opsTools >/dev/null || fail "Resolve/build the ops-tools image digest before restoring (k3s-deploy.sh)."
-    k3s_ops_image_ref media >/dev/null || fail "Resolve/build the media image digest before restoring (k3s-deploy.sh)."
-    k3s_ops_image_ref auth >/dev/null || fail "Resolve/build the auth image digest before restoring (k3s-deploy.sh)."
-    "$KUBECTL_BIN" -n "$NAMESPACE" get secret "$AGE_IDENTITY_SECRET" >/dev/null 2>&1 ||
-        fail "age identity Secret '${AGE_IDENTITY_SECRET}' is missing in namespace ${NAMESPACE}. Create it out of band from the offline age identity before restoring keys."
-    "$KUBECTL_BIN" -n "$NAMESPACE" get secret "$AGE_IDENTITY_SECRET" -o jsonpath='{.data.identity\.txt}' 2>/dev/null | grep -q . ||
-        fail "age identity Secret '${AGE_IDENTITY_SECRET}' must contain key 'identity.txt'."
+    k3s_ops_image_ref opsTools >/dev/null || restore_fail "Resolve/build the ops-tools image digest before restoring (k3s-deploy.sh)."
+    if service_in_list media "$SELECTED_SERVICES_NEWLINE"; then
+        k3s_ops_image_ref media >/dev/null || restore_fail "Resolve/build the media image digest before restoring (k3s-deploy.sh)."
+    fi
+    if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
+        k3s_ops_image_ref auth >/dev/null || restore_fail "Resolve/build the auth image digest before restoring (k3s-deploy.sh)."
+        "$KUBECTL_BIN" -n "$NAMESPACE" get secret "$AGE_IDENTITY_SECRET" >/dev/null 2>&1 ||
+            restore_fail "age identity Secret '${AGE_IDENTITY_SECRET}' is missing in namespace ${NAMESPACE}. Create it out of band from the offline age identity before restoring keys."
+        "$KUBECTL_BIN" -n "$NAMESPACE" get secret "$AGE_IDENTITY_SECRET" -o jsonpath='{.data.identity\.txt}' 2>/dev/null | grep -q . ||
+            restore_fail "age identity Secret '${AGE_IDENTITY_SECRET}' must contain key 'identity.txt'."
+    fi
 }
 verify_helpers_available
 
 preflight_command="set -eu"
 add_artifact_check() {
     local abs_path="$1" sha="$2" size="$3"
+    # shellcheck disable=SC2016 # command is expanded inside the helper Job
     preflight_command+="; test -f '${abs_path}'; test \$(stat -c '%s' '${abs_path}') = '${size}'; test \$(sha256sum '${abs_path}' | cut -d' ' -f1) = '${sha}'"
 }
 for i in "${!ART_RELS[@]}"; do
     add_artifact_check "/backup/${BACKUP_REL_ROOT}/artifacts/${BACKUP_ID}/${ART_RELS[$i]}" "${ART_SHAS[$i]}" "${ART_SIZES[$i]}"
 done
-add_artifact_check "/backup/${BACKUP_REL_ROOT}/${key_artifact_rel}" "$key_artifact_sha" "$key_artifact_size"
+if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
+    add_artifact_check "/backup/${BACKUP_REL_ROOT}/${key_artifact_rel}" "$key_artifact_sha" "$key_artifact_size"
+fi
 preflight_command+="; echo ARTIFACTS_VERIFIED=1"
 
 log "Verifying manifest artifacts on the backup export..."
 pre_job="$(k3s_ops_job_name "restore-verify")"
 pre_manifest="${STATE_DIR}/k3s/jobs/${pre_job}.yaml"
-mkdir -p "${STATE_DIR}/k3s/jobs"
 # shellcheck disable=SC2153
 k3s_ops_render_helper_common "restore-helper-job.yaml.tmpl" "$pre_manifest" "$pre_job" "$BACKUP_HELPER_NODE" "$preflight_command" \
     "RUN_AS_UID=${BACKUP_UID}" "RUN_AS_GID=${BACKUP_GID}" >/dev/null ||
-    fail "Could not render the artifact verification helper Job."
+    restore_fail "Could not render the artifact verification helper Job."
 k3s_ops_run_job_manifest "$pre_job" "$pre_manifest" 900 ||
-    fail "Artifact verification failed; incomplete/tampered backup set rejected before touching targets."
+    restore_fail "Artifact verification failed; incomplete/tampered backup set rejected before touching targets."
 grep -Fq 'ARTIFACTS_VERIFIED=1' "${STATE_DIR}/k3s/jobs/${pre_job}.log" ||
-    fail "Artifact verification helper did not report success."
+    restore_fail "Artifact verification helper did not report success."
 log "All manifest and key archive artifacts verified."
 
-# ---------------------------------------------------------------------------
-# Target marker + workload stop/replica preservation.
-# ---------------------------------------------------------------------------
-MARKER="${STATE_DIR}/restore-target-${NAMESPACE}.json"
-REPLICAS_FILE="${STATE_DIR}/restore-replicas-${NAMESPACE}.env"
-if [[ -f "$MARKER" ]]; then
-    marker_id="$(sed -nE 's/.*"backupId"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$MARKER" | head -n1)"
-    marker_ns="$(sed -nE 's/.*"namespace"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$MARKER" | head -n1)"
-    [[ "$marker_id" == "$BACKUP_ID" && "$marker_ns" == "$NAMESPACE" ]] ||
-        fail "A restore marker for ${marker_id} in ${marker_ns:-?} exists; finish that restore before restoring ${BACKUP_ID} in ${NAMESPACE}."
-    log "Resuming interrupted restore of ${BACKUP_ID} in ${NAMESPACE} from target marker."
+# Key archive decryptability/KID preflight before touching targets.
+if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
+    expected_kids_csv="${EXPECTED_KIDS[*]}"
+    key_verify_job="$(k3s_ops_job_name "restore-key-verify")"
+    key_verify_manifest="${STATE_DIR}/k3s/jobs/${key_verify_job}.yaml"
+    key_verify_command="$(cat <<'KEYVERIFY'
+set -eu
+umask 077
+rm -rf /work/keys
+mkdir -p /work/keys
+archive='@@BACKUP_ROOT@@'
+test -f "$archive"
+test ! -L "$archive"
+age -d -i /age-identity/identity.txt "$archive" | tar -C /work/keys -xzf -
+test -f /work/keys/keys.json
+test ! -L /work/keys/keys.json
+test ! -e /work/keys/pending-operation.json
+test -z "$(find /work/keys -mindepth 1 -maxdepth 1 -type d -print -quit)"
+test -z "$(find /work/keys -mindepth 1 -maxdepth 1 -name '.*' -print -quit)"
+grep -q '"version"[[:space:]]*:[[:space:]]*1' /work/keys/keys.json
+kids="$(grep -oE '"kid"[[:space:]]*:[[:space:]]*"[^"]+"' /work/keys/keys.json | sed -E 's/.*"([^"]+)"$/\1/' | LC_ALL=C sort -u)"
+test -n "$kids"
+for kid in $kids; do
+    case "$kid" in ''|*[!A-Za-z0-9_-]*) echo "invalid-kid-$kid" >&2; exit 1;; esac
+    test -f "/work/keys/$kid.pem"
+    test ! -L "/work/keys/$kid.pem"
+done
+for expect in @@EXPECTED_KIDS@@; do
+    grep -q "\"$expect\"" /work/keys/keys.json || { echo "missing-expected-kid-$expect" >&2; exit 1; }
+done
+active="$(grep -oE '"activeKid"[[:space:]]*:[[:space:]]*"[^"]+"' /work/keys/keys.json | sed -E 's/.*"([^"]+)"$/\1/' | head -n1)"
+test -n "$active"
+case "$active" in *[!A-Za-z0-9_-]*) echo "invalid-active-kid" >&2; exit 1;; esac
+echo KEY_ARCHIVE_VERIFIED=1
+KEYVERIFY
+)"
+    key_verify_command="${key_verify_command//@@BACKUP_ROOT@@//backup/${BACKUP_REL_ROOT}/${key_artifact_rel}}"
+    key_verify_command="${key_verify_command//@@EXPECTED_KIDS@@/${expected_kids_csv}}"
+    k3s_ops_render_helper_common "key-restore-job.yaml.tmpl" "$key_verify_manifest" "$key_verify_job" "$AUTH_KEY_HOST" "$key_verify_command" \
+        "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
+        "KEY_DIR_TYPE=Directory" \
+        "AGE_IDENTITY_SECRET=${AGE_IDENTITY_SECRET}" >/dev/null ||
+        restore_fail "Could not render the key archive verification helper Job."
+    k3s_ops_verify_helper_job_manifest "$key_verify_manifest" "$AUTH_KEY_HOST" \
+        "path: \"${HOST_AUTH_KEY_DIR}\"" >/dev/null ||
+        restore_fail "Key archive verification helper Job failed path verification."
+    k3s_ops_run_job_manifest "$key_verify_job" "$key_verify_manifest" 900 ||
+        restore_fail "Auth key archive is not decryptable or its KID era does not satisfy the capture; restore aborted before touching targets."
+    grep -Fq 'KEY_ARCHIVE_VERIFIED=1' "${STATE_DIR}/k3s/jobs/${key_verify_job}.log" ||
+        restore_fail "Key archive verification helper did not report success."
+    log "Auth key archive decrypted and KID era verified before target writes."
 fi
+
 if [[ "$ASSUME_YES" != true ]]; then
-    printf 'Restore %s (capture %s, target %s) into namespace %s?\n' \
+    printf 'Restore %s (capture %s, target %s) offline into namespace %s?\n' \
         "$BACKUP_ID" "$CAPTURE_TIME" "$TARGET_TIME" "$NAMESPACE"
-    printf 'Targets: registry data %s, PostgreSQL cluster, media export %s, auth keys %s\n' \
-        "$REGISTRY_DATA_DIR" "$MEDIA_EXPORT_DIR" "$HOST_AUTH_KEY_DIR"
+    printf 'Targets: PostgreSQL databases %s, durable media data/, auth keys; deployment remains down\n' "${MANIFEST_SERVICES[*]}"
     printf 'Continue? [y/N] '
-    read -r reply || fail "No confirmation received; use --yes to run non-interactively."
+    read -r reply || restore_fail "No confirmation received; use --yes to run non-interactively."
     [[ "$reply" =~ ^[Yy]$ ]] || { log "Aborted."; exit 1; }
 fi
-if [[ ! -f "$MARKER" ]]; then
-    printf '{"backupId":"%s","namespace":"%s","targetTime":"%s","startedAt":"%s"}\n' \
-        "$BACKUP_ID" "$NAMESPACE" "$TARGET_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$MARKER"
-    chmod 600 "$MARKER"
+
+STARTED_AT="$(state_utc_now)"
+REPORT_PATH="${STATE_DIR}/restore-report-${NAMESPACE}-${BACKUP_ID}.json"
+state_prepare_dir "${STATE_DIR}/k3s" || restore_fail "Could not prepare K3s state directory."
+write_report "in-progress" "" "" || restore_fail "Could not write restore report ${REPORT_PATH}."
+
+# Target marker: rerun with the same marker replaces the same selected targets;
+# a different manifest or namespace fails closed. The marker is removed only on
+# success.
+MARKER="${STATE_DIR}/restore-target-${NAMESPACE}.json"
+if [[ -f "$MARKER" ]]; then
+    marker_id="$(state_json_get "$MARKER" backupId 2>/dev/null || true)"
+    marker_target="$(state_json_get "$MARKER" target 2>/dev/null || true)"
+    [[ "$marker_id" == "$BACKUP_ID" && "$marker_target" == "$NAMESPACE" ]] ||
+        restore_fail "A restore marker for ${marker_id:-unknown} in ${marker_target:-?} exists; finish that restore before restoring ${BACKUP_ID} in ${NAMESPACE}."
+    log "Resuming interrupted restore of ${BACKUP_ID} in ${NAMESPACE} from target marker."
+else
+    state_write_restore_target "$MARKER" "$BACKUP_ID" "$NAMESPACE" "$STARTED_AT" "$TARGET_TIME" ||
+        restore_fail "Could not write restore target marker."
 fi
 
-if [[ ! -f "$REPLICAS_FILE" ]]; then
-    : >"$REPLICAS_FILE"
-    chmod 600 "$REPLICAS_FILE"
-fi
-for svc in app caddy tunnel auth media message speech; do
-    if "$KUBECTL_BIN" -n "$NAMESPACE" get deployment "$svc" >/dev/null 2>&1; then
-        if ! grep -q "^${svc}=" "$REPLICAS_FILE"; then
-            replicas="$("$KUBECTL_BIN" -n "$NAMESPACE" get deployment "$svc" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)"
-            [[ "$replicas" =~ ^[0-9]+$ ]] || replicas=0
-            printf '%s=%s\n' "$svc" "$replicas" >>"$REPLICAS_FILE"
-        fi
-    fi
-done
-
-stop_workloads() {
-    local svc
-    for svc in caddy tunnel app message speech media auth; do
-        if "$KUBECTL_BIN" -n "$NAMESPACE" get deployment "$svc" >/dev/null 2>&1; then
-            "$KUBECTL_BIN" -n "$NAMESPACE" scale deployment "$svc" --replicas=0 >/dev/null
-        fi
-    done
-    local deadline=$(( $(date +%s) + 240 ))
-    while true; do
-        running="$("$KUBECTL_BIN" -n "$NAMESPACE" get pods \
-            -l 'app.kubernetes.io/name in (app,caddy,tunnel,auth,media,message,speech)' \
-            --field-selector=status.phase=Running -o name 2>/dev/null || true)"
-        [[ -z "$running" ]] && return 0
-        (( $(date +%s) < deadline )) ||
-            fail "Workloads are still running in ${NAMESPACE}: ${running//$'\n'/, }. Stop them before restoring."
-        sleep 2
-    done
-}
-log "Stopping all application workloads in ${NAMESPACE}..."
-stop_workloads
-
 # ---------------------------------------------------------------------------
-# 1. Registry: quiesce, staged atomic restore, resume, verify required digests.
-# ---------------------------------------------------------------------------
-log "Quiescing registry on ${REGISTRY_HOST}..."
-k3s_registry_restore_quiesce ||
-    fail "Could not quiesce the registry static pod; restore aborted before touching targets."
-REGISTRY_QUIESCED=true
-registry_restore_cleanup() {
-    if [[ "${REGISTRY_QUIESCED:-false}" == "true" ]]; then
-        k3s_registry_restore_quiesce >/dev/null 2>&1 || true
-        warn "Registry restore did not complete; static manifest is disabled (.disabled). Re-run k3s-restore.sh to resume; registry traffic stays blocked until verified."
-    fi
-}
-trap registry_restore_cleanup EXIT
-
-log "Staging and atomically swapping restored registry data directory..."
-k3s_registry_restore_archive "${BACKUP_REL_ROOT}/artifacts/${BACKUP_ID}" "registry/data.tar.gz" ||
-    fail "Registry archive extraction/swap failed; live registry remains quiesced and target marker is retained for rerun."
-
-# Write the read-write config while the static manifest is still disabled.
-reg_config_cmd="$(k3s_registry_config_helper_command false)"
-k3s_registry_helper_job "registry-mode" "$reg_config_cmd" false true >/dev/null ||
-    fail "Could not write restored registry read-write config."
-k3s_registry_restore_resume ||
-    fail "Could not re-enable the restored registry static pod."
-
-# Verify every digest required by the recorded release exists with the exact
-# digest in the restored registry. A failure fails closed by disabling the
-# registry static manifest again.
-log "Verifying recorded release image digests in the restored registry..."
-release_digest_file="${STATE_DIR}/k3s/restore-release-digests-${BACKUP_ID}.txt"
-printf '%s\n' "${RELEASE_DIGEST_LINES[@]}" >"$release_digest_file"
-chmod 600 "$release_digest_file"
-if ! k3s_registry_verify_release_lines "$release_digest_file"; then
-    fail "Restored registry digest verification failed; leaving registry disabled (quiesced) and workloads stopped. Restore a matching registry archive/backup or inspect the failure before retrying."
-fi
-REGISTRY_QUIESCED=false
-MANIFEST_DIGEST_FILE="${STATE_DIR}/k3s/restore-manifest-digests.env"
-: >"$MANIFEST_DIGEST_FILE"
-while IFS= read -r line; do
-    svc="${line%% *}"
-    digest="${line#* }"
-    [[ -n "$svc" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
-    printf '%s_DIGEST=%s\n' "$svc" "$digest" >>"$MANIFEST_DIGEST_FILE"
-done <<<"${RELEASE_DIGEST_LINES[*]}"
-chmod 600 "$MANIFEST_DIGEST_FILE"
-export K3S_IMAGE_DIGEST_FILE_OVERRIDE="$MANIFEST_DIGEST_FILE"
-success "Registry restored, resumed, and required digests verified."
-
-# ---------------------------------------------------------------------------
-# 2. PostgreSQL restore via PGO pgBackRest to target time T.
+# 1. PostgreSQL offline restore via PGO pgBackRest to target time T.
 # ---------------------------------------------------------------------------
 postgres_primary_pod() {
     "$KUBECTL_BIN" -n "$NAMESPACE" get pods \
@@ -539,82 +552,82 @@ wait_postgres_ready() {
     return 1
 }
 
-log "Waiting for PostgreSQL primary before reset..."
+log "Waiting for PostgreSQL primary before offline restore..."
 PRIMARY_POD="$(wait_postgres_ready 300)" ||
-    fail "PostgreSQL primary is not available in ${NAMESPACE}; cannot perform restore."
+    restore_fail "PostgreSQL primary is not available in ${NAMESPACE}; cannot perform offline restore."
 
-for db in auth media message speech app; do
-    log "Dropping target logical database '${db}' (clean target; rerun-safe)..."
+for db in "${MANIFEST_SERVICES[@]}"; do
+    log "Resetting selected target logical database '${db}' (rerun-safe)..."
     "$KUBECTL_BIN" -n "$NAMESPACE" exec "$PRIMARY_POD" -c database -- \
         psql -U "${POSTGRES_USER:-postgres}" -d postgres -v ON_ERROR_STOP=1 \
         -c "DROP DATABASE IF EXISTS \"${db}\" WITH (FORCE);" >/dev/null ||
-        fail "Failed to drop target database '${db}'."
+        restore_fail "Failed to drop target database '${db}'."
 done
 
 pg_target="$(date -u -d "@${target_epoch}" '+%Y-%m-%d %H:%M:%S+00')"
 log "Requesting PGO pgBackRest restore to ${pg_target} (stanza db, repo1)..."
 restore_patch="$(printf '{"spec":{"backups":{"pgbackrest":{"restore":{"enabled":true,"repoName":"repo1","options":["--type=time","--target=%s","--target-action=promote"]}}}}}' "$pg_target")"
 "$KUBECTL_BIN" -n "$NAMESPACE" patch postgrescluster postgres --type=merge -p "$restore_patch" >/dev/null ||
-    fail "Could not configure PGO restore on PostgresCluster postgres."
-
-# PGO performs the restore when the PostgresCluster instance pods are
-# recreated. Delete existing pods; the operator recreates them from the restore
-# repository and then resumes normal cluster management.
+    restore_fail "Could not configure PGO restore on PostgresCluster postgres."
 "$KUBECTL_BIN" -n "$NAMESPACE" delete pods \
     -l postgres-operator.crunchydata.com/cluster=postgres \
     --wait=false >/dev/null 2>&1 || true
 PRIMARY_POD="$(wait_postgres_ready 900)" ||
-    fail "PostgreSQL did not become ready after PGO restore (target ${pg_target}); inspect PGO restore status/logs and rerun after fixing, or inspect named recovery action in docs/backup-restore.md."
-
-# Remove the one-shot restore block so future restarts do not re-restore.
+    restore_fail "PostgreSQL did not become ready after PGO restore (target ${pg_target}); inspect PGO restore status/logs and rerun."
 "$KUBECTL_BIN" -n "$NAMESPACE" patch postgrescluster postgres --type=json \
     -p '[{"op":"remove","path":"/spec/backups/pgbackrest/restore"}]' >/dev/null 2>&1 || true
-log "PostgreSQL restore to ${pg_target} complete; initdb will not recreate dropped DBs automatically."
+log "PostgreSQL restore to ${pg_target} complete."
 
-# Re-run the idempotent logical role/database provisioning owner if any target
-# database dropped/recreated by the restore is absent (never migrates schema).
+# Offline initdb provisions current roles/databases for fresh targets; it never
+# migrates or rewrites restored application schemas.
+postgres_image="$(k3s_ops_image_ref postgresInitdb)" ||
+    restore_fail "Resolve/build the postgres-initdb image digest before restoring."
 initdb_job="$(k3s_ops_job_name "postgres-initdb")"
 initdb_manifest="${STATE_DIR}/k3s/jobs/${initdb_job}.yaml"
 k3s_render_template "${SUBMODULE_DIR}/deploy/k3s/postgres/initdb-job.yaml.tmpl" "$initdb_manifest" \
     "JOB_NAME=${initdb_job}" \
     "NAMESPACE=${NAMESPACE}" \
-    "POSTGRES_IMAGE=${POSTGRES_IMAGE:?digest-pinned postgres image is required}" \
+    "POSTGRES_IMAGE=${postgres_image}" \
     "POSTGRES_HOST=postgres-primary.${NAMESPACE}.svc.cluster.local" \
     "INITDB_SECRET=postgres-app-secrets" \
     "PGO_SUPERUSER_SECRET=postgres-pguser-postgres" \
     "PGO_CA_SECRET=postgres-cluster-cert"
 "$KUBECTL_BIN" -n "$NAMESPACE" apply -f "$initdb_manifest" >/dev/null
-k3s_ops_wait_job "$initdb_job" 320 || {
+if ! k3s_ops_wait_job "$initdb_job" 320; then
     "$KUBECTL_BIN" -n "$NAMESPACE" logs "job/${initdb_job}" --all-containers >&2 2>/dev/null || true
     k3s_ops_job_cleanup "$initdb_job"
-    fail "initdb provisioning Job failed after PostgreSQL restore."
-}
+    restore_fail "initdb provisioning Job failed after PostgreSQL restore."
+fi
 k3s_ops_job_cleanup "$initdb_job"
 success "PostgreSQL restored to ${TARGET_TIME}."
 
 # ---------------------------------------------------------------------------
-# 3. Media durable data/ restore (never tmp/tmp/tus).
+# 2. Durable media data/ restore only when media is selected (never tmp/).
 # ---------------------------------------------------------------------------
-log "Restoring durable media data/ (tmp preserved)..."
-media_job="$(k3s_ops_job_name "restore-media")"
-media_manifest="${STATE_DIR}/k3s/jobs/${media_job}.yaml"
-media_command="set -eu; test -f '/backup/${BACKUP_REL_ROOT}/artifacts/${BACKUP_ID}/media/data.tar.gz'; rm -rf /media/data; mkdir -p /media /media/tmp/tus; tar -C /media -xzf '/backup/${BACKUP_REL_ROOT}/artifacts/${BACKUP_ID}/media/data.tar.gz' --no-same-owner; test -d /media/data; mkdir -p /media/tmp/tus; find /media/data -type d -exec chmod 770 {} +; find /media/data -type f -exec chmod 660 {} +; sync /media/data; echo MEDIA_RESTORED=1"
-k3s_ops_render_helper_common "restore-helper-job.yaml.tmpl" "$media_manifest" "$media_job" "$MEDIA_HELPER_NODE" "$media_command" \
-    "RUN_AS_UID=${MEDIA_UID}" "RUN_AS_GID=${MEDIA_GID}" >/dev/null ||
-    fail "Could not render the media restore helper Job."
-if ! k3s_ops_run_job_manifest "$media_job" "$media_manifest" 3600; then
-    fail "Media restore helper Job failed; target marker retained for rerun."
+if service_in_list media "$SELECTED_SERVICES_NEWLINE"; then
+    log "Restoring durable media data/ (tmp excluded)..."
+    media_job="$(k3s_ops_job_name "restore-media")"
+    media_manifest="${STATE_DIR}/k3s/jobs/${media_job}.yaml"
+    media_command="set -eu; test -f '/backup/${BACKUP_REL_ROOT}/artifacts/${BACKUP_ID}/media/data.tar.gz'; rm -rf /media/data /media/tmp; mkdir -p /media; tar -C /media -xzf '/backup/${BACKUP_REL_ROOT}/artifacts/${BACKUP_ID}/media/data.tar.gz' --no-same-owner; test -d /media/data; mkdir -p /media/tmp; chmod 770 /media/data /media/tmp; find /media/data -type d -exec chmod 770 {} +; find /media/data -type f -exec chmod 660 {} +; sync /media/data; echo MEDIA_RESTORED=1"
+    k3s_ops_render_helper_common "restore-helper-job.yaml.tmpl" "$media_manifest" "$media_job" "$MEDIA_HELPER_NODE" "$media_command" \
+        "RUN_AS_UID=${MEDIA_UID}" "RUN_AS_GID=${MEDIA_GID}" >/dev/null ||
+        restore_fail "Could not render the media restore helper Job."
+    k3s_ops_run_job_manifest "$media_job" "$media_manifest" 3600 ||
+        restore_fail "Media restore helper Job failed; target marker retained for rerun."
+    success "Durable media data/ restored."
+else
+    log "Media is not selected in manifest serviceInventory; skipping media restore."
 fi
-success "Durable media data/ restored."
 
 # ---------------------------------------------------------------------------
-# 4. Auth key archive restore on the key host (shared key-operation path).
+# 3. Auth key archive restore on the key host only when auth is selected.
 # ---------------------------------------------------------------------------
-log "Restoring auth signing keys from age-encrypted archive on ${AUTH_KEY_HOST}..."
-key_job="$(k3s_ops_job_name "restore-keys")"
-key_manifest="${STATE_DIR}/k3s/jobs/${key_job}.yaml"
-expected_kids_csv="${EXPECTED_KIDS[*]}"
-key_command="$(cat <<'KEYCMD'
+if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
+    log "Restoring auth signing keys from age-encrypted archive on ${AUTH_KEY_HOST}..."
+    key_job="$(k3s_ops_job_name "restore-keys")"
+    key_manifest="${STATE_DIR}/k3s/jobs/${key_job}.yaml"
+    expected_kids_csv="${EXPECTED_KIDS[*]}"
+    key_command="$(cat <<'KEYCMD'
 set -eu
 umask 077
 exec 9</keys/.key-ops.lock
@@ -688,122 +701,73 @@ sync /keys
 echo KEYS_RESTORED=1
 KEYCMD
 )"
-key_command="${key_command//@@BACKUP_ROOT@@//backup/${BACKUP_REL_ROOT}/${key_artifact_rel}}"
-key_command="${key_command//@@EXPECTED_KIDS@@/${expected_kids_csv}}"
-
-k3s_ops_render_helper_common "key-restore-job.yaml.tmpl" "$key_manifest" "$key_job" "$AUTH_KEY_HOST" "$key_command" \
-    "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
-    "KEY_DIR_TYPE=Directory" \
-    "AGE_IDENTITY_SECRET=${AGE_IDENTITY_SECRET}" >/dev/null ||
-    fail "Could not render the auth key restore helper Job."
-k3s_ops_verify_helper_job_manifest "$key_manifest" "$AUTH_KEY_HOST" \
-    "path: \"${HOST_AUTH_KEY_DIR}\"" >/dev/null ||
-    fail "Auth key restore helper Job failed path verification."
-if ! k3s_ops_run_job_manifest "$key_job" "$key_manifest" 1800; then
-    fail "Auth key restore helper Job failed (wrong age identity or corrupt archive); target marker retained for rerun."
+    key_command="${key_command//@@BACKUP_ROOT@@//backup/${BACKUP_REL_ROOT}/${key_artifact_rel}}"
+    key_command="${key_command//@@EXPECTED_KIDS@@/${expected_kids_csv}}"
+    k3s_ops_render_helper_common "key-restore-job.yaml.tmpl" "$key_manifest" "$key_job" "$AUTH_KEY_HOST" "$key_command" \
+        "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
+        "KEY_DIR_TYPE=Directory" \
+        "AGE_IDENTITY_SECRET=${AGE_IDENTITY_SECRET}" >/dev/null ||
+        restore_fail "Could not render the auth key restore helper Job."
+    k3s_ops_verify_helper_job_manifest "$key_manifest" "$AUTH_KEY_HOST" \
+        "path: \"${HOST_AUTH_KEY_DIR}\"" >/dev/null ||
+        restore_fail "Auth key restore helper Job failed path verification."
+    k3s_ops_run_job_manifest "$key_job" "$key_manifest" 1800 ||
+        restore_fail "Auth key restore helper Job failed; target marker retained for rerun."
+    success "Auth keys restored and verified as the required pair with auth DB."
+else
+    log "Auth is not selected in manifest serviceInventory; skipping auth key restore."
 fi
-success "Auth keys restored and verified as the required pair with auth DB."
 
 # ---------------------------------------------------------------------------
-# 5. Report-only reconciliation before exposing traffic.
+# 4. Report-only reconciliation: recorded, never gates restore or starts services.
 # ---------------------------------------------------------------------------
-drift=false
-log "Running media reconcile --report..."
-media_rec_job="$(k3s_ops_job_name "media-reconcile")"
-media_rec_manifest="${STATE_DIR}/k3s/jobs/${media_rec_job}.yaml"
-media_mount_path="${K3S_MEDIA_MOUNT_PATH:-/var/lib/media}"
-k3s_render_template "${SUBMODULE_DIR}/deploy/k3s/jobs/media-reconcile-job.yaml.tmpl" "$media_rec_manifest" \
-    "JOB_NAME=${media_rec_job}" \
-    "NAMESPACE=${NAMESPACE}" \
-    "NODE_HOST=${MEDIA_HELPER_NODE}" \
-    "TOLERATIONS_JSON=$(k3s_ops_tolerations_json)" \
-    "RUN_AS_UID=${MEDIA_UID}" \
-    "RUN_AS_GID=${MEDIA_GID}" \
-    "MEDIA_IMAGE=$(k3s_ops_image_ref media)" \
-    "DB_SECRET=postgres-app-secrets" \
-    "PGO_CA_SECRET=postgres-cluster-cert" \
-    "MEDIA_CLAIM=${MEDIA_PVC_USED:-${K3S_MEDIA_PVC:-media-shared}}" \
-    "MEDIA_MOUNT_PATH=${media_mount_path}" \
-    "MEDIA_DATA_DIR=${media_mount_path}/data" \
-    "MEDIA_TMP_DIR=${media_mount_path}/tmp" \
-    "MEDIA_TUS_DIR=${media_mount_path}/tmp/tus"
-k3s_ops_verify_helper_job_manifest "$media_rec_manifest" "$MEDIA_HELPER_NODE" ||
-    fail "Media reconcile Job manifest failed helper safety verification."
-if ! k3s_ops_run_job_manifest "$media_rec_job" "$media_rec_manifest" 1800; then
-    drift=true
-    warn "Media reconcile reported drift (report-only; no data was modified)."
-    cat "${STATE_DIR}/k3s/jobs/${media_rec_job}.log" >&2 2>/dev/null || true
-fi
-
-log "Running cross-service reference reconciliation report..."
-PRIMARY_POD="$(postgres_primary_pod)"
-[[ -n "$PRIMARY_POD" ]] || fail "PostgreSQL primary pod disappeared before reconciliation."
-if ! RECONCILE_PSQL_MODE=kubectl \
-    RECONCILE_KUBECTL_BIN="$KUBECTL_BIN" \
-    RECONCILE_NAMESPACE="$NAMESPACE" \
-    RECONCILE_PG_POD="$PRIMARY_POD" \
-    RECONCILE_POSTGRES_USER="${POSTGRES_USER:-postgres}" \
-    bash "${SCRIPT_DIR}/reconcile-refs.sh"; then
-    drift=true
-    warn "Cross-service reference reconciliation reported drift."
-fi
-
-if [[ "$drift" == true && "$ACCEPT_DRIFT" != true ]]; then
-    if [[ "$ASSUME_YES" == true ]]; then
-        fail "Reconciliation reported drift; workloads remain stopped. Rerun with --accept-drift after operator sign-off."
+if service_in_list media "$SELECTED_SERVICES_NEWLINE"; then
+    log "Running report-only media reconcile Job..."
+    media_rec_job="$(k3s_ops_job_name "media-reconcile")"
+    media_rec_manifest="${STATE_DIR}/k3s/jobs/${media_rec_job}.yaml"
+    media_mount_path="${K3S_MEDIA_MOUNT_PATH:-/var/lib/media}"
+    if k3s_render_template "${SUBMODULE_DIR}/deploy/k3s/jobs/media-reconcile-job.yaml.tmpl" "$media_rec_manifest" \
+        "JOB_NAME=${media_rec_job}" \
+        "NAMESPACE=${NAMESPACE}" \
+        "NODE_HOST=${MEDIA_HELPER_NODE}" \
+        "TOLERATIONS_JSON=$(k3s_ops_tolerations_json)" \
+        "RUN_AS_UID=${MEDIA_UID}" \
+        "RUN_AS_GID=${MEDIA_GID}" \
+        "MEDIA_IMAGE=$(k3s_ops_image_ref media)" \
+        "DB_SECRET=postgres-app-secrets" \
+        "PGO_CA_SECRET=postgres-cluster-cert" \
+        "MEDIA_CLAIM=${MEDIA_PVC_USED:-${K3S_MEDIA_PVC:-media-shared}}" \
+        "MEDIA_MOUNT_PATH=${media_mount_path}" \
+        "MEDIA_DATA_DIR=${media_mount_path}/data" \
+        "MEDIA_TMP_DIR=${media_mount_path}/tmp" >/dev/null 2>&1 &&
+        k3s_ops_verify_helper_job_manifest "$media_rec_manifest" "$MEDIA_HELPER_NODE" >/dev/null 2>&1 &&
+        k3s_ops_run_job_manifest "$media_rec_job" "$media_rec_manifest" 1800 >/dev/null 2>&1; then
+        MEDIA_RECONCILE="clean"
+    else
+        MEDIA_RECONCILE="drift"
+        warn "Media reconcile reported drift or error (report-only; recorded in ${REPORT_PATH})."
     fi
-    printf 'Reconciliation reported drift. Type "accept drift" to record sign-off and expose traffic: '
-    read -r drift_reply || fail "No sign-off received; workloads remain stopped."
-    [[ "$drift_reply" == "accept drift" ]] ||
-        fail "Sign-off not accepted; workloads remain stopped."
-    log "Operator accepted reconciliation drift; recording sign-off."
-    printf '{"backupId":"%s","namespace":"%s","signedOffAt":"%s","driftAccepted":true,"targetTime":"%s"}\n' \
-        "$BACKUP_ID" "$NAMESPACE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$TARGET_TIME" \
-        >"${STATE_DIR}/restore-signoff-${NAMESPACE}.json"
-    chmod 600 "${STATE_DIR}/restore-signoff-${NAMESPACE}.json"
 fi
 
-# ---------------------------------------------------------------------------
-# 6. Start workloads: auth first and verify, then dependents/app/perimeter.
-# ---------------------------------------------------------------------------
-start_service() {
-    local svc="$1" replicas
-    replicas="$(sed -nE "s/^${svc}=([0-9]+)$/\\1/p" "$REPLICAS_FILE" | tail -n1)"
-    [[ "${replicas:-}" =~ ^[0-9]+$ ]] || return 0
-    (( replicas > 0 )) || return 0
-    "$KUBECTL_BIN" -n "$NAMESPACE" scale deployment "$svc" --replicas="$replicas" >/dev/null
-    "$KUBECTL_BIN" -n "$NAMESPACE" rollout status "deployment/${svc}" --timeout=300s >/dev/null ||
-        fail "Deployment ${svc} did not become ready after restore."
-}
-
-log "Starting auth first..."
-start_service auth
-if "$KUBECTL_BIN" -n "$NAMESPACE" get deployment auth >/dev/null 2>&1; then
-    public_origin="$(k3s_value "$VALUES_FILE" publicOrigin || true)"
-    [[ -n "$public_origin" ]] || fail "values publicOrigin is required to verify restored auth JWKS; dependent workloads remain stopped."
-    command -v curl >/dev/null 2>&1 || fail "curl is required to verify restored auth JWKS; dependent workloads remain stopped."
-    jwks_ok=false
-    jwks_body=""
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if jwks_body="$(curl -fsS --max-time 10 "${public_origin%/}/.well-known/jwks.json" 2>/dev/null)" &&
-           [[ "$jwks_body" == *'"keys"'* ]]; then
-            jwks_ok=true
-            break
-        fi
-        sleep 2
-    done
-    [[ "$jwks_ok" == true ]] ||
-        fail "Could not verify restored auth JWKS at ${public_origin%/}/.well-known/jwks.json; dependent workloads remain stopped."
+if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
+    log "Running report-only cross-service reference reconciliation..."
+    PRIMARY_POD="$(postgres_primary_pod)"
+    if [[ -n "$PRIMARY_POD" ]] && RECONCILE_PSQL_MODE=kubectl \
+        RECONCILE_KUBECTL_BIN="$KUBECTL_BIN" \
+        RECONCILE_NAMESPACE="$NAMESPACE" \
+        RECONCILE_PG_POD="$PRIMARY_POD" \
+        RECONCILE_POSTGRES_USER="${POSTGRES_USER:-postgres}" \
+        bash "${SCRIPT_DIR}/reconcile-refs.sh" >/dev/null 2>&1; then
+        REFS_RECONCILE="clean"
+    else
+        REFS_RECONCILE="drift"
+        warn "Cross-service reference reconciliation reported drift or error (report-only; recorded in ${REPORT_PATH})."
+    fi
 fi
 
-for svc in media message speech app caddy tunnel; do
-    start_service "$svc"
-done
-
-rm -f "$MARKER" "$REPLICAS_FILE"
-trap - EXIT
-success "K3s restore complete for ${BACKUP_ID} in namespace ${NAMESPACE}."
+write_report "complete" "" "" || restore_fail "Restore data replaced but writing final report failed."
+RESTORE_REPORT_FINALIZED=true
+rm -f "$MARKER"
+success "K3s offline data-only restore complete for ${BACKUP_ID} in namespace ${NAMESPACE}."
+info "Deployment remains down; report: ${REPORT_PATH}"
 info "Recorded release/digest pairing: ${WRITING_RELEASE}"
-if [[ -f "$BACKUP_FILE" ]]; then
-    grep -oE '"(app|caddy|tunnel|auth|media|message|speech|opsTools|postgresInitdb)"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]{64}"' "$BACKUP_FILE" | sed 's/^/  /' || true
-fi

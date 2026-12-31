@@ -42,7 +42,7 @@ stage_lines() {
 
 vite_go="${ROOT}/templates/Dockerfile.vite-go"
 dockerfile_ts="${ROOT}/templates/Dockerfile.ts"
-compose="${ROOT}/deploy/compose/docker-compose.yml"
+compose="${ROOT}/deploy/compose/base.yml"
 env_example="${ROOT}/deploy/compose/.env.example"
 
 for file in "$vite_go" "$dockerfile_ts"; do
@@ -106,9 +106,9 @@ caddy_base="$(dockerfile_arg_default "$vite_go" CADDY_IMAGE)"
     fail_test "unexpected CADDY_IMAGE default: ${caddy_base}"
 [[ "$(dockerfile_arg_default "$dockerfile_ts" CADDY_IMAGE)" == "$caddy_base" ]] ||
     fail_test "Dockerfile templates must agree on CADDY_IMAGE"
-go_base="$(dockerfile_arg_default "$vite_go" GO_IMAGE)"
-[[ "$go_base" == "golang:1.27.5-trixie" ]] ||
-    fail_test "unexpected GO_IMAGE default: ${go_base}"
+go_toolchain="$(dockerfile_arg_default "$vite_go" GO_TOOLCHAIN_IMAGE)"
+[[ "$go_toolchain" == "web-deploy-go-toolchain:latest" ]] ||
+    fail_test "unexpected GO_TOOLCHAIN_IMAGE default: ${go_toolchain}"
 [[ "$(dockerfile_arg_default "$vite_go" APP_DEV_BASE_IMAGE)" == "web-deploy-ts-base:latest" ]] ||
     fail_test "unexpected APP_DEV_BASE_IMAGE default"
 [[ "$(dockerfile_arg_default "$vite_go" APP_PROD_BASE_IMAGE)" == "web-deploy-go-base:latest" ]] ||
@@ -118,14 +118,14 @@ go_base="$(dockerfile_arg_default "$vite_go" GO_IMAGE)"
 
 for pattern in \
     "CADDY_IMAGE=.*CADDY_IMAGE:-${caddy_base}}" \
-    "GO_IMAGE=.*GO_IMAGE:-${go_base}}" \
+    'GO_TOOLCHAIN_IMAGE=.*GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}' \
     'APP_DEV_BASE_IMAGE=.*APP_DEV_BASE_IMAGE:-web-deploy-ts-base:latest}' \
     'APP_PROD_BASE_IMAGE=.*APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest}'; do
-    assert_grep "$pattern" "$compose" "deploy/compose/docker-compose.yml"
+    assert_grep "$pattern" "$compose" "deploy/compose/base.yml"
 done
 for line in \
     "# CADDY_IMAGE=${caddy_base}" \
-    "# GO_IMAGE=${go_base}" \
+    "# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest" \
     "# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest" \
     "# APP_PROD_BASE_IMAGE=web-deploy-go-base:latest"; do
     grep -Fqx -- "$line" "$env_example" ||

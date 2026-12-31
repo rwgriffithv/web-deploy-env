@@ -1,0 +1,50 @@
+# deploy/compose/services/auth-keys.yml
+#
+# One-shot auth key maintenance vehicle (profile: auth-keys). Deployment
+# scripts run this image with keys provision/rotate/prune/emergency-rotate/
+# finalize; the host key directory is mounted read-write only for this one-shot.
+services:
+  auth-keys:
+    profiles: ["auth-keys"]
+    build:
+      context: ./web-deploy-env
+      dockerfile: docker/Dockerfile.go-service
+      args:
+        - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
+        - SERVICE_DIR=services/auth-server
+    image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-auth:latest"
+    entrypoint: ["/app/server"]
+    command: ["keys", "provision"]
+    restart: "no"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      com.web-deploy-env.deployment: "${DEPLOYMENT_NAME}"
+      com.web-deploy-env.domain: "${DOMAIN}"
+      com.web-deploy-env.managed: "true"
+      com.web-deploy-env.role: "auth-keys"
+    volumes:
+      - ${HOST_AUTH_KEY_DIR:-./data/auth-keys}:/app/data/auth/keys
+    env_file:
+      - .env.auth
+    environment:
+      - AUTH_KEY_DIR=/app/data/auth/keys
+      - DATABASE_URL=${AUTH_DATABASE_URL:-}
+      - DATABASE_MAX_OPEN_CONNS=${DATABASE_MAX_OPEN_CONNS:-8}
+      - DATABASE_MAX_IDLE_CONNS=${DATABASE_MAX_IDLE_CONNS:-2}
+      - DATABASE_LOCK_MAX_CONNS=${DATABASE_LOCK_MAX_CONNS:-8}
+    networks:
+      - backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp

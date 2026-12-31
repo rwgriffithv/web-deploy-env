@@ -13,6 +13,8 @@ set -euo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+CATALOG="${SUBMODULE_DIR}/deploy/service-catalog.json"
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/project-root.sh"
@@ -34,10 +36,19 @@ source "${SCRIPT_DIR}/lib/key-ops.sh"
 # shellcheck source=lib/data-dir.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/data-dir.sh"
+# shellcheck source=lib/state.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/state.sh"
+# shellcheck source=lib/lifecycle-lock.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/lifecycle-lock.sh"
+# shellcheck source=lib/backup-state.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/backup-state.sh"
 
 PROJECT_DIR="$(project_root "${BASH_SOURCE[0]}")"
 pushd "$PROJECT_DIR" >/dev/null
-trap 'popd >/dev/null 2>&1 || true' EXIT
+trap 'lifecycle_lock_release; popd >/dev/null 2>&1 || true' EXIT
 
 load_env .env
 
@@ -45,6 +56,8 @@ BACKUP_DIR="${BACKUP_DIR:-./backups}"
 HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
 HOST_AUTH_KEY_DIR="${HOST_AUTH_KEY_DIR:-./data/auth-keys}"
 DRY_RUN="${BACKUP_DRY_RUN:-false}"
+BACKUP_OFFLINE="${BACKUP_OFFLINE:-false}"
+BACKUP_PRERESET="${BACKUP_PRERESET:-false}"
 
 # Documented scripting.md §8.1 exception: this operational tool keeps a
 # prefixed local logger because cron/systemd consume its log output.
@@ -79,7 +92,7 @@ done
 if ! backup_config_init; then
     fail "Invalid backup configuration."
 fi
-if [[ "$BACKUP_PERIOD" == "off" ]]; then
+if [[ "$BACKUP_PERIOD" == "off" && "$BACKUP_PRERESET" != "true" ]]; then
     log "BACKUP_PERIOD=off; backups are disabled."
     exit 0
 fi
@@ -109,18 +122,17 @@ if [[ -f "$ENV_FILE" ]]; then
     compose_cmd+=(--env-file "$ENV_FILE")
 fi
 
-# Host flock serializes scheduled and manual runs. Scheduled runs skip with a
-# logged result; manual invocations report a clear already-running error.
+# Shared per-deployment lifecycle lock serializes deploy/reset/backup/restore.
+# Scheduled runs skip with a logged result; manual invocations fail clearly.
 STATE_DIR="${PROJECT_DIR}/.state"
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
-exec 9>"${STATE_DIR}/backup.lock"
-if ! flock -n 9; then
+if ! lifecycle_lock_acquire "$STATE_DIR" "$DEPLOYMENT_NAME"; then
     if [[ "${BACKUP_SCHEDULED:-false}" == "true" ]]; then
-        log "Another backup is already running; scheduled trigger skipped."
+        log "Another lifecycle operation is already running; scheduled backup skipped."
         exit 0
     fi
-    fail "Another backup is already running (hold ${STATE_DIR}/backup.lock)."
+    fail "Another lifecycle operation is already running (lock: $(lifecycle_lock_path "$STATE_DIR" "$DEPLOYMENT_NAME"))."
 fi
 
 compose_services_output="$(compose_services "${compose_cmd[@]}")" ||
@@ -128,12 +140,9 @@ compose_services_output="$(compose_services "${compose_cmd[@]}")" ||
 service_in_list postgres "$compose_services_output" ||
     fail "Compose model does not include the PostgreSQL service."
 
-present_db_services=()
-for service in auth media message speech app; do
-    if service_in_list "$service" "$compose_services_output"; then
-        present_db_services+=("$service")
-    fi
-done
+mapfile -t compose_service_list < <(printf '%s\n' "$compose_services_output" | sed '/^$/d')
+mapfile -t present_db_services < <(backup_db_services "$CATALOG" "${compose_service_list[@]}") ||
+    fail "Unable to derive database-owning services from catalog."
 (( ${#present_db_services[@]} > 0 )) || fail "No database-owning services present in Compose model."
 
 if ! media_data_resolved="$(validate_data_dir "$HOST_MEDIA_DATA_DIR" "$PROJECT_DIR" HOST_MEDIA_DATA_DIR)"; then
@@ -153,6 +162,34 @@ HOST_AUTH_KEY_DIR="$auth_key_resolved"
 mkdir -p "$BACKUP_DIR" "${BACKUP_DIR}/manifests" "${BACKUP_DIR}/artifacts" \
     "${BACKUP_DIR}/catalog/entries"
 chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+
+# Pre-capture free-space contract (docs/backup-restore.md): use the newest
+# complete backup set size, or live DB + durable media + 64 MiB overhead when
+# no prior complete set exists. Fail fast before acquiring the media hold or
+# writing artifacts.
+if backup_newest_manifest "$BACKUP_DIR" >/dev/null 2>&1; then
+    estimated_new_set_bytes="$(backup_estimate_new_set_bytes "$BACKUP_DIR" 0)" ||
+        fail "Could not estimate newest complete backup set size."
+else
+    db_name_sql=""
+    for service in "${present_db_services[@]}"; do
+        [[ -n "$db_name_sql" ]] && db_name_sql+=","
+        db_name_sql+="'${service}'"
+    done
+    live_db_bytes="$("${compose_cmd[@]}" exec -T postgres psql -At -U "${POSTGRES_USER:-postgres}" -d postgres \
+        -c "SELECT COALESCE(sum(pg_database_size(datname)),0) FROM pg_database WHERE datname IN (${db_name_sql})" 2>/dev/null |
+        tr -d '\r' | head -n1 || true)"
+    [[ "$live_db_bytes" =~ ^[0-9]+$ ]] || live_db_bytes=0
+    live_media_bytes=0
+    if service_in_list media "$compose_services_output"; then
+        live_media_bytes="$(du -sb "${HOST_MEDIA_DATA_DIR}/data" 2>/dev/null | awk '{print $1}' || true)"
+        [[ "$live_media_bytes" =~ ^[0-9]+$ ]] || live_media_bytes=0
+    fi
+    estimated_new_set_bytes="$(backup_estimate_new_set_bytes "$BACKUP_DIR" "$((live_db_bytes + live_media_bytes))")" ||
+        fail "Could not estimate new backup set size."
+fi
+backup_check_pre_capture "$BACKUP_DIR" "$estimated_new_set_bytes" "$BACKUP_MAX_BYTES" ||
+    fail "Pre-capture free-space check failed; no backup data was captured."
 
 BACKUP_ID="full_$(date -u +%Y%m%dT%H%M%SZ)_$$"
 WINDOW_ID="$BACKUP_ID"
@@ -224,12 +261,18 @@ cleanup_backup() {
         media_hold_cmd release >/dev/null 2>&1 || warn "Could not release media hold ${MEDIA_HOLD_ID}; it will expire after its lease."
         MEDIA_HOLD_ID=""
     fi
+    lifecycle_lock_release
+    popd >/dev/null 2>&1 || true
 }
 trap cleanup_backup EXIT
 trap 'warn "Backup interrupted; incomplete set will be discarded on rerun."; exit 1' INT TERM
 
 media_hold_start() {
     if ! service_in_list media "$compose_services_output"; then
+        return 0
+    fi
+    if [[ "$BACKUP_OFFLINE" == "true" ]]; then
+        log "Offline pre-reset backup: application workloads are stopped; skipping media hold (no writers)."
         return 0
     fi
     MEDIA_HOLD_ID="backup-${BACKUP_ID}"
@@ -263,6 +306,7 @@ log "Recording database capture baseline at ${DB_BASELINE}..."
 
 DB_ENTRIES_FILE="${STATE_DIR}/backup-db-entries.$$"
 : >"$DB_ENTRIES_FILE"
+db_entry_sep=""
 for service in "${present_db_services[@]}"; do
     dump_rel="db/${service}.dump"
     mkdir -p "${ARTIFACT_DIR}/db"
@@ -273,11 +317,12 @@ for service in "${present_db_services[@]}"; do
         fail "pg_dump failed for database ${service}."
     end_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     record_artifact "$dump_rel"
-    printf '{"service":"%s","database":"%s","path":"%s","captureStart":"%s","captureEnd":"%s","sha256":"%s","size":%s}\n' \
-        "$service" "$service" "$dump_rel" "$start_ts" "$end_ts" "${ARTIFACT_SHA[$dump_rel]}" "${ARTIFACT_SIZE[$dump_rel]}" >>"$DB_ENTRIES_FILE"
+    printf '%s{"service":"%s","database":"%s","path":"%s","captureStart":"%s","captureEnd":"%s","sha256":"%s","size":%s}\n' \
+        "$db_entry_sep" "$service" "$service" "$dump_rel" "$start_ts" "$end_ts" "${ARTIFACT_SHA[$dump_rel]}" "${ARTIFACT_SIZE[$dump_rel]}" >>"$DB_ENTRIES_FILE"
+    db_entry_sep=","
 done
 
-# Online durable media data/ copy under the hold (never tmp/ or tmp/tus/).
+# Online durable media data/ copy under the hold (never tmp/).
 if service_in_list media "$compose_services_output"; then
     media_rel="media/data.tar.gz"
     mkdir -p "${ARTIFACT_DIR}/media"
@@ -302,6 +347,10 @@ if [[ -f "${STATE_DIR}/backup-renew-failed.$$" ]]; then
     fail "Media hold renewal failed during backup; incomplete set discarded."
 fi
 rm -f "${STATE_DIR}/backup-renew-failed.$$"
+
+# Post-capture free-space contract: keep at least a 1 GiB reserve.
+backup_check_post_capture "$BACKUP_DIR" ||
+    fail "Post-capture free-space check failed; incomplete set discarded and manifest not written."
 
 # Capture completion time from DB time when available; fall back to UTC now.
 DB_NOW="$("${compose_cmd[@]}" exec -T postgres psql -At -U "${POSTGRES_USER:-postgres}" -d postgres \
@@ -329,9 +378,18 @@ for service in app caddy tunnel auth media message speech; do
     digest="unknown"
     if [[ -n "$cid" ]]; then
         digest="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)"
+    elif [[ "$BACKUP_OFFLINE" == "true" ]]; then
+        if [[ "$service" == "tunnel" ]]; then
+            tunnel_ref="$("${compose_cmd[@]}" config --images 2>/dev/null | grep -m1 'cloudflared' || true)"
+            [[ -n "$tunnel_ref" ]] || fail "Could not resolve tunnel image reference for offline backup."
+            digest="$(docker image inspect --format '{{.Id}}' "$tunnel_ref" 2>/dev/null || true)"
+        else
+            digest="$(docker image inspect --format '{{.Id}}' \
+                "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-${service}:latest" 2>/dev/null || true)"
+        fi
     fi
     [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] ||
-        fail "Could not resolve the immutable image digest for running service '${service}'."
+        fail "Could not resolve the immutable image digest for service '${service}'."
     [[ "$first" == true ]] || printf ',\n' >>"$image_digests_file"
     first=false
     printf '"%s":"%s"' "$service" "$digest" >>"$image_digests_file"
@@ -368,7 +426,9 @@ manifest_tmp="$(mktemp "${BACKUP_DIR}/manifests/${BACKUP_ID}.json.XXXXXX")"
     printf '  ],\n'
     printf '  "mediaCapture":{"holdId":"%s","copyStart":"%s","copyEnd":"%s"},\n' \
         "${MEDIA_HOLD_ID:-}" "${media_start:-}" "${media_end:-}"
-    printf '  "keyArchiveEntry":"%s",\n' "$(basename "${key_entry_file:-}")"
+    if [[ -n "$key_entry_file" ]]; then
+        printf '  "keyArchiveEntry":"%s",\n' "$(basename "$key_entry_file")"
+    fi
     printf '  "artifacts":[\n'
     cat "$artifact_entries_file"
     printf '\n  ]\n'

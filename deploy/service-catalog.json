@@ -1,0 +1,951 @@
+{
+  "schemaVersion": 1,
+  "owner": "web-deploy-env/deploy/service-catalog.json",
+  "selection": {
+    "starter": [
+      "auth",
+      "media",
+      "message",
+      "speech"
+    ],
+    "selectableClasses": [
+      "optional"
+    ],
+    "requireNonEmpty": true,
+    "rejectUnknown": true,
+    "rejectDuplicates": true,
+    "enforceDependencyClosure": true,
+    "invalidCases": [
+      "empty selection",
+      "unknown service id",
+      "duplicate service id",
+      "dependency closure violation",
+      "missing or extra Caddy route snippet",
+      "catalog missing or unknown key",
+      "catalog port collision",
+      "profile or Job mismatch"
+    ]
+  },
+  "externalImages": {
+    "postgres": {
+      "ref": "postgres:17.6-trixie",
+      "consumers": [
+        "deploy/compose/base.yml",
+        "scripts/k3s-deploy.sh"
+      ]
+    },
+    "cloudflared": {
+      "ref": "cloudflare/cloudflared:2026.12.2",
+      "consumers": [
+        "deploy/compose/base.yml",
+        "scripts/k3s-deploy.sh"
+      ]
+    },
+    "caddy": {
+      "ref": "caddy:2.11.9-alpine",
+      "consumers": [
+        "deploy/compose/base.yml",
+        "deploy/compose/.env.example",
+        "templates/Dockerfile.vite-go",
+        "templates/Dockerfile.ts"
+      ]
+    }
+  },
+  "database": {
+    "defaults": {
+      "maxOpenConns": 8,
+      "maxIdleConns": 2,
+      "lockMaxConns": 8
+    },
+    "connectionBudget": {
+      "reserveConnections": 32,
+      "healthConnectionPerReplica": 1,
+      "listenerConnectionPerReplica": 1,
+      "listenerServices": [
+        "auth",
+        "media",
+        "message",
+        "speech"
+      ],
+      "maxConnections": {
+        "composeDefault": 200,
+        "k3sDefault": 400
+      }
+    },
+    "roles": {
+      "app": {
+        "database": "app",
+        "role": "app_app",
+        "passwordEnv": "APP_DB_PASSWORD",
+        "urlEnv": "APP_DATABASE_URL"
+      },
+      "auth": {
+        "database": "auth",
+        "role": "auth_app",
+        "passwordEnv": "AUTH_DB_PASSWORD",
+        "urlEnv": "AUTH_DATABASE_URL"
+      },
+      "media": {
+        "database": "media",
+        "role": "media_app",
+        "passwordEnv": "MEDIA_DB_PASSWORD",
+        "urlEnv": "MEDIA_DATABASE_URL"
+      },
+      "message": {
+        "database": "message",
+        "role": "message_app",
+        "passwordEnv": "MESSAGE_DB_PASSWORD",
+        "urlEnv": "MESSAGE_DATABASE_URL"
+      },
+      "speech": {
+        "database": "speech",
+        "role": "speech_app",
+        "passwordEnv": "SPEECH_DB_PASSWORD",
+        "urlEnv": "SPEECH_DATABASE_URL"
+      }
+    }
+  },
+  "edgePolicy": {
+    "ownerFile": "deploy/compose/caddy/snippets/edge-policy.caddy",
+    "caddyfile": "deploy/compose/Caddyfile",
+    "routeDir": "deploy/compose/caddy/services",
+    "routeSnippetSuffix": ".caddy",
+    "requiredImports": [
+      "/etc/caddy/snippets/edge-policy.caddy"
+    ],
+    "requiredSnippets": [
+      "edge_proxy_headers",
+      "edge_security_headers"
+    ],
+    "preserveClientIpHeader": "CF-Connecting-IP",
+    "stripHeaders": [
+      "X-Client-IP",
+      "X-Forwarded-For"
+    ],
+    "requiredSecurityHeaders": [
+      "Strict-Transport-Security",
+      "X-Content-Type-Options",
+      "X-Frame-Options",
+      "Permissions-Policy"
+    ],
+    "localOnlySecurityHeaders": [
+      "Referrer-Policy",
+      "Content-Security-Policy"
+    ],
+    "forbiddenDirectives": [
+      "trusted_proxies"
+    ],
+    "caddyAppImport": "/etc/caddy/Caddyfile.app",
+    "helmConfigMap": "caddy-edge-policy",
+    "derivedCopies": [
+      "deploy/k3s/charts/app/files/edge-policy.caddy"
+    ],
+    "routeImportOrder": [
+      "media",
+      "auth",
+      "speech",
+      "message"
+    ]
+  },
+  "services": {
+    "postgres": {
+      "class": "core",
+      "workload": "database",
+      "chart": "external",
+      "helmName": null,
+      "composeFile": "deploy/compose/base.yml",
+      "composeProfiles": [],
+      "composeRequired": true,
+      "dependsOn": [],
+      "selectable": false,
+      "port": 5432,
+      "portEnv": null,
+      "composeHealth": {
+        "test": [
+          "CMD-SHELL",
+          "pg_isready -U postgres -d postgres"
+        ],
+        "interval": "10s",
+        "timeout": "5s",
+        "retries": 10,
+        "startPeriod": "30s"
+      },
+      "helmProbes": null,
+      "startupBudgetSeconds": 30,
+      "stopGraceSeconds": 30,
+      "databaseService": null,
+      "routeSnippet": null,
+      "env": {
+        "composeFiles": [],
+        "composeKeys": [
+          "APP_DB_PASSWORD",
+          "AUTH_DB_PASSWORD",
+          "MEDIA_DB_PASSWORD",
+          "MESSAGE_DB_PASSWORD",
+          "POSTGRES_DB",
+          "POSTGRES_PASSWORD",
+          "POSTGRES_USER",
+          "SPEECH_DB_PASSWORD"
+        ],
+        "helmKeys": null
+      },
+      "protection": null
+    },
+    "app": {
+      "class": "core",
+      "workload": "long-running",
+      "chart": "app",
+      "helmName": "app",
+      "composeFile": "deploy/compose/base.yml",
+      "composeProfiles": [],
+      "composeRequired": true,
+      "dependsOn": [
+        "postgres",
+        "auth"
+      ],
+      "selectable": false,
+      "port": 3000,
+      "portEnv": "APP_SERVER_PORT",
+      "composeHealth": {
+        "test": [
+          "CMD",
+          "/app/healthcheck"
+        ],
+        "interval": "30s",
+        "timeout": "10s",
+        "retries": 3,
+        "startPeriod": "3m"
+      },
+      "helmProbes": {
+        "healthPath": "/api/health",
+        "startupPeriodSeconds": 5,
+        "startupFailureThreshold": 60,
+        "startupBudgetSeconds": 300,
+        "readinessPeriodSeconds": 5,
+        "readinessFailureThreshold": 3,
+        "livenessPeriodSeconds": 10,
+        "livenessFailureThreshold": 3,
+        "livenessType": "tcpSocket"
+      },
+      "startupBudgetSeconds": 300,
+      "stopGraceSeconds": 30,
+      "databaseService": "app",
+      "routeSnippet": null,
+      "env": {
+        "composeFiles": [
+          ".env.app"
+        ],
+        "composeKeys": [
+          "APP_SERVER_PORT",
+          "AUTH_API_TOKEN",
+          "AUTH_SERVICE_URL",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "MEDIA_API_TOKEN",
+          "MEDIA_SERVICE_URL",
+          "MESSAGE_API_TOKEN",
+          "MESSAGE_CONTENT_KEY",
+          "MESSAGE_CONTENT_MAX_KEYS",
+          "MESSAGE_CONTENT_PREVIOUS_KEYS",
+          "MESSAGE_SERVICE_URL",
+          "PUBLIC_ORIGIN",
+          "SPEECH_API_TOKEN",
+          "SPEECH_SERVICE_URL"
+        ],
+        "helmKeys": [
+          "APP_SERVER_PORT",
+          "AUTH_API_TOKEN",
+          "AUTH_SERVICE_URL",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "MEDIA_API_TOKEN",
+          "MEDIA_SERVICE_URL",
+          "MESSAGE_API_TOKEN",
+          "MESSAGE_CONTENT_KEY",
+          "MESSAGE_CONTENT_MAX_KEYS",
+          "MESSAGE_CONTENT_PREVIOUS_KEYS",
+          "MESSAGE_SERVICE_URL",
+          "PGSSLROOTCERT",
+          "PUBLIC_ORIGIN",
+          "SPEECH_API_TOKEN",
+          "SPEECH_SERVICE_URL"
+        ]
+      },
+      "protection": {
+        "shared": [
+          "role_authorization_assignments",
+          "session_verification"
+        ],
+        "podLocal": []
+      }
+    },
+    "seed": {
+      "class": "one_shot",
+      "workload": "one-shot",
+      "chart": "app-job",
+      "helmName": "app-seed",
+      "composeFile": "deploy/compose/services/seed.yml",
+      "composeProfiles": [
+        "seed"
+      ],
+      "composeRequired": false,
+      "dependsOn": [
+        "postgres",
+        "auth"
+      ],
+      "selectable": false,
+      "port": null,
+      "portEnv": null,
+      "composeHealth": null,
+      "helmProbes": null,
+      "startupBudgetSeconds": null,
+      "stopGraceSeconds": null,
+      "databaseService": "app",
+      "routeSnippet": null,
+      "env": {
+        "composeFiles": [
+          ".env.app",
+          ".env.seed"
+        ],
+        "composeKeys": [
+          "AUTH_API_TOKEN",
+          "AUTH_SERVICE_URL",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "MEDIA_API_TOKEN",
+          "MEDIA_SERVICE_URL",
+          "MESSAGE_API_TOKEN",
+          "MESSAGE_SERVICE_URL",
+          "SPEECH_API_TOKEN",
+          "SPEECH_SERVICE_URL"
+        ],
+        "helmKeys": [
+          "APP_SERVER_PORT",
+          "AUTH_API_TOKEN",
+          "AUTH_SERVICE_URL",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "MEDIA_API_TOKEN",
+          "MEDIA_SERVICE_URL",
+          "MESSAGE_API_TOKEN",
+          "MESSAGE_CONTENT_KEY",
+          "MESSAGE_CONTENT_MAX_KEYS",
+          "MESSAGE_CONTENT_PREVIOUS_KEYS",
+          "MESSAGE_SERVICE_URL",
+          "PGSSLROOTCERT",
+          "PUBLIC_ORIGIN",
+          "SPEECH_API_TOKEN",
+          "SPEECH_SERVICE_URL"
+        ]
+      },
+      "protection": null
+    },
+    "auth-keys": {
+      "class": "one_shot",
+      "workload": "one-shot",
+      "chart": "compose-job",
+      "helmName": null,
+      "composeFile": "deploy/compose/services/auth-keys.yml",
+      "composeProfiles": [
+        "auth-keys"
+      ],
+      "composeRequired": true,
+      "dependsOn": [
+        "postgres",
+        "auth"
+      ],
+      "selectable": false,
+      "port": null,
+      "portEnv": null,
+      "composeHealth": null,
+      "helmProbes": null,
+      "startupBudgetSeconds": null,
+      "stopGraceSeconds": null,
+      "databaseService": "auth",
+      "routeSnippet": null,
+      "env": {
+        "composeFiles": [
+          ".env.auth"
+        ],
+        "composeKeys": [
+          "AUTH_KEY_DIR",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL"
+        ],
+        "helmKeys": null
+      },
+      "protection": null
+    },
+    "auth": {
+      "class": "optional",
+      "workload": "long-running",
+      "chart": "platform",
+      "helmName": "auth",
+      "composeFile": "deploy/compose/services/auth.yml",
+      "composeProfiles": [],
+      "composeRequired": true,
+      "dependsOn": [
+        "postgres"
+      ],
+      "selectable": true,
+      "port": 8082,
+      "portEnv": "AUTH_PORT",
+      "composeHealth": {
+        "test": [
+          "CMD",
+          "/app/server",
+          "healthcheck"
+        ],
+        "interval": "30s",
+        "timeout": "10s",
+        "retries": 3,
+        "startPeriod": "3m"
+      },
+      "helmProbes": {
+        "healthPath": "/healthz",
+        "startupPeriodSeconds": 5,
+        "startupFailureThreshold": 60,
+        "startupBudgetSeconds": 300,
+        "readinessPeriodSeconds": 5,
+        "readinessFailureThreshold": 3,
+        "livenessPeriodSeconds": 10,
+        "livenessFailureThreshold": 3,
+        "livenessType": "tcpSocket"
+      },
+      "startupBudgetSeconds": 300,
+      "stopGraceSeconds": 20,
+      "databaseService": "auth",
+      "routeSnippet": "auth.caddy",
+      "env": {
+        "composeFiles": [
+          ".env.auth"
+        ],
+        "composeKeys": [
+          "AUTH_API_TOKEN",
+          "AUTH_ISSUER",
+          "AUTH_KEY_DIR",
+          "AUTH_PORT",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL"
+        ],
+        "helmKeys": [
+          "AUTH_API_TOKEN",
+          "AUTH_ISSUER",
+          "AUTH_KEY_DIR",
+          "AUTH_PORT",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "PGSSLROOTCERT"
+        ]
+      },
+      "protection": {
+        "shared": [
+          "rate_limit_buckets",
+          "capability_claims",
+          "session_and_login_state"
+        ],
+        "podLocal": [
+          {
+            "name": "password_work_gate",
+            "envKeys": [
+              "AUTH_PASSWORD_CONCURRENCY",
+              "AUTH_PASSWORD_QUEUE"
+            ],
+            "defaults": {
+              "AUTH_PASSWORD_CONCURRENCY": 2,
+              "AUTH_PASSWORD_QUEUE": 8
+            },
+            "multipliesByReplicas": true
+          }
+        ]
+      }
+    },
+    "media": {
+      "class": "optional",
+      "workload": "long-running",
+      "chart": "platform",
+      "helmName": "media",
+      "composeFile": "deploy/compose/services/media.yml",
+      "composeProfiles": [],
+      "composeRequired": true,
+      "dependsOn": [
+        "postgres",
+        "auth"
+      ],
+      "selectable": true,
+      "port": 8081,
+      "portEnv": "MEDIA_PORT",
+      "composeHealth": {
+        "test": [
+          "CMD",
+          "/app/server",
+          "healthcheck"
+        ],
+        "interval": "30s",
+        "timeout": "10s",
+        "retries": 3,
+        "startPeriod": "3m"
+      },
+      "helmProbes": {
+        "healthPath": "/healthz",
+        "startupPeriodSeconds": 5,
+        "startupFailureThreshold": 60,
+        "startupBudgetSeconds": 300,
+        "readinessPeriodSeconds": 5,
+        "readinessFailureThreshold": 3,
+        "livenessPeriodSeconds": 10,
+        "livenessFailureThreshold": 3,
+        "livenessType": "tcpSocket"
+      },
+      "startupBudgetSeconds": 300,
+      "stopGraceSeconds": 65,
+      "databaseService": "media",
+      "routeSnippet": "media.caddy",
+      "env": {
+        "composeFiles": [
+          ".env.media"
+        ],
+        "composeKeys": [
+          "AUTH_SERVICE_URL",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "MEDIA_API_TOKEN",
+          "MEDIA_DATA_DIR",
+          "MEDIA_PORT",
+          "MEDIA_TMP_DIR",
+          "MEDIA_UPLOAD_CHUNK_BYTES",
+          "MEDIA_UPLOAD_FINISH_MAX_DURATION",
+          "MEDIA_UPLOAD_LEASE_TTL",
+          "MEDIA_UPLOAD_REQUEST_MAX_DURATION",
+          "MEDIA_UPLOAD_SESSION_TTL",
+          "MEDIA_UPLOAD_STALL_TIMEOUT",
+          "MEDIA_UPLOAD_TERMINAL_RETENTION"
+        ],
+        "helmKeys": [
+          "AUTH_SERVICE_URL",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "MEDIA_API_TOKEN",
+          "MEDIA_DATA_DIR",
+          "MEDIA_PORT",
+          "MEDIA_TMP_DIR",
+          "MEDIA_UPLOAD_CHUNK_BYTES",
+          "MEDIA_UPLOAD_FINISH_MAX_DURATION",
+          "MEDIA_UPLOAD_LEASE_TTL",
+          "MEDIA_UPLOAD_REQUEST_MAX_DURATION",
+          "MEDIA_UPLOAD_SESSION_TTL",
+          "MEDIA_UPLOAD_STALL_TIMEOUT",
+          "MEDIA_UPLOAD_TERMINAL_RETENTION",
+          "PGSSLROOTCERT"
+        ]
+      },
+      "protection": {
+        "shared": [
+          "route_rate_limit_buckets",
+          "upload_leases_and_chunks",
+          "byte_rate_accounting",
+          "derivative_and_deletion_claims",
+          "backup_holds",
+          "maintenance_leader"
+        ],
+        "podLocal": [
+          {
+            "name": "transform_queue",
+            "envKeys": [
+              "MEDIA_TRANSFORM_CONCURRENCY",
+              "MEDIA_TRANSFORM_QUEUE"
+            ],
+            "defaults": {
+              "MEDIA_TRANSFORM_CONCURRENCY": 2,
+              "MEDIA_TRANSFORM_QUEUE": 32
+            },
+            "multipliesByReplicas": true
+          },
+          {
+            "name": "video_transcode_queue",
+            "envKeys": [
+              "MEDIA_VIDEO_TRANSCODE_CONCURRENCY",
+              "MEDIA_VIDEO_TRANSCODE_QUEUE"
+            ],
+            "defaults": {
+              "MEDIA_VIDEO_TRANSCODE_CONCURRENCY": 1,
+              "MEDIA_VIDEO_TRANSCODE_QUEUE": 8
+            },
+            "multipliesByReplicas": true
+          },
+          {
+            "name": "audio_transcode_queue",
+            "envKeys": [
+              "MEDIA_AUDIO_TRANSCODE_CONCURRENCY",
+              "MEDIA_AUDIO_TRANSCODE_QUEUE"
+            ],
+            "defaults": {
+              "MEDIA_AUDIO_TRANSCODE_CONCURRENCY": 1,
+              "MEDIA_AUDIO_TRANSCODE_QUEUE": 16
+            },
+            "multipliesByReplicas": true
+          },
+          {
+            "name": "upload_stream_slots_read_pacing",
+            "envKeys": [
+              "MEDIA_UPLOAD_STREAM_CONCURRENCY"
+            ],
+            "defaults": {
+              "MEDIA_UPLOAD_STREAM_CONCURRENCY": 4
+            },
+            "multipliesByReplicas": true
+          },
+          {
+            "name": "upload_finish_leases",
+            "envKeys": [
+              "MEDIA_UPLOAD_FINISH_CONCURRENCY"
+            ],
+            "defaults": {
+              "MEDIA_UPLOAD_FINISH_CONCURRENCY": 2
+            },
+            "multipliesByReplicas": true
+          }
+        ]
+      }
+    },
+    "message": {
+      "class": "optional",
+      "workload": "long-running",
+      "chart": "platform",
+      "helmName": "message",
+      "composeFile": "deploy/compose/services/message.yml",
+      "composeProfiles": [],
+      "composeRequired": true,
+      "dependsOn": [
+        "postgres",
+        "auth"
+      ],
+      "selectable": true,
+      "port": 8084,
+      "portEnv": "MESSAGE_PORT",
+      "composeHealth": {
+        "test": [
+          "CMD",
+          "/app/server",
+          "healthcheck"
+        ],
+        "interval": "30s",
+        "timeout": "10s",
+        "retries": 3,
+        "startPeriod": "3m"
+      },
+      "helmProbes": {
+        "healthPath": "/healthz",
+        "startupPeriodSeconds": 5,
+        "startupFailureThreshold": 60,
+        "startupBudgetSeconds": 300,
+        "readinessPeriodSeconds": 5,
+        "readinessFailureThreshold": 3,
+        "livenessPeriodSeconds": 10,
+        "livenessFailureThreshold": 3,
+        "livenessType": "tcpSocket"
+      },
+      "startupBudgetSeconds": 300,
+      "stopGraceSeconds": 75,
+      "databaseService": "message",
+      "routeSnippet": "message.caddy",
+      "env": {
+        "composeFiles": [
+          ".env.message"
+        ],
+        "composeKeys": [
+          "AUTH_SERVICE_URL",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "MESSAGE_API_TOKEN",
+          "MESSAGE_PORT",
+          "PUBLIC_ORIGIN"
+        ],
+        "helmKeys": [
+          "AUTH_SERVICE_URL",
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "MESSAGE_API_TOKEN",
+          "MESSAGE_CURSOR_KEY",
+          "MESSAGE_PORT",
+          "PGSSLROOTCERT",
+          "PUBLIC_ORIGIN"
+        ]
+      },
+      "protection": {
+        "shared": [
+          "rate_limit_buckets",
+          "cooldowns",
+          "fanout_and_email_job_leases"
+        ],
+        "podLocal": [
+          {
+            "name": "worker_concurrency",
+            "envKeys": [],
+            "defaults": {},
+            "multipliesByReplicas": true
+          }
+        ]
+      }
+    },
+    "speech": {
+      "class": "optional",
+      "workload": "long-running",
+      "chart": "platform",
+      "helmName": "speech",
+      "composeFile": "deploy/compose/services/speech.yml",
+      "composeProfiles": [],
+      "composeRequired": true,
+      "dependsOn": [
+        "postgres",
+        "auth"
+      ],
+      "selectable": true,
+      "port": 8083,
+      "portEnv": "SPEECH_PORT",
+      "composeHealth": {
+        "test": [
+          "CMD",
+          "/app/server",
+          "healthcheck"
+        ],
+        "interval": "30s",
+        "timeout": "10s",
+        "retries": 3,
+        "startPeriod": "10m"
+      },
+      "helmProbes": {
+        "healthPath": "/speech/healthz",
+        "startupPeriodSeconds": 5,
+        "startupFailureThreshold": 120,
+        "startupBudgetSeconds": 600,
+        "readinessPeriodSeconds": 5,
+        "readinessFailureThreshold": 3,
+        "livenessPeriodSeconds": 10,
+        "livenessFailureThreshold": 3,
+        "livenessType": "tcpSocket"
+      },
+      "startupBudgetSeconds": 600,
+      "stopGraceSeconds": 25,
+      "databaseService": "speech",
+      "routeSnippet": "speech.caddy",
+      "env": {
+        "composeFiles": [
+          ".env.speech"
+        ],
+        "composeKeys": [
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "PUBLIC_ORIGIN",
+          "SPEECH_API_TOKEN",
+          "SPEECH_AUTH_SERVICE_URL",
+          "SPEECH_PORT"
+        ],
+        "helmKeys": [
+          "DATABASE_LOCK_MAX_CONNS",
+          "DATABASE_MAX_IDLE_CONNS",
+          "DATABASE_MAX_OPEN_CONNS",
+          "DATABASE_URL",
+          "PGSSLROOTCERT",
+          "PUBLIC_ORIGIN",
+          "SPEECH_API_TOKEN",
+          "SPEECH_AUTH_SERVICE_URL",
+          "SPEECH_PORT"
+        ]
+      },
+      "protection": {
+        "shared": [
+          "route_rate_limit_buckets",
+          "synthesis_rate_and_lease_budgets",
+          "capability_claims",
+          "session_caps"
+        ],
+        "podLocal": [
+          {
+            "name": "synthesis_slot_queue",
+            "envKeys": [
+              "SPEECH_TTS_MAX_CONCURRENCY",
+              "SPEECH_TTS_QUEUE_DEPTH"
+            ],
+            "defaults": {
+              "SPEECH_TTS_MAX_CONCURRENCY": 1,
+              "SPEECH_TTS_QUEUE_DEPTH": 2
+            },
+            "multipliesByReplicas": true
+          },
+          {
+            "name": "recognition_engine_instances",
+            "envKeys": [],
+            "defaults": {},
+            "multipliesByReplicas": true
+          }
+        ]
+      }
+    },
+    "caddy": {
+      "class": "core",
+      "workload": "long-running",
+      "chart": "app",
+      "helmName": "caddy",
+      "composeFile": "deploy/compose/base.yml",
+      "composeProfiles": [],
+      "composeRequired": true,
+      "dependsOn": [
+        "app"
+      ],
+      "selectable": false,
+      "port": 80,
+      "portEnv": null,
+      "composeHealth": {
+        "test": [
+          "CMD",
+          "wget",
+          "--no-verbose",
+          "--tries=1",
+          "--spider",
+          "http://localhost:80/healthz"
+        ],
+        "interval": "30s",
+        "timeout": "10s",
+        "retries": 3,
+        "startPeriod": "10s"
+      },
+      "helmProbes": {
+        "healthPath": "/healthz",
+        "startupPeriodSeconds": 5,
+        "startupFailureThreshold": 60,
+        "startupBudgetSeconds": 300,
+        "readinessPeriodSeconds": 5,
+        "readinessFailureThreshold": 3,
+        "livenessPeriodSeconds": 10,
+        "livenessFailureThreshold": 3,
+        "livenessType": "tcpSocket"
+      },
+      "startupBudgetSeconds": 300,
+      "stopGraceSeconds": 30,
+      "databaseService": null,
+      "routeSnippet": null,
+      "env": {
+        "composeFiles": [],
+        "composeKeys": [
+          "APP_SERVER_PORT",
+          "AUTH_PORT",
+          "DOMAIN",
+          "MEDIA_MAX_UPLOAD_MB",
+          "MEDIA_PORT",
+          "SPEECH_PORT"
+        ],
+        "helmKeys": [
+          "APP_SERVER_PORT",
+          "AUTH_PORT",
+          "DOMAIN",
+          "MEDIA_MAX_UPLOAD_MB",
+          "MEDIA_PORT",
+          "SPEECH_PORT"
+        ]
+      },
+      "protection": null
+    },
+    "tunnel": {
+      "class": "core",
+      "workload": "long-running",
+      "chart": "app",
+      "helmName": "tunnel",
+      "composeFile": "deploy/compose/base.yml",
+      "composeProfiles": [],
+      "composeRequired": true,
+      "dependsOn": [
+        "caddy"
+      ],
+      "selectable": false,
+      "port": null,
+      "portEnv": null,
+      "composeHealth": null,
+      "helmProbes": null,
+      "startupBudgetSeconds": null,
+      "stopGraceSeconds": 30,
+      "databaseService": null,
+      "routeSnippet": null,
+      "env": {
+        "composeFiles": [],
+        "composeKeys": [
+          "TUNNEL_TOKEN"
+        ],
+        "helmKeys": [
+          "TUNNEL_TOKEN"
+        ]
+      },
+      "protection": null
+    },
+    "opsTools": {
+      "class": "one_shot",
+      "workload": "job",
+      "chart": "k3s-job",
+      "helmName": null,
+      "composeFile": null,
+      "composeProfiles": [],
+      "composeRequired": false,
+      "dependsOn": [
+        "postgres"
+      ],
+      "selectable": false,
+      "port": null,
+      "portEnv": null,
+      "composeHealth": null,
+      "helmProbes": null,
+      "startupBudgetSeconds": null,
+      "stopGraceSeconds": null,
+      "databaseService": null,
+      "routeSnippet": null,
+      "env": null,
+      "protection": null
+    },
+    "postgresInitdb": {
+      "class": "one_shot",
+      "workload": "job",
+      "chart": "k3s-job",
+      "helmName": null,
+      "composeFile": null,
+      "composeProfiles": [],
+      "composeRequired": false,
+      "dependsOn": [
+        "postgres"
+      ],
+      "selectable": false,
+      "port": null,
+      "portEnv": null,
+      "composeHealth": null,
+      "helmProbes": null,
+      "startupBudgetSeconds": null,
+      "stopGraceSeconds": null,
+      "databaseService": null,
+      "routeSnippet": null,
+      "env": null,
+      "protection": null
+    }
+  }
+}

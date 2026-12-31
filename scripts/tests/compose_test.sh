@@ -29,8 +29,19 @@ assert_file_grep() {
 }
 
 # Compose's top-level service set is exact; adding a service requires updating
-# the service table, env wiring, and health checks deliberately.
-compose="${ROOT}/deploy/compose/docker-compose.yml"
+# the service table, env wiring, and health checks deliberately. The toolkit
+# composition is split into root include + base + per-service fragments.
+root_compose="${ROOT}/deploy/compose/docker-compose.yml"
+compose="${tmp_dir}/compose-combined.yml"
+{
+    cat "$root_compose"
+    printf '\n'
+    cat "${ROOT}/deploy/compose/base.yml"
+    for fragment in auth-keys auth media message seed speech; do
+        printf '\n'
+        cat "${ROOT}/deploy/compose/services/${fragment}.yml"
+    done
+} >"$compose"
 actual_services="$(
     awk '
         /^services:/ { in_services = 1; next }
@@ -345,7 +356,7 @@ for pattern in \
     'APP_SERVER_PORT=.*APP_SERVER_PORT:-3000}' \
     'test: \["CMD", "/app/healthcheck"\]' \
     'APP_PROD_BASE_IMAGE=.*APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest}' \
-    'GO_IMAGE=.*GO_IMAGE:-golang:1\.27\.5-trixie}'; do
+    'GO_TOOLCHAIN_IMAGE=.*GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}'; do
     grep -Eq -- "$pattern" <<<"$app_active" ||
         fail_test "app service block missing '${pattern}'"
 done
@@ -387,15 +398,28 @@ fi
 # Shared Caddyfile: reusable proxy snippet + parent import, no catch-all app
 # route, and the existing boundary blocks preserved.
 for pattern in \
+    '^import /etc/caddy/snippets/edge-policy\.caddy$' \
     '^\(app_proxy\) \{' \
     'reverse_proxy app:.*APP_SERVER_PORT:3000' \
-    'header_up CF-Connecting-IP \{http\.request\.header\.CF-Connecting-IP\}' \
-    'header_up -X-Client-IP' \
-    'header_up -X-Forwarded-For' \
+    '^[[:space:]]*import edge_proxy_headers$' \
+    '^[[:space:]]*import edge_security_headers$' \
     '^[[:space:]]*import /etc/caddy/Caddyfile\.app$' \
     '^[[:space:]]*@internal path .*api/health' \
     'respond "not found" 404'; do
     assert_grep "$pattern" "$caddy" "deploy/compose/Caddyfile"
+done
+edge_policy="${ROOT}/deploy/compose/caddy/snippets/edge-policy.caddy"
+for pattern in \
+    '^\(edge_proxy_headers\) \{' \
+    'header_up CF-Connecting-IP \{http\.request\.header\.CF-Connecting-IP\}' \
+    'header_up -X-Client-IP' \
+    'header_up -X-Forwarded-For' \
+    '^\(edge_security_headers\) \{' \
+    'Strict-Transport-Security' \
+    'X-Content-Type-Options' \
+    'X-Frame-Options' \
+    'Permissions-Policy'; do
+    assert_grep "$pattern" "$edge_policy" "deploy/compose/caddy/snippets/edge-policy.caddy"
 done
 if grep -Eq '[$]APP_PORT' "$caddy"; then
     fail_test "deploy/compose/Caddyfile must use APP_SERVER_PORT"
@@ -408,7 +432,7 @@ for pattern in \
     '^# APP_SERVER_PORT=3000$' \
     '^# APP_PROD_BASE_IMAGE=web-deploy-go-base:latest$' \
     '^# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest$' \
-    '^# GO_IMAGE=golang:1\.27\.5-trixie$' \
+    '^# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest$' \
     '^# CADDY_IMAGE=caddy:2\.11\.9-alpine$' \
     'Caddyfile\.app'; do
     assert_grep "$pattern" "$env_example" "deploy/compose/.env.example"

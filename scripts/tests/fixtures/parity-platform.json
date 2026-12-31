@@ -206,15 +206,11 @@
                   "value": "/var/lib/media/tmp"
                 },
                 {
-                  "name": "MEDIA_TUS_DIR",
-                  "value": "/var/lib/media/tmp/tus"
-                },
-                {
-                  "name": "MEDIA_TUS_PATCH_STALL_TIMEOUT",
+                  "name": "MEDIA_UPLOAD_STALL_TIMEOUT",
                   "value": "30s"
                 },
                 {
-                  "name": "MEDIA_TUS_PATCH_MAX_DURATION",
+                  "name": "MEDIA_UPLOAD_REQUEST_MAX_DURATION",
                   "value": "5m"
                 },
                 {
@@ -224,6 +220,26 @@
                 {
                   "name": "MEDIA_API_TOKEN",
                   "value": "t"
+                },
+                {
+                  "name": "MEDIA_UPLOAD_CHUNK_BYTES",
+                  "value": "8388608"
+                },
+                {
+                  "name": "MEDIA_UPLOAD_FINISH_MAX_DURATION",
+                  "value": "30m"
+                },
+                {
+                  "name": "MEDIA_UPLOAD_LEASE_TTL",
+                  "value": "60s"
+                },
+                {
+                  "name": "MEDIA_UPLOAD_SESSION_TTL",
+                  "value": "24h"
+                },
+                {
+                  "name": "MEDIA_UPLOAD_TERMINAL_RETENTION",
+                  "value": "24h"
                 }
               ],
               "startupProbe": {

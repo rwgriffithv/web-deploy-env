@@ -272,7 +272,7 @@ setup_nfs_export() {
     local uid="${uid_gid%%:*}" gid="${uid_gid##*:}"
     run_root mkdir -p "$export_path"
     if [[ "$role" == "nfs-media-export" ]]; then
-        run_root mkdir -p "${export_path}/data" "${export_path}/tmp/tus"
+        run_root mkdir -p "${export_path}/data" "${export_path}/tmp"
     fi
     run_root chown -R "${uid}:${gid}" "$export_path"
     run_root find "$export_path" -type d -exec chmod 770 {} +

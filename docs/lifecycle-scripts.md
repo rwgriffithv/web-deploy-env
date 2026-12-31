@@ -50,6 +50,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 |---|---|
 | `logging.sh` | `info`, `success`, `warn`, `fail`, `section`; `warn`/`fail` to stderr |
 | `docker.sh` | Docker, Compose, and image helpers (`image_exists`, `build_image_if_needed`); `compose_literal_images`; `dockerfile_arg_default` |
+| `base-images.sh` | Shared toolkit base-image build order (`build_toolkit_base_images`): `web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, `web-deploy-dev-base`; honors caller `FORCE_OVERWRITE` |
 | `host-guard.sh` | Host-only guard |
 | `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example`, `append_missing_env_keys` |
 | `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`) |
@@ -59,6 +60,10 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `data-dir.sh` | Host data-directory validation |
 | `services.sh` | Compose service-set projection: `compose_services`, `service_in_list`, `present_data_services`, and data-service env/default mappings |
 | `backup-config.sh` | Single owner for `BACKUP_PERIOD` (`Nh`/`Nd`/`off`, default `24h`), `BACKUP_RETENTION_DAYS` (7), `BACKUP_MAX_BYTES` (100 GiB); rejects count keys and cron expressions |
+| `backup-state.sh` | Shared pre/post-capture free-space formula (`scripts/lib/backup-state.sh`), newest-set/live estimate, catalog-derived DB service selection, and strict current-shape manifest validation (unique inventory, exact artifacts) |
+| `lifecycle-lock.sh` | Shared per-deployment lock (`lifecycle-<key>.lock`, mode 600) serializing deploy, schema reset, backup, and restore; reentrant only for the same process tree (reset pre-backup) |
+| `state.sh` / `state_helper.py` | Unified mode-600 atomic JSON reset records, restore reports/target markers, and catalog/manifest queries via narrow stdlib-only Python helper (`python3` host prerequisite shared with `catalog.sh`) |
+| `schema-reset.sh` | Shared guarded schema-reset contract: catalog target validation, unified confirmation, shared lock/state record, pre-reset backup abort, form hook orchestration (`reset_assert_stopped`, `reset_prepare_primary`, `reset_primary_ready`, `reset_run_pre_backup`, `reset_drop_db`, `reset_run_initdb`, `reset_record_path`) |
 | `key-ops.sh` / `auth-key-script.sh` / `k3s-auth-key-script.sh` | Shared key-operation lock/run-state/archive capture and deployment-specific one-shot vehicles |
 | `k3s-config.sh` / `k3s-runtime.sh` / `k3s-ops.sh` / `k3s-registry.sh` | K3s values/role parsing, runtime/state setup, pinned helper-Job execution, and registry read-only/archive helpers |
 | `host-timer.sh` | Host systemd backup oneshot/timer rendering, enable/disable, and exactly-one-active-timer verification |
@@ -108,12 +113,47 @@ reported by that consumer.
 ### Base image rebuilds
 
 Local base images are `:latest` only: there are no image version tags and no
-release process. `bootstrap.sh` builds `web-deploy-ts-base:latest`,
-`web-deploy-go-base:latest`, and `web-deploy-dev-base:latest` when they are
-missing, and skips existing images unless `--force` is passed. Pulling toolkit
-updates is a manual operation: review the changes and run
-`bootstrap.sh --force` so every base is rebuilt from the current Dockerfiles.
-Without `--force`, a changed Dockerfile does not affect an existing image.
+release process. `scripts/lib/base-images.sh` owns the dependency order:
+`web-deploy-ts-base:latest`, `web-deploy-go-toolchain:latest`,
+`web-deploy-go-base:latest`, then `web-deploy-dev-base:latest` (which inherits
+`web-deploy-ts-base` and copies the Go toolchain from `web-deploy-go-toolchain`).
+`bootstrap.sh`, `setup-host.sh`, and `k3s-bootstrap.sh` build them in that order
+when missing and skip existing images unless `--force` is passed; `k3s-deploy.sh`
+builds the same bases under the fleet registry before ops-tools/service images.
+Pulling toolkit updates is a manual operation: review the changes and run
+`bootstrap.sh --force` (or the matching lifecycle `--force`) so every base is
+rebuilt from the current Dockerfiles. Without `--force`, a changed Dockerfile
+does not affect an existing image.
+
+### Schema reset and restore lifecycle contract
+
+`deploy.sh --reset-schemas <list>` and `k3s-deploy.sh --reset-schemas <list>`
+run the same `scripts/lib/schema-reset.sh` orchestration with thin form
+adapters. The confirmation contract is one owner:
+
+- Interactive TTY: operator must type exactly `reset <targets>` (targets
+  space-separated in the given order, for example `reset auth media`).
+- Non-interactive: requires shell-only
+  `RESET_SCHEMAS_CONFIRM="reset <targets>"`; a missing/wrong value fails
+  closed. Values for `RESET_SCHEMAS_CONFIRM` in `.env` or other env files are
+  ignored (captured before `load_env`).
+- Destructive reset runs under the shared lifecycle lock, refuses while
+  application workloads are running, writes a mode-600 `in-progress` JSON
+  record under the form's state root before any drop, updates it `failed` on
+  error/signal or `complete` on success, and aborts before any drop when the
+  pre-reset backup fails. Partial drop/initdb reruns are idempotent. K3s
+  asserts exactly one ready PGO primary and fails on zero/multiple.
+- Target validation and database/role names come from
+  `deploy/service-catalog.json`; targets must be present in the deployment
+  selection. State roots are `<project>/.state` (Compose) and
+  `<web-deploy-env>/.state` (K3s); reset records are
+  `reset-schemas-<UTC>.json` with schema
+  `deployment,targets,databases,started_at,status,failed_at,error,recorded_at`.
+
+Restore (`restore.sh`/`k3s-restore.sh`) is strictly offline data-only
+replacement; its preconditions, explicit-backup requirement, lock/marker/
+report schema, report-only reconcile, and no-start/no-deploy/no-seed contract
+are owned by [`docs/backup-restore.md`](backup-restore.md).
 
 ### Copy vs. symlink
 
@@ -164,10 +204,21 @@ also runs the shared library tests.
 - [x] ShellCheck (plain and `-x`) and `bash -n` pass; library tests pass.
 - [x] Consumer validation stays with the application/service; scripts check only
   logic/safety/identity and Compose uses `:?` only for script-owned invariants.
-- [x] Backup/restore are online (no writer quiesce/scale-to-zero), use the
-  media destructive-cleanup hold, exclude media `tmp/`, capture PostgreSQL
-  online plus an age-encrypted key archive, and require configurable
-  period/retention/space validation from `lib/backup-config.sh`.
+- [x] Backup is online (no writer quiesce/scale-to-zero), uses the media
+  destructive-cleanup hold, excludes media `tmp/`, captures PostgreSQL online
+  plus an age-encrypted key archive, enforces the shared pre/post-capture
+  free-space formula from `lib/backup-state.sh`, and validates
+  period/retention/quota from `lib/backup-config.sh`.
+- [x] Restore is strictly offline data-only replacement requiring a stopped
+  deployment and an explicitly selected existing backup; it never
+  starts/stops/scales/redeploys services, calls deploy, runs seed, or leaves
+  services running, and records report-only reconciliation without gating or
+  starting services.
+- [x] Schema reset uses the shared catalog validation, unified confirmation
+  (interactive exact phrase, shell-only env, non-TTY fail-closed, env-file
+  ignored), shared lifecycle lock, unified mode-600 state record with partial
+  failure status, and pre-reset backup abort; both forms use the same filename
+  pattern under their documented state root.
 - [x] K3s lifecycle mirrors the same standard verbs (`k3s-*`), keeps services
   deployment-agnostic, and uses pinned one-shot helper Jobs (no SA token) and
   the single `scripts/check-deploy-parity.sh` parity owner.

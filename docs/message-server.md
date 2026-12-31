@@ -16,7 +16,7 @@ Compose attaches `message` to a dedicated non-internal `egress` network with no
 published ports so its SMTP worker can reach outbound SMTP; no other service
 joins that network.
 
-Protection layers and the shared limiter are described in
+Protection layers and PostgreSQL-shared protection state are described in
 [Service Protection](service-protection.md). Message enforces its own limits
 from process state and live settings.
 
@@ -250,7 +250,7 @@ defaults, ranges, and seed names are owned by
 [`services/message-server/internal/config/config.go`](../services/message-server/internal/config/config.go),
 and [`deploy/compose/.env.message.example`](../deploy/compose/.env.message.example).
 
-Fixed-window buckets use the shared limiter with the live tracked-entry bound
+Fixed-window buckets use the message PostgreSQL store with the live tracked-entry bound
 on every hit. Every response is `Cache-Control: no-store`; success and refusal
 responses emit no `RateLimit-*` quota headers.
 

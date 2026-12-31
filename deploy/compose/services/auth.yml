@@ -1,3 +1,6 @@
+# deploy/compose/services/auth.yml
+#
+# The Auth Server (identity only; apps own roles/permissions).
 services:
   auth:
     build:
@@ -10,9 +13,15 @@ services:
     restart: unless-stopped
     mem_limit: "${AUTH_MEM_LIMIT:-512m}"
     cpus: "${AUTH_CPUS:-1.0}"
-    logging: *default-logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     labels:
-      <<: *deployment-labels
+      com.web-deploy-env.deployment: "${DEPLOYMENT_NAME}"
+      com.web-deploy-env.domain: "${DOMAIN}"
+      com.web-deploy-env.managed: "true"
       com.web-deploy-env.role: "auth"
     volumes:
       # Provisioned signing keys are read-only to serving replicas.
@@ -21,6 +30,7 @@ services:
       - .env.auth
     environment:
       - AUTH_PORT=${AUTH_PORT:-8082}
+      - AUTH_ISSUER=https://${DOMAIN}
       - AUTH_KEY_DIR=/app/data/auth/keys
       - DATABASE_URL=${AUTH_DATABASE_URL:-}
       - DATABASE_MAX_OPEN_CONNS=${DATABASE_MAX_OPEN_CONNS:-8}
@@ -46,7 +56,3 @@ services:
       retries: 3
       start_period: 3m
     stop_grace_period: 20s
-
-  # The Caddy Reverse Proxy. Built from the parent root Dockerfile target
-  # `caddy` (usually FROM the pinned toolkit Caddy base) so a static SPA can
-  # bake its assets into the image while proxy-only apps use a bare target.

@@ -6,7 +6,11 @@
 #
 # App route policy lives in the parent-owned Caddyfile.app mounted at
 # /etc/caddy/Caddyfile.app. It imports the shared (app_proxy) snippet below so
-# the edge header contract stays in one place.
+# the edge header contract stays in one place. Shared client-IP/header and
+# common security header directives are owned by the imported edge-policy
+# snippet (deploy/compose/caddy/snippets/edge-policy.caddy).
+
+import /etc/caddy/snippets/edge-policy.caddy
 
 # Local health endpoint for container healthchecks.
 http://127.0.0.1:80, http://localhost:80 {
@@ -21,17 +25,11 @@ http://127.0.0.1:80, http://localhost:80 {
 }
 
 # Shared reverse proxy to the internal application container. Parent route
-# policies import this snippet; it owns the edge header contract.
-# Preserve Cloudflare's CF-Connecting-IP (the verified real client IP).
-# Strip X-Forwarded-For explicitly: its leftmost entry is client-controlled,
-# and services must never use it as identity.
+# policies import this snippet; it owns the edge header contract through the
+# shared edge_proxy_headers snippet.
 (app_proxy) {
 	reverse_proxy app:{$APP_SERVER_PORT:3000} {
-		header_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}
-		# X-Client-IP is an app-tier assertion, never an edge header.
-		header_up -X-Client-IP
-		# Remove the header Caddy adds by default; no service reads it.
-		header_up -X-Forwarded-For
+		import edge_proxy_headers
 	}
 }
 
@@ -45,7 +43,9 @@ http://{$DOMAIN} {
 
 	# Per-service route snippets are owned in deploy/compose/caddy/services/
 	# and imported in deterministic order. Parents selecting a subset provide
-	# their own Caddyfile with only the selected snippets.
+	# their own Caddyfile with only the selected snippets (or compose one from
+	# the same shared owners); deploy/k3s-deploy.sh filters these imports to
+	# the selected composition.
 	import /etc/caddy/services/media.caddy
 	import /etc/caddy/services/auth.caddy
 	import /etc/caddy/services/speech.caddy
@@ -55,16 +55,11 @@ http://{$DOMAIN} {
 	@compressible not path /media/* /speech/*
 	encode @compressible gzip
 
-	# Security headers — HSTS is safe here because Cloudflare
-	# serves the HTTPS response; Caddy only sees HTTP from the tunnel.
-	# No matcher: `header /` is an exact path matcher and would apply only to
-	# the root URL. A bare block applies to every response.
+	# Shared security headers are owned by the edge-policy snippet. Form-local
+	# Referrer-Policy/CSP remain here (and differ intentionally in remote-dev).
+	import edge_security_headers
 	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-		X-Content-Type-Options "nosniff"
-		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
-		Permissions-Policy "camera=(), microphone=(self), geolocation=()"
 		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https://images.unsplash.com https:; font-src 'self' https://fonts.gstatic.com; media-src 'self' https:; connect-src 'self'"
 	}
 

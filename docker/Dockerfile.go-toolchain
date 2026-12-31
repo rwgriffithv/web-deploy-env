@@ -1,0 +1,6 @@
+# Single owner of the Go toolchain version. Builds the registry-relative image
+# web-deploy-go-toolchain:latest, consumed by Dockerfile.dev-base (which copies
+# /usr/local/go) and by Go build stages/templates/services. It is never a
+# runtime base; deployment runs on web-deploy-go-base.
+ARG GO_VERSION=1.27.5
+FROM golang:${GO_VERSION}-trixie

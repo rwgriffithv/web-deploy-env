@@ -42,6 +42,9 @@ caddy:
   # Injected by k3s-deploy.sh via --set-file from the single owner files.
   caddyfile: ""
   appConfig: ""
+  # Rendered ConfigMap name for the chart's byte-equal copy of
+  # deploy/compose/caddy/snippets/edge-policy.caddy.
+  edgePolicyConfigMap: caddy-edge-policy
   snippets:
     auth: ""
     media: ""

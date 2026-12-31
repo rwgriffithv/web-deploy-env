@@ -8,6 +8,8 @@
 # included for web-starter-app), then the `app` release, and installs/removes
 # the host backup timer on the declared backup-timer-host.
 #
+# Hook functions below are invoked indirectly by scripts/lib/schema-reset.sh.
+# shellcheck disable=SC2317
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -40,6 +42,31 @@ source "${SCRIPT_DIR}/lib/backup-config.sh"
 # shellcheck source=lib/host-timer.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/host-timer.sh"
+# shellcheck source=lib/docker.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/docker.sh"
+# shellcheck source=lib/base-images.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/base-images.sh"
+# shellcheck source=lib/catalog.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/catalog.sh"
+# shellcheck source=lib/state.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/state.sh"
+# shellcheck source=lib/lifecycle-lock.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/lifecycle-lock.sh"
+# shellcheck source=lib/backup-state.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/backup-state.sh"
+# shellcheck source=lib/schema-reset.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/schema-reset.sh"
+
+# Capture the shell-only confirmation before k3s_runtime_init loads .env;
+# env-file values for RESET_SCHEMAS_CONFIRM are ignored.
+SHELL_RESET_SCHEMAS_CONFIRM="${RESET_SCHEMAS_CONFIRM:-}"
 
 usage() {
     cat <<'EOF'
@@ -115,9 +142,16 @@ for svc in "${SELECTED_SERVICES[@]}"; do
     esac
 done
 
+# Serialize deploy/reset/backup/restore for this namespace/deployment.
+if ! lifecycle_lock_acquire "$STATE_DIR" "$NAMESPACE"; then
+    fail "Another lifecycle operation is running for namespace '${NAMESPACE}' (lock: $(lifecycle_lock_path "$STATE_DIR" "$NAMESPACE"))."
+fi
+trap 'lifecycle_lock_release; popd >/dev/null 2>&1 || true' EXIT
+
 WORK_DIR="${STATE_DIR}/k3s"
 mkdir -p "$WORK_DIR"
 chmod 700 "$WORK_DIR"
+CATALOG="${SUBMODULE_DIR}/deploy/service-catalog.json"
 
 k3s_run_initdb_job() {
     local job
@@ -144,48 +178,87 @@ k3s_run_initdb_job() {
 # Guarded breaking-schema reset
 ########################################
 if [[ -n "$RESET_SCHEMAS" ]]; then
-    declare -A DB_FOR_SERVICE=([auth]=auth [media]=media [message]=message [speech]=speech [app]=app)
-    IFS=',' read -r -a reset_targets <<<"$RESET_SCHEMAS"
-    (( ${#reset_targets[@]} > 0 )) || fail "--reset-schemas requires at least one target."
-    reset_dbs=()
-    for target in "${reset_targets[@]}"; do
-        [[ -n "$target" ]] || fail "--reset-schemas contains an empty target."
-        [[ -n "${DB_FOR_SERVICE[$target]:-}" ]] ||
-            fail "Unknown --reset-schemas target '${target}' (allowed: auth,media,message,speech,app)."
-        reset_dbs+=("${DB_FOR_SERVICE[$target]}")
-    done
+    catalog_validate_selection "$CATALOG" "${SELECTED_SERVICES[@]}" ||
+        fail "composition.services in ${VALUES_FILE} is invalid."
+    present_reset_db_services="$(backup_db_services "$CATALOG" app "${SELECTED_SERVICES[@]}")" ||
+        fail "Unable to derive reset targets from catalog."
+    # shellcheck disable=SC2034 # consumed by sourced schema-reset.sh hooks
+    RESET_SHELL_CONFIRM="$SHELL_RESET_SCHEMAS_CONFIRM"
+    # shellcheck disable=SC2034 # consumed by sourced schema-reset.sh hooks
+    RESET_DEPLOYMENT_NAME="$DEPLOYMENT_NAME"
+    RESET_STATE_ROOT="$STATE_DIR"
+    RESET_PRIMARY_POD=""
+    schema_reset_parse_targets "$CATALOG" "$RESET_SCHEMAS" "$present_reset_db_services" ||
+        fail "--reset-schemas target validation failed."
 
-    running="$("${KUBECTL_BIN}" -n "$NAMESPACE" get pods --field-selector=status.phase=Running -o name 2>/dev/null |
-        grep -Ev '^(pod/)?postgres-' || true)"
-    if [[ -n "$running" ]]; then
-        fail "Cannot reset schemas while deployment workloads are running in namespace ${NAMESPACE}: ${running//$'\n'/, }. Tear down workloads first (k3s-down.sh) and keep PostgreSQL available."
-    fi
-    printf 'Type exactly "reset %s" to confirm: ' "${reset_targets[*]}"
-    read -r confirmation || fail "No confirmation received; --reset-schemas aborted."
-    [[ "$confirmation" == "reset ${reset_targets[*]}" ]] ||
-        fail "Confirmation did not match; --reset-schemas aborted."
+    info "Breaking-schema reset targets: ${RESET_TARGETS_ARR[*]} (logical DBs: ${RESET_DATABASES_ARR[*]})."
+    info "This drops/recreates ONLY those logical databases via the single initdb owner; media, keys, backups, and other DBs are preserved."
 
-    primary="$("${KUBECTL_BIN}" -n "$NAMESPACE" get pods \
-        -l postgres-operator.crunchydata.com/cluster=postgres,postgres-operator.crunchydata.com/role=master \
-        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-    [[ -n "$primary" ]] || fail "PostgreSQL primary pod not found; cannot reset schemas."
-    for db in "${reset_dbs[@]}"; do
+    reset_assert_stopped() {
+        local running
+        running="$("${KUBECTL_BIN}" -n "$NAMESPACE" get pods --field-selector=status.phase=Running -o name 2>/dev/null |
+            grep -Ev '^(pod/)?postgres-' || true)"
+        if [[ -n "$running" ]]; then
+            printf 'schema reset: cannot reset while workloads are running in namespace %s: %s. Tear down workloads first (k3s-down.sh) and keep PostgreSQL available.\n' \
+                "$NAMESPACE" "${running//$'\n'/, }" >&2
+            return 1
+        fi
+        return 0
+    }
+    reset_prepare_primary() {
+        return 0
+    }
+    reset_primary_ready() {
+        local lines line name phase ready count=0 chosen=""
+        lines="$("${KUBECTL_BIN}" -n "$NAMESPACE" get pods \
+            -l postgres-operator.crunchydata.com/cluster=postgres,postgres-operator.crunchydata.com/role=master \
+            -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null || true)"
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            # shellcheck disable=SC2086
+            set -- $line
+            name="${1:-}"
+            phase="${2:-}"
+            ready="${3:-}"
+            [[ -n "$name" ]] || continue
+            if [[ -n "$phase" && "$phase" != "Running" ]]; then
+                continue
+            fi
+            if [[ -n "$ready" && "$ready" != "True" ]]; then
+                continue
+            fi
+            count=$((count + 1))
+            chosen="$name"
+        done <<<"$lines"
+        if (( count != 1 )); then
+            printf 'schema reset: expected exactly one ready PGO PostgreSQL primary, found %s.\n' "$count" >&2
+            return 1
+        fi
+        RESET_PRIMARY_POD="$chosen"
+        return 0
+    }
+    reset_run_pre_backup() {
+        BACKUP_PRERESET=true BACKUP_OFFLINE=true "${SCRIPT_DIR}/k3s-backup.sh" --values "$VALUES_FILE"
+    }
+    reset_drop_db() {
+        local db="$1"
         info "Dropping logical database '${db}'..."
-        "${KUBECTL_BIN}" -n "$NAMESPACE" exec "$primary" -c database -- \
+        "${KUBECTL_BIN}" -n "$NAMESPACE" exec "$RESET_PRIMARY_POD" -c database -- \
             psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
-            -c "DROP DATABASE IF EXISTS \"${db}\" WITH (FORCE);" >/dev/null
-    done
-    info "Re-running single initdb owner..."
-    k3s_run_initdb_job
-    reset_record="${STATE_DIR}/reset-schemas-$(date -u +%Y%m%dT%H%M%SZ).log"
-    {
-        printf 'deployment=%s\n' "$DEPLOYMENT_NAME"
-        printf 'targets=%s\n' "${reset_targets[*]}"
-        printf 'databases=%s\n' "${reset_dbs[*]}"
-        printf 'recorded_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    } >"$reset_record"
-    chmod 600 "$reset_record"
-    success "Schema reset complete; record: ${reset_record}"
+            -c "DROP DATABASE IF EXISTS \"${db}\" WITH (FORCE);" >/dev/null || {
+            printf 'schema reset: failed to drop database %q.\n' "$db" >&2
+            return 1
+        }
+    }
+    reset_run_initdb() {
+        k3s_run_initdb_job
+    }
+    reset_record_path() {
+        schema_reset_default_record_path "$RESET_STATE_ROOT"
+    }
+
+    schema_reset_orchestrate || fail "--reset-schemas aborted; partial state is recorded in ${RESET_RECORD_PATH:-${RESET_STATE_ROOT}}."
+    success "Schema reset complete; record: ${RESET_RECORD_PATH}"
     exit 0
 fi
 
@@ -246,26 +319,39 @@ if [[ "$SKIP_BUILD" == true ]]; then
     done
 else
     command -v docker >/dev/null 2>&1 || fail "Docker is required to build/push fleet images."
+    require_docker
     command -v curl >/dev/null 2>&1 || fail "curl is required to resolve registry image digests."
     curl -fsS "http://${REGISTRY_HOST}:5000/v2/" >/dev/null ||
         fail "Pinned registry at ${REGISTRY_HOST}:5000 is unreachable; run k3s-setup-host.sh on the registry host."
+    # Rebuild toolkit bases in dependency order under the fleet image registry
+    # so every rollout's service/template builds use the current owner
+    # Dockerfiles (never a stale local :latest base).
+    # Consumed by build_image_if_needed in lib/docker.sh.
+    # shellcheck disable=SC2034
+    FORCE_OVERWRITE=true
+    build_toolkit_base_images "${SUBMODULE_DIR}" "${IMAGE_REGISTRY_PREFIX}"
     declare -A IMAGE_DIGEST_OVERRIDES=()
     build_push_image auth auth \
         -f "${SUBMODULE_DIR}/docker/Dockerfile.go-service" \
+        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
         --build-arg SERVICE_DIR=services/auth-server \
         "${SUBMODULE_DIR}"
     build_push_image media media \
         -f "${SUBMODULE_DIR}/services/media-server/Dockerfile" \
+        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
         "${SUBMODULE_DIR}"
     build_push_image message message \
         -f "${SUBMODULE_DIR}/docker/Dockerfile.go-service" \
+        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
         --build-arg SERVICE_DIR=services/message-server \
         "${SUBMODULE_DIR}"
     build_push_image speech speech \
         -f "${SUBMODULE_DIR}/services/speech-server/Dockerfile" \
+        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
         "${SUBMODULE_DIR}"
     build_push_image opsTools opsTools \
         -f "${SUBMODULE_DIR}/docker/Dockerfile.ops-tools" \
+        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
         "${SUBMODULE_DIR}"
     build_push_image app app \
         -f "${PROJECT_DIR}/Dockerfile" --target prod \

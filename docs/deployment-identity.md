@@ -89,6 +89,32 @@ deployment identity. `bootstrap.sh` builds them under the registry prefix, and
 service images. Pushing to a remote registry is a separate step; `deploy.sh`
 builds and runs the images on the host.
 
+## Public origin and issuer
+
+Every deployed form uses the same canonical public origin as its credential
+issuer:
+
+- Compose derives `PUBLIC_ORIGIN=https://${DOMAIN}` and passes the same value
+  as `AUTH_ISSUER` to auth.
+- K3s derives both from `publicOrigin` in values and the chart helpers.
+- Remote-dev requires a valid `REMOTE_DEV_DOMAIN` before interpolation and
+  sets the same origin for auth and consuming services.
+
+[`services/go-authkit/origin`](../services/go-authkit/origin/origin.go) is the
+shared validator/canonicalizer used by service config loaders. An origin is an
+absolute `http` or `https` URL with a host and no path, query, fragment, or
+userinfo. Canonicalization lowercases scheme/host, removes a trailing slash,
+and omits the default port (`:80` for http, `:443` for https); non-default
+ports remain part of the origin. Missing, empty, or malformed values fail
+configuration load; there is no internal issuer fallback in any deployed form.
+
+Changing the public origin (including changing `DOMAIN`) is a stop-all cutover,
+not a rolling change: stop auth and all verifiers, reset/redeploy as documented
+for the deployment form, then start them together with the new origin and
+ignore old backups/schemas as applicable. Tokens minted with the old issuer are
+invalid; users must authenticate once after the cutover. Do not run old and new
+issuers concurrently.
+
 ## Assumptions
 
 - **One deployment per project directory.** Two deployments are two directories
@@ -98,9 +124,11 @@ builds and runs the images on the host.
   no naming rule, enforcement, or migration is imposed.
 - **`DOMAIN` is an identity input for `deploy.sh`.** It must be non-empty to
   derive `DEPLOYMENT_NAME`; its format is validated by the consuming
-  Caddy/app/message/speech processes. `TUNNEL_TOKEN` is not preflighted by
-  scripts: cloudflared consumes and validates it. Host setup and `bootstrap.sh`
-  do not need a domain; bootstrap may print a non-failing reminder.
+  Caddy/app/message/speech/auth processes. `TUNNEL_TOKEN` is not preflighted
+  by scripts: cloudflared consumes and validates it. Host setup and
+  `bootstrap.sh` do not need a domain; bootstrap may print a non-failing
+  reminder. Runtime service config fails closed when the required public
+  origin/issuer is missing or invalid.
 - **Reusing a `DOMAIN`, or the same directory basename and `DOMAIN`, is
   configuration error the toolkit does not detect.**
 - **The directory name and `DOMAIN` are fixed inputs.** `deploy.sh` treats them

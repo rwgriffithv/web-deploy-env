@@ -2,8 +2,7 @@
 # backend-only and browsers never talk to it directly.
 	handle /.well-known/jwks.json {
 		reverse_proxy auth:{$AUTH_PORT:8082} {
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
+			import edge_proxy_headers
 		}
 	}
 

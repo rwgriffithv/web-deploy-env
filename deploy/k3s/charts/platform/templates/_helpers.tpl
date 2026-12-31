@@ -51,12 +51,20 @@
   value: {{ printf "%s/data" ($root.Values.media.mountPath | default "/var/lib/media") | quote }}
 - name: MEDIA_TMP_DIR
   value: {{ printf "%s/tmp" ($root.Values.media.mountPath | default "/var/lib/media") | quote }}
-- name: MEDIA_TUS_DIR
-  value: {{ printf "%s/tmp/tus" ($root.Values.media.mountPath | default "/var/lib/media") | quote }}
-- name: MEDIA_TUS_PATCH_STALL_TIMEOUT
+- name: MEDIA_UPLOAD_CHUNK_BYTES
+  value: "8388608"
+- name: MEDIA_UPLOAD_STALL_TIMEOUT
   value: 30s
-- name: MEDIA_TUS_PATCH_MAX_DURATION
+- name: MEDIA_UPLOAD_REQUEST_MAX_DURATION
   value: 5m
+- name: MEDIA_UPLOAD_FINISH_MAX_DURATION
+  value: 30m
+- name: MEDIA_UPLOAD_LEASE_TTL
+  value: 60s
+- name: MEDIA_UPLOAD_SESSION_TTL
+  value: 24h
+- name: MEDIA_UPLOAD_TERMINAL_RETENTION
+  value: 24h
 - name: MEDIA_API_TOKEN
   valueFrom:
     secretKeyRef:

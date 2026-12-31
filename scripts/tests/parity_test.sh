@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
 #
-# Self-tests for scripts/check-deploy-parity.sh with injectable docker/helm/yq
-# stubs. Starts from a passing fixture, then mutates one contract at a time
-# and requires each mutated tree to fail closed.
+# Real-render source-mutation tests for scripts/check-deploy-parity.sh.
+# Builds a parent-like deployment root with real Compose include files and
+# mode-600 env stand-ins, renders the actual Compose and Helm sources with
+# real tools, then mutates source/template files (never baseline JSON) one at
+# a time and requires each mutation to fail for its intended parity reason.
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+
+for tool in docker helm yq python3; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        printf 'SKIP: %s unavailable; real-render parity mutations not run locally.\n' "$tool"
+        exit 0
+    fi
+done
+if ! docker info >/dev/null 2>&1; then
+    printf 'SKIP: Docker daemon unavailable; real-render parity mutations not run locally.\n'
+    exit 0
+fi
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -17,114 +30,66 @@ fail_test() {
     exit 1
 }
 
-make_tree() {
+make_project_tree() {
     local dest="$1"
-    mkdir -p "$dest/scripts" "$dest/deploy" "$dest/docker" "$dest/templates" \
-        "$dest/services/auth-server/cmd/server" "$dest/fixtures"
-    cp -a "$ROOT/scripts/." "$dest/scripts/"
-    rm -rf "$dest/scripts/tests"
-    mkdir -p "$dest/scripts/tests"
-    cp -a "$ROOT/deploy/." "$dest/deploy/"
-    cp -a "$ROOT/docker/." "$dest/docker/"
-    if [[ -d "$ROOT/templates" ]]; then cp -a "$ROOT/templates/." "$dest/templates/"; fi
-    cp "$ROOT/services/auth-server/cmd/server/keys.go" "$dest/services/auth-server/cmd/server/keys.go"
-    cp "$ROOT/scripts/tests/fixtures/parity-compose.json" "$dest/fixtures/compose.json"
-    cp "$ROOT/scripts/tests/fixtures/parity-platform.json" "$dest/fixtures/platform.json"
-    cp "$ROOT/scripts/tests/fixtures/parity-app.json" "$dest/fixtures/app.json"
-    cp "$ROOT/scripts/tests/fixtures/Caddyfile.app" "$dest/Caddyfile.app"
+    mkdir -p "$dest/web-deploy-env/services/auth-server/cmd/server"
+    cp -a "${ROOT}/scripts" "${ROOT}/deploy" "${ROOT}/docker" "${ROOT}/templates" "$dest/web-deploy-env/"
+    cp "${ROOT}/services/auth-server/cmd/server/keys.go" \
+        "$dest/web-deploy-env/services/auth-server/cmd/server/keys.go"
+    ln -s web-deploy-env/deploy/compose/docker-compose.yml "$dest/docker-compose.yml"
+    ln -s web-deploy-env/deploy/compose/Caddyfile "$dest/Caddyfile"
+    cp "${ROOT}/scripts/tests/fixtures/Caddyfile.app" "$dest/Caddyfile.app"
 
-    mkdir -p "$dest/bin"
-    cat >"$dest/bin/docker" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ " $* " == *" config "* ]]; then
-    cat "${PARITY_FIXTURE_DIR:?}/compose.json"
-    exit 0
-fi
-printf 'unexpected docker invocation: %s\n' "$*" >&2
-exit 2
-STUB
-    cat >"$dest/bin/helm" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "lint" ]]; then
-    exit 0
-fi
-if [[ "${1:-}" == "template" ]]; then
-    release="${2:-}"
-    if [[ "$release" == "platform" ]]; then
-        printf 'PARITY_PLATFORM_DOC\n'
-    else
-        printf 'PARITY_APP_DOC\n'
-    fi
-    exit 0
-fi
-printf 'unexpected helm invocation: %s\n' "$*" >&2
-exit 2
-STUB
-    cat >"$dest/bin/yq" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-for arg in "$@"; do last="$arg"; done
-if [[ "$*" == *".composition.services"* ]]; then
-    awk '
-        /^composition:/ { in_sec=1; next }
-        in_sec && /^[^[:space:]]/ { in_sec=0 }
-        in_sec && /^  services:/ {
-            line=$0
-            sub(/^  services:[[:space:]]*\[/, "", line)
-            sub(/\].*$/, "", line)
-            n=split(line, parts, ",")
-            for (i=1; i<=n; i++) {
-                v=parts[i]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-                gsub(/^["'"'"']|["'"'"']$/, "", v)
-                if (v != "") print v
-            }
-        }
-    ' "$last"
-    exit 0
-fi
-if grep -Fq 'PARITY_PLATFORM_DOC' "$last"; then
-    cat "${PARITY_FIXTURE_DIR:?}/platform.json"
-elif grep -Fq 'PARITY_APP_DOC' "$last"; then
-    cat "${PARITY_FIXTURE_DIR:?}/app.json"
-else
-    printf 'unexpected yq input %s\n' "$last" >&2
-    exit 2
-fi
-STUB
-    chmod +x "$dest/bin/docker" "$dest/bin/helm" "$dest/bin/yq"
+    cat >"$dest/.env" <<'ENV'
+DOMAIN=starter.example.invalid
+TUNNEL_TOKEN=parity-test-token
+DEPLOYMENT_NAME=parity-test
+POSTGRES_PASSWORD=parity-test-postgres
+AUTH_DB_PASSWORD=parity-test-auth
+MEDIA_DB_PASSWORD=parity-test-media
+MESSAGE_DB_PASSWORD=parity-test-message
+SPEECH_DB_PASSWORD=parity-test-speech
+APP_DB_PASSWORD=parity-test-app
+AUTH_DATABASE_URL=postgres://auth_app:parity-test-auth@postgres:5432/auth?sslmode=disable
+MEDIA_DATABASE_URL=postgres://media_app:parity-test-media@postgres:5432/media?sslmode=disable
+MESSAGE_DATABASE_URL=postgres://message_app:parity-test-message@postgres:5432/message?sslmode=disable
+SPEECH_DATABASE_URL=postgres://speech_app:parity-test-speech@postgres:5432/speech?sslmode=disable
+APP_DATABASE_URL=postgres://app_app:parity-test-app@postgres:5432/app?sslmode=disable
+AUTH_API_TOKEN=parity-test-auth-token
+MEDIA_API_TOKEN=parity-test-media-token
+MESSAGE_API_TOKEN=parity-test-message-token
+SPEECH_API_TOKEN=parity-test-speech-token
+MESSAGE_CONTENT_KEY=parity-test-message-content-key-000000
+ENV
+    local name
+    for name in app seed media auth speech message; do
+        : >"$dest/.env.${name}"
+    done
+    chmod 600 "$dest"/.env "$dest"/.env.*
 }
 
 run_parity() {
     local tree="$1"
-    PATH="${tree}/bin:${PATH}" \
-    PARITY_ROOT="$tree" \
-    PARITY_PROJECT_DIR="$tree" \
+    PARITY_ROOT="${tree}/web-deploy-env" \
+    PARITY_PROJECT_DIR="${tree}" \
     PARITY_CADDYFILE_APP="${tree}/Caddyfile.app" \
-    PARITY_FIXTURE_DIR="${tree}/fixtures" \
-    bash "${tree}/scripts/check-deploy-parity.sh"
+    bash "${tree}/web-deploy-env/scripts/check-deploy-parity.sh"
 }
 
-make_tree "$tmp/base"
-run_parity "$tmp/base" >/dev/null || fail_test "baseline parity check failed"
+make_project_tree "$tmp/base"
+run_parity "$tmp/base" >/dev/null || fail_test "baseline real-render parity check failed"
 printf 'parity baseline passed\n'
 
-# Mutation harness. Each mutation must fail with the intended parity reason,
-# not a generic setup/runtime failure.
 mutation_index=0
 expect_failure() {
-    local label="$1" expected="$2" mutate_fn="$3" dir stderr_file
+    local label="$1" expected="$2" mutate_fn="$3"
+    local dir stderr_file
     mutation_index=$((mutation_index + 1))
     dir="$tmp/mut-${mutation_index}"
     cp -a "$tmp/base" "$dir"
     "$mutate_fn" "$dir"
     stderr_file="$dir/parity.stderr"
-    if PATH="${dir}/bin:${PATH}" \
-        PARITY_ROOT="$dir" PARITY_PROJECT_DIR="$dir" \
-        PARITY_CADDYFILE_APP="${dir}/Caddyfile.app" \
-        PARITY_FIXTURE_DIR="${dir}/fixtures" \
-        bash "${dir}/scripts/check-deploy-parity.sh" >/dev/null 2>"$stderr_file"; then
+    if run_parity "$dir" >/dev/null 2>"$stderr_file"; then
         fail_test "mutation '${label}' unexpectedly passed parity check"
     fi
     if ! grep -Eq -- "$expected" "$stderr_file"; then
@@ -135,138 +100,110 @@ expect_failure() {
     printf 'mutation rejected: %s\n' "$label"
 }
 
-py_mutate() {
+py_edit() {
     local dir="$1" script="$2"
     python3 - "$dir" <<PY
 import json, re, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-def load(name):
-    return json.loads((root/"fixtures"/name).read_text())
-def save(name, data):
-    (root/"fixtures"/name).write_text(json.dumps(data))
 $script
 PY
 }
 
-m_corrupt_caddy() { printf '\n# corrupted parity byte\n' >>"$1/deploy/compose/Caddyfile"; }
-m_caddy_mode() {
-    py_mutate "$1" '
-data=load("app.json")
-for d in data:
-    if d.get("kind")=="Deployment" and d["metadata"]["name"]=="caddy":
-        for v in d["spec"]["template"]["spec"]["volumes"]:
-            if v["name"]=="caddyfile":
-                v["configMap"]["defaultMode"]=0o644
-save("app.json",data)'
-}
-m_caddy_missing_app_mount() {
-    py_mutate "$1" '
-data=load("app.json")
-for d in data:
-    if d.get("kind")=="Deployment" and d["metadata"]["name"]=="caddy":
-        c=d["spec"]["template"]["spec"]["containers"][0]
-        c["volumeMounts"]=[m for m in c["volumeMounts"] if m["mountPath"]!="/etc/caddy/Caddyfile.app"]
-save("app.json",data)'
-}
-m_deployment_mode_env() {
-    py_mutate "$1" '
-data=load("compose.json")
-data["services"]["auth"]["environment"]["DEPLOYMENT_MODE"]="k3s"
-save("compose.json",data)'
-}
-m_duplicate_initdb() {
-    mkdir -p "$1/docker/dup"
-    cp "$1/docker/initdb/01-provision.sh" "$1/docker/dup/01-provision.sh"
-}
-m_liveness_healthz() {
-    py_mutate "$1" '
-data=load("platform.json")
-data[0]["spec"]["template"]["spec"]["containers"][0]["livenessProbe"]={"httpGet":{"path":"/healthz","port":"http"}}
-save("platform.json",data)'
-}
-m_port_mismatch() {
-    py_mutate "$1" '
-data=load("platform.json")
-data[0]["spec"]["template"]["spec"]["containers"][0]["env"].append({"name":"AUTH_PORT","value":"9999"})
-save("platform.json",data)'
-}
-m_composition_mismatch() {
-    sed -i 's/services: \[auth, media, message, speech\]/services: [auth, media, message]/' "$1/deploy/k3s/values/starter-values.yaml"
-}
-m_sqlite_token() {
-    printf '\n# sqlite3 legacy probe\n' >>"$1/scripts/deploy.sh"
-}
-m_grace_below_budget() {
-    py_mutate "$1" '
-data=load("platform.json")
-for d in data:
-    if d.get("kind")=="Deployment" and d["metadata"]["name"]=="media":
-        d["spec"]["template"]["spec"]["terminationGracePeriodSeconds"]=60
-save("platform.json",data)'
-}
-m_speech_pdb_blocks_drain() {
-    py_mutate "$1" '
-data=load("platform.json")
-for d in data:
-    if d.get("kind")=="PodDisruptionBudget" and d["metadata"]["name"]=="speech":
-        d["spec"]["minAvailable"]=2
-save("platform.json",data)'
-}
-m_connection_budget_overflow() {
-    sed -i 's/K3S_PG_MAX_CONNECTIONS:-400/K3S_PG_MAX_CONNECTIONS:-100/' "$1/scripts/k3s-deploy.sh"
-}
-m_missing_image_digest() {
-    py_mutate "$1" '
-data=load("platform.json")
-for d in data:
-    if d.get("kind")=="Deployment" and d["metadata"]["name"]=="auth":
-        d["spec"]["template"]["spec"]["containers"][0]["image"]="registry.local/web-deploy/auth"
-save("platform.json",data)'
-}
-m_removed_speech() {
-    py_mutate "$1" '
-for name in ("platform.json","app.json"):
-    data=load(name)
-    out=[]
-    for d in data:
-        meta=d.get("metadata",{}).get("name")
-        if name=="platform.json" and meta=="speech":
-            continue
-        if name=="app.json" and d.get("kind")=="ConfigMap" and meta=="caddy-services":
-            d.setdefault("data",{}).pop("speech.caddy",None)
-        out.append(d)
-    save(name,out)'
-}
-m_writer_quiesce() {
-    printf '\n# scale deployment media --replicas=0\n' >>"$1/scripts/k3s-backup.sh"
-}
-m_registry_no_readonly() {
-    sed -i 's/^k3s_registry_readonly_enter .*/# removed read-only entry/' "$1/scripts/k3s-backup.sh"
-}
-m_unallowlisted_env() {
-    py_mutate "$1" '
-data=load("platform.json")
-data[0]["spec"]["template"]["spec"]["containers"][0]["env"].append({"name":"KUBE_MODE","value":"1"})
-save("platform.json",data)'
+m_catalog_port_collision() {
+    py_edit "$1" '
+p = root/"web-deploy-env/deploy/service-catalog.json"
+data = json.loads(p.read_text())
+data["services"]["auth"]["port"] = data["services"]["media"]["port"]
+p.write_text(json.dumps(data, indent=2) + "\n")'
 }
 
-expect_failure "one corrupted Caddy byte" "rendered caddy-config Caddyfile bytes differ" m_corrupt_caddy
-expect_failure "wrong Caddy ConfigMap mode/file" "caddy volume caddyfile defaultMode .* expected 0444" m_caddy_mode
-expect_failure "missing Caddyfile.app mount" "caddy Deployment missing mount /etc/caddy/Caddyfile.app" m_caddy_missing_app_mount
-expect_failure "injected deployment-mode env" "DEPLOYMENT_MODE" m_deployment_mode_env
-expect_failure "duplicate init SQL" "duplicate init SQL copy: docker/dup/01-provision.sh" m_duplicate_initdb
-expect_failure "liveness changed to /healthz" "auth liveness probe must be TCP" m_liveness_healthz
-expect_failure "service DNS/port mismatch" "auth Helm AUTH_PORT=.* expected 8082" m_port_mismatch
-expect_failure "composition selected-set mismatch" "composition selected-set mismatch" m_composition_mismatch
-expect_failure "old layout/SQLite token" "SQLite CLI/token token found in scripts/deploy.sh" m_sqlite_token
-expect_failure "grace below budget" "media Helm terminationGracePeriodSeconds 60 below Compose stop_grace_period" m_grace_below_budget
-expect_failure "speech PDB blocks drain" "speech PDB minAvailable=2 blocks drain" m_speech_pdb_blocks_drain
-expect_failure "connection budget overflow" "connection budget overflow: K3s max_connections" m_connection_budget_overflow
-expect_failure "missing image digest" "Deployment/auth image is not a real digest reference" m_missing_image_digest
-expect_failure "removed speech service" "composition selected-set mismatch|Caddy route snippet set mismatch" m_removed_speech
-expect_failure "writer-quiesce reintroduced in backup" "k3s-backup.sh must not scale writers to zero" m_writer_quiesce
-expect_failure "registry archive without read-only mode" "k3s-backup.sh missing registry read-only maintenance step" m_registry_no_readonly
-expect_failure "unallowlisted env-key exception" "unallowlisted Helm env-key exception: .*KUBE_MODE" m_unallowlisted_env
+m_starter_selection_mismatch() {
+    sed -i 's/services: \[auth, media, message, speech\]/services: [auth, media, message]/' \
+        "$1/web-deploy-env/deploy/k3s/values/starter-values.yaml"
+}
+
+# shellcheck disable=SC2016
+m_compose_issuer_mismatch() {
+    sed -i 's|AUTH_ISSUER=https://${DOMAIN}|AUTH_ISSUER=https://other.example.invalid|' \
+        "$1/web-deploy-env/deploy/compose/services/auth.yml"
+}
+
+# shellcheck disable=SC2016
+m_compose_port_mismatch() {
+    sed -i 's|AUTH_PORT=${AUTH_PORT:-8082}|AUTH_PORT=${AUTH_PORT:-9999}|' \
+        "$1/web-deploy-env/deploy/compose/services/auth.yml"
+}
+
+m_helm_liveness_http() {
+    python3 - "$1" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1]) / "web-deploy-env/deploy/k3s/charts/platform/templates/resources.yaml"
+s = p.read_text()
+s = s.replace("""          livenessProbe:
+            tcpSocket:
+              port: http""", """          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http""")
+p.write_text(s)
+PY
+}
+
+# shellcheck disable=SC2016
+m_helm_pdb_blocks_drain() {
+    sed -i 's/minAvailable: {{ max 0 (sub (int $replicas) 1) }}/minAvailable: 2/' \
+        "$1/web-deploy-env/deploy/k3s/charts/platform/templates/resources.yaml"
+}
+
+m_caddy_edge_policy_strips_removed() {
+    sed -i 's/header_up -X-Forwarded-For/header_up X-Forwarded-For/' \
+        "$1/web-deploy-env/deploy/compose/caddy/snippets/edge-policy.caddy"
+}
+
+# shellcheck disable=SC2016
+m_caddy_route_snippet_port() {
+    sed -i 's|auth:{$AUTH_PORT:8082}|auth:{$AUTH_PORT:9999}|' \
+        "$1/web-deploy-env/deploy/compose/caddy/services/auth.caddy"
+}
+
+m_k3s_max_connections_drift() {
+    sed -i 's/K3S_PG_MAX_CONNECTIONS:-400/K3S_PG_MAX_CONNECTIONS:-100/' \
+        "$1/web-deploy-env/scripts/k3s-deploy.sh"
+}
+
+m_digest_placeholder_zero() {
+    sed -i '0,/sha256:[0-9a-f]\{64\}/s//sha256:0000000000000000000000000000000000000000000000000000000000000000/' \
+        "$1/web-deploy-env/deploy/k3s/values/starter-values.yaml"
+}
+
+m_duplicate_initdb() {
+    cp "$1/web-deploy-env/docker/initdb/01-provision.sh" \
+        "$1/web-deploy-env/docker/initdb/02-duplicate.sh"
+}
+
+m_sqlite_token() {
+    printf '\n# sqlite3 legacy probe\n' >>"$1/web-deploy-env/scripts/deploy.sh"
+}
+
+m_backup_scales_writers() {
+    printf '\n# kubectl scale deployment media --replicas=0\n' \
+        >>"$1/web-deploy-env/scripts/k3s-backup.sh"
+}
+
+expect_failure "catalog port collision" "catalog port collision" m_catalog_port_collision
+expect_failure "starter values selection drift" "starter-values.yaml composition.services differs from catalog.selection.starter" m_starter_selection_mismatch
+expect_failure "Compose auth issuer mismatch" "issuer/public-origin mismatch across forms" m_compose_issuer_mismatch
+expect_failure "Compose auth port drift" "auth Compose AUTH_PORT=.* expected 8082" m_compose_port_mismatch
+expect_failure "Helm liveness changed to /healthz" "auth liveness probe must be TCP" m_helm_liveness_http
+expect_failure "Helm PDB blocks drain" "auth PDB minAvailable=2 expected 1 at replicas=2" m_helm_pdb_blocks_drain
+expect_failure "Caddy edge policy stops stripping XFF" "must strip X-Forwarded-For" m_caddy_edge_policy_strips_removed
+expect_failure "Caddy route snippet port drift" "Caddy route snippet auth.caddy must proxy to catalog port" m_caddy_route_snippet_port
+expect_failure "k3s connection-budget drift" "K3S_PG_MAX_CONNECTIONS default differs from catalog|connection budget overflow" m_k3s_max_connections_drift
+expect_failure "Helm zero image digest placeholder" "image is not a real digest reference" m_digest_placeholder_zero
+expect_failure "duplicate init SQL copy" "init SQL must have one owner docker/initdb/01-provision.sh|duplicate init SQL copy" m_duplicate_initdb
+expect_failure "old SQLite token injected" "SQLite CLI/token token found in scripts/deploy.sh" m_sqlite_token
+expect_failure "backup scales writers to zero" "k3s-backup.sh must not scale writers to zero" m_backup_scales_writers
 
 printf 'parity tests passed\n'

@@ -1,10 +1,12 @@
 # Local one-shot backup/restore file-plane helper image.
-# Contains only tar/rsync/sha256/age; it deliberately has no Kubernetes client,
-# database client, or credentials.
-FROM debian:13-slim
+# Inherits the toolkit Debian runtime base (single owner: Dockerfile.go-base)
+# and adds only tar/rsync/sha256/age and working directories; it deliberately
+# has no Kubernetes client, database client, or credentials.
+ARG IMAGE_REGISTRY=local
+FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
         age \
         ca-certificates \
         coreutils \
@@ -14,14 +16,11 @@ RUN apt-get update \
         sed \
         tar \
         util-linux \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN groupadd --gid 1000 helper \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin helper \
+    && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /work /backup \
     && chown 1000:1000 /work /backup
 
 ENV HOME=/work
-USER 1000:1000
 WORKDIR /work
+USER 1000:1000
 ENTRYPOINT ["/bin/sh"]

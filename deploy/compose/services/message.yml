@@ -1,3 +1,8 @@
+# deploy/compose/services/message.yml
+#
+# The Message Server (backend-only opaque-envelope inbox/outbox, durable
+# groups/threads, optional metadata-only notification email; capability- and
+# service-token-gated; no Caddy route, no public surface, no content key).
 services:
   message:
     build:
@@ -13,9 +18,15 @@ services:
     # 5 s readiness delay + 10 s HTTP + 40 s worker + 10 s maintenance,
     # rounded within the grace contract.
     stop_grace_period: 75s
-    logging: *default-logging
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     labels:
-      <<: *deployment-labels
+      com.web-deploy-env.deployment: "${DEPLOYMENT_NAME}"
+      com.web-deploy-env.domain: "${DOMAIN}"
+      com.web-deploy-env.managed: "true"
       com.web-deploy-env.role: "message"
     env_file:
       - .env.message
@@ -54,7 +65,3 @@ services:
       timeout: 10s
       retries: 3
       start_period: 3m
-
-  # The Speech Server (STT/phrases/interrupt/TTS; internal backend network,
-  # config-only volume; Caddy exposes the public recognition/synthesis/assets
-  # routes)

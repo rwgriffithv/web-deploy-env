@@ -15,7 +15,8 @@
 {{- end }}
 {{- $startupFailures := 60 }}
 {{- if eq $svc "speech" }}{{- $startupFailures = 120 }}{{- end }}
-{{- $grace := get (dict "auth" 25 "media" 70 "message" 80 "speech" 30) $svc }}
+{{- /* Grace budgets are derived literals verified against deploy/service-catalog.json. */ -}}
+{{- $grace := get (dict "auth" 20 "media" 65 "message" 75 "speech" 25) $svc }}
 {{- $healthPath := get (dict "auth" "/healthz" "media" "/healthz" "message" "/healthz" "speech" "/speech/healthz") $svc }}
 ---
 apiVersion: apps/v1

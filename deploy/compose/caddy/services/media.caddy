@@ -1,17 +1,16 @@
 # Media service routes: public reads, capability-authorized private reads,
-# and resumable uploads (authorized by a short-lived media_upload capability).
-# Services never trust X-Client-IP or X-Forwarded-For; strip client-supplied
-# values so edge traffic cannot choose its rate-limit bucket.
+# and resumable uploads (authorized by a media_upload capability).
+# Services never trust X-Client-IP or X-Forwarded-For; the shared
+# edge_proxy_headers snippet strips client-supplied values so edge traffic
+# cannot choose its rate-limit bucket.
 	handle /media/public/* {
 		reverse_proxy media:{$MEDIA_PORT:8081} {
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
+			import edge_proxy_headers
 		}
 	}
 	handle /media/private/* {
 		reverse_proxy media:{$MEDIA_PORT:8081} {
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
+			import edge_proxy_headers
 		}
 	}
 
@@ -23,8 +22,7 @@
 			max_size {$MEDIA_MAX_UPLOAD_MB:100}MB
 		}
 		reverse_proxy media:{$MEDIA_PORT:8081} {
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
+			import edge_proxy_headers
 		}
 	}
 

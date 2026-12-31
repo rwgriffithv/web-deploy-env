@@ -120,19 +120,26 @@ storage envelope keeps the `media`/`assets` counts and adds
 values are the documented dynamic map, and the manifest plan uses the
 configured image-width list (`variants`).
 
-Successful tus completion is not JSON: the final response carries
-`X-Media-Asset-Id`, `X-Media-Kind`, `X-Media-Mime`, and `X-Media-Ext`. These are
-metadata, not credentials; the asset remains unreferenced until the app writes a
-reference.
+Upload mutation endpoints return the fixed status JSON shape (`uploadId`,
+`state`, `offset`, `length`, `chunkSize`, `expiresAt`, optional `assetId`, and
+optional `error`) on create, status, chunk append/replay, completion
+request/polling, and error paths; `HEAD` returns the same headers without a
+body, and `DELETE` returns `204`. Asynchronous completion returns `202` with
+`state: "finishing"` and `Retry-After: 1`, and final completed status carries
+`assetId`; no completion metadata is sent as custom `X-Media-*` headers.
 
-Upload concurrency, expiry, and capability-binding errors reuse the existing
-`errorResponse` (`{"error":"..."}`) envelope with no additional fields: session
-caps return `429 too_many_active_uploads`, global session/stream capacity
-returns `503 upload_capacity_exhausted`, and capability-binding/expiry errors
-return `403 upload_grant_reused`, `403 upload_grant_mismatch`, `410
-upload_expired`, `400 concatenation_unsupported`, or `404 not_found`. Capacity
-responses may include an integer delta-seconds `Retry-After` header (at least
-`1`, capped at `300`; the internal service profile uses `1`).
+Upload route, state, validation, capability, and capacity errors use
+`{"error":"..."}` (optional `state`/`offset` fields) with
+`Cache-Control: no-store`: only `400 validation_error`, `401
+capability_invalid|capability_expired|capability_ttl_too_short`, `403
+binding_mismatch`, `404 upload_not_found`, `409
+upload_claim_mismatch|offset_mismatch|upload_incomplete|upload_finishing|upload_terminal|upload_expired`,
+`411 length_required`, `413 length_exceeds_limit`, `422 chunk_hash_mismatch`,
+`429 rate_limited`, `503 lock_busy|storage_unavailable`, and `507 storage_full`
+are documented (plus `503 auth_unavailable` and `405 method_not_allowed` with
+`Allow`). Capacity responses include an integer delta-seconds `Retry-After` at
+least `1` and capped at `300` (`1` for stream slots, quota, lock contention,
+and global limits; per-subject caps may carry a larger bounded retry).
 
 ### Message server
 
@@ -361,7 +368,7 @@ Protection refusals use the same `errorResponse` (`{"error":"..."}`) envelope as
 other API errors. Cross-service HTTP status, `Retry-After`, no-store, and
 quota-header absence semantics are owned by
 [Resource Protection Standards](../../agent-dev-env/rules/resource-protection.md);
-deployment layering and the shared limiter are owned by
+deployment layering and PostgreSQL-shared protection state are owned by
 [Service Protection](service-protection.md); each service doc owns its published
 route classes, stable codes, and special cases.
 

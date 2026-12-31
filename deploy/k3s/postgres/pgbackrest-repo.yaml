@@ -11,7 +11,7 @@ spec:
   persistentVolumeReclaimPolicy: Retain
   storageClassName: web-deploy-backup-nfs
   mountOptions:
-    - vers=4.1
+    - nfsvers=4.1
     - hard
     - timeo=600
     - retrans=2
