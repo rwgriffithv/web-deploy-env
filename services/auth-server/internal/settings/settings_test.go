@@ -170,6 +170,16 @@ func TestUpdateValidation(t *testing.T) {
 	}
 }
 
+func TestCapabilityTTLDefinitionCoversMediaUpload(t *testing.T) {
+	def, ok := definition("capability_max_ttl_seconds")
+	if !ok {
+		t.Fatal("capability_max_ttl_seconds definition missing")
+	}
+	if def.Default != 172800 || def.Max != 172800 {
+		t.Fatalf("capability_max_ttl_seconds definition = %+v, want default/max 172800", def)
+	}
+}
+
 func TestCrossFieldValidation(t *testing.T) {
 	_, policy := makeStore(t)
 	cases := []Patch{

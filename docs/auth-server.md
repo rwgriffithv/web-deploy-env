@@ -477,6 +477,10 @@ JOSE header: `alg="EdDSA"`, `kid`, `typ="cap+jwt"`.
   also checks that the session is still live.
 - Custom claims live under `claims`. Reserved names cannot be overridden, and
   unknown claims are rejected.
+- A capability's TTL is bounded by its purpose's `maxTtlSeconds` and by the
+  runtime `capability_max_ttl_seconds` setting (default and maximum 172800 s).
+  The media `media_upload` purpose uses up to 172800 s so one capability can
+  outlive a 24 h upload session plus its finishing and create-retry window.
 
 Purpose registry (management):
 

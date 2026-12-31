@@ -45,7 +45,7 @@ var definitions = []Definition{
 	{Key: "clock_skew_seconds", Label: "Token clock skew tolerance", Default: 60, Min: 0, Max: 300, Unit: "seconds"},
 	{Key: "token_ttl_seconds", Label: "Default account-token lifetime", Default: 3600, Min: 60, Max: 3600, Unit: "seconds"},
 	{Key: "capability_default_ttl_seconds", Label: "Default capability lifetime", Default: 300, Min: 60, Max: 3600, Unit: "seconds"},
-	{Key: "capability_max_ttl_seconds", Label: "Maximum capability lifetime", Default: 3600, Min: 60, Max: 86400, Unit: "seconds"},
+	{Key: "capability_max_ttl_seconds", Label: "Maximum capability lifetime", Default: 172800, Min: 60, Max: 172800, Unit: "seconds"},
 	{Key: "capability_mint_rate_limit_per_client", Label: "Capability mints per client/purpose", Default: 60, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "capability_introspect_rate_limit_per_client", Label: "Capability introspection requests per client", Default: 600, Min: 1, Max: 100000, Unit: "req/window"},
 	{Key: "access_introspect_rate_limit_per_client", Label: "Access introspection requests per client", Default: 600, Min: 1, Max: 100000, Unit: "req/window"},
