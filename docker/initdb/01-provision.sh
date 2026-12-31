@@ -36,9 +36,8 @@ SELECT format(
      END IF;
    END $do$;
    ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L;
-   REVOKE ALL ON DATABASE postgres FROM %I;
-   GRANT CONNECT ON DATABASE postgres TO %I;',
-  :'role', :'role', :'role', :'role', :'password', :'role', :'role'
+   REVOKE ALL ON DATABASE postgres FROM %I;',
+  :'role', :'role', :'role', :'password', :'role'
 ) \gexec
 SQL
 }

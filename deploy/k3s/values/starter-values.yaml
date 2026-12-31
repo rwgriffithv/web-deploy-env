@@ -1,0 +1,58 @@
+# web-starter-app composition: all four shared backend services (including
+# speech) are always selected. No starter speech-disabled values path exists.
+composition:
+  services: [auth, media, message, speech]
+
+publicOrigin: "https://starter.example.invalid"
+
+# Declared hostname -> roles map. Assignment is explicit; scaling scripts never
+# auto-detect roles. The illustrative three-host placement maps to distinct
+# media/backup exports and singleton key/registry/timer roles.
+hostRoles:
+  node-a:
+    - k3s-control-plane
+    - oci-registry-host
+    - auth-key-host
+  node-b:
+    - k3s-control-plane
+    - nfs-backup-export
+    - backup-timer-host
+  node-c:
+    - k3s-control-plane
+    - nfs-media-export
+
+exportHosts:
+  media: node-c
+  backup: node-b
+  registry: node-a
+  authKeys: node-a
+  backupTimer: node-b
+
+hostPaths:
+  mediaExport: /srv/web-deploy/media
+  backupExport: /srv/web-deploy/backup
+  registryData: /var/lib/web-deploy/registry
+  authKeys: /var/lib/web-deploy/auth-keys
+
+uidGid:
+  media: "1000:1000"
+  backup: "1000:1000"
+  registry: "1000:1000"
+
+imageDigests:
+  app: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  caddy: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  tunnel: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  auth: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  media: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  message: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  speech: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  opsTools: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  postgresInitdb: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+# Deployment backup configuration (owned by docs/backup-restore.md). The host
+# timer and PGO archive configuration are rendered from these values.
+backup:
+  period: "24h"
+  retentionDays: 7
+  maxBytes: 107374182400

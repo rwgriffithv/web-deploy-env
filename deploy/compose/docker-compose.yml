@@ -37,6 +37,7 @@ services:
   postgres:
     image: postgres:17.6-trixie
     restart: unless-stopped
+    command: ["postgres", "-c", "max_connections=${POSTGRES_MAX_CONNECTIONS:-200}"]
     mem_limit: "${POSTGRES_MEM_LIMIT:-1g}"
     cpus: "${POSTGRES_CPUS:-1.0}"
     logging: *default-logging

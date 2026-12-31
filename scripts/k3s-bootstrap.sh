@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+#
+# scripts/k3s-bootstrap.sh
+#
+# Initial K3s fleet configuration/assets and the required preflight checks.
+# There is no separate preflight script: storage/export, UID, fsync, NTP,
+# registry reachability, key-host permissions, and role metadata are verified
+# here before a rollout. Checks run from every declared node through short-lived
+# probe Pods and fail closed with a named action.
+#
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+
+# shellcheck source=lib/logging.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/logging.sh"
+# shellcheck source=lib/project-root.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/project-root.sh"
+# shellcheck source=lib/env.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/env.sh"
+# shellcheck source=lib/k3s-config.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/k3s-config.sh"
+# shellcheck source=lib/k3s-runtime.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+# shellcheck source=lib/k3s-ops.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/k3s-ops.sh"
+# shellcheck source=lib/backup-config.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/backup-config.sh"
+# shellcheck source=lib/host-timer.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/host-timer.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: k3s-bootstrap.sh [--values FILE]
+
+Prepares the K3s fleet namespace, non-secret configuration, runtime Secrets,
+role->host metadata, and verifies storage/registry/NTP/key-host prerequisites.
+EOF
+}
+
+VALUES_ARG=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --values)
+            [[ $# -ge 2 ]] || fail "--values requires a file path."
+            VALUES_ARG="$2"
+            shift
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) fail "Unknown argument: $1" ;;
+    esac
+    shift
+done
+
+k3s_runtime_init "$VALUES_ARG"
+k3s_ops_require_values
+k3s_ops_require_cluster_tools
+require_host "K3s bootstrap"
+
+KUBECTL=("$KUBECTL_BIN")
+"${KUBECTL[@]}" version --client >/dev/null 2>&1 || fail "kubectl is not usable (${KUBECTL_BIN})."
+
+backup_config_init || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
+if [[ -n "$MEDIA_HOST" && -n "$BACKUP_HOST" && "$MEDIA_HOST" == "$BACKUP_HOST" ]]; then
+    fail "nfs-media-export and nfs-backup-export must resolve to distinct hosts (both resolved to '${MEDIA_HOST}')."
+fi
+if [[ -z "$REGISTRY_HOST" || -z "$AUTH_KEY_HOST" || -z "$BACKUP_TIMER_HOST" ]]; then
+    fail "exportHosts/hostRoles must resolve registry, authKeys, and backupTimer hosts."
+fi
+
+# Values must provide required image/secret names and hosts.
+for key in media backup registry authKeys backupTimer; do
+    [[ -n "$(k3s_export_host "$VALUES_FILE" "$key")" ]] || {
+        host="$(k3s_host_with_role "$VALUES_FILE" "$(case "$key" in
+            media) echo nfs-media-export;;
+            backup) echo nfs-backup-export;;
+            registry) echo oci-registry-host;;
+            authKeys) echo auth-key-host;;
+            backupTimer) echo backup-timer-host;;
+        esac)" || true)"
+        [[ -n "$host" ]] || fail "exportHosts.${key} / hostRoles for ${key} is missing in ${VALUES_FILE}."
+    }
+done
+[[ -n "$MEDIA_EXPORT_DIR" && "$MEDIA_EXPORT_DIR" == /* ]] || fail "hostPaths.mediaExport must be absolute."
+[[ -n "$BACKUP_EXPORT_DIR" && "$BACKUP_EXPORT_DIR" == /* ]] || fail "hostPaths.backupExport must be absolute."
+[[ -n "$REGISTRY_DATA_DIR" && "$REGISTRY_DATA_DIR" == /* ]] || fail "hostPaths.registryData must be absolute."
+[[ -n "$HOST_AUTH_KEY_DIR" && "$HOST_AUTH_KEY_DIR" == /* ]] || fail "hostPaths.authKeys must be absolute."
+
+# Write generated fleet role metadata (non-secret).
+k3s_ops_write_role_metadata
+success "Role metadata written: $(k3s_ops_role_metadata_path)"
+
+# Nodes must be Ready before any storage/registry probe runs.
+node_names="$("$KUBECTL_BIN" get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null || true)"
+[[ -n "$node_names" ]] || fail "No Kubernetes nodes found. Complete k3s-setup-host.sh and k3s cluster join before bootstrap."
+declare -A NODE_READY=()
+while read -r node status; do
+    [[ -n "${node:-}" ]] || continue
+    NODE_READY["$node"]="$status"
+done <<<"$node_names"
+declared_hosts="$(awk '
+    /^hostRoles:/ { in_sec=1; next }
+    in_sec && /^[^[:space:]]/ { in_sec=0 }
+    in_sec && /^  [A-Za-z0-9._-]+:/ { h=$0; sub(/^  /, "", h); sub(/:.*/, "", h); print h }
+' "$VALUES_FILE")"
+while IFS= read -r host; do
+    [[ -n "$host" ]] || continue
+    [[ -n "${NODE_READY[$host]:-}" ]] ||
+        fail "Declared host '${host}' is not a registered Kubernetes node. Register/join it with k3s-setup-host.sh first."
+    [[ "${NODE_READY[$host]}" == "True" ]] ||
+        fail "Declared host '${host}' is NotReady. Repair the node before bootstrap."
+done <<<"$declared_hosts"
+
+# Check local key-host directory permissions when running on the key host.
+if [[ "$LOCAL_HOSTNAME" == "$AUTH_KEY_HOST" ]]; then
+    [[ -d "$HOST_AUTH_KEY_DIR" ]] || fail "Host auth key directory is missing on ${AUTH_KEY_HOST}: ${HOST_AUTH_KEY_DIR}. Run k3s-setup-host.sh on that host."
+    [[ "$(stat -c '%a' "$HOST_AUTH_KEY_DIR")" == "700" ]] ||
+        fail "Host auth key directory ${HOST_AUTH_KEY_DIR} must be mode 0700."
+    [[ "$(stat -c '%u:%g' "$HOST_AUTH_KEY_DIR")" == "${KEY_UID}:${KEY_GID}" ]] ||
+        fail "Host auth key directory ${HOST_AUTH_KEY_DIR} must be owned by ${KEY_UID}:${KEY_GID}."
+    while IFS= read -r key_file; do
+        [[ -n "$key_file" ]] || continue
+        [[ ! -L "$key_file" ]] || fail "Auth key file must not be a symlink: ${key_file}"
+        [[ "$(stat -c '%a' "$key_file")" == "600" ]] ||
+            fail "Auth key file ${key_file} must be mode 0600."
+    done < <(find "$HOST_AUTH_KEY_DIR" -maxdepth 1 -type f -print 2>/dev/null || true)
+fi
+
+# Apply namespace and non-key runtime secrets.
+"${KUBECTL[@]}" get namespace "$NAMESPACE" >/dev/null 2>&1 ||
+    "${KUBECTL[@]}" create namespace "$NAMESPACE" >/dev/null
+k3s_ensure_secret_env
+postgres_service="postgres-primary.${NAMESPACE}.svc.cluster.local"
+dsn_for() { printf 'postgres://%s:%s@%s:5432/%s?sslmode=verify-full&sslrootcert=/etc/pgo-ca/ca.crt' "$1" "$2" "$postgres_service" "$3"; }
+
+k3s_apply_secret_from_values() {
+    local name="$1" file="$2"
+    "${KUBECTL[@]}" create secret generic "$name" \
+        --from-env-file="$file" --dry-run=client -o yaml |
+        "${KUBECTL[@]}" apply -f - >/dev/null
+}
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/k3s-bootstrap.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+umask 077
+
+{
+    printf 'POSTGRES_USER=%s\n' "${POSTGRES_USER:-postgres}"
+    printf 'POSTGRES_PASSWORD=%s\n' "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing}"
+    printf 'AUTH_DB_PASSWORD=%s\n' "${AUTH_DB_PASSWORD:?AUTH_DB_PASSWORD missing}"
+    printf 'MEDIA_DB_PASSWORD=%s\n' "${MEDIA_DB_PASSWORD:?MEDIA_DB_PASSWORD missing}"
+    printf 'MESSAGE_DB_PASSWORD=%s\n' "${MESSAGE_DB_PASSWORD:?MESSAGE_DB_PASSWORD missing}"
+    printf 'SPEECH_DB_PASSWORD=%s\n' "${SPEECH_DB_PASSWORD:?SPEECH_DB_PASSWORD missing}"
+    printf 'APP_DB_PASSWORD=%s\n' "${APP_DB_PASSWORD:?APP_DB_PASSWORD missing}"
+    printf 'AUTH_DATABASE_URL=%s\n' "$(dsn_for auth_app "$AUTH_DB_PASSWORD" auth)"
+    printf 'MEDIA_DATABASE_URL=%s\n' "$(dsn_for media_app "$MEDIA_DB_PASSWORD" media)"
+    printf 'MESSAGE_DATABASE_URL=%s\n' "$(dsn_for message_app "$MESSAGE_DB_PASSWORD" message)"
+    printf 'SPEECH_DATABASE_URL=%s\n' "$(dsn_for speech_app "$SPEECH_DB_PASSWORD" speech)"
+    printf 'APP_DATABASE_URL=%s\n' "$(dsn_for app_app "$APP_DB_PASSWORD" app)"
+} >"${work}/db-secret.env"
+k3s_apply_secret_from_values app-db-credentials "${work}/db-secret.env"
+# The chart default names reference postgres-app-secrets; keep both aliases in
+# sync with the single generated source.
+cp "${work}/db-secret.env" "${work}/postgres-app-secrets.env"
+k3s_apply_secret_from_values postgres-app-secrets "${work}/postgres-app-secrets.env"
+
+{
+    printf 'AUTH_API_TOKEN=%s\n' "$(k3s_secret_env_value AUTH_API_TOKEN)"
+    printf 'MEDIA_API_TOKEN=%s\n' "$(k3s_secret_env_value MEDIA_API_TOKEN)"
+    printf 'MESSAGE_API_TOKEN=%s\n' "$(k3s_secret_env_value MESSAGE_API_TOKEN)"
+    printf 'SPEECH_API_TOKEN=%s\n' "$(k3s_secret_env_value SPEECH_API_TOKEN)"
+    printf 'MESSAGE_CURSOR_KEY=%s\n' "$(k3s_secret_env_value MESSAGE_CURSOR_KEY)"
+} >"${work}/tokens.env"
+k3s_apply_secret_from_values platform-service-tokens "${work}/tokens.env"
+
+{
+    printf 'MESSAGE_CONTENT_KEY=%s\n' "$(k3s_secret_env_value MESSAGE_CONTENT_KEY)"
+} >"${work}/runtime.env"
+k3s_apply_secret_from_values app-runtime-secrets "${work}/runtime.env"
+
+[[ -n "${TUNNEL_TOKEN:-}" ]] || fail "TUNNEL_TOKEN is required in .env for the tunnel release."
+{
+    printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN"
+    printf 'MESSAGE_CURSOR_KEY=%s\n' "$(k3s_secret_env_value MESSAGE_CURSOR_KEY)"
+} >"${work}/tunnel.env"
+k3s_apply_secret_from_values tunnel-secrets "${work}/tunnel.env"
+
+# Seed-only Secret (from parent .env.seed when present, otherwise empty).
+if [[ -f "${PROJECT_DIR}/.env.seed" ]]; then
+    k3s_apply_secret_from_values app-seed-secrets "${PROJECT_DIR}/.env.seed"
+else
+    : >"${work}/seed.env"
+    k3s_apply_secret_from_values app-seed-secrets "${work}/seed.env"
+fi
+
+# initdb ConfigMap is owned by docker/initdb/01-provision.sh.
+"${KUBECTL[@]}" -n "$NAMESPACE" create configmap initdb-owner \
+    --from-file=01-provision.sh="${SUBMODULE_DIR}/docker/initdb/01-provision.sh" \
+    --dry-run=client -o yaml | "${KUBECTL[@]}" apply -f - >/dev/null
+
+# Static NFS StorageClasses and pinned backup repository PV on the distinct
+# backup export host. PGO creates/binds its own repo PVC using pinned names.
+"${KUBECTL[@]}" apply -f "${SUBMODULE_DIR}/deploy/k3s/storageclasses.yaml" >/dev/null
+backup_pv="${K3S_BACKUP_PV:-backup-nfs-pv}"
+k3s_render_template "${SUBMODULE_DIR}/deploy/k3s/postgres/pgbackrest-repo.yaml" "${work}/pgbackrest-repo.yaml" \
+    "BACKUP_NFS_SERVER=${BACKUP_HOST}" \
+    "BACKUP_NFS_PATH=${BACKUP_EXPORT_DIR}" \
+    "BACKUP_NFS_PV=${backup_pv}" \
+    "BACKUP_PVC=postgres-repo1"
+"${KUBECTL[@]}" -n "$NAMESPACE" apply -f "${work}/pgbackrest-repo.yaml" >/dev/null
+
+# Storage/export/fsync/UID/NTP/registry checks run from every declared node
+# through one-shot probe Pods that have no service-account token.
+probe_image="${K3S_PROBE_IMAGE:-}"
+if [[ ! "$probe_image" =~ @sha256:[0-9a-f]{64}$ ]]; then
+    fail "K3S_PROBE_IMAGE must be a digest-pinned image reference (for example registry.example/probe@sha256:...); unpinned external images are not allowed in bootstrap probe Pods."
+fi
+probe_node() {
+    local node="$1" role="$2"
+    local pod
+    pod="k3s-probe-$(printf '%s' "$node-$role" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | cut -c1-50)"
+    local uid_gid="1000:1000" probe_uid="1000" probe_gid="1000" mount_yaml="" mount_paths_yaml="            - name: probe
+              mountPath: /probe
+              readOnly: false
+" check_script=""
+    case "$role" in
+        media)
+            uid_gid="$(k3s_uid_gid "$VALUES_FILE" media)"
+            [[ -n "$uid_gid" ]] || uid_gid="1000:1000"
+            probe_uid="${uid_gid%%:*}"
+            probe_gid="${uid_gid##*:}"
+            check_script="set -eu
+test -d /probe/data || { echo 'missing media data directory'; exit 1; }
+test -d /probe/tmp/tus || { echo 'missing media tmp/tus directory'; exit 1; }
+touch /probe/data/.probe-\$\$ && sync /probe/data/.probe-\$\$ && rm -f /probe/data/.probe-\$\$
+test \"\$(stat -c '%u:%g' /probe/data)\" = '${uid_gid}' || { echo \"media export owner mismatch: \$(stat -c '%u:%g' /probe/data)\"; exit 1; }
+echo \"NODE_EPOCH=\$(date +%s)\""
+            mount_yaml="    - name: probe
+      nfs:
+        server: ${MEDIA_HOST}
+        path: ${MEDIA_EXPORT_DIR}
+"
+            ;;
+        backup)
+            uid_gid="$(k3s_uid_gid "$VALUES_FILE" backup)"
+            [[ -n "$uid_gid" ]] || uid_gid="1000:1000"
+            probe_uid="${uid_gid%%:*}"
+            probe_gid="${uid_gid##*:}"
+            check_script="set -eu
+test -d /probe || { echo 'missing backup export'; exit 1; }
+touch /probe/.probe-\$\$ && sync /probe/.probe-\$\$ && rm -f /probe/.probe-\$\$
+test \"\$(stat -c '%u:%g' /probe)\" = '${uid_gid}' || { echo \"backup export owner mismatch: \$(stat -c '%u:%g' /probe)\"; exit 1; }
+echo \"NODE_EPOCH=\$(date +%s)\""
+            mount_yaml="    - name: probe
+      nfs:
+        server: ${BACKUP_HOST}
+        path: ${BACKUP_EXPORT_DIR}
+"
+            ;;
+        registry)
+            check_script="set -eu
+timeout 5 bash -c '</dev/tcp/${REGISTRY_HOST}/${K3S_REGISTRY_PORT:-5000}' || { echo 'registry port unreachable'; exit 1; }
+echo NODE_EPOCH=\$(date +%s)"
+            mount_paths_yaml=""
+            ;;
+        keydir)
+            probe_uid="$KEY_UID"
+            probe_gid="$KEY_GID"
+            check_script="set -eu
+test -d /probe || exit 1
+mode=\$(stat -c '%a' /probe)
+test \"\$mode\" = '700' || { echo \"key dir mode \$mode != 700\"; exit 1; }
+owner=\$(stat -c '%u:%g' /probe)
+test \"\$owner\" = '${KEY_UID}:${KEY_GID}' || { echo \"key dir owner \$owner mismatch\"; exit 1; }
+echo NODE_EPOCH=\$(date +%s)"
+            mount_yaml="    - name: probe
+      hostPath:
+        path: ${HOST_AUTH_KEY_DIR}
+        type: Directory
+"
+            ;;
+    esac
+    cat >"${work}/${pod}.yaml" <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod}
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/name: k3s-probe
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/hostname: "${node}"
+  tolerations:
+    - operator: Exists
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: ${probe_uid}
+    runAsGroup: ${probe_gid}
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: probe
+      image: "${probe_image}"
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+$(printf '%s\n' "$check_script" | sed 's/^/          /')
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+${mount_paths_yaml}        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir:
+        medium: Memory
+${mount_yaml}
+YAML
+    "${KUBECTL[@]}" -n "$NAMESPACE" delete pod "$pod" --ignore-not-found --wait=true >/dev/null 2>&1 || true
+    "${KUBECTL[@]}" -n "$NAMESPACE" apply -f "${work}/${pod}.yaml" >/dev/null
+    local deadline=$(( $(date +%s) + 180 )) phase=""
+    while (( $(date +%s) < deadline )); do
+        phase="$("${KUBECTL[@]}" -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        case "$phase" in
+            Succeeded|Failed) break ;;
+        esac
+        sleep 2
+    done
+    if [[ "$phase" != "Succeeded" ]]; then
+        "${KUBECTL[@]}" -n "$NAMESPACE" logs "$pod" >&2 2>/dev/null || true
+        "${KUBECTL[@]}" -n "$NAMESPACE" delete pod "$pod" --ignore-not-found >/dev/null 2>&1 || true
+        fail "Node probe (${role}) failed on ${node}. Repair the export/registry/key-host prerequisite and rerun k3s-bootstrap.sh."
+    fi
+    node_epoch="$("${KUBECTL[@]}" -n "$NAMESPACE" logs "$pod" 2>/dev/null | sed -nE 's/^NODE_EPOCH=([0-9]+).*/\1/p' | head -n1)"
+    "${KUBECTL[@]}" -n "$NAMESPACE" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    if [[ -n "$node_epoch" ]]; then
+        local drift=$(( $(date +%s) - node_epoch ))
+        (( drift < 0 )) && drift=$(( -drift ))
+        (( drift <= 5 )) || fail "Node ${node} clock differs from operator host by ${drift}s (>5s). Fix NTP before deployment."
+    fi
+}
+
+while IFS= read -r host; do
+    [[ -n "$host" ]] || continue
+    probe_node "$host" media
+    probe_node "$host" backup
+    probe_node "$host" registry
+done <<<"$declared_hosts"
+probe_node "$AUTH_KEY_HOST" keydir
+
+# Local operator clock sanity too.
+if command -v timedatectl >/dev/null 2>&1; then
+    [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" == "yes" ]] ||
+        fail "NTP is not synchronized on the operator host (timedatectl NTPSynchronized != yes)."
+fi
+
+if ! "${KUBECTL[@]}" get crd postgresclusters.postgres-operator.crunchydata.com >/dev/null 2>&1; then
+    fail "Crunchy Postgres Operator (PGO) CRD is not installed. Install the approved pinned PGO/pgBackRest release before bootstrap/deploy."
+fi
+
+if [[ "$LOCAL_HOSTNAME" == "$BACKUP_TIMER_HOST" ]]; then
+    deployment_name="${DEPLOYMENT_NAME:-$(basename "$PROJECT_DIR")}"
+    DEPLOYMENT_NAME="$deployment_name" install_host_backup_timer "web-deploy-k3s-backup" "${SUBMODULE_DIR}/scripts/k3s-backup.sh" ||
+        fail "Could not install/verify the K3s host backup timer on ${BACKUP_TIMER_HOST}."
+else
+    info "Host backup timer is installed/verified when k3s-deploy.sh runs on ${BACKUP_TIMER_HOST} (current host ${LOCAL_HOSTNAME})."
+fi
+
+success "K3s bootstrap checks passed; namespace ${NAMESPACE} and fleet assets are ready."
+info "Next: build/push images and run k3s-deploy.sh on ${BACKUP_TIMER_HOST}; provision keys on ${AUTH_KEY_HOST} via k3s-auth-keys-provision.sh before auth starts."

@@ -1,0 +1,59 @@
+# Default framework chart values. Parent compositions override composition.services
+# with the selected service IDs and supply deployment values/secrets/digests.
+composition:
+  services: [auth, media, message, speech]
+
+database:
+  maxOpenConns: 8
+  maxIdleConns: 2
+  lockMaxConns: 8
+  listenerConnections: 1
+
+publicOrigin: "https://example.invalid"
+imageRegistry: "registry.local/web-deploy"
+imageDigests:
+  auth: ""
+  media: ""
+  message: ""
+  speech: ""
+
+replicas:
+  auth: 2
+  media: 2
+  message: 2
+  speech: 2
+
+resources:
+  auth:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+  media:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "2", memory: 2Gi}
+  message:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+  speech:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: "2", memory: 4Gi}
+
+nodeSelector: {}
+tolerations: []
+media:
+  storageClassName: web-deploy-media-nfs
+  size: 20Gi
+  mountPath: /var/lib/media
+  nfsServer: ""
+  nfsPath: /srv/web-deploy/media
+secrets:
+  database: postgres-app-secrets
+  serviceTokens: platform-service-tokens
+  authSigningKeys: auth-signing-keys
+
+# Container UID:GID pairs. media must match values.hostRoles/uidGid.media used
+# by k3s-setup-host.sh for the shared media export ownership.
+uidGid:
+  auth: "1000:1000"
+  media: "1000:1000"
+  message: "1000:1000"
+  speech: "1000:1000"

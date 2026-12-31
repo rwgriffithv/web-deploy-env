@@ -120,10 +120,107 @@ The `web-deploy-env` submodule acts as a toolkit for your project:
 
 * **`scripts/bootstrap.sh`**: The master orchestrator. It initializes env files and data directories, builds base images, symlinks (default) or copies (`--copy`) the shared toolkit templates and utility scripts, preserves an existing parent-selected `Dockerfile`, and never manages `Caddyfile.app`.
 * **`scripts/deploy.sh`**: Symlinked to the project root. Handles the standardized multi-stage build and container orchestration.
-* **`scripts/backup.sh`**: Symlinked to the project root. Handles disaster recovery by snapshotting the data directories for the data-owning services present in the current Compose model (the template defines app, media, auth, speech, and message), with automatic rotation and integrity verification.
-* **`scripts/restore.sh`**: Symlinked to the project root. Restores a same-shape backup into the configured data directories after checking that services are stopped and the targets are empty.
+* **`scripts/backup.sh`**: Symlinked to the project root. Online/no-outage same-shape backup of present PostgreSQL logical databases (`pg_dump`), durable media `data/`, and the age-encrypted auth key archive under a media destructive-cleanup hold, with manifest/catalog, retention, and checksum verification (see [Backup & Restore](backup-restore.md)).
+* **`scripts/restore.sh`**: Symlinked to the project root. Verifies manifest/checksums/release pairing, restores PostgreSQL/media/keys to clean targets while the deployment is stopped, then starts the deployment through `deploy.sh --skip-build` and runs report-only reconciliation.
+* **Auth key operation scripts**: `scripts/auth-keys-{provision,rotate,emergency-rotate,prune}.sh` run the auth image's deployment-agnostic `keys` CLI in a one-shot Compose maintenance-window operation with shared script-level locking, run-state rerun handling, and key-archive capture. K3s wrappers use the same CLI through a pinned one-shot Job.
+* **Opt-in fleet scripts**: `scripts/k3s-{setup-host,bootstrap,deploy,down,backup,restore}.sh` mirror the standard verbs for `N >= 3` K3s hosts; see [K3s Fleet](k3s-fleet.md). `scripts/check-deploy-parity.sh` is the single Compose/Helm/Caddy/init-SQL/config parity check.
 
-## 6. Maintenance Workflow
+## 6. Deployment layout and ownership
+
+`web-deploy-env/` owns:
+
+```text
+services/       go-authkit, auth-server, media-server, message-server, speech-server
+docker/         base/service Dockerfiles, Dockerfile.ops-tools, initdb/
+deploy/compose/ docker-compose.yml, services/*.yml fragments, Caddyfile,
+                caddy/services/*.caddy snippets, .env*.example
+deploy/k3s/     charts/{platform,app}, jobs/, postgres/, values/
+deploy/host/    host systemd backup oneshot/timer templates
+templates/      parent app image templates (Dockerfile.vite-go, Dockerfile.ts, .dockerignore)
+scripts/        standard lifecycle + k3s-* + auth-keys-* + check-deploy-parity.sh
+docs/           authoritative contracts and runbooks
+```
+
+Path mapping (parent root symlinks are maintained by `bootstrap.sh`; no other
+old-path compatibility aliases exist):
+
+| Old path | New path |
+| --- | --- |
+| `go-authkit/`, `{auth,media,message,speech}-server/` | `services/go-authkit/`, `services/{auth,media,message,speech}-server/` |
+| `Dockerfile.{dev-base,go-base,ts-base}` | `docker/Dockerfile.{dev-base,go-base,ts-base}` |
+| `templates/Dockerfile.go-service` | `docker/Dockerfile.go-service` |
+| `templates/docker-compose.yml`, `templates/Caddyfile` | `deploy/compose/docker-compose.yml`, `deploy/compose/Caddyfile` |
+| `templates/.env*.example` | `deploy/compose/.env*.example` |
+| new `docker/initdb/`, `docker/Dockerfile.ops-tools` | DB/role-only provisioning + local backup/restore helper image |
+| new `deploy/host/`, `deploy/compose/services/`, `deploy/compose/caddy/services/` | host timer units, Compose service fragments, Caddy route snippets |
+| new `deploy/k3s/` | Helm charts, one-shot Job templates, PGO PostgresCluster/pgBackRest config, example values |
+| parent `docker-compose.yml`, `Caddyfile`, root utility scripts | symlinks retargeted to new paths; `Dockerfile` stays `templates/*` |
+
+## 7. Canonical service/database/role inventory
+
+`docker/initdb` is the single owner of logical DB/role provisioning; services
+connect only with their dedicated login role and never the cluster superuser.
+Schemas are owned by each service's embedded `schema.sql` (or Go schema
+string) and initialize on a fresh/current-shape database under a startup
+advisory lock.
+
+| Component | Compose / Helm owner | Logical DB | Login role | Durable filesystem state | Ephemeral state | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| auth | Compose `auth` / `platform` chart | `auth` | `auth_app` | signing keys (key dir/Secret, read-only to replicas) | none | key lifecycle A5 |
+| media | Compose `media` / `platform` chart | `media` | `media_app` | media `data/` (`originals/`, `derivatives/`) on shared RWX root | media `tmp/` (`MEDIA_TMP_DIR`, `MEDIA_TUS_DIR`) | shared storage A2 |
+| message | Compose `message` / `platform` chart | `message` | `message_app` | none | none | SMTP egress only |
+| speech | Compose `speech` / `platform` chart | `speech` | `speech_app` | none (models baked in image) | per-connection sockets/model memory | required in starter platform release |
+| app | Compose `app` + `seed` / `app` chart | `app` | `app_app` | none in starter (DB only) | none | seed is one-shot |
+| seed | Compose one-shot `seed` / app chart gated Job | `app` | `app_app` | none | none | runtime + seed secrets |
+| caddy | Compose `caddy` / app chart | none | none | none (SPA assets baked in image) | tmpfs `/config`, `/data`, `/tmp` | shared perimeter |
+| tunnel | Compose `tunnel` / app chart | none | none | none | none | outbound Cloudflare Tunnel |
+| postgres | Compose `postgres` / PGO `PostgresCluster` | hosts all five | per-service roles | local PG data (Compose host volume / K3s volumes) | temp/WAL working files | superuser only for provisioning/ops |
+| registry | n/a / pinned host `oci-registry-host` static pod | none | none | hostPath registry data dir | none | required for fleet release digests |
+
+PostgreSQL connection/pool keys are generic service config:
+`DATABASE_URL`, `DATABASE_MAX_OPEN_CONNS` (default 8),
+`DATABASE_MAX_IDLE_CONNS` (default 2), `DATABASE_LOCK_MAX_CONNS` (default 8).
+Services have no deployment-mode branches; Compose and K3s differ only in
+deployment-owned values, mounts, Secrets, and charts.
+
+Breaking schema changes use the guarded operator reset owner:
+`scripts/deploy.sh --reset-schemas <auth,media,message,speech,app>` or
+`scripts/k3s-deploy.sh --reset-schemas <...>`. Services must be stopped, the
+target list and confirmation are required, only named logical DBs are
+dropped/recreated through `docker/initdb`, other DBs/media/keys/backups are
+preserved, and a reset record is written. There is no migration/compatibility
+path.
+
+## 8. Parent-owned composition contract
+
+A parent project owns its selected service set:
+- Compose: its root `docker-compose.yml` selects services and includes/mirrors
+  the matching per-service definitions from `deploy/compose/services/*.yml`,
+  plus the selected route snippets in `deploy/compose/caddy/services/`. The
+  starter template selects all four backend services including speech.
+- K3s: `deploy/k3s/values` `composition.services` must list exactly the same
+  selected service set as Compose and rendered Caddy route snippets; the
+  `platform` chart renders those services (`web-starter-app` always includes
+  `auth`, `media`, `message`, `speech`; no speech-disabled mode exists).
+- `scripts/check-deploy-parity.sh` asserts selected-set, DNS/port, mount,
+  probe/grace, env-key, connection-budget, Caddy/init-SQL source, and
+  deployment-agnostic boundary parity.
+
+## 9. Declared K3s host-role model
+
+The fleet path is opt-in for `N >= 3` home Linux servers. Role membership is
+declared explicitly in values (`hosts.<name>.roles`); scripts apply only the
+local hostname's declared roles and never auto-detect roles. Supported roles:
+`k3s-control-plane`, `k3s-agent`, `nfs-media-export`, `nfs-backup-export`,
+`oci-registry-host`, `auth-key-host`, `backup-timer-host`. `nfs-media-export`
+and `nfs-backup-export` must be distinct hosts/exports; backup export is not
+the media export and no NAS/cloud storage is required. `k3s-bootstrap.sh`
+writes role-host metadata under `.state/` and verifies storage, export,
+fsync/UID, NTP, registry reachability/digests, and key-host permissions. See
+[K3s Fleet](k3s-fleet.md) for the illustrative three-host placement, outage
+impacts, and host-loss drills.
+
+## 10. Maintenance Workflow
 
 To keep environments synchronized:
 

@@ -8,7 +8,8 @@ Type=oneshot
 WorkingDirectory=@PROJECT_DIR@
 EnvironmentFile=@ENV_FILE@
 Environment=BACKUP_SCHEDULED=true
-ExecStart=@BACKUP_SCRIPT@
+@KUBECONFIG_ENV@
+ExecStart=/bin/bash @BACKUP_SCRIPT@
 # The script itself serializes scheduled and manual runs with a host flock and
 # records its own exit status; journald owns the logs.
 StandardOutput=journal

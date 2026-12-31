@@ -8,7 +8,10 @@ RUN apt-get update \
         age \
         ca-certificates \
         coreutils \
+        findutils \
+        grep \
         rsync \
+        sed \
         tar \
         util-linux \
     && rm -rf /var/lib/apt/lists/*
@@ -18,6 +21,7 @@ RUN groupadd --gid 1000 helper \
     && mkdir -p /work /backup \
     && chown 1000:1000 /work /backup
 
+ENV HOME=/work
 USER 1000:1000
 WORKDIR /work
 ENTRYPOINT ["/bin/sh"]

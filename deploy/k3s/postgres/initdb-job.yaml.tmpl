@@ -1,0 +1,102 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB_NAME__
+  namespace: __NAMESPACE__
+  labels:
+    app.kubernetes.io/name: postgres-initdb
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres-initdb
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: initdb
+          image: "__POSTGRES_IMAGE__"
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/initdb/01-provision.sh"]
+          env:
+            - name: PGHOST
+              value: "__POSTGRES_HOST__"
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: "__PGO_SUPERUSER_SECRET__"
+                  key: user
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: "__PGO_SUPERUSER_SECRET__"
+                  key: password
+            - name: PGSSLMODE
+              value: verify-full
+            - name: PGSSLROOTCERT
+              value: /etc/pgo-ca/ca.crt
+            - name: AUTH_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: "__INITDB_SECRET__"
+                  key: AUTH_DB_PASSWORD
+            - name: MEDIA_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: "__INITDB_SECRET__"
+                  key: MEDIA_DB_PASSWORD
+            - name: MESSAGE_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: "__INITDB_SECRET__"
+                  key: MESSAGE_DB_PASSWORD
+            - name: SPEECH_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: "__INITDB_SECRET__"
+                  key: SPEECH_DB_PASSWORD
+            - name: APP_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: "__INITDB_SECRET__"
+                  key: APP_DB_PASSWORD
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: initdb
+              mountPath: /initdb
+              readOnly: true
+            - name: pgo-ca
+              mountPath: /etc/pgo-ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: initdb
+          configMap:
+            name: initdb-owner
+            defaultMode: 0555
+        - name: pgo-ca
+          secret:
+            secretName: "__PGO_CA_SECRET__"
+            items:
+              - key: ca.crt
+                path: ca.crt
+            defaultMode: 0444
+        - name: tmp
+          emptyDir:
+            medium: Memory

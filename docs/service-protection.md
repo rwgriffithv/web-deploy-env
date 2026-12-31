@@ -102,7 +102,7 @@ tests do not prove container caps.
   failure tracking, synthesis lease budgets, per-connection claims, upload
   stream slots/pacing, and in-memory concurrency/queue gates live in process
   memory; they reset on restart and are not shared across replicas.
-- Durable SQLite state persists across restart: policy settings, auth
+- Durable PostgreSQL state persists across restart: policy settings, auth
   sessions/keys, media upload-session caps, derivative queues and deletion
   outbox, and message fan-out jobs/deliveries, email jobs, and verification
   cooldown. Protection checks against those durable caps and queues continue

@@ -6,8 +6,7 @@ owns durable groups (including direct groups), flat threads, send-time
 explicit audiences, asynchronous fan-out, recipient notification preferences,
 verification/notification email jobs, normalized block-word moderation,
 manual warnings, messaging-scoped timed bans, moderation audit history,
-sealed-cursor pagination, and retention. It is a Go service using `modernc.org/sqlite`
-and `go-authkit`, with its Go version pinned in `services/message-server/go.mod`.
+sealed-cursor pagination, and retention. It is a Go service using PostgreSQL (`pgx/v5`) and `go-authkit`, with its Go version pinned in `services/message-server/go.mod`.
 
 The service is **backend-only**. There is no Caddy proxy route and no host
 port: `/message/*` returns 404 at the edge, no CORS headers are sent, and no
@@ -66,11 +65,10 @@ Run the service only through the deployment described in the repository
 
 ## Storage and schema
 
-Compose mounts `${HOST_MESSAGE_DATA_DIR:-./data/message}` at
-`/app/data/message`; the service opens `/app/data/message/db/message.db` with
-WAL, `synchronous=NORMAL`, foreign keys on, a busy timeout, and a single writer
-connection. `MESSAGE_DATA_DIR` and `MESSAGE_DB_PATH` override container paths
-for local runs.
+Message state lives in the dedicated PostgreSQL logical database `message`
+owned by role `message_app`; the service connects with generic
+`DATABASE_URL`/pool/lock env keys and has no persistent filesystem directory or
+`MESSAGE_DATA_DIR`/`MESSAGE_DB_PATH` path.
 
 The message service initializes its current schema itself at startup (current
 schema DDL with `IF NOT EXISTS`). There is no migration or legacy-shape
@@ -78,18 +76,15 @@ detection; schema details are listed below. In the current shape
 `email_jobs.to_address` and `email_jobs.verification_url` are both nullable,
 the `moderation_*` tables use the block-list/manual-warning shape, `groups` has
 no `kind` column (direct groups are identified by the reserved `label='direct'`),
-and the capability contract is revision 3 with five purposes. Existing data directories from an older schema or contract
-shape are unsupported and require the destructive `HOST_MESSAGE_DATA_DIR`
-reset and re-seed described under
+and the capability contract is revision 3 with five purposes. Existing databases with an older schema or contract shape are unsupported and
+require the destructive guarded reset (`deploy.sh --reset-schemas message` or
+`k3s-deploy.sh --reset-schemas message`) and re-seed described under
 [Reset and deletion limitations](#reset-and-deletion-limitations).
 
-At startup the service sets umask `007` before initializing the database,
-workers, or any storage paths. The DB parent directory is created `0770`, and
-SQLite `message.db`, `-wal`, and `-shm` files inherit the process umask (no
-world bits). Host data directories are created `0770` and files `0660` by
-`bootstrap.sh`/`restore.sh`; re-running those scripts applies the same modes
-to existing host paths. No permission migration is performed in application
-code ([`README.md`](../README.md) owns the runtime permission policy).
+At startup the service initializes its current PostgreSQL schema under an
+advisory lock. It has no persistent filesystem state; media/auth/speech/app
+files live in their owning services. No permission migration or SQLite path is
+performed in application code ([`README.md`](../README.md) owns runtime policy).
 
 Tables:
 
@@ -194,7 +189,7 @@ Class: **backend-only** per [service-exposure.md](service-exposure.md).
 
 | Credential | Header | Routes | Behavior |
 |---|---|---|---|
-| None | — | `GET /healthz` | Liveness and SQLite check; exempt from rate limits |
+| None | — | `GET /healthz` | Liveness and PostgreSQL check; exempt from rate limits |
 | Service token | `Authorization: Bearer <MESSAGE_API_TOKEN>` | contract, service sends, admin stats/settings/GC status+trigger/email list+retry/fan-out list, moderation lexicon/directory/user summaries/detail/warnings/bans/audit events | Required at startup; missing/blank fails startup. Shared `httpauth` Bearer parsing (single header, ASCII OWS, case-insensitive scheme) and constant-time comparison. Never accepted by sender-retry route (404). GC status `GET` is not rate limited; POST consumes `rate_limit_gc` only when starting a new run. |
 | `message_box` capability | `Authorization: Capability <jwt>` | inbox/outbox read/state/delete, sender fan-out retry, group/thread reads and message lists, directories | Required `box`: `inbox`/`outbox`/`both`/`none`; optional `group_scope`: `member`/`all`. Sender retry requires `box` covering outbox and no body. Admin scope `all` reads all groups including direct/deleted; group-less messages are excluded from scope-all reads. |
 | `message_send` capability | `Authorization: Capability <jwt>` | `/direct-groups`, group/thread sends, `/audiences` create/get/entries/seal/messages/delete | Required `max_recipients` 1–1,000,000; enforced as total delivery budget at entry add/seal/send and bounded by runtime limits. Audience operations are creator-only (`(source_app, created_by_auth_sub)`); non-owner gets 404. |
@@ -226,9 +221,10 @@ missing (404). All responses set `Cache-Control: no-store`.
 
 Runbook for a fresh or reset deployment:
 
-1. Wipe `HOST_AUTH_DATA_DIR` and `HOST_MESSAGE_DATA_DIR` (destructive, no
-   migration/compatibility; also delete every `auth_sub`-keyed app row or reset
-   the app DB, preserving only non-keyed settings such as `site_config`).
+1. Reset the `auth` and `message` logical databases through the guarded reset
+   (`deploy.sh --reset-schemas auth,message` or the K3s equivalent; destructive,
+   no migration/compatibility; also delete every `auth_sub`-keyed app row or
+   reset the app DB, preserving only non-keyed settings such as `site_config`).
 2. Deploy the matching seed, auth, message, and app images together.
 3. The seed fetches `GET /message/api/v1/capability-contract` with
    `MESSAGE_API_TOKEN`, validates contract revision **3** and audience
@@ -689,7 +685,7 @@ and admin GC triggers only message-service GC.
 
 ## Settings and retention
 
-Runtime configuration is stored in SQLite (`settings`), seeded on first boot
+Runtime configuration is stored in PostgreSQL (`settings`), seeded on first boot
 from `.env.message` only when the row is absent; the database is authoritative
 afterward. Replace keys through `PATCH /admin/settings` or read the current
 effective shapes with `GET /admin/settings`. The moderation additions are
@@ -723,20 +719,22 @@ verification resend cooldown uses auth_sub.
   source/matched-term/message columns; `idx_moderation_events_auth_kind`
   exists), a `groups` table without `kind` (direct groups are identified by
   reserved `label='direct'`), and the capability contract is revision 3 with
-  five purposes. Existing data directories with an unsupported schema or
-  contract shape are not migrated or backfilled. Remove and recreate
-  `HOST_MESSAGE_DATA_DIR` (destructive) and re-seed; this discards all message
+  five purposes. Existing databases with an unsupported schema or
+  contract shape are not migrated or backfilled. Drop and recreate the
+  `message` logical database through `deploy.sh --reset-schemas message` or
+  `k3s-deploy.sh --reset-schemas message` (destructive) and re-seed; this discards all message
   data — messages, deliveries, groups, memberships, threads, audiences,
   addresses, preferences, email/fan-out jobs, tombstones, moderation
   lexicon/warnings/bans/events, durable GC run state, and settings — with no
   preservation or backfill. Never restore an older-shape message backup into
   the new schema.
-- Wiping `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR` is the destructive
-  reset for breaking message/auth contract or data changes; there is no
-  backup/restore path from old message rows. Also delete every `auth_sub`-keyed
-  app row (`user_roles`, `verified_identities`, message crypto identity/backup/
-  wrap/prepared-send tables) or reset the app DB, preserving only non-keyed
-  settings such as `site_config`.
+- Resetting the `message` and `auth` logical databases (`deploy.sh
+  --reset-schemas message,auth` or the K3s equivalent) is the destructive reset
+  for breaking message/auth contract or data changes; there is no
+  backup/restore path from old message rows. Also reset the app DB or delete
+  every `auth_sub`-keyed app row (`user_roles`, `verified_identities`, message
+  crypto identity/backup/wrap/prepared-send tables), preserving only non-keyed
+  settings such as `site_config` where intended.
 - Rollback requires the same destructive wipe on both message and auth data
   plus cleanup of `auth_sub`-keyed app rows; restoring old data into new
   binaries or new-contract auth data into old binaries is unsupported. Old
@@ -773,9 +771,10 @@ Run on a host with the updated submodule and deployment files:
 2. Build/test Go in both `message-server` and `auth-server`: `gofmt -w`,
    `GOWORK=off go vet ./...`, `GOWORK=off staticcheck ./...` (must pass clean),
    `GOWORK=off go test ./...`, and `GOWORK=off go build ./...`.
-3. Stop the deployment; wipe `HOST_MESSAGE_DATA_DIR` and `HOST_AUTH_DATA_DIR`
-   (destructive per the reset above); delete all `auth_sub`-keyed app rows or
-   reset the app DB; redeploy matching images and run the seed; verify the
+3. Stop the deployment; reset the `message`/`auth` logical databases and
+   media/app state only as required by the reset above; reset the app DB or
+   delete all `auth_sub`-keyed app rows; redeploy matching images and run the
+   seed; verify the
    auth capability purposes (contract revision 3 with five purposes) and the
    message contract registration, `/healthz` OK, and the current message schema
    (initialized with `IF NOT EXISTS`, including the `moderation_*` tables,
@@ -801,7 +800,7 @@ Run on a host with the updated submodule and deployment files:
    self-action guards, banned-user read-only access and blocked mutations, the
    moderation directory (username search/filter/sort/pagination and
    auth-unavailable fallback), and P20/P21 limitations.
-5. Inspect SQLite read-only: envelope/protection bounds; moderation current-shape
+5. Inspect PostgreSQL read-only (`psql`): envelope/protection bounds; moderation current-shape
    tables and constraints (lexicon revision/terms as strings with no action
    column, manual warning acknowledgement/revocation states with no
    source/matched-term/message columns, ban expiry filtering, event metadata,

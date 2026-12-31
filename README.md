@@ -58,8 +58,15 @@ Seven long-running Docker services plus a one-shot seed job, connected over thre
      ┌─────────┬─────────┬─────────┬─────────┬─────────┐
      app         media         auth         speech         message     ──▶ [egress network]
           |              |              |              |              |             (outbound SMTP only)
-   SQLite (prod.db)  SQLite (media.db) + media files   SQLite (auth.db)  SQLite (speech.db)  SQLite (message.db)
+          └──────────────┴───── PostgreSQL (5 logical DBs) ─┴──────────────┘
+                         media shared root: data/ + tmp/
 ```
+
+PostgreSQL is the single logical-cluster owner for the `auth`, `media`,
+`message`, `speech`, and `app` databases with one login role per service
+(`*_app`). `docker/initdb/01-provision.sh` is the only DB/role provisioning
+owner; media files stay on the shared media root (`data/` durable, `tmp/`
+scratch). There is no SQLite database or per-service database file.
 
 | Service | Image | Networks | Purpose |
 |---------|-------|----------|---------|
@@ -107,11 +114,18 @@ Every service in the compose template runs with:
 - no published host ports (tunnel-only ingress)
 - `app`, `media`, `auth`, `speech`, `message`, `seed`, `caddy`, and `tunnel` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/config` + `/data` for Caddy)
 
-Persistent data is bind-mounted from `${HOST_APP_DATA_DIR:-./data/app}` (app), `${HOST_MEDIA_DATA_DIR:-./data/media}` (media service), `${HOST_AUTH_DATA_DIR:-./data/auth}` (auth service), `${HOST_SPEECH_DATA_DIR:-./data/speech}` (speech service), and `${HOST_MESSAGE_DATA_DIR:-./data/message}` (message service), owned by UID/GID 1000, with directories created mode `0770` and files `0660`. The auth signing key directory is the exception: it is `0700` with `0600` key files, because the service fails closed otherwise. `bootstrap.sh` sets that ownership; if your host user is not UID 1000 it prints the `sudo chown` command to run. **Each service mounts only its own directory** (`/app/data/app`, `/app/data/media`, `/app/data/auth`, `/app/data/speech`, `/app/data/message` respectively) — there is no shared data volume: the app cannot see media/auth/speech/message files, and no service container can see the app's or another service's data. Services reach each other over the backend network only.
-
-Keep the five host data directories distinct. Each service expects its own directory; pointing two services at the same path (or at the `./data` root) is unsupported and can corrupt or overwrite another service's data. The data-directory validator refuses a project-local path outside a `./data/<service>` subdirectory, but it cannot detect collisions between separate absolute paths — keep those separate too.
-
-Runtime-created paths keep the same no-world-bit policy without migration logic: services set process umask `007` before database/storage/worker initialization, so owned directories are created `0770` and owned files `0660` (SQLite/WAL/SHM, tus upload, and variant outputs inherit the restrictive umask). Auth signing keys remain `0700`/`0600`. The documented `0770`/`0660` policy trusts host GID 1000 group access; use container exec or sudo with other host UIDs rather than broadening modes. `bootstrap.sh` and `restore.sh` remain the owners for provisioning and re-applying `0770`/`0660` to existing host paths; application code performs no permission rewrite or migration.
+Persistent state is PostgreSQL data under `${HOST_POSTGRES_DATA_DIR:-./data/postgres}`,
+the shared media root `${HOST_MEDIA_DATA_DIR:-./data/media}` (sibling durable
+`data/` and scratch `tmp/`, mounted at `/app/data/media`), and the auth signing
+key directory `${HOST_AUTH_KEY_DIR:-./data/auth-keys}` mounted read-only at
+`/app/data/auth/keys` (mode `0700` with `0600` key files). Auth replicas never
+write or self-initialize keys; provision/rotate/prune/emergency operations run
+through the one-shot `auth-keys` vehicle and the deployment scripts, with the
+key directory as the host source of truth. Services have no persistent app,
+speech, or message directory. `bootstrap.sh` creates these paths with the
+expected ownership/modes; the non-root service containers use process umask
+`007` for media scratch paths. Services reach each other over the backend
+network only (message alone also joins the SMTP `egress` network).
 
 Every long-running service also has container memory/CPU caps through the standard optional Compose interpolation keys `<SERVICE>_MEM_LIMIT` and `<SERVICE>_CPUS` (`app`, `auth`, `media`, `message`, `speech`, `caddy`, and `tunnel`; the one-shot `seed` job is excluded). The template owns expressions and defaults, and [`deploy/compose/.env.example`](deploy/compose/.env.example) documents the optional keys; tune per host in `.env`. Raising a service's live concurrency, transform, upload, or password-work settings requires reviewing its cap; see [Service Protection](docs/service-protection.md#container-resource-caps).
 
@@ -121,18 +135,33 @@ Every service — auth, media, speech, message, and the parent app alike — ini
 
 | Tier | Owner | What happens |
 |---|---|---|
-| **1. Provision** | `bootstrap.sh` (this toolkit) | Creates missing `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` files by copying the examples verbatim (required active values ship empty), creates the empty, correctly-owned host data directories (defaults under `./data`), generates missing secrets in their owning env files, and syncs shared templates (symlink by default, `--copy` for project-owned files) while preserving a parent-selected root `Dockerfile`. Never writes database *content*. |
-| **2. Self-initialize** | Each service, at startup | Creates its current schema with `IF NOT EXISTS` and default settings (env-seeded on first boot, DB-authoritative after). An empty directory is a valid, functioning state. |
-| **3. Seed content** | The parent project | Application-meaningful initial data: the first-party client and capability-contract registrations, the first admin account + app roles from `.env.seed` credentials, and the optional active interrupt profile, created by a one-shot seed job. `deploy.sh` runs the present backend services to health, runs `seed` when that service is present, and then starts the app; a failed seed leaves any previous release serving. Direct `docker compose up` bypasses it. |
+| **1. Provision** | `bootstrap.sh` + `docker/initdb/01-provision.sh` | Creates missing `.env*` files, host paths (PostgreSQL data, shared media `data/`+`tmp/`, auth key directory), generated secrets/DSNs, and syncs shared templates. `docker/initdb` is the single owner of the five logical databases and `*_app` roles; it creates roles/databases only, never tables or content. |
+| **2. Self-initialize** | Each service, at startup | Creates its current schema with `IF NOT EXISTS` and default settings (env-seeded on first boot, PostgreSQL-authoritative after) under a startup advisory lock. A current-shape database is a valid empty state. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: first-party client/capability-contract registrations, first admin account + app roles from `.env.seed`, and optional active interrupt profile, created by the one-shot seed job. `deploy.sh` runs present backends to health, runs `seed` when present, then starts the app; failed seed leaves the previous release serving. |
 
-Each service owns its schema and initializes the current shape itself. If a
-breaking schema change makes existing data unsupported, delete and recreate
-that service's data directory; restore a backup only when it matches the
-current shape. Service-specific schema and breaking-change details live in
-each service doc: [auth](docs/auth-server.md), [media](docs/media-server.md),
+Each service owns its schema and initializes the current shape itself. There
+is no migration framework or compatibility logic: breaking schema changes use
+the guarded operator reset owner (`./deploy.sh --reset-schemas <list>` for
+Compose and `k3s-deploy.sh --reset-schemas <list>` for K3s) with stopped
+workloads and explicit confirmation; it drops/recreates only the named logical
+databases via `docker/initdb`, preserves other DBs/media/keys/backups, and
+records the reset. Restore only a backup that matches the current shape.
+Service-specific schema and breaking-change details live in each service doc:
+[auth](docs/auth-server.md), [media](docs/media-server.md),
 [speech](docs/speech-server.md), and [message](docs/message-server.md).
 
-The symmetry is deliberate: the app follows the identical pattern — Tier 1 creates `data/app`, Tier 2 is the app creating its schema on first DB connection, Tier 3 is the one-shot seed job bootstrapping the first-party client, contracts, first admin and roles, and optional active profile from env. The contract this toolkit enforces on parent apps is only the Tier 1/2 boundary: **function from an empty directory, keep all persistent state inside your own mount, and expect no pre-seeded content** — what goes into `./data/app` is the parent's decision, never the toolkit's, which is what keeps the toolkit reusable across projects with unrelated schemas. Within Tier 3, seeding must also be *initialization*, not migration: create only when the target state is completely missing, respect existing data untouched, and never run schema/data transformations in the deploy lifecycle. The seed job uses the owning service's API for that service's data; app-owned data such as roles is written through the app's own data layer. It never bypasses another service's validation. Follow the parent project's `agent-dev-env/rules/seeding.md` and `migration.md` for initialization, breaking changes, and lifecycle rules.
+The symmetry is deliberate: the app follows the identical pattern — Tier 1
+provisions `app`/`app_app` and the empty current-shape database, Tier 2 is the
+app creating its schema on first DB connection (or its declared schema owner),
+Tier 3 is the one-shot seed job bootstrapping the first-party client,
+contracts, first admin/roles, and optional active profile from env. Parent
+apps own their app schema and any additional persistent state; expected
+behavior is **function from a current-shape empty database, keep all
+persistent state inside owned mounts/DB, and expect no pre-seeded content**.
+Within Tier 3, seeding must also be initialization, not migration: create only
+when target state is missing, respect existing data untouched, and never run
+schema/data transformations in the deploy lifecycle. Follow the parent
+project's `agent-dev-env/rules/seeding.md` and `migration.md`.
 
 ### Caddy's Role — Security Gateway, Not TLS Terminator
 
@@ -149,21 +178,12 @@ parent-project/
 ├── .dockerignore           # Synced from submodule (reduces build context)
 ├── Dockerfile              # Parent-selected build (symlink to a toolkit template or custom file)
 ├── Caddyfile.app           # Parent-owned app route policy imported by Caddyfile
-├── data/                   # All service data (gitignored)
-│   ├── app/                # HOST_APP_DATA_DIR: app volume (./data/app:/app/data/app)
-│   │   └── sqlite/         # Web app SQLite database
-│   ├── media/              # HOST_MEDIA_DATA_DIR: media volume (./data/media:/app/data/media)
-│   │   ├── db/             # Media metadata SQLite database
-│   │   ├── originals/      # Uploaded originals
-│   │   ├── derivatives/    # Generated image/poster/video/audio derivatives
-│   │   └── tmp/            # Uploads in progress and transcode temp files
-│   ├── auth/               # HOST_AUTH_DATA_DIR: auth volume (./data/auth:/app/data/auth)
-│   │   ├── db/             # Auth accounts SQLite database
-│   │   └── keys/           # Ed25519 signing keys (0700 directory, 0600 files)
-│   ├── speech/             # HOST_SPEECH_DATA_DIR: speech volume (./data/speech:/app/data/speech)
-│   │   └── db/             # Speech settings, phrase-profile, and schema-metadata SQLite database
-│   └── message/            # HOST_MESSAGE_DATA_DIR: message volume (./data/message:/app/data/message)
-│       └── db/             # Messages, deliveries, addresses, and email-job SQLite database
+├── data/                   # Host state (gitignored)
+│   ├── postgres/           # HOST_POSTGRES_DATA_DIR: PostgreSQL data volume
+│   ├── media/              # HOST_MEDIA_DATA_DIR: shared root (./data/media:/app/data/media)
+│   │   ├── data/           # MEDIA_DATA_DIR: durable originals/derivatives (backed up)
+│   │   └── tmp/            # MEDIA_TMP_DIR: scratch + tmp/tus (never backed up)
+│   └── auth-keys/          # HOST_AUTH_KEY_DIR: Ed25519 keys (0700 dir, 0600 files)
 ├── backups/                # Backup snapshots (outside Docker volume)
 ├── .env                    # Compose interpolation + service env files (.env.app, .env.seed, .env.media, .env.auth, .env.speech, .env.message)
 ├── docker-compose.yml      # Synced from submodule (symlink or --copy)
@@ -174,9 +194,14 @@ parent-project/
 ├── restore.sh              # Symlinked utility
 │
 └── web-deploy-env/         # Git submodule
-    ├── templates/          # Source templates (Caddy, Docker, etc.)
-    ├── scripts/            # Orchestration logic
-    └── docs/               # Architecture & setup guides
+    ├── deploy/compose/     # Compose, Caddy, service fragments, env examples
+    ├── deploy/k3s/         # Opt-in fleet Helm charts, Jobs, PGO, values
+    ├── deploy/host/        # Host systemd backup timer templates
+    ├── docker/             # Runtime bases, service Dockerfiles, initdb, ops-tools
+    ├── services/           # auth, media, message, speech, go-authkit
+    ├── templates/          # Parent app Dockerfile templates/.dockerignore
+    ├── scripts/            # Standard lifecycle + k3s-* + auth-keys-* + parity
+    └── docs/               # Architecture, contracts, runbooks (incl. k3s-fleet.md)
 ```
 
 ### Caddy Configuration
@@ -249,15 +274,15 @@ jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
 
 | Component | Purpose |
 | --- | --- |
-| **Configuration** | Setup the host with dependencies and bootstrap project configs. |
-| **Templates** | Stack-neutral `Caddyfile` (with shared `(app_proxy)` snippet and `Caddyfile.app` import), `docker-compose.yml`, optional app Dockerfile catalog (`Dockerfile.ts` for Node/Next, `Dockerfile.vite-go` for Vue/Vite + Go), `Dockerfile.go-service` (Go services), and `.dockerignore`. See [App Service Contract](docs/app-service-contract.md). |
+| **Configuration** | Host setup/bootstrap, PostgreSQL DB/role provisioning, Compose default deployment, and opt-in K3s fleet (`docs/k3s-fleet.md`). |
+| **Templates** | Stack-neutral `deploy/compose/Caddyfile` + route snippets, `deploy/compose/docker-compose.yml` + service fragments, parent app Dockerfile catalog (`templates/Dockerfile.ts`, `templates/Dockerfile.vite-go`, `docker/Dockerfile.go-service`), and `.dockerignore`. See [App Service Contract](docs/app-service-contract.md). |
 | **Media service** | Shared media file server (`services/media-server/`): content-addressed storage, image/video/audio derivatives with durable workers and manifest API, tus uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`services/auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`services/go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, a bounded auth API client, and the process-local fixed-window rate limiter for services consuming `auth-server`. |
 | **Speech service** | Shared speech server (`services/speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
 | **Message service** | Shared message server (`services/message-server/`): backend-only opaque-envelope inbox/outbox, durable groups/flat threads, send-time explicit audiences, fan-out worker, recipient notification preferences, metadata-only notification email over optional verified SMTP, durable email job queue, sealed cursor pagination, normalized block-word moderation, manual warnings, and messaging-scoped bans with admin controls, and capability/service-token API (contract revision 3, five purposes: `message_box`, `message_send`, `message_notifications`, `message_group_manage`, `message_moderation`). |
 | **Deployment** | Multi-stage build and container orchestration logic. |
-| **Backup** | Automated snapshots with rotation and integrity verification. |
+| **Backup** | Online PostgreSQL/media/keys backup with configurable period/retention/space policy, manifest/checksum verification, and K3s fleet backup/restore. See [Backup & Restore](docs/backup-restore.md). |
 
 Because these components live in a shared repository, improvements can be rolled out across multiple projects simply by updating the Git submodule.
 
@@ -288,7 +313,7 @@ Configuration is split across seven files, all created by `bootstrap.sh` (mode 6
 | `.env.app` | `app` only | App runtime and application configuration |
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
 | `.env.media` | `media` only | Media runtime and tuning |
-| `.env.auth` | `auth` only | Auth runtime, issuer, and tuning; signing keys self-generate under `data/auth/keys` |
+| `.env.auth` | `auth` only | Auth runtime, issuer, and tuning; signing keys are provisioned read-only under `HOST_AUTH_KEY_DIR` via the one-shot key scripts (see [auth-server.md](docs/auth-server.md)) |
 | `.env.speech` | `speech` only | Speech runtime, tuning, recognition/persona limits, and phrase-profile policy |
 | `.env.message` | `message` only | Message SMTP notification settings, required service-only `MESSAGE_CURSOR_KEY`, and first-boot rate-limit/retention/email/moderation seeds (no content key) |
 
@@ -309,7 +334,7 @@ TUNNEL_TOKEN=
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
-`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media, auth, speech, and message management tokens). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the auth service generates and persists an Ed25519 key set under `AUTH_KEY_DIR` on first boot. The deployment seed registers the media, speech, and message contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
+`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media, auth, speech, and message management tokens). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the key CLI provisions an Ed25519 key set under `HOST_AUTH_KEY_DIR` before auth starts, and serving replicas load it read-only (`AUTH_KEY_DIR`). The deployment seed registers the media, speech, and message contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
 
 Application variables can be added to the owning service file and reach the container through `env_file` without touching `docker-compose.yml`.
 
@@ -376,9 +401,9 @@ and selection steps.
 | 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `docker/Dockerfile.ts-base` (runtime version owned there; skips if already exists; use `--force` after Dockerfile changes) |
 | 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `docker/Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
 | 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `docker/Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media and speech builders and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
-| 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`, `HOST_SPEECH_DATA_DIR`, `HOST_MESSAGE_DATA_DIR`, and the empty mode-`0700` auth key directory exist and are owned by UID/GID 1000 |
+| 5 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR`, `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/tus/`), and the mode-`0700` `HOST_AUTH_KEY_DIR` exist with the required ownership/modes |
 | 6 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
-| 7 | **Generate secrets** — Creates any missing shared or service secret in the file that owns it (idempotent) |
+| 7 | **Generate secrets/DSNs** — Creates any missing shared/service secret, PostgreSQL password, and per-service `DATABASE_URL` in the file that owns it (idempotent) |
 | 8 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates a default template only when missing |
 | 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
 
@@ -398,6 +423,13 @@ and selection steps.
 ```
 
 ---
+
+Optional fleet path (`N >= 3` home Linux servers): the K3s + Helm lifecycle uses
+`web-deploy-env/scripts/k3s-{setup-host,bootstrap,deploy,down,backup,restore}.sh`
+with declared host roles, PostgreSQL PGO/pgBackRest, host NFSv4.1 exports, a
+pinned local registry, and the host systemd backup timer. See
+[docs/k3s-fleet.md](docs/k3s-fleet.md). `scripts/check-deploy-parity.sh` is the
+single Compose/Helm/Caddy/init-SQL/config parity check owner.
 
 ## Deployment Checklist
 
@@ -431,7 +463,7 @@ docker compose logs -f caddy
 docker compose ps --format 'table {{.Name}}\t{{.Status}}\t{{.Health}}'
 
 # Execute a command inside a running container
-docker compose exec app ls /app/data/app
+docker compose exec app ls /app
 
 # Restart a single service
 docker compose restart caddy
@@ -552,8 +584,8 @@ The toolkit exposes standard commands to the project root:
 
 * **Deploy:** `./deploy.sh` (Builds the app, runs the one-shot seed job when present, and starts the containers)
 * **Down:** `./down.sh` (Stops the containers)
-* **Backup:** `./backup.sh` (Snapshots the data directories for the data-owning services present in the current Compose model — the template defines app, media, auth, speech, and message — to `./backups/`; fails if a present service's directory is missing)
-* **Restore:** `./restore.sh` (Restores a same-shape backup — the archive's data paths must match the present data-owning services — into the configured data directories; see [docs/backup-restore.md](docs/backup-restore.md))
+* **Backup:** `./backup.sh` (Online/no-outage backup: PostgreSQL `pg_dump` of the five logical DBs, durable media `data/` only, and `age`-encrypted auth keys under a media hold; configurable `BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`; see [docs/backup-restore.md](docs/backup-restore.md))
+* **Restore:** `./restore.sh` (Verifies manifest/checksums/release pairing, restores PostgreSQL/media/keys to clean targets while stopped, then starts the deployment and runs report-only reconciliation; see [docs/backup-restore.md](docs/backup-restore.md))
 
 ---
 

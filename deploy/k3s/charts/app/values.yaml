@@ -1,0 +1,53 @@
+composition:
+  services: [auth, media, message, speech]
+
+publicOrigin: "https://example.invalid"
+imageRegistry: "registry.local/web-deploy"
+imageDigests:
+  app: ""
+  caddy: ""
+  tunnel: ""
+
+database:
+  maxOpenConns: 8
+  maxIdleConns: 2
+  lockMaxConns: 8
+
+replicas:
+  app: 2
+  caddy: 2
+  tunnel: 2
+
+resources:
+  app:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: "1", memory: 768Mi}
+  caddy:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+  tunnel:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
+nodeSelector: {}
+tolerations: []
+secrets:
+  database: postgres-app-secrets
+  serviceTokens: platform-service-tokens
+  appRuntime: app-runtime-secrets
+  seed: app-seed-secrets
+  tunnel: tunnel-secrets
+
+caddy:
+  # Injected by k3s-deploy.sh via --set-file from the single owner files.
+  caddyfile: ""
+  appConfig: ""
+  snippets:
+    auth: ""
+    media: ""
+    message: ""
+    speech: ""
+
+domains:
+  appPort: 3000
+  caddyPort: 80

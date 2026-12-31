@@ -1,0 +1,153 @@
+{
+  "services": {
+    "auth": {
+      "environment": {
+        "DATABASE_URL": "postgres://auth_app:p@postgres:5432/auth",
+        "DATABASE_MAX_OPEN_CONNS": "8",
+        "DATABASE_MAX_IDLE_CONNS": "2",
+        "DATABASE_LOCK_MAX_CONNS": "8",
+        "AUTH_PORT": "8082",
+        "AUTH_KEY_DIR": "/app/data/auth/keys",
+        "AUTH_ISSUER": "https://parity.example.test",
+        "AUTH_API_TOKEN": "t"
+      },
+      "stop_grace_period": "20s",
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "./data/auth-keys",
+          "target": "/app/data/auth/keys",
+          "read_only": true
+        }
+      ]
+    },
+    "media": {
+      "environment": {
+        "DATABASE_URL": "postgres://media_app:p@postgres:5432/media",
+        "DATABASE_MAX_OPEN_CONNS": "8",
+        "DATABASE_MAX_IDLE_CONNS": "2",
+        "DATABASE_LOCK_MAX_CONNS": "8",
+        "MEDIA_PORT": "8081",
+        "MEDIA_DATA_DIR": "/app/data/media/data",
+        "MEDIA_TMP_DIR": "/app/data/media/tmp",
+        "MEDIA_TUS_DIR": "/app/data/media/tmp/tus",
+        "MEDIA_TUS_PATCH_STALL_TIMEOUT": "30s",
+        "MEDIA_TUS_PATCH_MAX_DURATION": "5m",
+        "AUTH_SERVICE_URL": "http://auth:8082",
+        "MEDIA_API_TOKEN": "t"
+      },
+      "stop_grace_period": "65s",
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "./data/media",
+          "target": "/app/data/media"
+        }
+      ]
+    },
+    "message": {
+      "environment": {
+        "DATABASE_URL": "postgres://message_app:p@postgres:5432/message",
+        "DATABASE_MAX_OPEN_CONNS": "8",
+        "DATABASE_MAX_IDLE_CONNS": "2",
+        "DATABASE_LOCK_MAX_CONNS": "8",
+        "MESSAGE_PORT": "8084",
+        "PUBLIC_ORIGIN": "https://parity.example.test",
+        "AUTH_SERVICE_URL": "http://auth:8082",
+        "MESSAGE_API_TOKEN": "t",
+        "MESSAGE_CURSOR_KEY": "c"
+      },
+      "stop_grace_period": "75s"
+    },
+    "speech": {
+      "environment": {
+        "DATABASE_URL": "postgres://speech_app:p@postgres:5432/speech",
+        "DATABASE_MAX_OPEN_CONNS": "8",
+        "DATABASE_MAX_IDLE_CONNS": "2",
+        "DATABASE_LOCK_MAX_CONNS": "8",
+        "SPEECH_PORT": "8083",
+        "PUBLIC_ORIGIN": "https://parity.example.test",
+        "SPEECH_AUTH_SERVICE_URL": "http://auth:8082",
+        "SPEECH_API_TOKEN": "t"
+      },
+      "stop_grace_period": "25s"
+    },
+    "app": {
+      "environment": {
+        "DATABASE_URL": "postgres://app_app:p@postgres:5432/app",
+        "DATABASE_MAX_OPEN_CONNS": "8",
+        "DATABASE_MAX_IDLE_CONNS": "2",
+        "DATABASE_LOCK_MAX_CONNS": "8",
+        "APP_SERVER_PORT": "3000",
+        "MEDIA_SERVICE_URL": "http://media:8081",
+        "AUTH_SERVICE_URL": "http://auth:8082",
+        "SPEECH_SERVICE_URL": "http://speech:8083",
+        "MESSAGE_SERVICE_URL": "http://message:8084",
+        "PUBLIC_ORIGIN": "https://parity.example.test",
+        "MEDIA_API_TOKEN": "t",
+        "AUTH_API_TOKEN": "t",
+        "SPEECH_API_TOKEN": "t",
+        "MESSAGE_API_TOKEN": "t",
+        "MESSAGE_CONTENT_KEY": "c",
+        "MESSAGE_CONTENT_PREVIOUS_KEYS": "",
+        "MESSAGE_CONTENT_MAX_KEYS": "3"
+      },
+      "stop_grace_period": "30s"
+    },
+    "caddy": {
+      "environment": {
+        "DOMAIN": "parity.example.test",
+        "APP_SERVER_PORT": "3000",
+        "MEDIA_PORT": "8081",
+        "AUTH_PORT": "8082",
+        "SPEECH_PORT": "8083",
+        "MEDIA_MAX_UPLOAD_MB": "100"
+      },
+      "stop_grace_period": "30s"
+    },
+    "tunnel": {
+      "environment": {
+        "TUNNEL_TOKEN": "t"
+      },
+      "stop_grace_period": "30s"
+    },
+    "postgres": {
+      "command": [
+        "postgres",
+        "-c",
+        "max_connections=200"
+      ],
+      "stop_grace_period": "30s"
+    },
+    "seed": {
+      "environment": {
+        "DATABASE_URL": "postgres://app_app:p@postgres:5432/app",
+        "DATABASE_MAX_OPEN_CONNS": "8",
+        "DATABASE_MAX_IDLE_CONNS": "2",
+        "DATABASE_LOCK_MAX_CONNS": "8",
+        "APP_SERVER_PORT": "3000",
+        "MEDIA_SERVICE_URL": "http://media:8081",
+        "AUTH_SERVICE_URL": "http://auth:8082",
+        "SPEECH_SERVICE_URL": "http://speech:8083",
+        "MESSAGE_SERVICE_URL": "http://message:8084",
+        "PUBLIC_ORIGIN": "https://parity.example.test",
+        "MEDIA_API_TOKEN": "t",
+        "AUTH_API_TOKEN": "t",
+        "SPEECH_API_TOKEN": "t",
+        "MESSAGE_API_TOKEN": "t",
+        "MESSAGE_CONTENT_KEY": "c",
+        "MESSAGE_CONTENT_PREVIOUS_KEYS": "",
+        "MESSAGE_CONTENT_MAX_KEYS": "3"
+      }
+    },
+    "auth-keys": {
+      "environment": {
+        "AUTH_KEY_DIR": "/app/data/auth/keys",
+        "DATABASE_URL": "postgres://auth_app:p@postgres:5432/auth",
+        "DATABASE_MAX_OPEN_CONNS": "8",
+        "DATABASE_MAX_IDLE_CONNS": "2",
+        "DATABASE_LOCK_MAX_CONNS": "8"
+      }
+    }
+  }
+}

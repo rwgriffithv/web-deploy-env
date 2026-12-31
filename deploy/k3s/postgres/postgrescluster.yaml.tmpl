@@ -1,0 +1,60 @@
+apiVersion: postgres-operator.crunchydata.com/v1beta1
+kind: PostgresCluster
+metadata:
+  name: postgres
+  labels:
+    app.kubernetes.io/part-of: web-deploy-platform
+spec:
+  postgresVersion: 17
+  instances:
+    - name: instance1
+      replicas: 3
+      dataVolumeClaimSpec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchExpressions:
+                  - key: postgres-operator.crunchydata.com/cluster
+                    operator: In
+                    values: ["postgres"]
+      config:
+        parameters:
+          # Fixed deployment layer WAL archive interval (<=10 min fleet PITR).
+          archive_timeout: "600"
+          archive_mode: "__ARCHIVE_MODE__"
+          max_connections: "__MAX_CONNECTIONS__"
+  backups:
+    pgbackrest:
+      global:
+        repo1-path: "__BACKUP_REPO_PATH__"
+        archive-async: "y"
+      repos:
+        - name: repo1
+          volume:
+            volumeClaimSpec:
+              accessModes: ["ReadWriteMany"]
+              storageClassName: web-deploy-backup-nfs
+              volumeName: "__BACKUP_PV__"
+              resources:
+                requests:
+                  storage: 150Gi
+      # PGO auto-scheduled base backups and retention are deliberately not
+      # configured: k3s-backup.sh / the host systemd timer is the single
+      # schedule and retention owner for pgBackRest bases, WAL, media,
+      # registry, key archives, manifests, and catalog entries.
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: postgres
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      postgres-operator.crunchydata.com/cluster: postgres

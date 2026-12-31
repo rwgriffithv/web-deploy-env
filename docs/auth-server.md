@@ -15,21 +15,24 @@ The current design is session-rooted and asymmetric:
   with a strict custom-claim schema.
 - **JWKS** publishes public keys so verifiers validate locally. Management,
   service, session, access, and capability credentials are not interchangeable.
-- A fresh database and an empty key directory are valid, self-initializing
-  states. There is no in-app migration; each service initializes the current
-  schema with `IF NOT EXISTS`.
+- A fresh PostgreSQL logical database self-initializes its current schema with
+  `CREATE ... IF NOT EXISTS` under a startup advisory lock. Signing keys are
+  **not** self-initialized by serving replicas: the one-shot `keys` CLI
+  provisions them before auth starts and serving replicas only read them. There
+  is no in-app migration or legacy-shape compatibility.
 
 ## Quick start
 
-1. Bootstrap creates deployment symlinks, data directories, and env files, and
-   generates `AUTH_API_TOKEN` in `.env` if missing:
+1. Bootstrap creates deployment symlinks, data directories, and env files,
+   generates `AUTH_API_TOKEN` and the PostgreSQL role/DSN values in `.env` if
+   missing, and creates the empty mode-`0700` `HOST_AUTH_KEY_DIR`. Signing keys
+   are provisioned by the deployment lifecycle (`deploy.sh` runs
+   `auth-keys-provision.sh`) before auth starts; set the offline
+   `AUTH_KEY_ARCHIVE_RECIPIENT` in `.env`:
 
    ```bash
    ./web-deploy-env/scripts/bootstrap.sh
    ```
-
-   It also creates the empty, correctly-owned `HOST_AUTH_DATA_DIR/keys`
-   directory. The auth service generates the first Ed25519 key on startup.
 
 2. Set `DOMAIN` and `TUNNEL_TOKEN` in `.env`, then deploy:
 
@@ -92,54 +95,49 @@ public verifier ──→ https://<domain>/.well-known/jwks.json ──→ auth 
 
 - `auth` joins only the `backend` network: no internet access, no published
   ports, no public API surface.
-- One process: Go (`net/http`) + SQLite (pure-Go driver) + an in-process rate
-  limiter. No Redis, no worker, no external JWT library.
-- Runs as UID/GID 1000 with a read-only root filesystem; its data directory and
-  key directory are the only writable mounts.
-- One auth instance and one SQLite writer are assumed. Rate limits and key
-  writes are in-process.
+- Go (`net/http`) + PostgreSQL (`pgx/v5`); no Redis, no external JWT library.
+  Rate limits, settings, sessions, capability claims, and maintenance leases are
+  shared PostgreSQL state using PostgreSQL server time; settings caches are
+  invalidated by transactional `LISTEN/NOTIFY` with reconnect/fallback resync.
+- Runs as UID/GID 1000 with a read-only root filesystem. The key directory is
+  mounted **read-only** for serving replicas; PostgreSQL holds all other state.
+- Multiple auth replicas are supported: session/token/settings writes are
+  atomic PostgreSQL operations, maintenance GC uses a leader lock/durable run
+  row with fencing tokens, and key mutation happens only through a one-shot
+  maintenance-window CLI (`keys ...`), never from a serving replica.
 
 ## Storage layout
 
-All state lives under `HOST_AUTH_DATA_DIR` (default `./data/auth`, mounted at
-`/app/data/auth`):
+Database state lives in the dedicated PostgreSQL logical database `auth`
+(role `auth_app`) provisioned by `docker/initdb` and connected through
+`DATABASE_URL`. Durable filesystem state is only the explicitly configured
+signing-key directory `AUTH_KEY_DIR` (host source `HOST_AUTH_KEY_DIR`, mounted
+read-only for serving replicas):
 
 ```
-auth/
-  db/auth.db          # users, clients, sessions, account tokens, audit, settings
-  keys/keys.json      # key metadata: active kid, status, timestamps
-  keys/<kid>.pem      # Ed25519 private key, PKCS#8 PEM, mode 0600
+HOST_AUTH_KEY_DIR/        # mode 0700 (host/Compose bind; key-host hostPath on K3s)
+  keys.json               # canonical metadata: active kid, status, timestamps
+  <kid>.pem               # Ed25519 private key, PKCS#8 PEM, mode 0600
+  pending-operation.json  # transient CLI operation marker (0600)
+  .key-ops.lock           # script-level key/archive serialization lock (0600)
 ```
 
-- `db/auth.db` uses WAL. All timestamps are integer Unix seconds; the HTTP
-  boundary maps identity/audit/account-token timestamps to ISO-8601.
-- Service startup sets process umask `007` before opening storage. The database
-  parent directory is created `0770`, and owned database/WAL/SHM files follow
-  the `0660` no-world-bit policy in the [repository README](../README.md);
-  existing host files are normalized by `bootstrap.sh`/restore, not by app
-  migration.
-- The key directory is mode `0700`; private key files and metadata are `0600`.
-  Startup validates the canonical metadata/thumbprint/file matrix described in
-  [Key management](#key-management) and fails closed rather than generating a
-  replacement.
-- The database never stores signing keys. Back up the database **and** the key
-  directory together; see [Backup & Restore](backup-restore.md).
+- PostgreSQL timestamps are `timestamptz`; the wire API keeps integer Unix
+  seconds for auth timestamps and maps to ISO-8601 where documented. Expiry,
+  lease, and rate-limit decisions use database time (`now()`/`clock_timestamp()`).
+- Service startup sets process umask `007` before database/worker work.
+- Serving replicas load keys via the read-only path: they never create,
+  chmod, clean, or generate keys. A missing, empty, partial, corrupt, symlinked,
+  over-permissive, or pending-operation key directory fails startup closed.
+- The database never stores signing keys. The auth DB and matching key archive
+  are a required backup/restore pair; see [Backup & Restore](backup-restore.md).
 
-Tables:
-
-- `users`: identity, password hash, active/banned/deleted state. No roles and
-  no email.
-- `clients`: first-party and service clients; `enabled`, `can_introspect`.
-- `client_secrets`: SHA-256 digests of service-client secrets, with optional
-  expiry and revocation.
-- `client_audiences` / `client_scopes`: the per-client audience/scope
-  allowlists used for access-token minting.
-- `sessions`: one row per login, the unit of liveness and revocation.
-- `account_tokens`: single-use purpose-bound opaque tokens.
-- `audit_events`: append-only lifecycle log; metadata is JSON.
-- `settings`: runtime policy seeded from env on first boot.
-- `capability_purposes`, `capability_purpose_minters`,
-  `capability_purpose_session_minters`, `revoked_capabilities`.
+Tables include `users`, `clients`, `client_secrets`, `client_audiences`,
+`client_scopes`, `sessions`, `account_tokens`, `audit_events`, `settings`,
+`settings_version`, shared rate-limit/lease/fencing tables,
+`capability_purposes`, `capability_purpose_minters`,
+`capability_purpose_session_minters`, `revoked_capabilities`,
+`key_operations`, and maintenance run/fencing rows.
 
 ## Configuration
 
@@ -155,8 +153,11 @@ Only a few values are deployment environment:
 |---|---|---|
 | `AUTH_API_TOKEN` | `.env` | Management/seed credential. Rotate deliberately. |
 | `AUTH_ISSUER` | `.env.auth` (optional) | `iss` value; defaults to the internal service URL. Set the public origin when external verifiers validate tokens. Must be an `http`/`https` origin with no path, query, fragment, or userinfo; malformed values fail startup. |
-| `AUTH_KEY_DIR` | `.env.auth` (optional) | Key directory; defaults to `AUTH_DATA_DIR/keys`. Compose fixes it at `/app/data/auth/keys`. |
-| `AUTH_DATA_DIR` / `AUTH_DB_PATH` | Compose | Fixed container paths. |
+| `AUTH_KEY_DIR` | `.env.auth` / container env | Required key directory; no derived default. Compose fixes `/app/data/auth/keys`; K3s uses the provisioned Secret/emptyDir copy. |
+| `HOST_AUTH_KEY_DIR` | `.env` (host only) | Compose bind-mount source for the key directory (default `./data/auth-keys`); never passed to services. |
+| `DATABASE_URL` | `.env` -> Compose/K3s Secret | PostgreSQL DSN for role `auth_app` database `auth`. |
+| `DATABASE_MAX_OPEN_CONNS` / `DATABASE_MAX_IDLE_CONNS` / `DATABASE_LOCK_MAX_CONNS` | `.env`/chart values | Generic PostgreSQL pool/lock-reserve bounds (defaults 8/2/8). |
+| `AUTH_KEY_ARCHIVE_RECIPIENT` / `AGE_IDENTITY_FILE` | `.env` / script env | Offline `age` recipient for key archive capture; offline identity path for restore only. Never service config. |
 | `AUTH_PORT` | `.env` | Internal listen port (default documented in [`deploy/compose/.env.example`](../deploy/compose/.env.example)). |
 | `LOG_LEVEL` | `.env.auth` (optional) | Generic service log level; see [Service Logging](service-logging.md). |
 
@@ -640,9 +641,12 @@ GET             /admin/events                       (?sub=&type=&limit=&offset=)
 GET             /admin/stats
 POST            /admin/maintenance/gc
 GET             /admin/keys
-POST            /admin/keys/rotate
-POST            /admin/keys/emergency-rotate
 ```
+
+Key mutation endpoints (`POST /admin/keys/rotate` and
+`POST /admin/keys/emergency-rotate`) were **retired** by A5. Serving replicas
+have read-only keys and never mutate them; all key mutation runs through the
+offline deployment scripts and the auth image's `keys` CLI subcommands.
 
 `/admin/events` lists the audit log; metadata never contains passwords, raw
 tokens, or secret values. `/admin/stats` returns counters, user/session/client/
@@ -654,100 +658,145 @@ endpoint remains available for manual runs.
 
 ## Key management
 
-Keys live in `AUTH_KEY_DIR` (default `AUTH_DATA_DIR/keys`) and are owned by
-[`services/auth-server/internal/keys`](../services/auth-server/internal/keys/keys.go):
+Keys live in `AUTH_KEY_DIR` and are owned by
+[`services/auth-server/internal/keys`](../services/auth-server/internal/keys/keys.go).
+Serving replicas use the read-only loader; the `keys` CLI is the only writer.
+The `keys` CLI and key scripts have no Compose/K3s mode branches; deployment
+scripts supply paths, host pinning, and secrets.
 
-- The service self-initializes an empty directory with one active Ed25519 key.
-- Metadata `keys.json` records version `1`, active `kid`, and per-key status
-  (`active`, `retiring`, `retired`), creation/activation/retirement instants.
-- A `kid` is a canonical 43-character unpadded base64url RFC 7638 thumbprint
-  of the Ed25519 public key. Entries are unique, at least one exists, exactly
-  one is `active`, and its `kid` equals `activeKid`.
-- Timestamps must satisfy `createdAt >= 0`,
-  `activatedAt >= createdAt`, and `retiresAt >= activatedAt` where present;
-  `retiresAt` is absent on active entries and required on retiring/retired
-  entries. Future timestamps are judged against the current time at load/GC,
-  not rejected structurally.
+### Key directory and validation
 
-Startup validation is fail-closed:
-
-- `keys.json` and every key file must be regular non-symlink files with no
-  group/other permission bits (same no-broader-than-`0600` policy). Metadata
-  must be byte-equal to the canonical JSON produced by the current writer:
-  unknown, trailing, duplicate, case-variant, null/default-mismatched fields
-  and trailing tokens are rejected.
-- The file-state matrix is:
+- Metadata `keys.json` records version `1`, active `kid`, per-key status
+  (`active`, `retiring`, `retired`), creation/activation/retirement instants,
+  and the last committed operation id/kind.
+- A `kid` is a canonical 43-character unpadded base64url RFC 7638 thumbprint of
+  the Ed25519 public key. Entries are unique, at least one exists, exactly one
+  is `active`, and its `kid` equals `activeKid`.
+- Timestamps satisfy `createdAt >= 0`, `activatedAt >= createdAt`, and
+  `retiresAt >= activatedAt` where present; `retiresAt` is absent on active
+  entries and required on retiring/retired entries.
+- `keys.json` and every key file are regular non-symlink files with no
+  group/other permission bits; directory mode is `0700`. Metadata must be
+  byte-equal to the canonical JSON produced by the current writer (unknown,
+  trailing, duplicate, case-variant, null/default-mismatched fields and
+  trailing tokens are rejected).
+- File-state matrix:
 
   | Entry state | `<kid>.pem` requirement | Content handling |
   |---|---|---|
-  | `active` | required | valid PKCS#8 Ed25519 PEM; public thumbprint equals `kid`; loaded into memory |
+  | `active` | required | valid PKCS#8 Ed25519 PEM; public thumbprint equals `kid`; loaded |
   | `retiring`, before `retiresAt` | required | same validation and load |
-  | `retiring`, at/after `retiresAt` | optional (crash-window tolerance) | file type/permissions checked; content not trusted or loaded; excluded from JWKS/memory |
-  | `retired` | optional (metadata-only) | file type/permissions checked; content not trusted or loaded; GC deletes it |
+  | `retiring`, at/after `retiresAt` | optional (crash-window tolerance) | file type/permissions checked; content not trusted/loaded; excluded from JWKS |
+  | `retired` | optional (metadata-only) | file type/permissions checked; content not trusted/loaded; prune/GC deletes it |
 
-- Any unreferenced `.pem` or any `.tmp` file in the key directory is forbidden
-  and fails startup. Recovery is restoring a valid current-shape key backup or
-  the [destructive reset](#destructive-reset); startup never generates a
-  replacement key over a suspect directory.
+- Any unreferenced `.pem` or `.tmp` file in the directory is forbidden and
+  fails loading. `pending-operation.json` fails serving/read-only opens and
+  archive capture; only the CLI tolerates it during an in-progress operation.
+- A serving replica startup never generates a replacement key over a suspect
+  directory; recovery is restoring the matching key archive or a rebuild
+  procedure.
 
-Scheduled rotation:
-
-```
-POST /auth/api/v1/admin/keys/rotate
-```
-
-Generates a new key, adds it to JWKS, marks the previous active key `retiring`,
-and activates the new key. The retiring key remains in JWKS for a conservative
-window derived from the maximum permitted access, capability, and clock-skew
-settings, so lowering a TTL later can never retire a key before tokens issued
-under the old value expire. The next GC removes it after that window.
-Verifiers refresh on an unknown `kid`.
-
-Emergency rotation:
+### CLI and operation lock
 
 ```
-POST /auth/api/v1/admin/keys/emergency-rotate
+auth-server keys provision        --operation-id ID --kind KIND
+auth-server keys rotate           --operation-id ID --kind KIND
+auth-server keys emergency-rotate --operation-id ID --kind KIND
+auth-server keys prune            --operation-id ID --kind KIND
+auth-server keys finalize         --operation-id ID --kind KIND
 ```
 
-Commits the new active key and marks every prior non-retired entry `retired`,
-then immediately evicts every prior key from memory and JWKS. The handler then
-revokes all sessions in the database, audits the event, and only after that
-best-effort deletes every retired `<kid>.pem` file (including previously
-retired leftovers). Cleanup failure is logged and non-fatal: retired metadata
-remains for GC retry. If database revocation fails, the metadata rotation
-remains committed and prior files are retained for retry/GC; old keys are
-already absent from memory/JWKS. `retiredKeys` in the response lists the newly
-retired keys. Introspection and verifiers that fetch JWKS reject old-key
-tokens immediately; a verifier that already cached the prior public keys can
-keep accepting locally verified tokens until its cache expires (at most 300
-seconds, from the JWKS `max-age`) or the service restarts. Existing sessions
-are revoked, so users must log in again. This is the response to key compromise,
-not routine rotation.
+All mutation executes in one-shot maintenance windows orchestrated by scripts:
 
-Pruning and GC (`Prune` via the periodic loop or
-`POST /auth/api/v1/admin/maintenance/gc`) removes retired and expired-retiring
-entries: it evicts their keys from memory, unlinks their `.pem` files first
-(treating an already-missing file as removed), and only then commits reduced
-metadata. A deletion failure leaves metadata intact for the next retry; a
-metadata-write failure leaves old metadata whose missing files the next run
-tolerates. Routine rotation keeps an unexpired retiring key verifiable through
-its window.
+- Compose wrappers: `scripts/auth-keys-{provision,rotate,emergency-rotate,prune}.sh`
+  stop auth replicas, run the `auth-keys` Compose profile one-shot service
+  against the RW host bind, finalize, capture the key archive/catalog entry,
+  restart auth, and verify JWKS.
+- K3s wrappers: `scripts/k3s-auth-keys-{provision,rotate,emergency-rotate,prune}.sh`
+  run on the `auth-key-host` node with local hostPath access and admin kubectl;
+  they create/adopt/wait the approved A7 one-shot Job pinned to the key host
+  (hostPath RW key dir, same auth image, backend network, DB Secret, and PGO
+  CA; no service-account token). The key host verifies hostname/sentinel, runs
+  the same `keys` CLI, finalizes, and packages/verifies the read-only
+  `auth-signing-keys` Secret once (no marker in the Secret). `keys` code never
+  imports Kubernetes/Secret APIs or reads `KUBERNETES_*` variables.
 
-`GET /admin/keys` returns metadata only; key files are never returned by the
-API. Key protection is permission-only (`0700` directory, `0600` files) plus
-non-root container execution, read-only root filesystem, and encrypted off-host
-backups; the application does not add envelope encryption or a KMS. Leaving
-keys unencrypted at rest is an accepted boundary that relies on host, volume,
-and backup controls. Back up the key directory with the database. Losing keys
-invalidates outstanding JWTs; existing sessions can mint new tokens once a key
-exists.
+The operation uses a PostgreSQL maintenance advisory lock (30 s lock timeout)
+plus a durable `key_operations` row and the durable
+`pending-operation.json` marker with `lastOperationId`, so a crashed run
+resumes the same operation rather than double-generating keys. Script run
+state lives outside the key directory under `.state/key-ops/`; script-level
+`flock` on `.key-ops.lock` also serializes key mutations with key-archive
+capture. A missing/mismatched marker or run state fails closed with a named
+recovery action.
 
-Backups taken before an emergency rotation retain the prior private keys until
-archive rotation/destruction; treat those archives per the compromise policy.
-Restoring a pre-emergency backup is not a rollback path. Code rollback is
-supported only before an emergency rotation; after an emergency rotation prior
-code cannot load metadata-only retired entries and recovery is the destructive
-auth reset/recreate procedure, never backup restore as rollback.
+### Provision and routine rotation
+
+Initial provision requires an empty/absent key directory and creates one
+active key, records the operation, finalizes/removes the marker, and captures
+an `age`-encrypted key archive/catalog entry. `deploy.sh`/`k3s-deploy.sh` run
+provision before auth starts; if valid keys already exist and no operation is
+pending, provision is a logged no-op.
+
+Routine rotation generates a new active key, adds it to JWKS, and marks the
+previous active key `retiring`. The retiring key remains in JWKS for a
+conservative window derived from the maximum permitted access, capability, and
+clock-skew settings (`max(access TTL, capability max TTL) + clock skew + 300s`),
+so lowering a TTL later can never retire a key before tokens issued under the
+old value expire. The next prune removes the expired retired/retiring key after
+that window (`Prune` uses `retiresAt <= now`). Verifiers refresh JWKS on an
+unknown `kid`.
+
+### Emergency rotation
+
+`keys emergency-rotate` atomically adds a new active key, marks every prior
+non-retired entry `retired`, and commits the DB revocation row for all sessions
+for the operation in the same scripted maintenance sequence; on success it
+removes prior keys from memory/JWKS and prunes their files. If DB revocation
+fails, the metadata rotation remains committed, prior files are retained for
+retry/prune, and finalize refuses until the emergency revocation row is
+committed. `finalize` requires the marker, metadata `lastOperationId/kind`, and
+(for emergency) committed revocation before removing the marker. Introspection
+and JWKS refresh reject old-key tokens once the new metadata is loaded; a
+verifier caching prior public keys accepts locally verified tokens until its
+300 s cache expiry or restart. Existing sessions are revoked; users log in
+again. This is for key compromise, not routine rotation.
+
+Use `--kind rotate`, `prune`, `emergency-rotate`, or `provision` matching the
+script operation. The scripts verify JWKS exposes the expected active kid via
+the public endpoint before declaring success; if the operator host lacks
+`curl`, they print the manual verification URL instead.
+
+### Key archive and restore pairing
+
+Every key operation and full backup captures an archive of `keys.json` plus
+all referenced private `.pem` files, encrypted with `age` to the operator-held
+offline `AUTH_KEY_ARCHIVE_RECIPIENT`; capture is serialized by the shared
+key-operation lock, re-validates metadata hash/marker absence before sealing,
+records KIDs, operation id/kind, capture time from DB time, recipient public
+key fingerprint, and backup window linkage in an immutable catalog entry. The
+archive is stored outside the auth DB. Restore requires the matching key
+archive and DB pair and the offline `AGE_IDENTITY_FILE`; a wrong recipient
+identity or missing KID fails before workloads start. Restoring to time `T`
+reverts rotations/revocations after `T`; re-run emergency rotation when policy
+requires it. Backups taken before an emergency rotation retain prior private
+keys until archive rotation/destruction; treat them per the compromise policy.
+Restoring a pre-emergency backup is not a rollback path; after emergency
+rotation fallback is restore of the same-shape pair or the destructive reset
+procedure.
+
+### Key-host permissions and rebuild
+
+On K3s the key host owns the durable hostPath directory; only the reviewed
+one-shot Job pinned to that host receives a read-write mount. Serving auth
+replicas receive a read-only Secret-backed emptyDir copy (an init container
+copies from the projected Secret; keys code never sees symlinked Secret
+files). If the key host is lost, rebuild from a retained encrypted key archive:
+decrypt with the offline identity on a new declared key host, restore the
+canonical file matrix/modes, rerun bootstrap/key-host checks, package/verify
+the read-only Secret once, and restart auth. If no key archive exists, key
+recovery is impossible; use the destructive reset procedure. Never regenerate
+keys over an existing suspect directory.
 
 ## Destructive reset
 
@@ -756,16 +805,19 @@ it is destructive: auth identities, sessions, capability contracts, and app
 rows keyed by the old `sub` values are lost. There is no in-app migration,
 no compatibility read, and no dual schema.
 
-1. Back up the deployment (`./backup.sh`), including `data/auth/db` and
-   `data/auth/keys`, if anything must be preserved outside this app.
-2. Stop the deployment (`./down.sh`).
-3. Move or remove `HOST_AUTH_DATA_DIR` (this wipes the auth contract/purpose
-   registry, users, sessions, and signing keys). Destroyed keys cannot
-   validate old tokens.
+1. Back up the deployment (`./backup.sh`), including the auth DB and
+   encrypted key archive, if anything must be preserved outside this app.
+2. Stop the deployment (`./down.sh` or `k3s-down.sh`).
+3. Reset only the auth logical database with the guarded reset owner
+   (`./deploy.sh --reset-schemas auth` or
+   `./web-deploy-env/scripts/k3s-deploy.sh --reset-schemas auth`) and remove or
+   rebuild the key directory through the documented key-host/empty-key
+   procedure (destroyed keys cannot validate old tokens); never hand-delete an
+   arbitrary DB path.
 4. Delete every auth-subject-keyed app row (for example `user_roles`,
    `verified_identities`, message identity/backup/wrap/prepared-send rows) or
-   reset the app database; new accounts receive new `sub` values, so old
-   identities and E2EE material cannot be retained. Preserve only
+   reset the app logical database; new accounts receive new `sub` values, so
+   old identities and E2EE material cannot be retained. Preserve only
    non-auth-keyed settings such as `site_config` if desired.
 
 Redeploy the updated seed and auth together (`./deploy.sh`). Auth
@@ -928,9 +980,13 @@ The healthcheck subcommand is used by Compose:
 ./server healthcheck
 ```
 
-The service reads `AUTH_HOST`/`AUTH_PORT`, `AUTH_DATA_DIR`, `AUTH_DB_PATH`,
+The service reads `AUTH_HOST`/`AUTH_PORT`, `DATABASE_URL`, generic
+`DATABASE_MAX_OPEN_CONNS`/`DATABASE_MAX_IDLE_CONNS`/`DATABASE_LOCK_MAX_CONNS`,
 `AUTH_KEY_DIR`, `AUTH_ISSUER`, `AUTH_API_TOKEN`, and `LOG_LEVEL`. All other
-policy is DB-backed.
+policy is DB-backed. Local tests use `TEST_DATABASE_URL`; lifecycle tests skip
+when it is unset. Provision local keys with `./server keys provision ...`
+before starting the server; there is no SQLite path or self-initialized key
+directory.
 
 ## Design boundaries
 

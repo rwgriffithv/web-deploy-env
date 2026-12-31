@@ -117,7 +117,7 @@ variable names and defaults live in the `.env*.example` templates; see
 Check for absolute host paths that would make the deployments share storage:
 
 ```bash
-grep -nE '^(HOST_(APP|MEDIA|AUTH|SPEECH|MESSAGE)_DATA_DIR|BACKUP_DIR)=' .env
+grep -nE '^(HOST_(POSTGRES|MEDIA|AUTH_KEY)_DIR|BACKUP_DIR)=' .env
 ```
 
 If any are set to absolute paths, point them inside the new directory or comment
@@ -180,7 +180,7 @@ See [Deployment strategy](deployment-strategy.md) for the image lineage.
 ./deploy.sh
 ```
 
-Bootstrap creates `./data/{app,media,auth,speech,message}`, generates missing secrets, builds
+Bootstrap creates `./data/{postgres,media,auth-keys}`, generates missing secrets/DSNs, builds
 the base images under `IMAGE_REGISTRY`, and links the infrastructure templates;
 see [Setup and bootstrap](../README.md#3-setup-and-bootstrap) for the details and
 for `--copy` versus symlinks.

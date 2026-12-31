@@ -388,7 +388,7 @@ A profile is a named, enabled set of plain phrases used by `interrupt`
 - Matching is whole-word and consecutive. `stopwatch` does not match `stop`,
   and `stop the music` does not match `stop music`.
 
-Profiles are stored in SQLite. At startup every enabled profile is validated;
+Profiles are stored in PostgreSQL. At startup every enabled profile is validated;
 an invalid enabled profile fails startup closed and logs only the profile ID and
 a stable reason, never phrase text. Invalid disabled profiles remain storable
 but cannot serve a session. A profile update applies only to new sessions;
@@ -553,20 +553,16 @@ Runtime configuration is environment-only and split by ownership:
   [Service Logging](service-logging.md)). Management, asset, and
   health requests have no access log; recognition and synthesis emit only
   metadata-only session and outcome events.
-- Compose supplies the shared `PUBLIC_ORIGIN`, backend auth URL, data paths,
-  and the database path.
+- Compose supplies the shared `PUBLIC_ORIGIN`, backend auth URL, and
+  `DATABASE_URL`/pool bounds for the `speech` logical database.
 
-The database at `SPEECH_DB_PATH` stores settings, phrase profiles, and a
-single-row `schema_meta` table recording schema initialization and the one-time
-seed gate. It contains no audio, transcripts, TTS input text, sessions, or
-users. Speech
-counters are in memory and reset on restart. `SPEECH_DB_PATH` must be inside
-`SPEECH_DATA_DIR`; the data directory is writable only for the config volume.
-Service startup sets process umask `007` before opening storage; the database
-parent directory is created `0770`, and SQLite `speech.db`/`-wal`/`-shm` files
-inherit the umask with no world bits. Host data directories and files are
-provisioned `0770`/`0660` by `bootstrap.sh` and restore; see the
-[repository README](../README.md) for the runtime permission policy.
+The PostgreSQL logical database `speech` (role `speech_app`) stores settings,
+phrase profiles, and current-shape schema/seed-gate state. It contains no
+audio, transcripts, TTS input text, sessions, or users; speech counters are in
+memory and reset on restart. There is no `SPEECH_DATA_DIR`/`SPEECH_DB_PATH`
+or SQLite file; startup initializes the current schema under an advisory lock.
+See the [repository README](../README.md) for runtime permissions and
+[backup-restore.md](backup-restore.md) for PostgreSQL backup/restore.
 
 Models are baked into the image at build time from pinned URLs and SHA-256
 values in `models.lock`. The image fetches ASR and TTS; the running service
@@ -745,33 +741,19 @@ cap from the Compose template (or its `.env` override); record the peak and
 compare it with G1. The smoke client's `bytesOut`/`bytesIn` supply the
 per-session bandwidth baseline.
 
-The speech data directory must contain only the config database and its SQLite
-sidecars, and logs must contain no transcript, phrase, confirmation
-text, or token:
+The speech service has no persistent filesystem directory (models are baked in
+the image); logs must contain no transcript, phrase, confirmation text, or
+token:
 
 ```bash
-find "${HOST_SPEECH_DATA_DIR:-./data/speech}" -maxdepth 3 -type f -printf '%p %s\n'
-# db/speech.db and optional -wal/-shm only
-
 docker compose logs --no-color speech | grep -E 'LIST FILES|LIST FI|STOP|CANCEL|LIGHT UP'
 docker compose logs --no-color speech | grep -E 'eyJ|bearer\.'
 # both greps must print nothing
 ```
 
-Run the documented backup/restore procedure and verify the speech config
-database:
-
-```bash
-./backup.sh
-./down.sh
-mv ./data ./data.before-restore
-./restore.sh --yes
-sqlite3 ./data/speech/db/speech.db 'PRAGMA integrity_check;'
-# ok
-```
-
-`restore.sh` refuses non-empty data directories, so the move is required;
-the full procedure is in [Backup and restore](backup-restore.md).
+Run the documented online backup/restore procedure and verify the speech
+logical database via PostgreSQL (`psql "$SPEECH_DATABASE_URL" -c '\dt'`); the
+full procedure is in [Backup and restore](backup-restore.md).
 
 ## Host smoke (G2)
 
@@ -788,7 +770,7 @@ the deployment root, then record the output with the release evidence.
 | 6 | Three concurrent requests, then a fourth; exceed the per-subject rate | First admitted, second and third queued, fourth `tts_busy` with `Retry-After: 1`; the subject rate returns `429 rate_limited` with computed `Retry-After`; no overlapping synthesis. |
 | 7 | Four separate recognition sessions plus a 1000-character TTS request | All sessions stay open with no close error codes; CPU and memory stay within the effective speech `cpus`/`mem_limit` caps; TTS and recognition remain responsive. |
 | 8 | Stream through Caddy and Cloudflare | First audio is not buffered until completion; compression is off for `/speech/*`; `no-store` survives the edge. |
-| 9 | No persistence | `data/speech` contains only the config DB plus WAL/SHM; no audio, transcript, or TTS text in the volume or logs. |
+| 9 | No filesystem persistence | No speech data volume exists; no audio, transcript, or TTS text is persisted or logged. |
 | 10 | Backup/restore and redeploy | The config DB integrity check passes; contracts remain compatible; TTS health and a post-restore synthesis succeed. |
 | 11 | License inspection | `models.lock` matches the image; no lessac/Blizzard asset is present; notices and the model card are present. |
 

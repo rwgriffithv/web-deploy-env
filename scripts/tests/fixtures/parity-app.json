@@ -1,0 +1,497 @@
+[
+  {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+      "name": "app"
+    },
+    "spec": {
+      "replicas": 2,
+      "template": {
+        "spec": {
+          "automountServiceAccountToken": false,
+          "terminationGracePeriodSeconds": 35,
+          "containers": [
+            {
+              "name": "app",
+              "image": "registry.local/web-deploy/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "imagePullPolicy": "IfNotPresent",
+              "ports": [
+                {
+                  "name": "http",
+                  "containerPort": 3000
+                }
+              ],
+              "env": [
+                {
+                  "name": "DATABASE_URL",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "postgres-app-secrets",
+                      "key": "APP_DATABASE_URL"
+                    }
+                  }
+                },
+                {
+                  "name": "DATABASE_MAX_OPEN_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "DATABASE_MAX_IDLE_CONNS",
+                  "value": "2"
+                },
+                {
+                  "name": "DATABASE_LOCK_MAX_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "PGSSLROOTCERT",
+                  "value": "/etc/pgo-ca/ca.crt"
+                },
+                {
+                  "name": "APP_SERVER_PORT",
+                  "value": "3000"
+                },
+                {
+                  "name": "MEDIA_SERVICE_URL",
+                  "value": "http://media:8081"
+                },
+                {
+                  "name": "AUTH_SERVICE_URL",
+                  "value": "http://auth:8082"
+                },
+                {
+                  "name": "SPEECH_SERVICE_URL",
+                  "value": "http://speech:8083"
+                },
+                {
+                  "name": "MESSAGE_SERVICE_URL",
+                  "value": "http://message:8084"
+                },
+                {
+                  "name": "PUBLIC_ORIGIN",
+                  "value": "https://parity.example.test"
+                },
+                {
+                  "name": "MEDIA_API_TOKEN",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "secrets",
+                      "key": "MEDIA_API_TOKEN"
+                    }
+                  }
+                },
+                {
+                  "name": "AUTH_API_TOKEN",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "secrets",
+                      "key": "AUTH_API_TOKEN"
+                    }
+                  }
+                },
+                {
+                  "name": "SPEECH_API_TOKEN",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "secrets",
+                      "key": "SPEECH_API_TOKEN"
+                    }
+                  }
+                },
+                {
+                  "name": "MESSAGE_API_TOKEN",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "secrets",
+                      "key": "MESSAGE_API_TOKEN"
+                    }
+                  }
+                },
+                {
+                  "name": "MESSAGE_CONTENT_KEY",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "secrets",
+                      "key": "MESSAGE_CONTENT_KEY"
+                    }
+                  }
+                },
+                {
+                  "name": "MESSAGE_CONTENT_PREVIOUS_KEYS",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "secrets",
+                      "key": "MESSAGE_CONTENT_PREVIOUS_KEYS"
+                    }
+                  }
+                },
+                {
+                  "name": "MESSAGE_CONTENT_MAX_KEYS",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "secrets",
+                      "key": "MESSAGE_CONTENT_MAX_KEYS"
+                    }
+                  }
+                }
+              ],
+              "startupProbe": {
+                "httpGet": {
+                  "path": "/api/health",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 60
+              },
+              "readinessProbe": {
+                "httpGet": {
+                  "path": "/api/health",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 3
+              },
+              "livenessProbe": {
+                "tcpSocket": {
+                  "port": "http"
+                },
+                "periodSeconds": 10,
+                "failureThreshold": 3
+              },
+              "volumeMounts": [
+                {
+                  "name": "tmp",
+                  "mountPath": "/tmp"
+                },
+                {
+                  "name": "pgo-ca",
+                  "mountPath": "/etc/pgo-ca",
+                  "readOnly": true
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "app"
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "ports": [
+        {
+          "name": "http",
+          "port": 3000,
+          "targetPort": "http"
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "policy/v1",
+    "kind": "PodDisruptionBudget",
+    "metadata": {
+      "name": "app"
+    },
+    "spec": {
+      "minAvailable": 1
+    }
+  },
+  {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+      "name": "caddy"
+    },
+    "spec": {
+      "replicas": 2,
+      "template": {
+        "spec": {
+          "automountServiceAccountToken": false,
+          "terminationGracePeriodSeconds": 30,
+          "containers": [
+            {
+              "name": "caddy",
+              "image": "registry.local/web-deploy/caddy@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "imagePullPolicy": "IfNotPresent",
+              "ports": [
+                {
+                  "name": "http",
+                  "containerPort": 80
+                }
+              ],
+              "env": [
+                {
+                  "name": "DOMAIN",
+                  "value": "parity.example.test"
+                },
+                {
+                  "name": "APP_SERVER_PORT",
+                  "value": "3000"
+                },
+                {
+                  "name": "MEDIA_PORT",
+                  "value": "8081"
+                },
+                {
+                  "name": "AUTH_PORT",
+                  "value": "8082"
+                },
+                {
+                  "name": "SPEECH_PORT",
+                  "value": "8083"
+                },
+                {
+                  "name": "MEDIA_MAX_UPLOAD_MB",
+                  "value": "100"
+                }
+              ],
+              "startupProbe": {
+                "httpGet": {
+                  "path": "/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 60
+              },
+              "readinessProbe": {
+                "httpGet": {
+                  "path": "/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 3
+              },
+              "livenessProbe": {
+                "tcpSocket": {
+                  "port": "http"
+                },
+                "periodSeconds": 10,
+                "failureThreshold": 3
+              },
+              "volumeMounts": [
+                {
+                  "name": "caddyfile",
+                  "mountPath": "/etc/caddy/Caddyfile",
+                  "subPath": "Caddyfile",
+                  "readOnly": true
+                },
+                {
+                  "name": "caddy-app-config",
+                  "mountPath": "/etc/caddy/Caddyfile.app",
+                  "subPath": "Caddyfile.app",
+                  "readOnly": true
+                },
+                {
+                  "name": "caddy-services",
+                  "mountPath": "/etc/caddy/services",
+                  "readOnly": true
+                },
+                {
+                  "name": "caddy-config",
+                  "mountPath": "/config"
+                },
+                {
+                  "name": "caddy-data",
+                  "mountPath": "/data"
+                },
+                {
+                  "name": "tmp",
+                  "mountPath": "/tmp"
+                }
+              ]
+            }
+          ],
+          "volumes": [
+            {
+              "name": "caddyfile",
+              "configMap": {
+                "name": "caddy-config",
+                "items": [
+                  {
+                    "key": "Caddyfile",
+                    "path": "Caddyfile"
+                  }
+                ],
+                "defaultMode": 292
+              }
+            },
+            {
+              "name": "caddy-app-config",
+              "configMap": {
+                "name": "caddy-app-config",
+                "items": [
+                  {
+                    "key": "Caddyfile.app",
+                    "path": "Caddyfile.app"
+                  }
+                ],
+                "defaultMode": 292
+              }
+            },
+            {
+              "name": "caddy-services",
+              "configMap": {
+                "name": "caddy-services",
+                "defaultMode": 292
+              }
+            },
+            {
+              "name": "caddy-config",
+              "emptyDir": {}
+            },
+            {
+              "name": "caddy-data",
+              "emptyDir": {}
+            },
+            {
+              "name": "tmp",
+              "emptyDir": {}
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "caddy"
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "ports": [
+        {
+          "name": "http",
+          "port": 80,
+          "targetPort": "http"
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "policy/v1",
+    "kind": "PodDisruptionBudget",
+    "metadata": {
+      "name": "caddy"
+    },
+    "spec": {
+      "minAvailable": 1
+    }
+  },
+  {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+      "name": "tunnel"
+    },
+    "spec": {
+      "replicas": 2,
+      "template": {
+        "spec": {
+          "automountServiceAccountToken": false,
+          "terminationGracePeriodSeconds": 30,
+          "containers": [
+            {
+              "name": "tunnel",
+              "image": "registry.local/web-deploy/tunnel@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "imagePullPolicy": "IfNotPresent",
+              "ports": [
+                {
+                  "name": "http",
+                  "containerPort": 8080
+                }
+              ],
+              "env": [],
+              "startupProbe": {
+                "httpGet": {
+                  "path": "/ready",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 60
+              },
+              "readinessProbe": {
+                "httpGet": {
+                  "path": "/ready",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 3
+              },
+              "livenessProbe": {
+                "tcpSocket": {
+                  "port": "http"
+                },
+                "periodSeconds": 10,
+                "failureThreshold": 3
+              },
+              "volumeMounts": [
+                {
+                  "name": "tmp",
+                  "mountPath": "/tmp"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "policy/v1",
+    "kind": "PodDisruptionBudget",
+    "metadata": {
+      "name": "tunnel"
+    },
+    "spec": {
+      "minAvailable": 1
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {
+      "name": "caddy-config"
+    },
+    "data": {
+      "Caddyfile": "# deploy/compose/Caddyfile\n# {$DOMAIN}, {$MEDIA_PORT}, {$SPEECH_PORT}, {$APP_SERVER_PORT}, {$AUTH_PORT},\n# and {$MEDIA_MAX_UPLOAD_MB} are injected by Docker Compose at runtime.\n# Cloudflare handles TLS termination at the edge. Caddy serves\n# HTTP-only behind the Cloudflare Tunnel.\n#\n# App route policy lives in the parent-owned Caddyfile.app mounted at\n# /etc/caddy/Caddyfile.app. It imports the shared (app_proxy) snippet below so\n# the edge header contract stays in one place.\n\n# Local health endpoint for container healthchecks.\nhttp://127.0.0.1:80, http://localhost:80 {\n\t@health path /healthz\n\thandle @health {\n\t\trespond \"ok\" 200\n\t}\n\n\thandle {\n\t\trespond \"not found\" 404\n\t}\n}\n\n# Shared reverse proxy to the internal application container. Parent route\n# policies import this snippet; it owns the edge header contract.\n# Preserve Cloudflare's CF-Connecting-IP (the verified real client IP).\n# Strip X-Forwarded-For explicitly: its leftmost entry is client-controlled,\n# and services must never use it as identity.\n(app_proxy) {\n\treverse_proxy app:{$APP_SERVER_PORT:3000} {\n\t\theader_up CF-Connecting-IP {http.request.header.CF-Connecting-IP}\n\t\t# X-Client-IP is an app-tier assertion, never an edge header.\n\t\theader_up -X-Client-IP\n\t\t# Remove the header Caddy adds by default; no service reads it.\n\t\theader_up -X-Forwarded-For\n\t}\n}\n\nhttp://{$DOMAIN} {\n\t# Never expose internal health endpoints publicly. The app health route is\n\t# for Docker/Compose probes inside the backend network only.\n\t@internal path /healthz /healthz/* /caddy-healthz /caddy-healthz/* /api/health /api/health/*\n\thandle @internal {\n\t\trespond \"not found\" 404\n\t}\n\n\t# Per-service route snippets are owned in deploy/compose/caddy/services/\n\t# and imported in deterministic order. Parents selecting a subset provide\n\t# their own Caddyfile with only the selected snippets.\n\timport /etc/caddy/services/media.caddy\n\timport /etc/caddy/services/auth.caddy\n\timport /etc/caddy/services/speech.caddy\n\timport /etc/caddy/services/message.caddy\n\n\t# Compression (skip already-compressed media and speech streaming)\n\t@compressible not path /media/* /speech/*\n\tencode @compressible gzip\n\n\t# Security headers \u2014 HSTS is safe here because Cloudflare\n\t# serves the HTTPS response; Caddy only sees HTTP from the tunnel.\n\t# No matcher: `header /` is an exact path matcher and would apply only to\n\t# the root URL. A bare block applies to every response.\n\theader {\n\t\tStrict-Transport-Security \"max-age=31536000; includeSubDomains; preload\"\n\t\tX-Content-Type-Options \"nosniff\"\n\t\tX-Frame-Options \"DENY\"\n\t\tReferrer-Policy \"strict-origin-when-cross-origin\"\n\t\tPermissions-Policy \"camera=(), microphone=(self), geolocation=()\"\n\t\tContent-Security-Policy \"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https://images.unsplash.com https:; font-src 'self' https://fonts.gstatic.com; media-src 'self' https:; connect-src 'self'\"\n\t}\n\n\t# App routing policy is parent-owned (mounted at /etc/caddy/Caddyfile.app).\n\timport /etc/caddy/Caddyfile.app\n}\n"
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {
+      "name": "caddy-app-config"
+    },
+    "data": {
+      "Caddyfile.app": "# Parent-owned application route policy for web-starter-app.\n# Mounted at /etc/caddy/Caddyfile.app and imported by the toolkit Caddyfile.\n# Shared edge policy (internal blocks, media/speech/auth/message routes, and the\n# (app_proxy) header snippet) remains owned by web-deploy-env/deploy/compose/Caddyfile.\n\nhandle /api/* {\n\timport app_proxy\n}\n\n# Hashed Vite assets are immutable only when they exist. A missing asset stays\n# a plain 404: it must not fall back to index.html or receive an immutable\n# cache header.\nhandle /assets/* {\n\troot * /srv/app\n\t@missing not file {path}\n\troute {\n\t\trespond @missing 404\n\t\theader Cache-Control \"public, max-age=31536000, immutable\"\n\t\tfile_server\n\t}\n}\n\n# SPA fallback for client-side routes. Deep links receive the index document\n# with no-cache so a new deploy is picked up immediately; unknown app routes\n# render the client NotFoundView (HTTP 200 by design).\nhandle {\n\troot * /srv/app\n\theader Cache-Control \"no-cache\"\n\ttry_files {path} /index.html\n\tfile_server\n}\n"
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {
+      "name": "caddy-services"
+    },
+    "data": {
+      "auth.caddy": "# Auth service routes: public JWKS only; the rest of the service is\n# backend-only and browsers never talk to it directly.\n\thandle /.well-known/jwks.json {\n\t\treverse_proxy auth:{$AUTH_PORT:8082} {\n\t\t\theader_up -X-Client-IP\n\t\t\theader_up -X-Forwarded-For\n\t\t}\n\t}\n\n\thandle /auth/* {\n\t\trespond \"not found\" 404\n\t}\n",
+      "media.caddy": "# Media service routes: public reads, capability-authorized private reads,\n# and resumable uploads (authorized by a short-lived media_upload capability).\n# Services never trust X-Client-IP or X-Forwarded-For; strip client-supplied\n# values so edge traffic cannot choose its rate-limit bucket.\n\thandle /media/public/* {\n\t\treverse_proxy media:{$MEDIA_PORT:8081} {\n\t\t\theader_up -X-Client-IP\n\t\t\theader_up -X-Forwarded-For\n\t\t}\n\t}\n\thandle /media/private/* {\n\t\treverse_proxy media:{$MEDIA_PORT:8081} {\n\t\t\theader_up -X-Client-IP\n\t\t\theader_up -X-Forwarded-For\n\t\t}\n\t}\n\n\t# MEDIA_MAX_UPLOAD_MB here is the Caddy edge cap from .env. The media\n\t# service has its own MEDIA_MAX_UPLOAD_MB in .env.media; the lower\n\t# effective limit applies.\n\thandle /media/uploads* {\n\t\trequest_body {\n\t\t\tmax_size {$MEDIA_MAX_UPLOAD_MB:100}MB\n\t\t}\n\t\treverse_proxy media:{$MEDIA_PORT:8081} {\n\t\t\theader_up -X-Client-IP\n\t\t\theader_up -X-Forwarded-For\n\t\t}\n\t}\n\n\t# The management API is internal-only (app over the backend network).\n\thandle /media/api* {\n\t\trespond \"not found\" 404\n\t}\n",
+      "message.caddy": "# Message service routes: backend-only capability/service-token APIs. No\n# browser route exists; keep the explicit 404 boundary.\n\thandle /message/* {\n\t\trespond \"not found\" 404\n\t}\n",
+      "speech.caddy": "# Speech service routes: recognition/synthesis and public client assets.\n# The management API and internal health endpoint are not public. Streaming\n# must not be buffered.\n\thandle /speech/api* {\n\t\trespond \"not found\" 404\n\t}\n\thandle /speech/healthz {\n\t\trespond \"not found\" 404\n\t}\n\thandle /speech/* {\n\t\treverse_proxy speech:{$SPEECH_PORT:8083} {\n\t\t\tflush_interval -1\n\t\t\theader_up -X-Client-IP\n\t\t\theader_up -X-Forwarded-For\n\t\t}\n\t}\n"
+    }
+  }
+]

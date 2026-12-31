@@ -22,7 +22,16 @@ host_timer_unit_dir() {
 
 host_timer_systemctl() {
     local bin="${SYSTEMCTL_BIN:-systemctl}"
-    "$bin" "$@"
+    if [[ -n "${SYSTEMCTL_BIN:-}" || -w "$(host_timer_unit_dir)" || "$(id -u)" -eq 0 ]]; then
+        "$bin" "$@"
+        return $?
+    fi
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        sudo -n "$bin" "$@"
+        return $?
+    fi
+    printf 'Cannot run systemctl (run as root or configure sudo).\n' >&2
+    return 1
 }
 
 host_timer_write_file() {
@@ -63,7 +72,7 @@ host_timer_remove_file() {
 render_host_backup_timer() {
     local service_base="$1" backup_script="$2"
     local templates="${SUBMODULE_DIR:-${PROJECT_DIR}/web-deploy-env}/deploy/host/systemd"
-    local unit_dir service_file timer_file tmp_service tmp_timer period boot_delay timeout
+    local unit_dir service_file timer_file tmp_service tmp_timer period boot_delay timeout kubeconfig_env kubeconfig
     period="$(normalize_backup_period)" || return 1
     [[ "$period" != "off" ]] || return 1
     unit_dir="$(host_timer_unit_dir)"
@@ -83,12 +92,22 @@ render_host_backup_timer() {
         boot_delay="60s"
     fi
     timeout=21600
+    kubeconfig="${HOST_TIMER_KUBECONFIG:-}"
+    if [[ -z "$kubeconfig" && -r /etc/web-deploy/k3s-admin.conf ]]; then
+        kubeconfig=/etc/web-deploy/k3s-admin.conf
+    fi
+    if [[ -n "$kubeconfig" ]]; then
+        kubeconfig_env="Environment=KUBECONFIG=${kubeconfig}"
+    else
+        kubeconfig_env="# no KUBECONFIG override"
+    fi
     tmp_service="$(mktemp)" || return 1
     tmp_timer="$(mktemp)" || { rm -f "$tmp_service"; return 1; }
     sed -e "s|@DEPLOYMENT_NAME@|${DEPLOYMENT_NAME}|g" \
         -e "s|@PROJECT_DIR@|${PROJECT_DIR}|g" \
         -e "s|@ENV_FILE@|${PROJECT_DIR}/.env|g" \
         -e "s|@BACKUP_SCRIPT@|${backup_script}|g" \
+        -e "s|@KUBECONFIG_ENV@|${kubeconfig_env//|/\\|}|g" \
         -e "s|@TIMEOUT_START_SEC@|${timeout}|g" \
         "${templates}/web-deploy-backup.service.tmpl" >"$tmp_service" || { rm -f "$tmp_service" "$tmp_timer"; return 1; }
     sed -e "s|@DEPLOYMENT_NAME@|${DEPLOYMENT_NAME}|g" \
@@ -122,10 +141,12 @@ install_host_backup_timer() {
     render_host_backup_timer "$service_base" "$backup_script" || return 1
     host_timer_systemctl daemon-reload || return 1
     host_timer_systemctl enable --now "${service_base}.timer" || return 1
-    # Exactly one active timer for this deployment.
+    # Exactly one active timer for this deployment (unit names contain no
+    # spaces; match the UNIT column, not the pager/activation column).
     local active
-    active="$(host_timer_systemctl list-timers --all --no-legend 2>/dev/null | awk -v unit="${service_base}.timer" '$NF == unit { c++ } END { print c+0 }')"
-    if [[ "$active" != "1" ]]; then
+    active="$(host_timer_systemctl list-timers --all --no-legend --no-pager 2>/dev/null |
+        awk -v unit="${service_base}.timer" '{ for (i = 1; i <= NF; i++) if ($i == unit) { c++; break } } END { print c+0 }')"
+    if [[ "$active" != "1" ]] || ! host_timer_systemctl is-active --quiet "${service_base}.timer"; then
         printf 'Expected exactly one active %s timer, found %s.\n' "$service_base" "$active" >&2
         return 1
     fi

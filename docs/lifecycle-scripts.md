@@ -25,8 +25,8 @@ The script shapes are:
 
 | Shape | Contract | Examples |
 |---|---|---|
-| Stage script | One lifecycle stage; convergent | `setup-host.sh`, `bootstrap.sh`, `deploy.sh`, `down.sh` |
-| Operational tool | Repeatable but not convergent; own safety guards | `backup.sh`, `restore.sh` |
+| Stage script | One lifecycle stage; convergent | `setup-host.sh`, `bootstrap.sh`, `deploy.sh`, `down.sh`, `k3s-setup-host.sh`, `k3s-bootstrap.sh`, `k3s-deploy.sh`, `k3s-down.sh` |
+| Operational tool | Repeatable but not convergent; own safety guards | `backup.sh`, `restore.sh`, `k3s-backup.sh`, `k3s-restore.sh`, `auth-keys-*.sh`, `k3s-auth-keys-*.sh`, `check-deploy-parity.sh` |
 | Stack facade | Optional multi-command stack | `agent-dev-env/scripts/remote-dev.sh` |
 | Orchestrator | Ordered delegation only | parent `setup.sh` |
 
@@ -58,6 +58,10 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `project-root.sh` | Project-root resolution from the invocation path |
 | `data-dir.sh` | Host data-directory validation |
 | `services.sh` | Compose service-set projection: `compose_services`, `service_in_list`, `present_data_services`, and data-service env/default mappings |
+| `backup-config.sh` | Single owner for `BACKUP_PERIOD` (`Nh`/`Nd`/`off`, default `24h`), `BACKUP_RETENTION_DAYS` (7), `BACKUP_MAX_BYTES` (100 GiB); rejects count keys and cron expressions |
+| `key-ops.sh` / `auth-key-script.sh` / `k3s-auth-key-script.sh` | Shared key-operation lock/run-state/archive capture and deployment-specific one-shot vehicles |
+| `k3s-config.sh` / `k3s-runtime.sh` / `k3s-ops.sh` / `k3s-registry.sh` | K3s values/role parsing, runtime/state setup, pinned helper-Job execution, and registry read-only/archive helpers |
+| `host-timer.sh` | Host systemd backup oneshot/timer rendering, enable/disable, and exactly-one-active-timer verification |
 
 `agent-dev-env/scripts/lib/paths.sh` is the single cross-submodule resolver. It
 checks the requested libraries, so version skew names the missing file instead
@@ -136,7 +140,8 @@ also runs the shared library tests.
 
 - `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down}.sh`
 - `web-deploy-env/scripts/lib/*.sh` (see the library table above)
-- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test,template_test}.sh`
+- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test,template_test,parity_test}.sh`
+- `web-deploy-env/scripts/check-deploy-parity.sh`
 - `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
 - `agent-dev-env/scripts/lib/paths.sh`
 - `setup.sh` (`--check`, stage contract)
@@ -159,7 +164,10 @@ also runs the shared library tests.
 - [x] ShellCheck (plain and `-x`) and `bash -n` pass; library tests pass.
 - [x] Consumer validation stays with the application/service; scripts check only
   logic/safety/identity and Compose uses `:?` only for script-owned invariants.
-- [x] Backup/restore derive data paths from the data-owning services present in
-  the current Compose model: backup fails if a present service's directory is
-  missing; restore requires the archive path set to match and restores exactly
-  those paths.
+- [x] Backup/restore are online (no writer quiesce/scale-to-zero), use the
+  media destructive-cleanup hold, exclude media `tmp/`, capture PostgreSQL
+  online plus an age-encrypted key archive, and require configurable
+  period/retention/space validation from `lib/backup-config.sh`.
+- [x] K3s lifecycle mirrors the same standard verbs (`k3s-*`), keeps services
+  deployment-agnostic, and uses pinned one-shot helper Jobs (no SA token) and
+  the single `scripts/check-deploy-parity.sh` parity owner.

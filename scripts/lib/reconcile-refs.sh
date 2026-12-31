@@ -46,7 +46,10 @@ drift=0
 check_db_columns() {
     local db="$1" label="$2"
     local columns
-    columns="$(psql_query "$db" "SELECT table_schema || '.' || table_name || '|' || column_name FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog','information_schema') AND (column_name = 'auth_sub' OR column_name LIKE '%\\_auth\\_sub' ESCAPE '\\') ORDER BY table_schema, table_name, column_name" || true)"
+    if ! columns="$(psql_query "$db" "SELECT table_schema || '.' || table_name || '|' || column_name FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog','information_schema') AND (column_name = 'auth_sub' OR column_name LIKE '%\\_auth\\_sub' ESCAPE '\\') ORDER BY table_schema, table_name, column_name")"; then
+        printf 'reconcile-refs: failed to discover auth reference columns in database %s.\n' "$db" >&2
+        return 1
+    fi
     [[ -n "$columns" ]] || return 0
     local entry schema_table table column refs missing count
     while IFS= read -r entry; do
@@ -56,8 +59,10 @@ check_db_columns() {
         local schema="${schema_table%%.*}"
         table="${schema_table#*.}"
         refs="${work}/refs"
-        if ! psql_query "$db" "SELECT DISTINCT \"${column}\" FROM \"${schema}\".\"${table}\" WHERE \"${column}\" IS NOT NULL AND \"${column}\" <> ''" >"$refs"; then
-            continue
+        local qschema="${schema//\"/\"\"}" qtable="${table//\"/\"\"}" qcolumn="${column//\"/\"\"}"
+        if ! psql_query "$db" "SELECT DISTINCT \"${qcolumn}\" FROM \"${qschema}\".\"${qtable}\" WHERE \"${qcolumn}\" IS NOT NULL AND \"${qcolumn}\" <> ''" >"$refs"; then
+            printf 'reconcile-refs: failed to query %s.%s.%s.%s.\n' "$db" "$schema" "$table" "$column" >&2
+            return 1
         fi
         LC_ALL=C sort -u "$refs" -o "$refs"
         missing="$(LC_ALL=C comm -23 "$refs" "${work}/auth_subs" | grep -v '^$' || true)"
@@ -70,9 +75,12 @@ check_db_columns() {
     done <<<"$columns"
 }
 
-check_db_columns app "app role/identity/crypto ownership"
-check_db_columns message "message sender/owner/member ownership"
-check_db_columns media "media owner reference"
+check_db_columns app "app role/identity/crypto ownership" ||
+    { printf 'reconcile-refs: reference audit incomplete (app).\n' >&2; exit 1; }
+check_db_columns message "message sender/owner/member ownership" ||
+    { printf 'reconcile-refs: reference audit incomplete (message).\n' >&2; exit 1; }
+check_db_columns media "media owner reference" ||
+    { printf 'reconcile-refs: reference audit incomplete (media).\n' >&2; exit 1; }
 
 if (( drift == 0 )); then
     printf 'reconcile-refs: clean (no unreferenced auth subjects found)\n'

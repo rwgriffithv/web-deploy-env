@@ -1,0 +1,93 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB_NAME__
+  namespace: __NAMESPACE__
+  labels:
+    app.kubernetes.io/name: auth-keys
+    web-deploy-env/operation-id: "__OPERATION_ID__"
+    web-deploy-env/operation-kind: "__KIND__"
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: auth-keys
+        web-deploy-env/operation-id: "__OPERATION_ID__"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: "__NODE_HOST__"
+      tolerations: __TOLERATIONS_JSON__
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: __KEY_UID__
+        runAsGroup: __KEY_GID__
+        fsGroup: __KEY_GID__
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: auth-keys
+          image: "__AUTH_IMAGE_DIGEST__"
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              umask 077
+              printf '%s\n%s\n' "$POD_NODE_NAME" "$OPERATION_ID" > /app/data/auth/keys/.k3s-operation-sentinel
+              sync /app/data/auth/keys/.k3s-operation-sentinel
+              exec /app/server keys "__COMMAND__" --operation-id "$OPERATION_ID" --kind "$OPERATION_KIND"
+          env:
+            - name: AUTH_KEY_DIR
+              value: /app/data/auth/keys
+            - name: OPERATION_ID
+              value: "__OPERATION_ID__"
+            - name: OPERATION_KIND
+              value: "__KIND__"
+            - name: POD_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: "__DB_SECRET__"
+                  key: AUTH_DATABASE_URL
+            - name: AUTH_ISSUER
+              value: "__PUBLIC_ORIGIN__"
+            - name: LOG_LEVEL
+              value: "info"
+            - name: PGSSLROOTCERT
+              value: /etc/pgo-ca/ca.crt
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: auth-keys-host
+              mountPath: /app/data/auth/keys
+            - name: pgo-ca
+              mountPath: /etc/pgo-ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: auth-keys-host
+          hostPath:
+            path: "__HOST_AUTH_KEY_DIR__"
+            type: Directory
+        - name: pgo-ca
+          secret:
+            secretName: "__PGO_CA_SECRET__"
+            items:
+              - key: ca.crt
+                path: ca.crt
+            defaultMode: 0444
+        - name: tmp
+          emptyDir:
+            medium: Memory

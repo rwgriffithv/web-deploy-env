@@ -1,0 +1,6 @@
+# Generic framework composition fixture: a parent may select a subset of
+# shared services. web-starter-app never uses this fixture; its starter values
+# always include all four services including speech.
+composition:
+  services: [auth, media]
+publicOrigin: "https://subset.example.invalid"

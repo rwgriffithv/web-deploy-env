@@ -1,0 +1,591 @@
+[
+  {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+      "name": "auth"
+    },
+    "spec": {
+      "replicas": 2,
+      "template": {
+        "spec": {
+          "automountServiceAccountToken": false,
+          "terminationGracePeriodSeconds": 25,
+          "containers": [
+            {
+              "name": "auth",
+              "image": "registry.local/web-deploy/auth@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "imagePullPolicy": "IfNotPresent",
+              "ports": [
+                {
+                  "name": "http",
+                  "containerPort": 8082
+                }
+              ],
+              "env": [
+                {
+                  "name": "DATABASE_MAX_OPEN_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "DATABASE_MAX_IDLE_CONNS",
+                  "value": "2"
+                },
+                {
+                  "name": "DATABASE_LOCK_MAX_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "PGSSLROOTCERT",
+                  "value": "/etc/pgo-ca/ca.crt"
+                },
+                {
+                  "name": "DATABASE_URL",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "postgres-app-secrets",
+                      "key": "AUTH_DATABASE_URL"
+                    }
+                  }
+                },
+                {
+                  "name": "AUTH_PORT",
+                  "value": "8082"
+                },
+                {
+                  "name": "AUTH_KEY_DIR",
+                  "value": "/app/data/auth/keys"
+                },
+                {
+                  "name": "AUTH_ISSUER",
+                  "value": "https://parity.example.test"
+                },
+                {
+                  "name": "AUTH_API_TOKEN",
+                  "value": "t"
+                }
+              ],
+              "startupProbe": {
+                "httpGet": {
+                  "path": "/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 60
+              },
+              "readinessProbe": {
+                "httpGet": {
+                  "path": "/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 3
+              },
+              "livenessProbe": {
+                "tcpSocket": {
+                  "port": "http"
+                },
+                "periodSeconds": 10,
+                "failureThreshold": 3
+              },
+              "volumeMounts": [
+                {
+                  "name": "tmp",
+                  "mountPath": "/tmp"
+                },
+                {
+                  "name": "pgo-ca",
+                  "mountPath": "/etc/pgo-ca",
+                  "readOnly": true
+                },
+                {
+                  "name": "auth-keys-runtime",
+                  "mountPath": "/app/data/auth/keys",
+                  "readOnly": true
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "auth"
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "ports": [
+        {
+          "name": "http",
+          "port": 8082,
+          "targetPort": "http"
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "policy/v1",
+    "kind": "PodDisruptionBudget",
+    "metadata": {
+      "name": "auth"
+    },
+    "spec": {
+      "minAvailable": 1,
+      "selector": {
+        "matchLabels": {
+          "app.kubernetes.io/name": "auth"
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+      "name": "media"
+    },
+    "spec": {
+      "replicas": 2,
+      "template": {
+        "spec": {
+          "automountServiceAccountToken": false,
+          "terminationGracePeriodSeconds": 70,
+          "containers": [
+            {
+              "name": "media",
+              "image": "registry.local/web-deploy/media@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "imagePullPolicy": "IfNotPresent",
+              "ports": [
+                {
+                  "name": "http",
+                  "containerPort": 8081
+                }
+              ],
+              "env": [
+                {
+                  "name": "DATABASE_MAX_OPEN_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "DATABASE_MAX_IDLE_CONNS",
+                  "value": "2"
+                },
+                {
+                  "name": "DATABASE_LOCK_MAX_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "PGSSLROOTCERT",
+                  "value": "/etc/pgo-ca/ca.crt"
+                },
+                {
+                  "name": "DATABASE_URL",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "postgres-app-secrets",
+                      "key": "MEDIA_DATABASE_URL"
+                    }
+                  }
+                },
+                {
+                  "name": "MEDIA_PORT",
+                  "value": "8081"
+                },
+                {
+                  "name": "MEDIA_DATA_DIR",
+                  "value": "/var/lib/media/data"
+                },
+                {
+                  "name": "MEDIA_TMP_DIR",
+                  "value": "/var/lib/media/tmp"
+                },
+                {
+                  "name": "MEDIA_TUS_DIR",
+                  "value": "/var/lib/media/tmp/tus"
+                },
+                {
+                  "name": "MEDIA_TUS_PATCH_STALL_TIMEOUT",
+                  "value": "30s"
+                },
+                {
+                  "name": "MEDIA_TUS_PATCH_MAX_DURATION",
+                  "value": "5m"
+                },
+                {
+                  "name": "AUTH_SERVICE_URL",
+                  "value": "http://auth:8082"
+                },
+                {
+                  "name": "MEDIA_API_TOKEN",
+                  "value": "t"
+                }
+              ],
+              "startupProbe": {
+                "httpGet": {
+                  "path": "/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 60
+              },
+              "readinessProbe": {
+                "httpGet": {
+                  "path": "/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 3
+              },
+              "livenessProbe": {
+                "tcpSocket": {
+                  "port": "http"
+                },
+                "periodSeconds": 10,
+                "failureThreshold": 3
+              },
+              "volumeMounts": [
+                {
+                  "name": "tmp",
+                  "mountPath": "/tmp"
+                },
+                {
+                  "name": "pgo-ca",
+                  "mountPath": "/etc/pgo-ca",
+                  "readOnly": true
+                },
+                {
+                  "name": "media-shared",
+                  "mountPath": "/var/lib/media"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "media"
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "ports": [
+        {
+          "name": "http",
+          "port": 8081,
+          "targetPort": "http"
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "policy/v1",
+    "kind": "PodDisruptionBudget",
+    "metadata": {
+      "name": "media"
+    },
+    "spec": {
+      "minAvailable": 1,
+      "selector": {
+        "matchLabels": {
+          "app.kubernetes.io/name": "media"
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+      "name": "message"
+    },
+    "spec": {
+      "replicas": 2,
+      "template": {
+        "spec": {
+          "automountServiceAccountToken": false,
+          "terminationGracePeriodSeconds": 80,
+          "containers": [
+            {
+              "name": "message",
+              "image": "registry.local/web-deploy/message@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "imagePullPolicy": "IfNotPresent",
+              "ports": [
+                {
+                  "name": "http",
+                  "containerPort": 8084
+                }
+              ],
+              "env": [
+                {
+                  "name": "DATABASE_MAX_OPEN_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "DATABASE_MAX_IDLE_CONNS",
+                  "value": "2"
+                },
+                {
+                  "name": "DATABASE_LOCK_MAX_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "PGSSLROOTCERT",
+                  "value": "/etc/pgo-ca/ca.crt"
+                },
+                {
+                  "name": "DATABASE_URL",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "postgres-app-secrets",
+                      "key": "MESSAGE_DATABASE_URL"
+                    }
+                  }
+                },
+                {
+                  "name": "MESSAGE_PORT",
+                  "value": "8084"
+                },
+                {
+                  "name": "PUBLIC_ORIGIN",
+                  "value": "https://parity.example.test"
+                },
+                {
+                  "name": "AUTH_SERVICE_URL",
+                  "value": "http://auth:8082"
+                },
+                {
+                  "name": "MESSAGE_API_TOKEN",
+                  "value": "t"
+                },
+                {
+                  "name": "MESSAGE_CURSOR_KEY",
+                  "value": "c"
+                }
+              ],
+              "startupProbe": {
+                "httpGet": {
+                  "path": "/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 60
+              },
+              "readinessProbe": {
+                "httpGet": {
+                  "path": "/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 3
+              },
+              "livenessProbe": {
+                "tcpSocket": {
+                  "port": "http"
+                },
+                "periodSeconds": 10,
+                "failureThreshold": 3
+              },
+              "volumeMounts": [
+                {
+                  "name": "tmp",
+                  "mountPath": "/tmp"
+                },
+                {
+                  "name": "pgo-ca",
+                  "mountPath": "/etc/pgo-ca",
+                  "readOnly": true
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "message"
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "ports": [
+        {
+          "name": "http",
+          "port": 8084,
+          "targetPort": "http"
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "policy/v1",
+    "kind": "PodDisruptionBudget",
+    "metadata": {
+      "name": "message"
+    },
+    "spec": {
+      "minAvailable": 1,
+      "selector": {
+        "matchLabels": {
+          "app.kubernetes.io/name": "message"
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+      "name": "speech"
+    },
+    "spec": {
+      "replicas": 2,
+      "template": {
+        "spec": {
+          "automountServiceAccountToken": false,
+          "terminationGracePeriodSeconds": 30,
+          "containers": [
+            {
+              "name": "speech",
+              "image": "registry.local/web-deploy/speech@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "imagePullPolicy": "IfNotPresent",
+              "ports": [
+                {
+                  "name": "http",
+                  "containerPort": 8083
+                }
+              ],
+              "env": [
+                {
+                  "name": "DATABASE_MAX_OPEN_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "DATABASE_MAX_IDLE_CONNS",
+                  "value": "2"
+                },
+                {
+                  "name": "DATABASE_LOCK_MAX_CONNS",
+                  "value": "8"
+                },
+                {
+                  "name": "PGSSLROOTCERT",
+                  "value": "/etc/pgo-ca/ca.crt"
+                },
+                {
+                  "name": "DATABASE_URL",
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "name": "postgres-app-secrets",
+                      "key": "SPEECH_DATABASE_URL"
+                    }
+                  }
+                },
+                {
+                  "name": "SPEECH_PORT",
+                  "value": "8083"
+                },
+                {
+                  "name": "PUBLIC_ORIGIN",
+                  "value": "https://parity.example.test"
+                },
+                {
+                  "name": "SPEECH_AUTH_SERVICE_URL",
+                  "value": "http://auth:8082"
+                },
+                {
+                  "name": "SPEECH_API_TOKEN",
+                  "value": "t"
+                }
+              ],
+              "startupProbe": {
+                "httpGet": {
+                  "path": "/speech/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 120
+              },
+              "readinessProbe": {
+                "httpGet": {
+                  "path": "/speech/healthz",
+                  "port": "http"
+                },
+                "timeoutSeconds": 3,
+                "periodSeconds": 5,
+                "failureThreshold": 3
+              },
+              "livenessProbe": {
+                "tcpSocket": {
+                  "port": "http"
+                },
+                "periodSeconds": 10,
+                "failureThreshold": 3
+              },
+              "volumeMounts": [
+                {
+                  "name": "tmp",
+                  "mountPath": "/tmp"
+                },
+                {
+                  "name": "pgo-ca",
+                  "mountPath": "/etc/pgo-ca",
+                  "readOnly": true
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "speech"
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "ports": [
+        {
+          "name": "http",
+          "port": 8083,
+          "targetPort": "http"
+        }
+      ]
+    }
+  },
+  {
+    "apiVersion": "policy/v1",
+    "kind": "PodDisruptionBudget",
+    "metadata": {
+      "name": "speech"
+    },
+    "spec": {
+      "minAvailable": 1,
+      "selector": {
+        "matchLabels": {
+          "app.kubernetes.io/name": "speech"
+        }
+      }
+    }
+  }
+]

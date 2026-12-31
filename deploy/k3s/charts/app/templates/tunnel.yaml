@@ -1,0 +1,59 @@
+{{- $replicas := int .Values.replicas.tunnel }}
+{{- $tunnelSecret := include "app.secret" (dict "msg" "secrets.tunnel is required" "value" .Values.secrets.tunnel) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tunnel
+  labels: {app.kubernetes.io/name: tunnel}
+spec:
+  replicas: {{ $replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app.kubernetes.io/name: tunnel}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: tunnel}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: tunnel
+          image: {{ include "app.image" (dict "root" . "svc" "tunnel") }}
+          imagePullPolicy: IfNotPresent
+          args: ["tunnel", "--no-autoupdate", "run"]
+          env:
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tunnelSecret }}
+                  key: TUNNEL_TOKEN
+          resources: {{- toYaml .Values.resources.tunnel | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes:
+        - name: tmp
+          emptyDir: {medium: Memory}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: tunnel
+spec:
+  minAvailable: {{ max 0 (sub $replicas 1) }}
+  selector:
+    matchLabels: {app.kubernetes.io/name: tunnel}

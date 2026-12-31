@@ -4,18 +4,21 @@ The shared media service for every site deployed with `web-deploy-env`. One cont
 
 ## Data initialization
 
-The media service initializes its current schema itself at startup (current
-schema DDL with `IF NOT EXISTS`). Schema, storage, and startup shape details
-live in the [media storage layout](#storage-layout). If a breaking schema
-change makes existing data unsupported, delete and recreate the service's
-data directory (or restore a backup created in the current shape).
+The media service initializes its current PostgreSQL schema itself at startup
+under a fixed advisory lock (current-shape DDL with `IF NOT EXISTS`). Schema,
+storage, and startup shape details live in the
+[media storage layout](#storage-layout). If a breaking schema change makes
+existing data unsupported, use the guarded operator reset owner
+(`deploy.sh --reset-schemas media` or `k3s-deploy.sh --reset-schemas media`)
+for the logical database and reset the durable media `data/` directory only
+when the blob shape requires it; then re-upload media and re-establish
+library/background references through app flows. Software does not detect,
+upgrade, or backfill unsupported data shapes, and no old-backup conversion
+path exists.
 
 The current schema includes `assets.search_name` and the `tags`/`reference_tags`
-tables. Software does not detect, upgrade, or backfill unsupported data shapes;
-if a breaking schema change leaves existing data unsupported, reset the media
-data directory, which wipes the media database (references, tags, and blobs),
-then re-upload media and re-establish library/background references through app
-flows. No migration, backfill, or old-backup conversion path exists.
+tables. Mixed-version operation is unsupported: deploy the service and every
+consuming app together as one coordinated current-shape cutover.
 
 The media service is shared by parent projects. Consumers with runtime response
 guards require `ref.tags` on references and use the current tag/reference
@@ -102,7 +105,7 @@ Caddy
 Port defaults are owned by [`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 - `media` joins only the `backend` network (no internet access).
-- One process: Go (`net/http`) + libvips via govips (cgo) + one ffmpeg/ffprobe adapter (`internal/transcode`) + SQLite. No Redis; file deletion runs in an in-process background worker.
+- Go (`net/http`) + libvips via govips (cgo) + one ffmpeg/ffprobe adapter (`internal/transcode`) + PostgreSQL (`pgx/v5`). No Redis. Multiple replicas are supported: tus upload leases/locks, derivative/deletion claims with fencing tokens, quota/byte-rate accounting, settings caches (`LISTEN/NOTIFY` invalidation + fresh row-lock writes), backup holds, and maintenance leader leases are coordinated in PostgreSQL using database time; file deletion runs in coordinated background workers with durable outbox rows.
 - `internal/derivatives` is the single owner of format/MIME/codec/filename tables, deterministic derivative plans, quality presets, and manifest projection. `ingest`, `variants`, `transcode`, `jobs`, `serve`, and `httpapi` consume that package rather than keeping duplicate format tables.
 - Synchronous image sanitize, lazy image variants, poster encoding, and ingest validation share one bounded transform semaphore/queue (`transform_concurrency`/`transform_queue`). Slow video and audio transcodes run in separate durable worker classes with independent concurrency and queue caps.
 - Capability handlers verify through a narrow verifier port (`internal/authcap`) backed by the shared `services/go-authkit/verifier`: media passes its service contract and explicit `media` audience, the shared verifier validates paired `user:`/`client:` identities and claims, and media maps its invalid/unavailable classes to `401 invalid_capability` / `503 auth_unavailable`. Local JWKS verification is the default and the current contract is TTL-only (`revocable:false`, `requireIntrospection:false`); a purpose can opt into introspection in the contract, and the shared verifier constructor then requires `AUTH_VERIFIER_CLIENT_SECRET`. Local verification does not check session liveness; TTL and the live capability lifetime caps are the revocation control. See [go-authkit.md](go-authkit.md).
@@ -113,31 +116,68 @@ Port defaults are owned by [`deploy/compose/.env.example`](../deploy/compose/.en
 
 Private media is access-controlled by scoped capabilities at the HTTP and
 storage boundaries; it is **not encrypted at rest by the media service**.
-At-rest confidentiality for private media, SQLite, and backups depends on host,
-volume, and backup encryption and OS permissions (see
-[backup-restore.md](backup-restore.md)).
+At-rest confidentiality for private media and backups depends on host/export
+permissions and encrypted off-cluster copies (see
+[backup-restore.md](backup-restore.md)); the PostgreSQL data directory is
+local cluster state with the same host/NFS permission boundary.
 
-The service calls `syscall.Umask(0o007)` before storage, SQLite, or worker
+The service calls `syscall.Umask(0o007)` before storage or worker
 initialization. Service-created owned directories use `0770` and owned files
-use `0660` (`originals`/`derivatives`/`tmp`, tus directory, DB parent
-directory, upload temp, copy destination, and image transform outputs); AVIF
-temp files use the stricter `0600`. tusd upload files and SQLite database,
-`-wal`, and `-shm` files inherit the process umask, so no service-created path
-has world bits. Auth keys remain under auth's tighter `0700`/`0600` policy.
-Bootstrap and restore own re-applying mode alignment to existing host paths;
-code performs no migration or permission rewriting of pre-existing files.
+use `0660` (`originals`/`derivatives`/`tmp`, tus directory, upload temp, copy
+destination, and image transform outputs); AVIF temp files use the stricter
+`0600`. Auth keys remain under auth's tighter `0700`/`0600` policy. Bootstrap
+and restore own re-applying mode alignment to existing host paths; code
+performs no migration or permission rewriting of pre-existing files.
 
 ## Storage layout
 
-Content-addressed by SHA-256 of the stored bytes, all under the media storage root (`HOST_MEDIA_DATA_DIR`, default `./data/media`, mounted at `/app/data/media`):
+PostgreSQL owns metadata (blobs, assets, references, tags, derivatives,
+upload sessions/leases/chunks, deletion outbox, rate limits, backup holds,
+settings, maintenance status) in logical database `media` (role `media_app`,
+`DATABASE_URL`). Durable files live on the shared media root
+(`HOST_MEDIA_DATA_DIR`, default `./data/media`, mounted at `/app/data/media`)
+split into explicit durable `data/` and scratch `tmp/` roots:
 
+```text
+HOST_MEDIA_DATA_DIR/          # Compose bind / K3s shared RWX volume
+  data/                       # MEDIA_DATA_DIR: durable, backed up, immutable
+    originals/ab/cd/<sha256>.<ext>
+    derivatives/ab/cd/<sha256>/<file_name>
+  tmp/                        # MEDIA_TMP_DIR: scratch, excluded from backups
+    tus/                      # MEDIA_TUS_DIR: resumable upload scratch
 ```
-media/
-  originals/ab/cd/<sha256>.<ext>
-  derivatives/ab/cd/<sha256>/<file_name>
-  tmp/                      # uploads in progress + transcode/encode temp files
-  db/media.db               # metadata (WAL)
-```
+
+Scratch (`tmp/`, `tmp/tus/`) is never backed up and is not wiped on rollout, so
+in-flight tus uploads can resume across a rolling update; workers use
+token-unique staged paths and publish content-addressed files atomically with
+fsync before metadata CAS. `MEDIA_DATA_DIR`, `MEDIA_TMP_DIR`, and
+`MEDIA_TUS_DIR` are deployment-owned generic paths (different values in
+Compose vs K3s volumes); the service has no PVC/NFS awareness. Tus PATCH
+progress/max-duration bounds are `MEDIA_TUS_PATCH_STALL_TIMEOUT` (30 s) and
+`MEDIA_TUS_PATCH_MAX_DURATION` (5 min).
+
+### Backup, restore, and reconciliation CLIs
+
+The media image exposes two deployment-agnostic subcommands reachable through
+the normal container config/DB credentials:
+
+- `backup-hold acquire|renew|release --hold-id ID --owner OWNER [--ttl SECONDS]`
+  owns a `backup_holds` row (default 600 s TTL). Acquisition waits for in-flight
+  unlink batches under the cleanup gate and commits before the backup records
+  its DB point; GC/unlink batches take the shared gate lock and re-check for
+  any unexpired hold inside the deletion-claim transaction (multiple holds
+  allowed). Release deletes only the caller's hold row. A killed backup's hold
+  expires and normal cleanup resumes.
+- `reconcile --report` is report-only (never deletes/repairs): it streams
+  SHA-256/size checks for durable `data/` originals/derivatives against
+  PostgreSQL metadata and reports missing/size/hash drift and orphan files as
+  JSON lines plus a summary; exit 0 clean / 1 drift. Restore scripts run it
+  before exposing traffic; any drift requires explicit operator sign-off.
+
+Backups are online and never stop/quiesce media: `backup.sh`/`k3s-backup.sh`
+acquire a hold, dump/base-backup PostgreSQL, then copy `data/` only (never
+`tmp/`). See [Backup & Restore](backup-restore.md) for manifest/catalog,
+retention, and restore ordering.
 
 Derivative file names are fixed by `internal/derivatives`:
 
@@ -151,13 +191,13 @@ Only `ready` derivative rows own files; `pending`, `running`, and `failed` rows 
 - Local-disk storage is the design. An S3-compatible backend behind the storage interface (Garage, SeaweedFS, R2, …) is a possible future option, deliberately not chosen today — neither promised nor planned; revisit only if a deployment needs off-host media storage.
 - Identical bytes deduplicate to one **blob** (`originals/<sha256>.<ext>`), and share one derivative set/rows, while every upload records its own **asset** row. Visibility and lifecycle belong to the asset, so the same bytes can be referenced both publicly and privately.
 - Files are immutable once written, so public derivative reads are served with `Cache-Control: public, max-age=31536000, immutable`.
-- Every service database (`prod.db`, `media.db`, `auth.db`, `speech.db`, `message.db`) is backed up consistently by `backup.sh` using `sqlite3 .backup` (see [Backup and Restore](backup-restore.md)).
+- Every service logical database is backed up online (`pg_dump` on Compose, pgBackRest base+WAL on K3s) with durable media copied under the backup hold; see [Backup and Restore](backup-restore.md).
 
 ## Configuration
 
 The authoritative variable names, defaults, and comments are [`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example) for service-only values and [`deploy/compose/.env.example`](../deploy/compose/.env.example) for shared values (the service token, port, and edge upload cap). Container-internal paths are fixed in [`deploy/compose/docker-compose.yml`](../deploy/compose/docker-compose.yml). This document describes behavior, not a second copy of that list.
 
-The service reads only `.env.media` plus the shared values Compose forwards explicitly. Runtime limits are stored in SQLite and can be changed by an admin at any time (Admin → Media in the web app, or `PATCH /media/api/v1/settings`). Environment values seed the defaults on first boot; after that the database is authoritative, except deployment-enforced caps such as `MEDIA_MAX_UPLOAD_MB`, which continue to bound stored values. Changing concurrency settings applies to subsequent claims; lowering a value does not interrupt in-flight jobs. Queue caps apply to subsequent admissions.
+The service reads only `.env.media` plus the shared values Compose forwards explicitly (`DATABASE_URL`, pool bounds, auth URL, token, `PUBLIC_ORIGIN`). Runtime limits are stored in PostgreSQL and can be changed by an admin at any time (Admin → Media in the web app, or `PATCH /media/api/v1/settings`); replicas receive `LISTEN/NOTIFY` invalidation and reload from a fresh repeatable-read snapshot, with reconnect/full-reload and 60 s jittered fallback resync. Environment values seed the defaults on first boot; after that the database is authoritative, except deployment-enforced caps such as `MEDIA_MAX_UPLOAD_MB`, which continue to bound stored values. Changing concurrency settings applies to subsequent claims; lowering a value does not interrupt in-flight jobs. Queue caps apply to subsequent admissions.
 
 Runtime image/video/audio configuration:
 
@@ -284,7 +324,7 @@ Visibility is an immutable property of an asset, fixed at ingest by `X-Visibilit
 - **Audio transcodes:** map the selected audio stream, strip video/metadata/chapters, and encode Ogg Opus 96k stereo 48 kHz or AAC-LC M4A 128k stereo 48 kHz with `+faststart`.
 - Every output is `ffprobe`-validated (codec, container, dimensions, audio channel/rate, finite duration, non-empty) before publishing. Outputs are written to a temp file, fsynced/renamed into content-addressed derivative storage under the blob hash lock, quota-checked, and committed as `ready` with a claim-token/row-identity ABA check. Over-quota output marks the row `failed` without publishing a file.
 - All ffmpeg/ffprobe calls use argv arrays (no shell), minimal environment (`PATH`, `LC_ALL=C`, `HOME=/tmp`, `TMPDIR=/tmp`), local-file protocol whitelist, fixed thread caps, capped stderr, and context timeouts: probe ≤15 s, poster extraction ≤15 s, ingest/audio validation ≤30 s, audio job ≤5 min, video job ≤30 min. Duration caps are media-content limits enforced at ingest; wall-clock caps bound every subprocess.
-- Ordered shutdown stops new HTTP acceptance, cancels workers/ffmpeg children, waits for workers, resets interrupted rows on a fresh short context, drains/force-closes HTTP and waits for handlers, and closes SQLite only when safe; if handlers cannot drain it skips DB close and exits non-zero.
+- Ordered shutdown stops new HTTP acceptance, cancels workers/ffmpeg children, waits for workers, drains/force-closes HTTP and waits for handlers, and closes PostgreSQL only when safe; if handlers cannot drain it skips DB close and exits non-zero. Interrupted claims are recovered by lease expiry/fencing rather than destructive startup resets.
 
 ## API
 
@@ -580,7 +620,7 @@ The result reports `failedFiles`, `removedOrphanFiles`, `removedSessions`, `remo
 
 ### Durability
 
-Files are written and fsynced before metadata commits; metadata deletes commit before unlinks, which are recorded in the durable outbox. SQLite keeps `synchronous=NORMAL`. A host power loss can still lose the most recent commits that the OS had not flushed; the missing-file diagnostic reports such live assets without deleting their rows, so an operator can restore from backup instead of losing data silently. Derivative outputs publish through temp write + fsync + rename under the blob hash lock, with row-identity and quota checks inside the transaction.
+Files are written and fsynced before metadata commits; metadata deletes commit before unlinks, which are recorded in the durable `file_deletions` outbox with claim tokens/heartbeats. Published content-addressed paths use token-unique staging then fsync + atomic publish + metadata CAS under per-blob/postgres locks; a crash leaves only unreferenced staged/orphan files that maintenance reaps. A missing-file diagnostic reports live assets without deleting rows so an operator can restore from backup or reconcile. Cleanup claims take the shared cleanup gate and re-check unexpired `backup_holds` inside the claim transaction so a backup copy never loses a referenced file.
 
 ## Authentication Model
 
@@ -756,19 +796,21 @@ modern image policy).
 
 Run on the operator/CI host after a coordinated cutover with no concurrent writes from another version: deploy the updated `web-deploy-env` submodule and parent app together (wrapper apps update runtime request/response shapes and guards together; mixed versions are unsupported).
 
-1. **Current-shape reset:** stop the deployment, reset/recreate `HOST_MEDIA_DATA_DIR` (destructive: wipes `media.db` references, tags, and blobs), redeploy, and re-upload media/re-establish library and background references through app flows. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh media schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), and `reference_tags` (cascading composite FKs and `idx_reference_tags_tag`), and the tag tables start empty. No migration/backfill/legacy detection runs.
+1. **Current-shape reset:** stop the deployment, run the guarded reset for the `media` logical database (`deploy.sh --reset-schemas media` / `k3s-deploy.sh --reset-schemas media`), and for a blob-shape change clear the durable `data/` tree (destructive: wipes references, tags, and blobs). Redeploy and re-upload media/re-establish library and background references through app flows. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh PostgreSQL schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), and `reference_tags` (cascading composite FKs and `idx_reference_tags_tag`), and the tag tables start empty. No migration/backfill/legacy detection runs.
 2. **Tags:** through the admin UI/app-server API (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding reuse (`straße`/`STRASSE` returns the same tag with `200`, stable id/name/timestamps), stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, rename conflicts still `409 tag_name_conflict`, stable error codes, and that literal punctuation such as commas, semicolons, and colons are accepted in tag create/rename. Verify reference writes use ID-only `tagIds` (`PUT /refs` absent preserves, `[]` clears, array replaces; `PUT .../tags` requires `tagIds` and rejects missing/null/non-array; invalid/cross-namespace IDs → `invalid_tag_id`; >32 distinct → `too_many_tags`); verify failed writes roll back atomically and reference routes never create tags.
 3. **Reference search/filter:** tag a `library:` reference; search by folded/NFC filename (`assets.search_name`) and tag; filter by visibility and repeated `kind`; paginate with totals; verify display `originalName` is unchanged, strict malformed/repeated-parameter errors, present-empty rules, deterministic order, namespace-wide counts, and literal `instr` behavior for `%`, `_`, and `\`.
 4. **Uploads/picker:** upload public/private backgrounds and both library tabs through app flows; verify both asset insert paths derive `search_name`, strict same-visibility browse/upload, app-owned target reference writes clear tags (`tagIds: []`), picker uploads apply optional freeform `tagIds` to the new library entry while the target reference remains untagged, tag draft clears on success and remains on error, target selection/replacement, idempotent finalize/reconciliation with exact tag IDs (including timeout readback), rollback/cleanup/orphan behavior, Public/Private tab isolation, and no cross-visibility exposure.
 5. **Liveness:** delete a tag membership, delete a tag, and delete a library reference; verify references/assets/liveness follow reference rules only, tag-only replacements leave reference/asset timestamps unchanged, other references keep assets live, and retention/GC behavior is unchanged.
 6. **Privacy and exposure:** trigger success, expected validation failure, and forced failure; verify captured/operational logs contain no tag names, search text, or query strings, no service token reaches browser responses, no new public route exists (`/media/api/*` remains hidden; only existing media routes are exposed), and new app-server upload/finalize handlers enforce admin, same-origin, and bounded inputs.
-7. **Backup/restore:** verify backups include the current-shape `media.db`, restore a same-shape backup, and smoke-test tags/search (same-shape disaster recovery only; no old-shape restore path).
+7. **Backup/restore:** verify online backup takes a media hold, includes the current-shape PostgreSQL dump/base and `data/` only (not `tmp/`/`tmp/tus/`), reconcile reports clean after same-shape restore, and drift requires operator sign-off (same-shape disaster recovery only; no old-shape restore path). Exercise `backup-hold` expiry/multi-hold and `reconcile --report` size/hash/missing/orphan detection.
 
 ## Development
 
 ```bash
 cd services/media-server
-GOWORK=off go run ./cmd/server   # or: GOWORK=off go build -o server ./cmd/server && ./server
+DATABASE_URL=postgres://media_app:<password>@localhost:5432/media?sslmode=disable \
+  MEDIA_DATA_DIR=./data/media/data MEDIA_TMP_DIR=./data/media/tmp \
+  GOWORK=off go run ./cmd/server   # or build and run ./server
 gofmt -l .
 GOWORK=off go vet ./...
 GOWORK=off go test -race ./...

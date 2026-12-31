@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: caddy-config
+data:
+  Caddyfile: {{ include "webdeploy.required" (dict "msg" "caddy.caddyfile is required (pass --set-file from deploy/compose/Caddyfile)" "value" .Values.caddy.caddyfile) | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: caddy-app-config
+data:
+  Caddyfile.app: {{ include "webdeploy.required" (dict "msg" "caddy.appConfig is required (pass --set-file from parent Caddyfile.app)" "value" .Values.caddy.appConfig) | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: caddy-services
+data:
+{{- range $svc := .Values.composition.services }}
+{{- $val := index $.Values.caddy.snippets $svc }}
+  {{ $svc }}.caddy: {{ include "webdeploy.required" (dict "msg" (printf "caddy.snippets.%s is required" $svc) "value" $val) | quote }}
+{{- end }}
