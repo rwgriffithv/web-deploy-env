@@ -92,6 +92,7 @@ func newTestAPIWithContract(
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(policy.Close)
 	profileService, err := profiles.New(db)
 	if err != nil {
 		t.Fatal(err)

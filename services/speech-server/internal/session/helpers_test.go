@@ -41,6 +41,7 @@ func testSettings(t *testing.T, overrides map[string]string) *settings.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(policy.Close)
 	return policy
 }
 

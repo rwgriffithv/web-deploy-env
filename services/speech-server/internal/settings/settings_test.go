@@ -16,7 +16,10 @@ import (
 
 func testConfig(t *testing.T, overrides map[string]string) config.Config {
 	t.Helper()
-	values := map[string]string{"PUBLIC_ORIGIN": "https://example.test"}
+	values := map[string]string{
+		"PUBLIC_ORIGIN": "https://example.test",
+		"DATABASE_URL":  "postgres://speech_app:pass@postgres:5432/speech?sslmode=disable",
+	}
 	for key, value := range overrides {
 		values[key] = value
 	}
@@ -46,6 +49,7 @@ func newSettings(t *testing.T, db *store.Store, overrides map[string]string) *St
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(policy.Close)
 	return policy
 }
 

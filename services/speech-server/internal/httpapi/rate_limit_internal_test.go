@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/authcap"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/authcaptest"
 	"github.com/rwgriffithv/web-deploy-env/services/speech-server/internal/authcontract"
@@ -31,10 +33,11 @@ func newInternalServer(
 	seeds map[string]string,
 	synth Synthesizer,
 	verifier *authcap.Verifier,
-) *Server {
+) (*Server, string) {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(context.Background(), store.Options{URL: testdb.DSN(t)})
+	dsn := testdb.DSN(t)
+	db, err := store.Open(context.Background(), store.Options{URL: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +54,7 @@ func newInternalServer(
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(policy.Close)
 	profileService, err := profiles.New(db)
 	if err != nil {
 		t.Fatal(err)
@@ -67,25 +71,29 @@ func newInternalServer(
 	if err != nil {
 		t.Fatal(err)
 	}
-	return server
+	return server, dsn
 }
 
 func TestEdgeRetryAfterComputedFromReset(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		offset time.Duration
-		want   string
+		name      string
+		remaining string
+		want      string
 	}{
-		{name: "rounds up", offset: 30*time.Second + 200*time.Millisecond, want: "30"},
-		{name: "minimum one", offset: 59*time.Second + 500*time.Millisecond, want: "1"},
+		{name: "rounds up", remaining: "30.2 seconds", want: "31"},
+		{name: "minimum one", remaining: "0.5 seconds", want: "1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := newInternalServer(t, map[string]string{
+			server, dsn := newInternalServer(t, map[string]string{
 				"rate_limit_assets_per_ip":  "1",
 				"rate_limit_window_seconds": "60",
 			}, nil, nil)
-			now := time.Now().UTC().Truncate(time.Second)
-			server.now = func() time.Time { return now }
+			ctx := context.Background()
+			conn, err := pgx.Connect(ctx, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close(ctx) }()
 			asset := "/speech/client/v1/speech-client.js"
 			first := httptest.NewRequest(http.MethodGet, asset, nil)
 			first.RemoteAddr = "198.51.100.30:1234"
@@ -94,7 +102,14 @@ func TestEdgeRetryAfterComputedFromReset(t *testing.T) {
 			if firstRecorder.Code != http.StatusOK {
 				t.Fatalf("first status = %d: %s", firstRecorder.Code, firstRecorder.Body)
 			}
-			now = now.Add(test.offset)
+			if _, err := conn.Exec(ctx,
+				`UPDATE rate_limit_buckets
+				 SET window_start = clock_timestamp(),
+				     window_end = clock_timestamp() + $1::interval
+				 WHERE scope = 'assets' AND key = '198.51.100.30'`,
+				test.remaining); err != nil {
+				t.Fatal(err)
+			}
 			second := httptest.NewRequest(http.MethodGet, asset, nil)
 			second.RemoteAddr = "198.51.100.30:1234"
 			secondRecorder := httptest.NewRecorder()
@@ -114,12 +129,16 @@ func TestEdgeRetryAfterComputedFromReset(t *testing.T) {
 
 func TestSynthesisRateLimitedRetryAfterComputed(t *testing.T) {
 	harness := authcaptest.New(t)
-	server := newInternalServer(t, map[string]string{
+	server, dsn := newInternalServer(t, map[string]string{
 		"tts_requests_per_minute_per_subject": "1",
 		"rate_limit_max_entries":              "100",
 	}, internalTestSynth{}, harness.Verifier)
-	now := time.Now().UTC()
-	server.now = func() time.Time { return now }
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
 	token := harness.Sign(authcontract.PurposeTTS, map[string]any{
 		"max_chars": 100, "max_requests": 10,
 	}, nil)
@@ -135,13 +154,19 @@ func TestSynthesisRateLimitedRetryAfterComputed(t *testing.T) {
 	if first := send(); first.Code != http.StatusOK {
 		t.Fatalf("first status = %d: %s", first.Code, first.Body)
 	}
-	now = now.Add(45*time.Second + 200*time.Millisecond)
+	if _, err := conn.Exec(ctx,
+		`UPDATE rate_limit_buckets
+		 SET window_start = clock_timestamp(),
+		     window_end = clock_timestamp() + interval '15.2 seconds'
+		 WHERE scope = 'tts_subject'`); err != nil {
+		t.Fatal(err)
+	}
 	second := send()
 	if second.Code != http.StatusTooManyRequests {
 		t.Fatalf("second status = %d: %s", second.Code, second.Body)
 	}
-	if got := second.Header().Get("Retry-After"); got != "15" {
-		t.Fatalf("Retry-After = %q, want 15", got)
+	if got := second.Header().Get("Retry-After"); got != "16" {
+		t.Fatalf("Retry-After = %q, want 16", got)
 	}
 	if got := second.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
