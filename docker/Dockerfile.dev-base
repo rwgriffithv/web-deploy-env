@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     bzip2 \
     pkg-config \
+    postgresql-client \
     libvips-dev \
     libheif-plugin-aomenc \
     libopus-dev \
