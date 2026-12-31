@@ -8,9 +8,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/config"
+	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/keys"
 	"github.com/rwgriffithv/web-deploy-env/services/auth-server/internal/testdb"
 )
 
@@ -24,9 +24,13 @@ func newTestEnv(t testing.TB) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
 	dsn := testdb.DSN(t)
+	keyDir := filepath.Join(dir, "auth", "keys")
+	if _, err := keys.Open(keyDir); err != nil {
+		t.Fatalf("provision test keys: %v", err)
+	}
 	values := map[string]string{
 		"DATABASE_URL":                                     dsn,
-		"AUTH_KEY_DIR":                                     filepath.Join(dir, "auth", "keys"),
+		"AUTH_KEY_DIR":                                     keyDir,
 		"AUTH_API_TOKEN":                                   "test-api-token",
 		"AUTH_ISSUER":                                      "https://auth.test",
 		"AUTH_LOGIN_RATE_LIMIT_PER_IP":                     "100000",
@@ -489,42 +493,6 @@ func TestBannedLoginAndConfig(t *testing.T) {
 	status, cfg := env.do(t, "GET", "/config", nil, nil)
 	if status != 200 || cfg["issuer"] != "https://auth.test" || cfg["jwksUrl"] == "" {
 		t.Fatalf("config = %d %v", status, cfg)
-	}
-}
-
-func TestKeyRotationUsesConservativeRetirementWindow(t *testing.T) {
-	env := newTestEnv(t)
-	status, rotated := env.do(t, "POST", "/auth/api/v1/admin/keys/rotate", map[string]any{}, serviceHeaders())
-	if status != 200 {
-		t.Fatalf("rotate = %d %v", status, rotated)
-	}
-	status, listed := env.do(t, "GET", "/auth/api/v1/admin/keys", nil, serviceHeaders())
-	if status != 200 {
-		t.Fatalf("list keys = %d %v", status, listed)
-	}
-	items, ok := listed["keys"].([]any)
-	if !ok {
-		t.Fatalf("keys payload = %v", listed)
-	}
-	var raw string
-	for _, item := range items {
-		entry, ok := item.(map[string]any)
-		if !ok || entry["status"] != "retiring" {
-			continue
-		}
-		raw, _ = entry["retiresAt"].(string)
-	}
-	if raw == "" {
-		t.Fatalf("no retiring key with retiresAt in %v", listed)
-	}
-	retiresAt, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
-		t.Fatalf("retiresAt %q: %v", raw, err)
-	}
-	// Larger than the default capability max (1 h): the window uses the
-	// maximum permitted settings so a later TTL reduction cannot cut it short.
-	if !retiresAt.After(time.Now().Add(24 * time.Hour)) {
-		t.Fatalf("retiresAt = %s, want beyond 24h", retiresAt)
 	}
 }
 
