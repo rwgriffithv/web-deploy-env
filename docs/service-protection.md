@@ -6,7 +6,7 @@ verification references, container resource-cap policy, per-service matrix, and
 operator verification checklist.
 
 Cross-service HTTP status/header semantics are owned by
-[Resource Protection Standards](../../agent-dev-env/rules/resource-protection-standards.md).
+[Resource Protection Standards](../../agent-dev-env/rules/resource-protection.md).
 Each service doc owns its published route classes, error codes, special cases,
 and links to the code and template owners of its concrete setting keys,
 defaults, and ranges. Those value tables live in the owning service's settings

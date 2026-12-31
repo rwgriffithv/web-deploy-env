@@ -15,7 +15,7 @@
 #
 # Values are single-line. Callers pass machine-generated values (hex secrets,
 # slugs) or values already valid for `.env` syntax. Values needing spaces, `#`,
-# or `$` are quoted by the caller per env-standards.md.
+# or `$` are quoted by the caller per env.md.
 #
 # Example files own their values: required active assignments ship empty, and
 # `init_env_file_from_example` copies the example bytes verbatim.

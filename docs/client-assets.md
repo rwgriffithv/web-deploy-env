@@ -2,7 +2,7 @@
 
 Which services in this toolkit ship browser JavaScript, and the test to apply
 before adding more. The general ownership, security, and serving rules are
-owned by `agent-dev-env/rules/go-standards.md` §6; this document records the
+owned by `agent-dev-env/rules/go.md` §6; this document records the
 per-service decision and does not restate those rules.
 
 ## Decision
@@ -37,6 +37,6 @@ wire protocol, with no maintained library to use instead?**
 - If it is server-to-server, publish a Go client (auth consumers use
   `go-authkit`).
 
-A service that does ship one follows `go-standards.md` §6: the owning service
+A service that does ship one follows `go.md` §6: the owning service
 embeds it, serves it same-origin from a versioned public route, and consumers
 load that route rather than vendoring a copy.

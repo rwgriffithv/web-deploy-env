@@ -41,7 +41,7 @@ structs, their contract tests, and the web client guards together.
    intended status. That fallback body is the one deliberate exception to
    "every response is a named struct": it is a hand-written literal because the
    encoder itself has failed, and it still matches `errorResponse`.
-5. **This record.** The durable description lives here; `go-standards.md`
+5. **This record.** The durable description lives here; `go.md`
    points at it.
 6. **`metrics.CounterSnapshot` owns its JSON tags.** The media `metrics`
    package defines the closed counter set, so `httpapi` imports it rather than
@@ -360,7 +360,7 @@ corresponding parent app-server client and SPA guard together.
 Protection refusals use the same `errorResponse` (`{"error":"..."}`) envelope as
 other API errors. Cross-service HTTP status, `Retry-After`, no-store, and
 quota-header absence semantics are owned by
-[Resource Protection Standards](../../agent-dev-env/rules/resource-protection-standards.md);
+[Resource Protection Standards](../../agent-dev-env/rules/resource-protection.md);
 deployment layering and the shared limiter are owned by
 [Service Protection](service-protection.md); each service doc owns its published
 route classes, stable codes, and special cases.

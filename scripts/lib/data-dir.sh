@@ -24,7 +24,7 @@
 #   5. Everything else (for example an absolute mounted volume) is allowed.
 #
 # Do not grow this into a system-directory blocklist. That is both incomplete
-# and unnecessary at this privilege level; see scripting-standards.md.
+# and unnecessary at this privilege level; see scripting.md.
 
 validate_data_dir() {
     local dir="$1" project="$2" label="${3:-data directory}" resolved home

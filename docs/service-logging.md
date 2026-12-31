@@ -2,7 +2,7 @@
 
 The Go backend services (`auth-server`, `media-server`, `speech-server`, and
 `message-server`) and the opt-in `remote-dev` app and seed follow the shared
-[Logging Standards](../../agent-dev-env/rules/logging-standards.md). This
+[Logging Standards](../../agent-dev-env/rules/logging.md). This
 document records deployment-specific wiring and concrete event names for those
 toolkit and remote-dev services; the shared rule owns output, `LOG_LEVEL`,
 event selection, field, and privacy requirements. Parent-owned app servers

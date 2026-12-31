@@ -160,7 +160,7 @@ to `.env` by `deploy.sh`; run them from the project root.
 - Backups are same-shape disaster recovery for the current Compose service set. A service initializes its current schema with `IF NOT EXISTS`; if a breaking schema revision makes existing data unsupported, delete/recreate the affected data directory as described in its service doc ([Message Server](message-server.md#storage-and-schema), [Media Server](media-server.md#schema), [Auth Server](auth-server.md#destructive-reset)) instead of restoring a backup of a different shape. `MESSAGE_CONTENT_KEY` (app-only managed-content key) and `MESSAGE_CURSOR_KEY` are environment secrets not stored in backups, and E2EE private keys/backups are browser- and app-held; a restored app/message pair needs the matching `MESSAGE_CONTENT_KEY` to decode managed envelopes, while E2EE data requires the user's recovery-backed identity and wraps.
 - `HOST_MEDIA_DATA_DIR/tmp` (in-progress uploads) is intentionally excluded.
 - Store `./backups/` off-host (encrypted) for disaster recovery.
-- Backups and restore are same-shape disaster recovery only; never restore an outdated backup or use restore as a migration or rollback path (see `agent-dev-env/rules/migration-standards.md`).
+- Backups and restore are same-shape disaster recovery only; never restore an outdated backup or use restore as a migration or rollback path (see `agent-dev-env/rules/migration.md`).
 - Test restore periodically; a backup that has never been restored is untrusted.
 - If you add a new data-owning service to the Compose model, extend the shared
   service/data-directory mapping in `scripts/lib/services.sh` and the

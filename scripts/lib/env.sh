@@ -16,7 +16,7 @@
 #                        an empty one.
 #
 # Values already present in the shell (exported or not) win; .env only fills
-# variables that are unset. This matches the precedence in env-standards.md §6
+# variables that are unset. This matches the precedence in env.md §6
 # and Docker Compose's interpolation behavior.
 
 # Parse one line into ENV_KEY/ENV_VALUE. Returns 1 for blank lines, comments,

@@ -2,8 +2,8 @@
 
 - **Date:** 2026-12-11
 - **Status:** Implemented
-- **Rules:** `agent-dev-env/rules/scripting-standards.md` (§8, §12–§17),
-  `agent-dev-env/rules/env-standards.md` (§1, §4, §7).
+- **Rules:** `agent-dev-env/rules/scripting.md` (§8, §12–§17),
+  `agent-dev-env/rules/env.md` (§1, §4, §7).
 
 ## Context
 

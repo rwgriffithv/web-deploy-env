@@ -60,7 +60,7 @@ DRY_RUN="${BACKUP_DRY_RUN:-false}"
 ########################################
 
 # Operational-tool exception to the shared logger: prefixed lines stay stable
-# for cron and operator logs (scripting-standards.md §8.1).
+# for cron and operator logs (scripting.md §8.1).
 log()   { printf "[backup] %s\n" "$*"; }
 warn()  { printf "[backup] WARNING: %s\n" "$*" >&2; }
 fail()  { printf "[backup] ERROR: %s\n" "$*" >&2; exit 1; }
