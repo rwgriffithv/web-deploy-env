@@ -11,6 +11,7 @@ set -euo pipefail
 # Resolve the real script directory so the committed helper is found when this
 # script is invoked through the root symlink created by bootstrap.sh.
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 # Committed helpers; CI runs plain shellcheck without -x.
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
@@ -42,6 +43,12 @@ source "${SCRIPT_DIR}/lib/host-guard.sh"
 # shellcheck source=lib/services.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/services.sh"
+# shellcheck source=lib/backup-config.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/backup-config.sh"
+# shellcheck source=lib/host-timer.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/host-timer.sh"
 
 # Anchor relative paths (.env, data/, backups/) to the parent project root even
 # when this script is invoked through a symlink or from another directory.
@@ -59,8 +66,14 @@ load_env .env
 SKIP_BUILD=false
 PULL=false
 NO_CACHE=false
+RESET_SCHEMAS=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --reset-schemas)
+            [[ $# -ge 2 ]] || fail "--reset-schemas requires an explicit comma-separated target list (auth,media,message,speech,app)."
+            RESET_SCHEMAS="$2"
+            shift
+            ;;
         --skip-build)
             SKIP_BUILD=true
             ;;
@@ -78,6 +91,11 @@ Options:
   --skip-build   Skip image build and restart using existing images
   --pull         Pull newer base images before build
   --no-cache     Build images without cache
+  --reset-schemas <auth,media,message,speech,app>
+                 Breaking-schema reset: with services stopped and explicit
+                 confirmation, drop/recreate ONLY the named logical databases
+                 via the single docker/initdb owner. Media/keys/backups and
+                 other DBs are preserved. Distinct from restore.
   -h, --help     Show this help
 EOF
             exit 0
@@ -153,9 +171,9 @@ while IFS= read -r service; do
     data_services+=("$service")
 done <<<"$(present_data_services "$compose_services_output")"
 
-# Data directories are bootstrap.sh's job (validated paths + ownership); apply
-# the same small, user-scoped validator to every present data-owning service
-# and fail fast instead of mounting an unvalidated or missing path.
+# Host data directories are bootstrap.sh's job (validated paths + ownership);
+# apply the same small, user-scoped validator to every present data-owning
+# service and fail fast instead of mounting an unvalidated or missing path.
 for service in "${data_services[@]}"; do
     data_dir_var="$(data_service_env_var "$service")"
     data_dir_value="${!data_dir_var:-$(data_service_default_dir "$service")}"
@@ -167,6 +185,74 @@ for service in "${data_services[@]}"; do
     fi
     printf -v "$data_dir_var" '%s' "$data_dir_resolved"
 done
+
+# Validate deployment backup settings (single owner: lib/backup-config.sh).
+if ! backup_config_init; then
+    fail "Invalid backup configuration in .env."
+fi
+
+########################################
+# Guarded breaking-schema reset (--reset-schemas)
+########################################
+
+if [[ -n "$RESET_SCHEMAS" ]]; then
+    declare -A DB_FOR_SERVICE=(
+        [auth]=auth [media]=media [message]=message [speech]=speech [app]=app
+    )
+    IFS=',' read -r -a reset_targets <<<"$RESET_SCHEMAS"
+    (( ${#reset_targets[@]} > 0 )) || fail "--reset-schemas requires at least one target."
+    reset_dbs=()
+    for target in "${reset_targets[@]}"; do
+        [[ -n "$target" ]] || fail "--reset-schemas contains an empty target."
+        [[ -n "${DB_FOR_SERVICE[$target]:-}" ]] ||
+            fail "Unknown --reset-schemas target '${target}' (allowed: auth,media,message,speech,app)."
+        reset_dbs+=("${DB_FOR_SERVICE[$target]}")
+    done
+
+    running="$(docker ps --filter "label=com.web-deploy-env.deployment=${DEPLOYMENT_NAME}" --format '{{.Names}}')"
+    if [[ -n "$running" ]]; then
+        fail "Cannot reset schemas while deployment '${DEPLOYMENT_NAME}' has running containers: ${running//$'
+'/, }. Stop it first with ./down.sh."
+    fi
+
+    info "Breaking-schema reset targets: ${reset_targets[*]} (logical DBs: ${reset_dbs[*]})."
+    info "This drops/recreates ONLY those logical databases via docker/initdb; media, keys, backups, and other DBs are preserved."
+    if [[ -z "${RESET_SCHEMAS_CONFIRM:-}" ]]; then
+        printf 'Type exactly "reset %s" to confirm: ' "${reset_targets[*]}"
+        read -r confirmation || fail "No confirmation received; --reset-schemas aborted."
+        [[ "$confirmation" == "reset ${reset_targets[*]}" ]] ||
+            fail "Confirmation did not match; --reset-schemas aborted."
+    else
+        [[ "$RESET_SCHEMAS_CONFIRM" == "reset ${reset_targets[*]}" ]] ||
+            fail "RESET_SCHEMAS_CONFIRM did not match; --reset-schemas aborted."
+    fi
+
+    # Bring up only PostgreSQL and wait for its healthcheck.
+    "${compose_cmd[@]}" up -d --wait --wait-timeout 180 postgres ||
+        fail "PostgreSQL did not become healthy; schema reset aborted without dropping databases."
+
+    for db in "${reset_dbs[@]}"; do
+        info "Dropping and recreating logical database '${db}'..."
+        "${compose_cmd[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d postgres \
+            -c "DROP DATABASE IF EXISTS \"${db}\" WITH (FORCE);" ||
+            fail "Failed to drop database '${db}'."
+    done
+    # Re-run the single initdb owner to recreate the missing logical DBs/roles.
+    "${compose_cmd[@]}" exec -T postgres bash /docker-entrypoint-initdb.d/01-provision.sh ||
+        fail "initdb owner failed to recreate reset databases."
+
+    mkdir -p "${PROJECT_DIR}/.state"
+    reset_record="${PROJECT_DIR}/.state/reset-schemas-$(date -u +%Y%m%dT%H%M%SZ).log"
+    {
+        printf 'deployment=%s\n' "$DEPLOYMENT_NAME"
+        printf 'targets=%s\n' "${reset_targets[*]}"
+        printf 'databases=%s\n' "${reset_dbs[*]}"
+        printf 'recorded_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } >"$reset_record"
+    chmod 600 "$reset_record"
+    success "Schema reset complete; record: ${reset_record}"
+    exit 0
+fi
 
 if [[ "$SKIP_BUILD" == true ]]; then
     info "Skipping build (--skip-build). Using existing images."
@@ -182,6 +268,22 @@ fi
 ########################################
 # Deploy
 ########################################
+
+# PostgreSQL is the hard dependency for every service. Bring it up and wait
+# for its healthcheck before any backend or key operation runs.
+if service_in_list postgres "$compose_services_output"; then
+    info "Starting PostgreSQL and waiting for it to become healthy..."
+    "${compose_cmd[@]}" up -d --wait --wait-timeout 300 postgres ||
+        fail "PostgreSQL did not become healthy."
+fi
+
+# Auth signing keys are provisioned before any auth replica starts. Serving
+# replicas mount the key directory read-only and refuse an empty/partial dir.
+if service_in_list auth "$compose_services_output"; then
+    info "Ensuring initial auth signing keys are provisioned..."
+    "${SUBMODULE_DIR}/scripts/auth-keys-provision.sh" ||
+        fail "Initial auth key provisioning failed; auth was not started."
+fi
 
 # The template provides an optional one-shot seed service. When it is present,
 # start and health-wait only the backend services present in the current
@@ -232,6 +334,13 @@ fi
 echo -e "\n----------------------------------------"
 info "Deployment: ${DEPLOYMENT_NAME} (${DOMAIN})"
 if [[ "$HEALTHY" == true ]]; then
+    # Render/install/verify the host backup timer (or remove it when off).
+    if [[ -w "$(host_timer_unit_dir)" || -n "${WEB_DEPLOY_SYSTEMD_DIR:-}" || -n "${SYSTEMCTL_BIN:-}" ]]; then
+        install_host_backup_timer "web-deploy-backup-${DEPLOYMENT_NAME}" "${SUBMODULE_DIR}/scripts/backup.sh" ||
+            fail "Could not render/install the host backup timer."
+    else
+        warn "Host backup timer not installed here (requires root or WEB_DEPLOY_SYSTEMD_DIR); run deploy.sh on the host with systemd access."
+    fi
     success "Deployment complete."
 else
     warn "Deployment finished but some services are not healthy/running."

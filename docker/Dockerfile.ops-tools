@@ -1,0 +1,23 @@
+# Local one-shot backup/restore file-plane helper image.
+# Contains only tar/rsync/sha256/age; it deliberately has no Kubernetes client,
+# database client, or credentials.
+FROM debian:13-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        age \
+        ca-certificates \
+        coreutils \
+        rsync \
+        tar \
+        util-linux \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 helper \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin helper \
+    && mkdir -p /work /backup \
+    && chown 1000:1000 /work /backup
+
+USER 1000:1000
+WORKDIR /work
+ENTRYPOINT ["/bin/sh"]

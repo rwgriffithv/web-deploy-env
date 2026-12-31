@@ -1,0 +1,16 @@
+# Speech service routes: recognition/synthesis and public client assets.
+# The management API and internal health endpoint are not public. Streaming
+# must not be buffered.
+	handle /speech/api* {
+		respond "not found" 404
+	}
+	handle /speech/healthz {
+		respond "not found" 404
+	}
+	handle /speech/* {
+		reverse_proxy speech:{$SPEECH_PORT:8083} {
+			flush_interval -1
+			header_up -X-Client-IP
+			header_up -X-Forwarded-For
+		}
+	}

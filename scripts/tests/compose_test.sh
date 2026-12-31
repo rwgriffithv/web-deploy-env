@@ -43,7 +43,7 @@ actual_services="$(
         }
     ' "$compose" | sort
 )"
-expected_services="$(printf '%s\n' app auth caddy media message seed speech tunnel | sort)"
+expected_services="$(printf '%s\n' app auth auth-keys caddy media message postgres seed speech tunnel | sort)"
 [[ "$actual_services" == "$expected_services" ]] ||
     fail_test "unexpected Compose services: expected '${expected_services//$'\n'/ }', got '${actual_services//$'\n'/ }'"
 
@@ -84,6 +84,7 @@ assert_service_caps message MESSAGE 512m 1.0
 assert_service_caps speech SPEECH 2g 2.0
 assert_service_caps caddy CADDY 256m 0.5
 assert_service_caps tunnel TUNNEL 256m 0.5
+assert_service_caps postgres POSTGRES 1g 1.0
 
 seed_block="$(service_block seed)"
 if grep -Eq '^[[:space:]]+(mem_limit|cpus):' <<<"$seed_block"; then
@@ -99,7 +100,7 @@ capped_services="$(
         fi
     done <<<"$actual_services" | sort
 )"
-expected_capped="$(printf '%s\n' app auth caddy media message speech tunnel | sort)"
+expected_capped="$(printf '%s\n' app auth caddy media message postgres speech tunnel | sort)"
 [[ "$capped_services" == "$expected_capped" ]] ||
     fail_test "resource caps must be set for exactly the long-running services; got '${capped_services//$'\n'/ }'"
 
@@ -120,6 +121,7 @@ MESSAGE 512m 1.0
 SPEECH 2g 2.0
 CADDY 256m 0.5
 TUNNEL 256m 0.5
+POSTGRES 1g 1.0
 CAPS
 for example in "$ROOT"/deploy/compose/.env.*.example; do
     [[ -f "$example" ]] || continue
@@ -137,13 +139,13 @@ message_block="$(awk '/^  message:$/{flag=1} flag && /^  [a-zA-Z0-9_-]+:$/ && !/
 [[ -n "$message_block" ]] || fail_test "message service block not found"
 for pattern in \
     'SERVICE_DIR=services/message-server' \
-    'HOST_MESSAGE_DATA_DIR:-\./data/message}:/app/data/message' \
+    'DATABASE_URL=\$\{MESSAGE_DATABASE_URL:-\}' \
     '\.env\.message' \
     'MESSAGE_PORT=\$\{MESSAGE_PORT:-8084\}' \
     'MESSAGE_API_TOKEN=\$\{MESSAGE_API_TOKEN:-\}' \
     'AUTH_SERVICE_URL=http://auth:\$\{AUTH_PORT:-8082\}' \
     'PUBLIC_ORIGIN=https://\$\{DOMAIN\}' \
-    'stop_grace_period: 60s' \
+    'stop_grace_period: 75s' \
     'condition: service_healthy' \
     '/app/server.*healthcheck' \
     '^      - backend$' \
@@ -181,13 +183,22 @@ fi
 # Caddy keeps /message/* behind an explicit 404 boundary.
 caddy="${ROOT}/deploy/compose/Caddyfile"
 message_route="$(awk '/handle \/message\/\*/{flag=1} flag{print} flag && /^\t}$/{exit}' "$caddy")"
+if [[ -z "$message_route" ]]; then
+    message_route="$(cat "${ROOT}/deploy/compose/caddy/services/message.caddy")"
+fi
 grep -Eq -- 'respond "not found" 404' <<<"$message_route" ||
     fail_test "Caddy must return 404 for /message/*"
+for snippet in media auth speech message; do
+    [[ -f "${ROOT}/deploy/compose/caddy/services/${snippet}.caddy" ]] ||
+        fail_test "missing route snippet ${snippet}.caddy"
+    grep -Fq "import /etc/caddy/services/${snippet}.caddy" "$caddy" ||
+        fail_test "Caddyfile must import ${snippet}.caddy"
+done
 
 # Shared env template documents the message port, data dir, token, env file,
 # and the Compose-derived shared public origin.
 env_example="${ROOT}/deploy/compose/.env.example"
-for pattern in '# MESSAGE_PORT=8084' '# HOST_MESSAGE_DATA_DIR=\./data/message' '# MESSAGE_API_TOKEN=' '\.env\.message' 'PUBLIC_ORIGIN'; do
+for pattern in '# MESSAGE_PORT=8084' '# MESSAGE_API_TOKEN=' '\.env\.message' 'PUBLIC_ORIGIN' 'POSTGRES_PASSWORD=' 'BACKUP_PERIOD=24h' 'BACKUP_RETENTION_DAYS=7' 'BACKUP_MAX_BYTES=107374182400'; do
     assert_grep "$pattern" "$env_example" "deploy/compose/.env.example"
 done
 for example in .env.app.example .env.message.example .env.speech.example; do
@@ -263,7 +274,7 @@ fi
 
 # Lifecycle scripts provision and preserve message data and secrets.
 bootstrap="${ROOT}/scripts/bootstrap.sh"
-for pattern in 'HOST_MESSAGE_DATA_DIR' '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN' 'ensure_env_secret.*MESSAGE_ENV_FILE.*MESSAGE_CURSOR_KEY'; do
+for pattern in 'HOST_POSTGRES_DATA_DIR' 'HOST_MEDIA_DATA_DIR' 'HOST_AUTH_KEY_DIR' '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN' 'ensure_env_secret.*MESSAGE_ENV_FILE.*MESSAGE_CURSOR_KEY' 'AUTH_KEY_ARCHIVE_RECIPIENT'; do
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done
 deploy="${ROOT}/scripts/deploy.sh"
@@ -289,13 +300,35 @@ guarded="$(
 # the shared service-set helpers; behavior with full/subset service sets is
 # covered by scripts/tests/lifecycle_test.sh.
 for script in backup.sh restore.sh; do
-    for pattern in 'lib/services\.sh' 'compose_services ' 'present_data_services '; do
+    for pattern in 'lib/services\.sh' 'compose_services ' 'service_in_list '; do
         assert_grep "$pattern" "${ROOT}/scripts/${script}" "scripts/${script}"
     done
 done
 services_lib="${ROOT}/scripts/lib/services.sh"
-for service in app media auth speech message; do
+for service in media auth; do
     assert_grep "${service}\)" "$services_lib" "scripts/lib/services.sh (${service})"
+done
+for pattern in 'HOST_POSTGRES_DATA_DIR' 'HOST_MEDIA_DATA_DIR' 'HOST_AUTH_KEY_DIR'; do
+    assert_grep "$pattern" "$env_example" "deploy/compose/.env.example (${pattern})"
+done
+if grep -Eq 'HOST_(APP|MESSAGE|SPEECH|AUTH)_DATA_DIR|_DB_PATH=' "$compose" "$env_example" "$bootstrap"; then
+    fail_test "stale SQLite/data-dir keys must not remain in Compose/bootstrap/env templates"
+fi
+# PostgreSQL and auth-keys are first-class Compose services.
+postgres_block="$(service_block postgres)"
+for pattern in 'image: postgres:17\.6-trixie' 'HOST_POSTGRES_DATA_DIR' 'docker/initdb' '/var/lib/postgresql/data' '^      - backend$' 'pg_isready' 'AUTH_DB_PASSWORD=' 'APP_DB_PASSWORD='; do
+    grep -Eq -- "$pattern" <<<"$postgres_block" || fail_test "postgres service block missing '${pattern}'"
+done
+auth_keys_block="$(service_block auth-keys)"
+for pattern in 'profiles: \["auth-keys"\]' 'HOST_AUTH_KEY_DIR' ':/app/data/auth/keys$' 'AUTH_KEY_DIR=/app/data/auth/keys' 'AUTH_DATABASE_URL' 'condition: service_healthy'; do
+    grep -Eq -- "$pattern" <<<"$auth_keys_block" || fail_test "auth-keys service block missing '${pattern}'"
+done
+auth_block="$(service_block auth)"
+grep -Eq -- ':\/app\/data\/auth\/keys:ro' <<<"$auth_block" || fail_test "auth serving replicas must mount keys read-only"
+for service in app auth media message speech; do
+    block="$(service_block "$service")"
+    grep -Fq -- 'DATABASE_MAX_OPEN_CONNS' <<<"$block" || fail_test "${service} must receive DATABASE_MAX_OPEN_CONNS"
+    grep -Fq -- 'DATABASE_LOCK_MAX_CONNS' <<<"$block" || fail_test "${service} must receive DATABASE_LOCK_MAX_CONNS"
 done
 
 # --- Stack-neutral app-service contract ------------------------------------

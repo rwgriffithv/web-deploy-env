@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 #
-# Regression tests for the lifecycle service-set contract:
-# - deploy.sh starts/health-waits only backend services present in Compose and
-#   runs the optional seed service only when present;
-# - deploy.sh requires data directories only for present data-owning services;
-# - backup.sh/restore.sh cover exactly the data paths of present data-owning
-#   services and reject missing service dirs or mismatched archive shapes.
+# Lifecycle service-set tests for the single-server Compose deployment:
+# - deploy requires only present data directories (media root + auth keys),
+#   starts PostgreSQL before provisioning/seeding, and starts present backends;
+# - backup is online/no-outage, runs pg_dump for present DB services, copies
+#   durable media data/ excluding tmp/, and captures an encrypted key archive;
+# - restore verifies manifest/checksums/release pairing, restores PostgreSQL,
+#   durable media, and keys, then starts the deployment through deploy.sh.
 #
-# No Docker daemon is needed; a stubbed docker binary provides Compose service
-# lists, healthy service rows, and a stop check.
-#
+# Docker, systemctl, and age are stubbed; no daemon or network is required.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+FIXED_DIGEST="sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -40,6 +40,25 @@ assert_not_contains() {
     fi
 }
 
+write_keys() {
+    local dir="$1"
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    cat >"${dir}/keys.json" <<'JSON'
+{
+  "version": 1,
+  "activeKid": "kid-active",
+  "keys": [
+    {"kid":"kid-active","status":"active","createdAt":1,"activatedAt":1}
+  ],
+  "lastOperationId": "test-op",
+  "lastOperationKind": "provision"
+}
+JSON
+    printf 'PRIVATE KEY TEST\n' >"${dir}/kid-active.pem"
+    chmod 600 "${dir}"/*.json "${dir}"/*.pem
+}
+
 setup_project() {
     local dir="$1"
     mkdir -p "$dir/web-deploy-env" "$dir/bin"
@@ -49,69 +68,153 @@ services: {}
 YAML
     cat >"$dir/.env" <<'ENV'
 DOMAIN=example.test
+AUTH_KEY_ARCHIVE_RECIPIENT=age1testrecipient
 ENV
     cat >"$dir/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"${LIFECYCLE_TEST_STUB_LOG:?}"
-if [[ "${1:-}" == "info" || "${1:-}" == "ps" ]]; then
+digest="${LIFECYCLE_IMAGE_DIGEST:-sha256:1111111111111111111111111111111111111111111111111111111111111111}"
+if [[ "${1:-}" == "info" ]]; then
+    exit 0
+fi
+if [[ "${1:-}" == "inspect" ]]; then
+    printf '%s\n' "$digest"
+    exit 0
+fi
+if [[ "${1:-}" == "image" && "${2:-}" == "inspect" ]]; then
+    printf '%s\n' "$digest"
+    exit 0
+fi
+if [[ "${1:-}" == "build" ]]; then
+    exit 0
+fi
+if [[ "${1:-}" == "ps" ]]; then
+    if [[ -n "${LIFECYCLE_DOCKER_RUNNING:-}" ]]; then
+        printf '%s\n' "$LIFECYCLE_DOCKER_RUNNING"
+    fi
     exit 0
 fi
 if [[ "${1:-}" != "compose" ]]; then
     printf 'unexpected docker call: %s\n' "$*" >&2
     exit 2
 fi
-case " $* " in
-    *" config --services "*)
-        while IFS= read -r service; do
-            [[ -n "$service" ]] || continue
-            printf '%s\n' "$service"
-        done <<<"${LIFECYCLE_TEST_SERVICES:-}"
-        exit 0
-        ;;
-    *" ps --all --format "*)
-        while IFS= read -r service; do
-            [[ -n "$service" && "$service" != "seed" ]] || continue
-            printf '%s|running|healthy\n' "$service"
-        done <<<"${LIFECYCLE_TEST_SERVICES:-}"
-        exit 0
-        ;;
-esac
+if [[ " $* " == *" version "* ]]; then
+    exit 0
+fi
+if [[ " $* " == *" config --services "* ]]; then
+    while IFS= read -r service; do
+        [[ -n "$service" ]] || continue
+        printf '%s\n' "$service"
+    done <<<"${LIFECYCLE_TEST_SERVICES:-}"
+    exit 0
+fi
+if [[ " $* " == *" config --images "* ]]; then
+    printf 'local/example-app:latest\nlocal/example-caddy:latest\n'
+    exit 0
+fi
+if [[ " $* " == *" ps -q "* ]]; then
+    printf 'cid\n'
+    exit 0
+fi
+if [[ " $* " == *" ps --all --format "* ]]; then
+    while IFS= read -r service; do
+        [[ -n "$service" && "$service" != "seed" && "$service" != "auth-keys" ]] || continue
+        printf '%s|running|healthy\n' "$service"
+    done <<<"${LIFECYCLE_TEST_SERVICES:-}"
+    exit 0
+fi
+if [[ " $* " == *" exec -T media /app/server backup-hold "* ]]; then
+    printf '{"action":"hold"}\n'
+    exit 0
+fi
+if [[ " $* " == *" pg_dump "* ]]; then
+    db=""
+    prev=""
+    for arg in "$@"; do
+        if [[ "$prev" == "-d" ]]; then db="$arg"; fi
+        prev="$arg"
+    done
+    printf 'PGDUMP-%s\n' "${db:-unknown}"
+    exit 0
+fi
+if [[ " $* " == *" pg_restore "* ]]; then
+    cat >/dev/null
+    exit 0
+fi
+if [[ " $* " == *" psql "* ]]; then
+    args="$*"
+    if [[ "$args" == *"to_char(clock_timestamp()"* ]]; then
+        printf '2026-12-31T00:00:00Z\n'
+    fi
+    exit 0
+fi
 exit 0
 STUB
     chmod +x "$dir/bin/docker"
+    cat >"$dir/bin/age" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+input=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        -r|-i) shift 2 ;;
+        -d) shift ;;
+        *) input="$1"; shift ;;
+    esac
+done
+if [[ -n "$out" ]]; then
+    cat >"$out"
+elif [[ -n "$input" && -f "$input" ]]; then
+    cat "$input"
+else
+    cat
+fi
+STUB
+    chmod +x "$dir/bin/age"
 }
 
 run_in_project() {
     local dir="$1" services="$2"
     shift 2
     : >"$dir/docker.log"
-    env PATH="$dir/bin:$PATH" \
+    env -u WEB_DEPLOY_SYSTEMD_DIR -u SYSTEMCTL_BIN -u REMOTE_CONTAINERS -u CODESPACES \
+        PATH="$dir/bin:$PATH" \
+        HOME="$dir/home" \
         LIFECYCLE_TEST_SERVICES="$services" \
         LIFECYCLE_TEST_STUB_LOG="$dir/docker.log" \
         "$@"
 }
 
-# deploy: full shape starts all four backends, runs seed, then starts the stack.
+# deploy: full shape starts PostgreSQL, skips existing key provisioning, runs
+# seed against present backends, then starts the full stack.
 full="$tmp_dir/deploy-full"
 setup_project "$full"
-mkdir -p "$full"/data/{app,media,auth,speech,message}
-full_services=$'app\nauth\nmedia\nspeech\nmessage\nseed\ncaddy\ntunnel'
+mkdir -p "$full/data/media/data" "$full/data/media/tmp/tus" "$full/data/postgres" "$full/data/auth-keys"
+write_keys "$full/data/auth-keys"
+full_services=$'postgres\napp\nauth\nmedia\nspeech\nmessage\nseed\ncaddy\ntunnel'
 run_in_project "$full" "$full_services" \
     bash "$full/web-deploy-env/scripts/deploy.sh" --skip-build >"$full/out" 2>&1 \
     || fail_test "full deploy failed: $(cat "$full/out")"
+assert_file_contains "$full/docker.log" "up -d --wait --wait-timeout 300 postgres" "full deploy"
+assert_file_contains "$full/out" "Initial auth signing keys are already provisioned" "full deploy"
 assert_file_contains "$full/docker.log" "up -d --wait --wait-timeout 300 auth media speech message" "full deploy"
 assert_file_contains "$full/docker.log" "--profile seed run --rm seed" "full deploy"
 assert_log_line_end "$full/docker.log" "up -d" "full deploy"
+assert_not_contains "$full/docker.log" "stop auth" "full deploy"
 
 # deploy: subset shape starts only present backends and requires only their dirs.
 subset="$tmp_dir/deploy-subset"
 setup_project "$subset"
-mkdir -p "$subset/data/app" "$subset/data/auth"
-subset_services=$'app\nauth\nseed\ncaddy\ntunnel'
+mkdir -p "$subset/data/auth-keys"
+write_keys "$subset/data/auth-keys"
+subset_services=$'postgres\napp\nauth\nseed\ncaddy\ntunnel'
 run_in_project "$subset" "$subset_services" \
     bash "$subset/web-deploy-env/scripts/deploy.sh" --skip-build >"$subset/out" 2>&1 \
     || fail_test "subset deploy failed: $(cat "$subset/out")"
+assert_file_contains "$subset/docker.log" "up -d --wait --wait-timeout 300 postgres" "subset deploy"
 assert_log_line_end "$subset/docker.log" "up -d --wait --wait-timeout 300 auth" "subset deploy"
 assert_file_contains "$subset/docker.log" "--profile seed run --rm seed" "subset deploy"
 assert_not_contains "$subset/docker.log" "media" "subset deploy"
@@ -121,8 +224,9 @@ assert_not_contains "$subset/docker.log" "message" "subset deploy"
 # deploy: no seed service skips the seed stage entirely.
 no_seed="$tmp_dir/deploy-no-seed"
 setup_project "$no_seed"
-mkdir -p "$no_seed/data/app" "$no_seed/data/auth"
-no_seed_services=$'app\nauth\ncaddy\ntunnel'
+mkdir -p "$no_seed/data/auth-keys"
+write_keys "$no_seed/data/auth-keys"
+no_seed_services=$'postgres\napp\nauth\ncaddy\ntunnel'
 run_in_project "$no_seed" "$no_seed_services" \
     bash "$no_seed/web-deploy-env/scripts/deploy.sh" --skip-build >"$no_seed/out" 2>&1 \
     || fail_test "no-seed deploy failed: $(cat "$no_seed/out")"
@@ -132,110 +236,137 @@ assert_log_line_end "$no_seed/docker.log" "up -d" "no-seed deploy"
 # deploy: a present service with a missing data dir fails before startup.
 missing="$tmp_dir/deploy-missing"
 setup_project "$missing"
-mkdir -p "$missing/data/app" "$missing/data/auth"
-missing_services=$'app\nauth\nspeech\nseed\ncaddy\ntunnel'
+mkdir -p "$missing/data/auth-keys"
+write_keys "$missing/data/auth-keys"
+missing_services=$'postgres\napp\nauth\nmedia\nspeech\nseed\ncaddy\ntunnel'
 if run_in_project "$missing" "$missing_services" \
     bash "$missing/web-deploy-env/scripts/deploy.sh" --skip-build >"$missing/out" 2>&1; then
     fail_test "deploy should fail when a present service's data dir is missing"
 fi
-assert_file_contains "$missing/out" "service 'speech'" "missing data dir"
+assert_file_contains "$missing/out" "service 'media'" "missing data dir"
+assert_not_contains "$missing/docker.log" "up -d" "missing data dir"
 
-# backup/restore: subset archive contains exactly the present service paths.
-source_proj="$tmp_dir/backup-subset"
-setup_project "$source_proj"
-mkdir -p "$source_proj/data/app/sqlite" "$source_proj/data/auth/db" "$source_proj/data/auth/keys"
-printf 'app note\n' >"$source_proj/data/app/note.txt"
-printf 'key material\n' >"$source_proj/data/auth/keys/signing.key"
-source_services=$'app\nauth\ncaddy\ntunnel'
-run_in_project "$source_proj" "$source_services" \
-    bash "$source_proj/web-deploy-env/scripts/backup.sh" >"$source_proj/out" 2>&1 \
-    || fail_test "subset backup failed: $(cat "$source_proj/out")"
-
-expected_deployment="$(
-    cd "$source_proj" && bash -c 'source web-deploy-env/scripts/lib/deployment-name.sh; deployment_name "$(basename "$PWD")" example.test'
-)"
-assert_file_contains "$source_proj/docker.log" "-p ${expected_deployment}" "backup compose identity"
-
+# backup: online/no-outage capture of PostgreSQL dumps, durable media data/
+# (excluding tmp/), and age-encrypted key archive with manifest/content.
+backup_proj="$tmp_dir/backup-full"
+setup_project "$backup_proj"
+mkdir -p "$backup_proj/data/media/data/originals" "$backup_proj/data/media/tmp/tus" "$backup_proj/data/auth-keys" "$backup_proj/data/postgres"
+printf 'durable media\n' >"$backup_proj/data/media/data/originals/original.txt"
+printf 'scratch only\n' >"$backup_proj/data/media/tmp/tus/upload.part"
+write_keys "$backup_proj/data/auth-keys"
+backup_services=$'postgres\napp\nauth\nmedia\nspeech\nmessage\ncaddy\ntunnel'
+restore_services=$'postgres\napp\nauth\nmedia\nspeech\nmessage\nseed\ncaddy\ntunnel'
+run_in_project "$backup_proj" "$backup_services" \
+    bash "$backup_proj/web-deploy-env/scripts/backup.sh" >"$backup_proj/out" 2>&1 \
+    || fail_test "full backup failed: $(cat "$backup_proj/out")"
+assert_not_contains "$backup_proj/docker.log" " stop " "online backup must not stop services"
+assert_file_contains "$backup_proj/docker.log" "backup-hold acquire" "backup media hold"
+assert_file_contains "$backup_proj/docker.log" "backup-hold release" "backup media hold"
 shopt -s nullglob
-archives=("$source_proj"/backups/db_backup_*.tar.gz)
+manifests=("$backup_proj"/backups/manifests/full_*.json)
 shopt -u nullglob
-(( ${#archives[@]} == 1 )) || fail_test "expected one backup archive, found ${#archives[@]}"
-archive="${archives[0]}"
-entries="$source_proj/entries.txt"
-tar -tzf "$archive" >"$entries"
-assert_file_contains "$entries" "data/app/note.txt" "subset backup"
-assert_file_contains "$entries" "data/auth/keys/signing.key" "subset backup"
-for absent in data/media data/speech data/message; do
-    if grep -Fq -- "$absent" "$entries"; then
-        fail_test "subset backup unexpectedly included ${absent}"
-    fi
-done
+(( ${#manifests[@]} == 1 )) || fail_test "expected one backup manifest, found ${#manifests[@]}"
+manifest="${manifests[0]}"
+backup_id="$(basename "$manifest" .json)"
+assert_file_contains "$manifest" '"backupId":"'"$backup_id"'"' "manifest"
+assert_file_contains "$manifest" '"database":"auth"' "manifest"
+assert_file_contains "$manifest" '"database":"app"' "manifest"
+assert_file_contains "$manifest" '"keyArchiveEntry":"'"$backup_id"'-keys.json"' "manifest"
+assert_file_contains "$manifest" "$FIXED_DIGEST" "manifest image digest"
+[[ -f "$backup_proj/backups/artifacts/$backup_id/db/auth.dump" ]] || fail_test "missing auth dump"
+[[ -f "$backup_proj/backups/catalog/entries/full-$backup_id.json" ]] || fail_test "missing full catalog entry"
+[[ -f "$backup_proj/backups/catalog/entries/$backup_id-keys.json" ]] || fail_test "missing key catalog entry"
+key_archive="$backup_proj/backups/artifacts/keys/key_archive_${backup_id}-keys.tar.gz.age"
+[[ -f "$key_archive" ]] || fail_test "missing key archive"
+key_entries="$(tar -tzf "$backup_proj/backups/artifacts/$backup_id/media/data.tar.gz")"
+grep -Fq 'data/originals/original.txt' <<<"$key_entries" || fail_test "backup missing durable media"
+if grep -Fq 'tmp/' <<<"$key_entries"; then fail_test "backup must exclude media tmp/"; fi
+key_listing="$(tar -tzf "$key_archive")"
+grep -Fq './keys.json' <<<"$key_listing" || fail_test "key archive missing keys.json"
+grep -Fq './kid-active.pem' <<<"$key_listing" || fail_test "key archive missing pem file"
 
-# backup: a present service with a missing data dir fails loudly.
+# backup: crash rerun discards incomplete prior artifacts and starts cleanly.
+crash_proj="$tmp_dir/backup-crash"
+setup_project "$crash_proj"
+mkdir -p "$crash_proj/data/media/data" "$crash_proj/data/auth-keys" "$crash_proj/backups/artifacts/full_OLD/keys" "$crash_proj/backups/catalog/entries"
+write_keys "$crash_proj/data/auth-keys"
+printf '{"backupId":"full_OLD","windowId":"full_OLD","state":"in-progress"}\n' >"$crash_proj/backups/.in-progress.json"
+printf 'partial\n' >"$crash_proj/backups/artifacts/full_OLD/partial"
+printf 'entry\n' >"$crash_proj/backups/catalog/entries/full-full_OLD.json"
+printf 'entry\n' >"$crash_proj/backups/catalog/entries/full_OLD-keys.json"
+run_in_project "$crash_proj" "$backup_services" \
+    bash "$crash_proj/web-deploy-env/scripts/backup.sh" >"$crash_proj/out" 2>&1 \
+    || fail_test "rerun backup failed: $(cat "$crash_proj/out")"
+[[ ! -e "$crash_proj/backups/artifacts/full_OLD" ]] || fail_test "incomplete prior artifacts not discarded"
+[[ ! -e "$crash_proj/backups/catalog/entries/full-full_OLD.json" ]] || fail_test "incomplete prior catalog not discarded"
+assert_file_contains "$crash_proj/out" "Discarding incomplete prior backup full_OLD" "crash rerun"
+
+# restore: restores DBs, durable media data, and keys, then starts services.
+restore_proj="$tmp_dir/restore-full"
+setup_project "$restore_proj"
+mkdir -p "$restore_proj/data/media/data/originals" "$restore_proj/data/media/tmp/tus" "$restore_proj/data/auth-keys" "$restore_proj/data/postgres" "$restore_proj/identity"
+printf 'old media\n' >"$restore_proj/data/media/data/originals/old.txt"
+printf 'old key\n' >"$restore_proj/data/auth-keys/kid-active.pem"
+cp -a "$backup_proj/backups" "$restore_proj/backups"
+printf 'AGE-SECRET-KEY-TEST\n' >"$restore_proj/identity/identity.txt"
+printf '\nAGE_IDENTITY_FILE=%s\n' "$restore_proj/identity/identity.txt" >>"$restore_proj/.env"
+run_in_project "$restore_proj" "$restore_services" \
+    bash "$restore_proj/web-deploy-env/scripts/restore.sh" "$backup_id" --yes >"$restore_proj/out" 2>&1 \
+    || fail_test "full restore failed: $(cat "$restore_proj/out")"
+[[ "$(cat "$restore_proj/data/media/data/originals/original.txt")" == "durable media" ]] ||
+    fail_test "restore did not restore durable media"
+[[ ! -e "$restore_proj/data/media/data/originals/old.txt" ]] ||
+    fail_test "restore must replace prior durable media"
+[[ "$(cat "$restore_proj/data/auth-keys/kid-active.pem")" == "PRIVATE KEY TEST" ]] ||
+    fail_test "restore did not restore auth key file"
+[[ ! -e "$restore_proj/.state/restore-target.json" ]] || fail_test "restore marker not cleared"
+assert_file_contains "$restore_proj/docker.log" "pg_restore" "restore db"
+assert_file_contains "$restore_proj/out" "Verified release pairing" "restore release pairing"
+assert_file_contains "$restore_proj/out" "Restore complete" "restore complete"
+assert_file_contains "$restore_proj/docker.log" "up -d --wait --wait-timeout 300 auth" "restore auth start before deploy"
+assert_file_contains "$restore_proj/docker.log" "--profile seed run --rm seed" "restore deployment seed"
+
+# restore: tampered artifact checksum fails before touching targets.
+tamper_proj="$tmp_dir/restore-tamper"
+setup_project "$tamper_proj"
+mkdir -p "$tamper_proj/data/media/data" "$tamper_proj/data/auth-keys" "$tamper_proj/identity"
+printf 'existing\n' >"$tamper_proj/data/media/data/keep.txt"
+cp -a "$backup_proj/backups" "$tamper_proj/backups"
+printf 'corrupt' >>"$tamper_proj/backups/artifacts/$backup_id/media/data.tar.gz"
+printf '\nAGE_IDENTITY_FILE=%s\n' "$tamper_proj/identity/identity.txt" >>"$tamper_proj/.env"
+if run_in_project "$tamper_proj" "$restore_services" \
+    bash "$tamper_proj/web-deploy-env/scripts/restore.sh" "$backup_id" --yes >"$tamper_proj/out" 2>&1; then
+    fail_test "restore should fail on artifact checksum mismatch"
+fi
+assert_file_contains "$tamper_proj/out" "Artifact size mismatch" "tamper rejection"
+[[ -f "$tamper_proj/data/media/data/keep.txt" ]] || fail_test "failed restore must not touch targets"
+
+# restore: release pairing mismatch fails before touching targets.
+pair_proj="$tmp_dir/restore-pair"
+setup_project "$pair_proj"
+mkdir -p "$pair_proj/data/media/data" "$pair_proj/data/auth-keys" "$pair_proj/identity"
+cp -a "$backup_proj/backups" "$pair_proj/backups"
+printf '\nAGE_IDENTITY_FILE=%s\n' "$pair_proj/identity/identity.txt" >>"$pair_proj/.env"
+if env -u WEB_DEPLOY_SYSTEMD_DIR -u SYSTEMCTL_BIN \
+    PATH="$pair_proj/bin:$PATH" HOME="$pair_proj/home" \
+    LIFECYCLE_TEST_SERVICES="$restore_services" \
+    LIFECYCLE_TEST_STUB_LOG="$pair_proj/docker.log" \
+    LIFECYCLE_IMAGE_DIGEST="sha256:2222222222222222222222222222222222222222222222222222222222222222" \
+    bash "$pair_proj/web-deploy-env/scripts/restore.sh" "$backup_id" --yes >"$pair_proj/out" 2>&1; then
+    fail_test "restore should fail on release pairing mismatch"
+fi
+assert_file_contains "$pair_proj/out" "Release pairing mismatch" "pair rejection"
+assert_not_contains "$pair_proj/docker.log" "pg_restore" "pair mismatch must fail before target restore"
+
+# backup: missing media durable data directory fails loudly.
 missing_backup="$tmp_dir/backup-missing"
 setup_project "$missing_backup"
-mkdir -p "$missing_backup/data/app"
-if run_in_project "$missing_backup" $'app\nspeech\ncaddy' \
+mkdir -p "$missing_backup/data/media" "$missing_backup/data/auth-keys"
+write_keys "$missing_backup/data/auth-keys"
+if run_in_project "$missing_backup" $'postgres\napp\nauth\nmedia\ncaddy' \
     bash "$missing_backup/web-deploy-env/scripts/backup.sh" >"$missing_backup/out" 2>&1; then
-    fail_test "backup should fail when a present service's data dir is missing"
+    fail_test "backup should fail when durable media data/ is missing"
 fi
-assert_file_contains "$missing_backup/out" "service 'speech'" "missing backup dir"
-
-# restore: a same-shape subset archive restores exactly app and auth.
-restore_proj="$tmp_dir/restore-subset"
-setup_project "$restore_proj"
-mkdir -p "$restore_proj/backups" "$restore_proj/data/speech"
-printf 'unused speech marker\n' >"$restore_proj/data/speech/marker.txt"
-cp "$archive" "$archive.sha256" "$restore_proj/backups/"
-restore_archive="$restore_proj/backups/$(basename "$archive")"
-run_in_project "$restore_proj" "$source_services" \
-    bash "$restore_proj/web-deploy-env/scripts/restore.sh" "$restore_archive" --yes >"$restore_proj/out" 2>&1 \
-    || fail_test "subset restore failed: $(cat "$restore_proj/out")"
-[[ "$(cat "$restore_proj/data/app/note.txt")" == "app note" ]] \
-    || fail_test "restore did not restore app data"
-[[ "$(cat "$restore_proj/data/auth/keys/signing.key")" == "key material" ]] \
-    || fail_test "restore did not restore auth data"
-[[ -f "$restore_proj/data/speech/marker.txt" ]] \
-    || fail_test "restore must not touch absent-service data dirs"
-
-# restore: archive missing a path required by the current service set fails.
-mismatch_missing="$tmp_dir/restore-missing"
-setup_project "$mismatch_missing"
-mkdir -p "$mismatch_missing/backups"
-cp "$archive" "$archive.sha256" "$mismatch_missing/backups/"
-mismatch_archive="$mismatch_missing/backups/$(basename "$archive")"
-if run_in_project "$mismatch_missing" $'app\nauth\nspeech\ncaddy' \
-    bash "$mismatch_missing/web-deploy-env/scripts/restore.sh" "$mismatch_archive" --yes >"$mismatch_missing/out" 2>&1; then
-    fail_test "restore should fail when the archive lacks a present service path"
-fi
-assert_file_contains "$mismatch_missing/out" "missing 'data/speech'" "restore path mismatch"
-[[ ! -e "$mismatch_missing/data/app/note.txt" ]] \
-    || fail_test "failed restore must not write target data"
-
-# restore: archive with an extra service path not in the current model fails.
-extra_proj="$tmp_dir/backup-extra"
-setup_project "$extra_proj"
-mkdir -p "$extra_proj"/data/{app,auth,speech}
-printf 'app note\n' >"$extra_proj/data/app/note.txt"
-printf 'speech db\n' >"$extra_proj/data/speech/config.txt"
-run_in_project "$extra_proj" $'app\nauth\nspeech' \
-    bash "$extra_proj/web-deploy-env/scripts/backup.sh" >"$extra_proj/out" 2>&1 \
-    || fail_test "extra path backup failed: $(cat "$extra_proj/out")"
-shopt -s nullglob
-extra_archives=("$extra_proj"/backups/db_backup_*.tar.gz)
-shopt -u nullglob
-extra_archive="${extra_archives[0]}"
-extra_restore="$tmp_dir/restore-extra"
-setup_project "$extra_restore"
-mkdir -p "$extra_restore/backups"
-cp "$extra_archive" "$extra_archive.sha256" "$extra_restore/backups/"
-extra_restore_archive="$extra_restore/backups/$(basename "$extra_archive")"
-if run_in_project "$extra_restore" $'app\nauth\ncaddy' \
-    bash "$extra_restore/web-deploy-env/scripts/restore.sh" "$extra_restore_archive" --yes >"$extra_restore/out" 2>&1; then
-    fail_test "restore should fail when the archive has an unexpected service path"
-fi
-assert_file_contains "$extra_restore/out" "data/speech" "restore unexpected path"
-[[ ! -e "$extra_restore/data/app/note.txt" ]] \
-    || fail_test "failed unexpected-shape restore must not write target data"
+assert_file_contains "$missing_backup/out" "Media durable data directory missing" "missing media data"
 
 printf 'lifecycle service-set tests passed\n'

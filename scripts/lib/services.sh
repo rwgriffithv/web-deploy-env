@@ -10,18 +10,18 @@
 #   service_in_list <service> <service-list>
 #       Succeed when <service> appears as an exact line in <service-list>.
 #   present_data_services <service-list>
-#       Print the current data-owning services in canonical order.
+#       Print the current host-data-owning services in canonical order.
 #   data_service_env_var <service>
-#       Print the HOST_*_DATA_DIR variable name for a data-owning service.
+#       Print the HOST_* variable name for a data-owning service.
 #   data_service_default_dir <service>
-#       Print the default ./data/<service> path.
+#       Print the default host path for a data-owning service.
 
 compose_services() {
     [[ $# -gt 0 ]] || {
         printf 'compose_services: compose command required\n' >&2
         return 2
     }
-    "$@" --profile seed config --services
+    "$@" --profile seed --profile auth-keys config --services
 }
 
 service_in_list() {
@@ -32,7 +32,9 @@ service_in_list() {
 
 present_data_services() {
     local list="${1:-}" service
-    for service in app media auth speech message; do
+    # Durable host state is only the media root (data/ + tmp/) and the
+    # provisioned auth key directory. Databases live in PostgreSQL.
+    for service in media auth; do
         if service_in_list "$service" "$list"; then
             printf '%s\n' "$service"
         fi
@@ -42,11 +44,8 @@ present_data_services() {
 
 data_service_env_var() {
     case "${1:-}" in
-        app) printf 'HOST_APP_DATA_DIR' ;;
         media) printf 'HOST_MEDIA_DATA_DIR' ;;
-        auth) printf 'HOST_AUTH_DATA_DIR' ;;
-        speech) printf 'HOST_SPEECH_DATA_DIR' ;;
-        message) printf 'HOST_MESSAGE_DATA_DIR' ;;
+        auth) printf 'HOST_AUTH_KEY_DIR' ;;
         *)
             printf 'services: unknown data service %q\n' "${1:-}" >&2
             return 1
@@ -56,7 +55,8 @@ data_service_env_var() {
 
 data_service_default_dir() {
     case "${1:-}" in
-        app|media|auth|speech|message) printf './data/%s' "$1" ;;
+        media) printf './data/media' ;;
+        auth) printf './data/auth-keys' ;;
         *)
             printf 'services: unknown data service %q\n' "${1:-}" >&2
             return 1

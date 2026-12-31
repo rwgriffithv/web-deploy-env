@@ -2,110 +2,94 @@
 #
 # scripts/backup.sh
 #
-# Creates a backup of the deployed web-app data for the services in the
-# current Compose model.
-# For SQLite, uses `sqlite3 .backup` when available to avoid inconsistent copies.
-# Writes a SHA-256 checksum.
+# Online, no-outage Compose backup. Never stops or quiesces application
+# services. Sequence: acquire media destructive-cleanup hold -> record DB
+# recovery point T -> online pg_dump for each present logical database ->
+# online durable media data/ copy (tmp/ excluded) -> age-encrypted auth key
+# archive/catalog entry -> checksums -> manifest/catalog written last ->
+# release media hold -> apply configurable retention.
 #
 set -euo pipefail
-
-# Backups contain credentials material (auth DB, private media). Keep the
-# archive and its checksum private even on a shared host.
 umask 077
 
-# Resolve the real script directory so the committed helper is found when this
-# script is invoked through the root symlink created by bootstrap.sh.
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# Committed helper; CI runs plain shellcheck without -x.
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/project-root.sh"
 # shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/env.sh"
-# shellcheck source=lib/data-dir.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/data-dir.sh"
 # shellcheck source=lib/deployment-name.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/deployment-name.sh"
 # shellcheck source=lib/services.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/services.sh"
+# shellcheck source=lib/backup-config.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/backup-config.sh"
+# shellcheck source=lib/key-ops.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/key-ops.sh"
+# shellcheck source=lib/data-dir.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/data-dir.sh"
 
-# Anchor relative paths (.env, data/, backups/) to the parent project root even
-# when this script is invoked through a symlink or from another directory.
 PROJECT_DIR="$(project_root "${BASH_SOURCE[0]}")"
 pushd "$PROJECT_DIR" >/dev/null
 trap 'popd >/dev/null 2>&1 || true' EXIT
 
-# Load .env without overriding values already set in the shell.
 load_env .env
 
-########################################
-# Configuration (overridable via env)
-########################################
-
 BACKUP_DIR="${BACKUP_DIR:-./backups}"
-HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data/app}"
 HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
-HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
-HOST_SPEECH_DATA_DIR="${HOST_SPEECH_DATA_DIR:-./data/speech}"
-HOST_MESSAGE_DATA_DIR="${HOST_MESSAGE_DATA_DIR:-./data/message}"
-ROTATION_KEEP="${BACKUP_ROTATION_KEEP:-7}"
+HOST_AUTH_KEY_DIR="${HOST_AUTH_KEY_DIR:-./data/auth-keys}"
 DRY_RUN="${BACKUP_DRY_RUN:-false}"
 
-########################################
-# Logging
-########################################
-
-# Operational-tool exception to the shared logger: prefixed lines stay stable
-# for cron and operator logs (scripting.md §8.1).
-log()   { printf "[backup] %s\n" "$*"; }
-warn()  { printf "[backup] WARNING: %s\n" "$*" >&2; }
-fail()  { printf "[backup] ERROR: %s\n" "$*" >&2; exit 1; }
+log()  { printf '[backup] %s\n' "$*"; }
+warn() { printf '[backup] WARNING: %s\n' "$*" >&2; }
+fail() { printf '[backup] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    cat <<EOF
+    cat <<'USAGE'
 Usage: backup.sh
 
-Creates a backup of the configured data directories. Takes no arguments.
-Requires Docker and the Compose v2 plugin to read the current Compose service
-set. Configure it with BACKUP_* environment variables (see
-docs/backup-restore.md).
-EOF
+Online no-outage backup of the current Compose deployment. Configure with
+BACKUP_DIR, BACKUP_PERIOD (Nh/Nd or off), BACKUP_RETENTION_DAYS, and
+BACKUP_MAX_BYTES in .env (see docs/backup-restore.md). Runs under a host
+flock; scheduled runs use BACKUP_SCHEDULED=true and skip when another run
+already holds the lock.
+USAGE
 }
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            fail "This script takes no arguments; configure it with BACKUP_* environment variables."
-            ;;
-    esac
-done
+case "${1:-}" in
+    "") ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "This script takes no arguments; configure it with BACKUP_* environment variables." ;;
+esac
 
-########################################
-# Pre-flight checks
-########################################
+if ! backup_config_init; then
+    fail "Invalid backup configuration."
+fi
+if [[ "$BACKUP_PERIOD" == "off" ]]; then
+    log "BACKUP_PERIOD=off; backups are disabled."
+    exit 0
+fi
 
 if [[ -z "${DEPLOYMENT_NAME:-}" ]]; then
     backup_domain="$(env_value .env DOMAIN || true)"
-    [[ -n "$backup_domain" ]] || fail "DEPLOYMENT_NAME is not set and DOMAIN is missing; cannot identify the deployment. Set DOMAIN in .env (or run ./deploy.sh once)."
-    DEPLOYMENT_NAME="$(deployment_name "$(basename "$PROJECT_DIR")" "$backup_domain")" \
-        || fail "Unable to derive DEPLOYMENT_NAME (sha256sum is required)."
-    log "DEPLOYMENT_NAME is not set; derived '${DEPLOYMENT_NAME}' from the project directory and DOMAIN."
+    [[ -n "$backup_domain" ]] || fail "DEPLOYMENT_NAME is not set and DOMAIN is missing."
+    DEPLOYMENT_NAME="$(deployment_name "$(basename "$PROJECT_DIR")" "$backup_domain")" ||
+        fail "Unable to derive DEPLOYMENT_NAME."
 fi
 export DEPLOYMENT_NAME
 
 COMPOSE_FILE="${PROJECT_DIR}/docker-compose.yml"
 ENV_FILE="${PROJECT_DIR}/.env"
-[[ -f "$COMPOSE_FILE" ]] || fail "Missing ${COMPOSE_FILE}. Run ./web-deploy-env/scripts/bootstrap.sh first."
-command -v docker >/dev/null 2>&1 || fail "Docker CLI is not available; it is required to read the Compose service set."
-docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 plugin not found. Install the 'docker compose' plugin."
+[[ -f "$COMPOSE_FILE" ]] || fail "Missing ${COMPOSE_FILE}. Run bootstrap.sh first."
+command -v docker >/dev/null 2>&1 || fail "Docker CLI is not available."
+docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 plugin not found."
+command -v flock >/dev/null 2>&1 || fail "flock is required for backup serialization."
 
 compose_cmd=(
     docker compose
@@ -117,194 +101,359 @@ if [[ -f "$ENV_FILE" ]]; then
     compose_cmd+=(--env-file "$ENV_FILE")
 fi
 
-compose_services_output="$(compose_services "${compose_cmd[@]}")" \
-    || fail "Unable to read the Compose services from ${COMPOSE_FILE}."
-
-data_services=()
-while IFS= read -r service; do
-    [[ -n "$service" ]] || continue
-    data_services+=("$service")
-done <<<"$(present_data_services "$compose_services_output")"
-(( ${#data_services[@]} > 0 )) \
-    || fail "The Compose model defines no data-owning services (app, media, auth, speech, message)."
-
-# Validate and require the data directory for every present data-owning
-# service. Missing directories for absent services are ignored.
-for service in "${data_services[@]}"; do
-    data_dir_var="$(data_service_env_var "$service")"
-    data_dir_value="${!data_dir_var:-$(data_service_default_dir "$service")}"
-    if ! data_dir_resolved="$(validate_data_dir "$data_dir_value" "$PROJECT_DIR" "$data_dir_var")"; then
-        fail "Refusing to use ${data_dir_var} as a data directory."
+# Host flock serializes scheduled and manual runs. Scheduled runs skip with a
+# logged result; manual invocations report a clear already-running error.
+STATE_DIR="${PROJECT_DIR}/.state"
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+exec 9>"${STATE_DIR}/backup.lock"
+if ! flock -n 9; then
+    if [[ "${BACKUP_SCHEDULED:-false}" == "true" ]]; then
+        log "Another backup is already running; scheduled trigger skipped."
+        exit 0
     fi
-    if [[ ! -d "$data_dir_resolved" ]]; then
-        fail "Data directory for service '${service}' (${data_dir_var}) does not exist: ${data_dir_resolved}. Nothing to back up for that service."
+    fail "Another backup is already running (hold ${STATE_DIR}/backup.lock)."
+fi
+
+compose_services_output="$(compose_services "${compose_cmd[@]}")" ||
+    fail "Unable to read the Compose services from ${COMPOSE_FILE}."
+service_in_list postgres "$compose_services_output" ||
+    fail "Compose model does not include the PostgreSQL service."
+
+present_db_services=()
+for service in auth media message speech app; do
+    if service_in_list "$service" "$compose_services_output"; then
+        present_db_services+=("$service")
     fi
-    printf -v "$data_dir_var" '%s' "$data_dir_resolved"
 done
+(( ${#present_db_services[@]} > 0 )) || fail "No database-owning services present in Compose model."
 
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S_%N")
-BACKUP_FILE="${BACKUP_DIR}/db_backup_${TIMESTAMP}.tar.gz"
-STAGING_DIR=""
+if ! media_data_resolved="$(validate_data_dir "$HOST_MEDIA_DATA_DIR" "$PROJECT_DIR" HOST_MEDIA_DATA_DIR)"; then
+    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
+fi
+HOST_MEDIA_DATA_DIR="$media_data_resolved"
+if service_in_list media "$compose_services_output"; then
+    [[ -d "${HOST_MEDIA_DATA_DIR}/data" ]] ||
+        fail "Media durable data directory missing: ${HOST_MEDIA_DATA_DIR}/data"
+fi
+if ! auth_key_resolved="$(validate_data_dir "$HOST_AUTH_KEY_DIR" "$PROJECT_DIR" HOST_AUTH_KEY_DIR)"; then
+    fail "Refusing to use HOST_AUTH_KEY_DIR as a key directory."
+fi
+HOST_AUTH_KEY_DIR="$auth_key_resolved"
+[[ -d "$HOST_AUTH_KEY_DIR" ]] || fail "Auth key directory missing: ${HOST_AUTH_KEY_DIR}"
 
-cleanup() {
-    popd >/dev/null 2>&1 || true
-    if [[ -n "$STAGING_DIR" && -d "$STAGING_DIR" ]]; then
-        rm -rf "$STAGING_DIR"
+mkdir -p "$BACKUP_DIR" "${BACKUP_DIR}/manifests" "${BACKUP_DIR}/artifacts" \
+    "${BACKUP_DIR}/catalog/entries"
+chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+
+BACKUP_ID="full_$(date -u +%Y%m%dT%H%M%SZ)_$$"
+WINDOW_ID="$BACKUP_ID"
+ARTIFACT_DIR="${BACKUP_DIR}/artifacts/${BACKUP_ID}"
+IN_PROGRESS_FILE="${BACKUP_DIR}/.in-progress.json"
+
+# Crash-safe rerun: an incomplete backup with no manifest is discarded; its
+# media hold lease expires (or is released by the script) and a new backup starts.
+if [[ -f "$IN_PROGRESS_FILE" ]]; then
+    prior_id="$(sed -nE 's/.*"backupId"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$IN_PROGRESS_FILE" | head -n1)"
+    if [[ -n "$prior_id" && ! -f "${BACKUP_DIR}/manifests/${prior_id}.json" ]]; then
+        log "Discarding incomplete prior backup ${prior_id} (no manifest)."
+        rm -rf "${BACKUP_DIR}/artifacts/${prior_id}"
+        rm -f "${BACKUP_DIR}/catalog/entries/full-${prior_id}.json"
+        rm -f "${BACKUP_DIR}/catalog/entries/${prior_id}-keys.json"
+        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${prior_id}-keys.tar.gz.age"
     fi
-}
-trap cleanup EXIT
-
-########################################
-# Dry-run mode
-########################################
+    rm -f "$IN_PROGRESS_FILE"
+fi
 
 if [[ "$DRY_RUN" == "true" ]]; then
-    log "[DRY-RUN] Would create: $BACKUP_FILE"
-    for service in "${data_services[@]}"; do
-        data_dir_var="$(data_service_env_var "$service")"
-        log "[DRY-RUN] ${service} data dir (${data_dir_var}): ${!data_dir_var}"
-    done
-    log "[DRY-RUN] Would rotate backups older than $ROTATION_KEEP days"
+    log "[DRY-RUN] Would create online backup ${BACKUP_ID} in ${BACKUP_DIR}"
+    log "[DRY-RUN] Databases: ${present_db_services[*]}"
+    log "[DRY-RUN] Media durable data: ${HOST_MEDIA_DATA_DIR}/data (tmp excluded)"
+    log "[DRY-RUN] Retention: ${BACKUP_RETENTION_DAYS} days, max ${BACKUP_MAX_BYTES} bytes, period ${BACKUP_PERIOD}"
     exit 0
 fi
 
-mkdir -p "$BACKUP_DIR"
+mkdir -p "$ARTIFACT_DIR"
+chmod 700 "$ARTIFACT_DIR"
+printf '{"backupId":"%s","windowId":"%s","state":"in-progress","startedAt":"%s"}\n' \
+    "$BACKUP_ID" "$WINDOW_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$IN_PROGRESS_FILE"
+chmod 600 "$IN_PROGRESS_FILE"
 
-########################################
-# Stage backup contents
-########################################
+MEDIA_HOLD_ID=""
+MEDIA_HOLD_RENEW_PID=""
+declare -A ARTIFACT_SHA=()
+declare -A ARTIFACT_SIZE=()
 
-STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/app-backup.XXXXXX")"
-for service in "${data_services[@]}"; do
-    mkdir -p "$STAGING_DIR/data/$service"
-done
-if service_in_list app "$compose_services_output"; then
-    mkdir -p "$STAGING_DIR/data/app/sqlite"
-fi
+record_artifact() {
+    local rel="$1" sha size
+    sha="$(sha256sum "${ARTIFACT_DIR}/${rel}" | cut -d' ' -f1)"
+    size="$(stat -c '%s' "${ARTIFACT_DIR}/${rel}")"
+    ARTIFACT_SHA["$rel"]="$sha"
+    ARTIFACT_SIZE["$rel"]="$size"
+}
 
-backup_sqlite_db() {
-    local db_file="$1" dest_dir="$2" db_name dest_sql
-    db_name="$(basename "$db_file")"
-    if [[ ! "$db_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
-        fail "Unsupported SQLite filename '${db_name}' (allowed: letters, digits, dot, underscore, hyphen)."
-    fi
-    mkdir -p "$dest_dir"
-    if command -v sqlite3 >/dev/null 2>&1; then
-        log "Creating consistent SQLite backup of ${db_name} via sqlite3 .backup..."
-        # .backup takes a SQL string literal; escape single quotes even though
-        # the filename check above already excludes them.
-        dest_sql="${dest_dir}/${db_name}"
-        dest_sql="${dest_sql//\'/\'\'}"
-        sqlite3 "$db_file" ".backup '${dest_sql}'"
-    else
-        warn "sqlite3 not found; falling back to file copy of ${db_name} (may be inconsistent if DB is being written)."
-        cp -a "$db_file" "$dest_dir/$db_name"
-        [[ -f "${db_file}-wal" ]] && cp -a "${db_file}-wal" "$dest_dir/${db_name}-wal"
-        [[ -f "${db_file}-shm" ]] && cp -a "${db_file}-shm" "$dest_dir/${db_name}-shm"
+stop_media_hold_renewal() {
+    if [[ -n "$MEDIA_HOLD_RENEW_PID" ]]; then
+        kill "$MEDIA_HOLD_RENEW_PID" 2>/dev/null || true
+        wait "$MEDIA_HOLD_RENEW_PID" 2>/dev/null || true
+        MEDIA_HOLD_RENEW_PID=""
     fi
 }
 
-# App-owned SQLite databases and other files.
-if service_in_list app "$compose_services_output"; then
-    shopt -s nullglob
-    app_dbs=("$HOST_APP_DATA_DIR"/sqlite/*.db)
-    shopt -u nullglob
-    if (( ${#app_dbs[@]} > 0 )); then
-        for db_file in "${app_dbs[@]}"; do
-            backup_sqlite_db "$db_file" "$STAGING_DIR/data/app/sqlite"
+media_hold_cmd() {
+    local action="$1"
+    "${compose_cmd[@]}" exec -T media /app/server backup-hold "$action" \
+        --hold-id "$MEDIA_HOLD_ID" --owner "backup:${DEPLOYMENT_NAME}" --ttl 600
+}
+
+cleanup_backup() {
+    stop_media_hold_renewal
+    rm -f "${STATE_DIR}/backup-renew-failed.$$" 2>/dev/null || true
+    if [[ -n "$MEDIA_HOLD_ID" ]]; then
+        media_hold_cmd release >/dev/null 2>&1 || warn "Could not release media hold ${MEDIA_HOLD_ID}; it will expire after its lease."
+        MEDIA_HOLD_ID=""
+    fi
+}
+trap cleanup_backup EXIT
+trap 'warn "Backup interrupted; incomplete set will be discarded on rerun."; exit 1' INT TERM
+
+media_hold_start() {
+    if ! service_in_list media "$compose_services_output"; then
+        return 0
+    fi
+    MEDIA_HOLD_ID="backup-${BACKUP_ID}"
+    log "Acquiring media destructive-cleanup hold ${MEDIA_HOLD_ID}..."
+    media_hold_cmd acquire >/dev/null ||
+        fail "Failed to acquire media backup hold; backup aborted without touching data."
+    # Renew every 60s while copying; failure aborts the backup and discards set.
+    (
+        renewal_failed_file="${STATE_DIR}/backup-renew-failed.$$"
+        rm -f "$renewal_failed_file"
+        while sleep 60; do
+            if ! media_hold_cmd renew >/dev/null 2>&1; then
+                : >"$renewal_failed_file"
+                kill -TERM "$PPID" 2>/dev/null || true
+                exit 1
+            fi
         done
-    else
-        warn "No SQLite DBs found in '$HOST_APP_DATA_DIR/sqlite'."
-    fi
+    ) &
+    MEDIA_HOLD_RENEW_PID=$!
+    # The watcher only exists while MEDIA_HOLD_RENEW_PID is alive; long copies
+    # check the renewal failure marker between stages.
+}
 
-    # Other app-owned files (everything except the SQLite dir).
-    for entry in "$HOST_APP_DATA_DIR"/*; do
-        [[ -e "$entry" ]] || continue
-        [[ "$(basename "$entry")" == "sqlite" ]] && continue
-        cp -a "$entry" "$STAGING_DIR/data/app/"
-    done
-fi
+# Acquire the media hold BEFORE recording the DB recovery point T.
+media_hold_start
 
-# Media service state: files first, then consistent DB copies.
+DB_BASELINE="$("${compose_cmd[@]}" exec -T postgres psql -At -U "${POSTGRES_USER:-postgres}" -d postgres \
+    -c "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')" 2>/dev/null | tr -d '\r' || true)"
+[[ -n "$DB_BASELINE" ]] || DB_BASELINE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+log "Recording database capture baseline at ${DB_BASELINE}..."
+
+DB_ENTRIES_FILE="${STATE_DIR}/backup-db-entries.$$"
+: >"$DB_ENTRIES_FILE"
+for service in "${present_db_services[@]}"; do
+    dump_rel="db/${service}.dump"
+    mkdir -p "${ARTIFACT_DIR}/db"
+    log "Running online pg_dump for database ${service}..."
+    start_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    "${compose_cmd[@]}" exec -T postgres pg_dump -Fc -U "${POSTGRES_USER:-postgres}" -d "$service" \
+        >"${ARTIFACT_DIR}/${dump_rel}" ||
+        fail "pg_dump failed for database ${service}."
+    end_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    record_artifact "$dump_rel"
+    printf '{"service":"%s","database":"%s","path":"%s","captureStart":"%s","captureEnd":"%s","sha256":"%s","size":%s}\n' \
+        "$service" "$service" "$dump_rel" "$start_ts" "$end_ts" "${ARTIFACT_SHA[$dump_rel]}" "${ARTIFACT_SIZE[$dump_rel]}" >>"$DB_ENTRIES_FILE"
+done
+
+# Online durable media data/ copy under the hold (never tmp/ or tmp/tus/).
 if service_in_list media "$compose_services_output"; then
-    for entry in "$HOST_MEDIA_DATA_DIR"/*; do
-        [[ -e "$entry" ]] || continue
-        case "$(basename "$entry")" in
-            db|tmp) continue ;; # DBs backed up consistently below; tmp is transient
-            *) cp -a "$entry" "$STAGING_DIR/data/media/" ;;
-        esac
-    done
-
-    shopt -s nullglob
-    media_dbs=("$HOST_MEDIA_DATA_DIR"/db/*.db)
-    shopt -u nullglob
-    for db_file in "${media_dbs[@]}"; do
-        backup_sqlite_db "$db_file" "$STAGING_DIR/data/media/db"
-    done
+    media_rel="media/data.tar.gz"
+    mkdir -p "${ARTIFACT_DIR}/media"
+    log "Copying durable media data/ online (tmp excluded)..."
+    media_start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    tar -C "$HOST_MEDIA_DATA_DIR" -czf "${ARTIFACT_DIR}/${media_rel}" data ||
+        fail "Failed to copy durable media data/."
+    media_end="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    record_artifact "$media_rel"
 fi
 
-# Auth service state: consistent DB copies plus the signing key directory.
+# Auth key archive/catalog entry: encrypted with age to the operator recipient.
+key_entry_file=""
 if service_in_list auth "$compose_services_output"; then
-    if [[ -d "$HOST_AUTH_DATA_DIR/keys" ]]; then
-        mkdir -p "$STAGING_DIR/data/auth/keys"
-        cp -a "$HOST_AUTH_DATA_DIR/keys/." "$STAGING_DIR/data/auth/keys/"
+    log "Capturing encrypted auth key archive..."
+    key_entry_file="$(key_ops_capture_archive "${BACKUP_ID}-keys" "backup" "$WINDOW_ID")" ||
+        fail "Failed to capture encrypted auth key archive."
+fi
+
+if [[ -f "${STATE_DIR}/backup-renew-failed.$$" ]]; then
+    rm -f "${STATE_DIR}/backup-renew-failed.$$"
+    fail "Media hold renewal failed during backup; incomplete set discarded."
+fi
+rm -f "${STATE_DIR}/backup-renew-failed.$$"
+
+# Capture completion time from DB time when available; fall back to UTC now.
+DB_NOW="$("${compose_cmd[@]}" exec -T postgres psql -At -U "${POSTGRES_USER:-postgres}" -d postgres \
+    -c "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')" 2>/dev/null | tr -d '\r' || true)"
+[[ -n "$DB_NOW" ]] || DB_NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Build artifact entries JSON.
+artifact_entries_file="${STATE_DIR}/backup-artifacts.$$"
+: >"$artifact_entries_file"
+first=true
+for rel in $(printf '%s\n' "${!ARTIFACT_SHA[@]}" | LC_ALL=C sort); do
+    [[ "$first" == true ]] || printf ',\n' >>"$artifact_entries_file"
+    first=false
+    printf '{"path":"%s","sha256":"%s","size":%s}' "$rel" "${ARTIFACT_SHA[$rel]}" "${ARTIFACT_SIZE[$rel]}" >>"$artifact_entries_file"
+done
+
+# Compose image metadata/digests (identify required content; not a substitute
+# for image bytes, which Compose retains locally).
+image_digests_file="${STATE_DIR}/backup-digests.$$"
+: >"$image_digests_file"
+first=true
+for service in app caddy tunnel auth media message speech; do
+    service_in_list "$service" "$compose_services_output" || continue
+    cid="$("${compose_cmd[@]}" ps -q "$service" 2>/dev/null | head -n1 || true)"
+    digest="unknown"
+    if [[ -n "$cid" ]]; then
+        digest="$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)"
     fi
-    shopt -s nullglob
-    auth_dbs=("$HOST_AUTH_DATA_DIR"/db/*.db)
-    shopt -u nullglob
-    for db_file in "${auth_dbs[@]}"; do
-        backup_sqlite_db "$db_file" "$STAGING_DIR/data/auth/db"
+    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+        fail "Could not resolve the immutable image digest for running service '${service}'."
+    [[ "$first" == true ]] || printf ',\n' >>"$image_digests_file"
+    first=false
+    printf '"%s":"%s"' "$service" "$digest" >>"$image_digests_file"
+done
+
+# Write manifest atomically LAST, then the immutable catalog entry.
+manifest_tmp="$(mktemp "${BACKUP_DIR}/manifests/${BACKUP_ID}.json.XXXXXX")"
+{
+    printf '{\n'
+    printf '  "backupId":"%s",\n' "$BACKUP_ID"
+    printf '  "windowId":"%s",\n' "$WINDOW_ID"
+    printf '  "captureTime":"%s",\n' "$DB_NOW"
+    printf '  "startedAt":"%s",\n' "$DB_BASELINE"
+    printf '  "completedAt":"%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '  "writingRelease":"compose:%s",\n' "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}"
+    printf '  "schemaInventory":['
+    schema_sep=""
+    for service in "${present_db_services[@]}"; do
+        printf '%s"%s"' "$schema_sep" "$service"
+        schema_sep=","
     done
-fi
-
-# Message service state: messages, deliveries, addresses, email jobs, and
-# settings in one SQLite DB.
-if service_in_list message "$compose_services_output"; then
-    shopt -s nullglob
-    message_dbs=("$HOST_MESSAGE_DATA_DIR"/db/*.db)
-    shopt -u nullglob
-    for db_file in "${message_dbs[@]}"; do
-        backup_sqlite_db "$db_file" "$STAGING_DIR/data/message/db"
+    printf '],\n'
+    printf '  "serviceInventory":['
+    sep=""
+    for service in "${present_db_services[@]}"; do
+        printf '%s"%s"' "$sep" "$service"; sep=","
     done
-fi
+    printf '],\n'
+    printf '  "imageDigests":{\n'
+    cat "$image_digests_file"
+    printf '\n  },\n'
+    printf '  "databases":[\n'
+    cat "$DB_ENTRIES_FILE"
+    printf '  ],\n'
+    printf '  "mediaCapture":{"holdId":"%s","copyStart":"%s","copyEnd":"%s"},\n' \
+        "${MEDIA_HOLD_ID:-}" "${media_start:-}" "${media_end:-}"
+    printf '  "keyArchiveEntry":"%s",\n' "$(basename "${key_entry_file:-}")"
+    printf '  "artifacts":[\n'
+    cat "$artifact_entries_file"
+    printf '\n  ]\n'
+    printf '}\n'
+} >"$manifest_tmp"
+chmod 600 "$manifest_tmp"
+mv -f "$manifest_tmp" "${BACKUP_DIR}/manifests/${BACKUP_ID}.json"
 
-# Speech config state: one settings/profile DB, no audio or transcripts.
-if service_in_list speech "$compose_services_output"; then
+full_entry_tmp="$(mktemp "${BACKUP_DIR}/catalog/entries/full-${BACKUP_ID}.json.XXXXXX")"
+printf '{"entryType":"full-backup","backupId":"%s","windowId":"%s","manifest":"manifests/%s.json","captureTime":"%s","completedAt":"%s"}\n' \
+    "$BACKUP_ID" "$WINDOW_ID" "$BACKUP_ID" "$DB_NOW" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$full_entry_tmp"
+chmod 600 "$full_entry_tmp"
+mv -f "$full_entry_tmp" "${BACKUP_DIR}/catalog/entries/full-${BACKUP_ID}.json"
+
+# Release the media hold now that the manifest is durable.
+stop_media_hold_renewal
+if [[ -n "$MEDIA_HOLD_ID" ]]; then
+    media_hold_cmd release >/dev/null 2>&1 || warn "Could not release media hold ${MEDIA_HOLD_ID}."
+    MEDIA_HOLD_ID=""
+fi
+rm -f "$IN_PROGRESS_FILE" "$DB_ENTRIES_FILE" "$artifact_entries_file" "$image_digests_file"
+
+log "Manifest written: ${BACKUP_DIR}/manifests/${BACKUP_ID}.json"
+
+# Retention: newest complete restorable set is never pruned; oldest eligible
+# manifests first in crash-safe order (tombstone manifest -> artifacts ->
+# catalog entry). Space quota fails loudly if it would delete the newest set.
+prune_backups() {
+    local now_epoch cutoff_epoch max_bytes newest_manifest current_bytes
+    now_epoch="$(date +%s)"
+    cutoff_epoch=$((now_epoch - BACKUP_RETENTION_DAYS * 86400))
+    max_bytes="$BACKUP_MAX_BYTES"
+    newest_manifest="${BACKUP_DIR}/manifests/${BACKUP_ID}.json"
     shopt -s nullglob
-    speech_dbs=("$HOST_SPEECH_DATA_DIR"/db/*.db)
+    local manifests=("${BACKUP_DIR}/manifests"/full_*.json)
     shopt -u nullglob
-    for db_file in "${speech_dbs[@]}"; do
-        backup_sqlite_db "$db_file" "$STAGING_DIR/data/speech/db"
+    local ordered=()
+    while IFS= read -r m; do ordered+=("$m"); done < <(printf '%s\n' "${manifests[@]}" | LC_ALL=C sort)
+    current_bytes="$(du -sb "$BACKUP_DIR" | awk '{print $1}')"
+    local m
+    for m in "${ordered[@]}"; do
+        [[ "$m" == "$newest_manifest" ]] && break
+        local bid mtime bdir
+        bid="$(basename "$m" .json)"
+        mtime="$(stat -c '%Y' "$m")"
+        if (( mtime >= cutoff_epoch && current_bytes <= max_bytes )); then
+            continue
+        fi
+        bdir="${BACKUP_DIR}/artifacts/${bid}"
+        log "Pruning old backup ${bid} (age cutoff=${cutoff_epoch}, current=${current_bytes}, max=${max_bytes})..."
+        # Crash-safe prune order: tombstone manifest first, delete artifacts,
+        # then catalog entries (including the co-captured key entry/archive).
+        mv -f "$m" "${m}.pruned"
+        rm -rf "$bdir"
+        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz.age"
+        rm -f "${BACKUP_DIR}/catalog/entries/full-${bid}.json"
+        rm -f "${BACKUP_DIR}/catalog/entries/${bid}-keys.json"
+        rm -f "${m}.pruned"
+        current_bytes="$(du -sb "$BACKUP_DIR" | awk '{print $1}')"
+        log "Pruned backup ${bid}."
     done
-fi
+    # Reap unreferenced catalog entries/artifacts (for example old key-operation
+    # entries whose backup window is gone or entries older than the cutoff).
+    shopt -s nullglob
+    local entries=("${BACKUP_DIR}/catalog/entries"/*.json)
+    shopt -u nullglob
+    local entry base referenced artifact_rel
+    for entry in "${entries[@]}"; do
+        base="$(basename "$entry" .json)"
+        referenced=false
+        case "$base" in
+            full_*)
+                [[ -f "${BACKUP_DIR}/manifests/${base}.json" ]] && referenced=true ;;
+            *-keys)
+                local owner_id="${base%-keys}"
+                [[ -f "${BACKUP_DIR}/manifests/${owner_id}.json" ]] && referenced=true ;;
+        esac
+        if [[ "$referenced" == false ]] && (( $(stat -c '%Y' "$entry") < cutoff_epoch )); then
+            artifact_rel="$(sed -nE 's/.*"artifact":\{[^}]*"path":"([^"]+)".*/\1/p' "$entry" | head -n1 || true)"
+            mv -f "$entry" "${entry}.pruned" || true
+            if [[ -n "$artifact_rel" && "$artifact_rel" == artifacts/keys/* && "$artifact_rel" != *..* ]]; then
+                rm -f "${BACKUP_DIR}/${artifact_rel}"
+            fi
+            rm -f "${entry}.pruned"
+            log "Pruned unreferenced catalog entry ${base}."
+        fi
+    done
+    current_bytes="$(du -sb "$BACKUP_DIR" | awk '{print $1}')"
+    if (( current_bytes > max_bytes )); then
+        warn "BACKUP_MAX_BYTES (${max_bytes}) is smaller than the remaining complete backup set (${current_bytes}); refusing to prune the newest complete restorable set. Increase BACKUP_MAX_BYTES."
+        return 1
+    fi
+    log "Retention complete: kept backups matching last ${BACKUP_RETENTION_DAYS} days within ${BACKUP_MAX_BYTES} bytes."
+    return 0
+}
 
-########################################
-# Create backup
-########################################
+prune_backups || fail "Retention/space quota would delete the newest complete restorable set; adjust BACKUP_MAX_BYTES/retention."
 
-log "Backing up staged data → $BACKUP_FILE..."
-tar -czf "$BACKUP_FILE" -C "$STAGING_DIR" data
-
-########################################
-# Integrity check
-########################################
-
-sha256sum "$BACKUP_FILE" > "${BACKUP_FILE}.sha256"
-chmod 600 "$BACKUP_FILE" "${BACKUP_FILE}.sha256"
-log "Checksum written: ${BACKUP_FILE}.sha256"
-
-if sha256sum -c "${BACKUP_FILE}.sha256" --quiet; then
-    log "Integrity check passed."
-else
-    fail "Integrity check FAILED for $BACKUP_FILE"
-fi
-
-########################################
-# Rotation — remove backups older than KEEP days
-########################################
-
-find "$BACKUP_DIR" -name "db_backup_*.tar.gz" -mtime +"$ROTATION_KEEP" -delete 2>/dev/null || true
-find "$BACKUP_DIR" -name "db_backup_*.tar.gz.sha256" -mtime +"$ROTATION_KEEP" -delete 2>/dev/null || true
-log "Rotation removed backups older than $ROTATION_KEEP days."
-
-log "Backup complete: $BACKUP_FILE"
+log "Backup complete: ${BACKUP_ID}"

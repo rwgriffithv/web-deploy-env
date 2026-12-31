@@ -1,0 +1,5 @@
+# Message service routes: backend-only capability/service-token APIs. No
+# browser route exists; keep the explicit 404 boundary.
+	handle /message/* {
+		respond "not found" 404
+	}

@@ -1,0 +1,12 @@
+[Unit]
+Description=web-deploy-env backup timer (@DEPLOYMENT_NAME@, every @BACKUP_PERIOD@)
+
+[Timer]
+OnBootSec=@BOOT_DELAY@
+OnUnitActiveSec=@BACKUP_PERIOD@
+AccuracySec=1min
+Persistent=true
+Unit=@SERVICE_UNIT@
+
+[Install]
+WantedBy=timers.target

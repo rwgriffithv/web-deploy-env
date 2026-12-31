@@ -43,80 +43,13 @@ http://{$DOMAIN} {
 		respond "not found" 404
 	}
 
-	# Media service: public reads and capability-authorized private reads.
-	# Services never trust X-Client-IP or X-Forwarded-For; strip any
-	# client-supplied values so edge traffic cannot choose its rate-limit
-	# bucket. Caddy would otherwise add its own X-Forwarded-For entry.
-	handle /media/public/* {
-		reverse_proxy media:{$MEDIA_PORT:8081} {
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
-		}
-	}
-	handle /media/private/* {
-		reverse_proxy media:{$MEDIA_PORT:8081} {
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
-		}
-	}
-
-	# Resumable uploads (authorized by a short-lived media_upload capability).
-	# MEDIA_MAX_UPLOAD_MB here is the Caddy edge cap from .env. The media
-	# service has its own MEDIA_MAX_UPLOAD_MB in .env.media; the lower effective
-	# limit applies.
-	handle /media/uploads* {
-		request_body {
-			max_size {$MEDIA_MAX_UPLOAD_MB:100}MB
-		}
-		reverse_proxy media:{$MEDIA_PORT:8081} {
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
-		}
-	}
-
-	# The management API is internal-only (app over the backend network).
-	handle /media/api* {
-		respond "not found" 404
-	}
-
-	# Public verification keys. This exact path is proxied to auth; the rest
-	# of the service (sessions, capabilities, management) stays backend-only.
-	handle /.well-known/jwks.json {
-		reverse_proxy auth:{$AUTH_PORT:8082} {
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
-		}
-	}
-
-	# The management API and readiness endpoint are internal-only.
-	handle /speech/api* {
-		respond "not found" 404
-	}
-	handle /speech/healthz {
-		respond "not found" 404
-	}
-
-	# Speech recognition/synthesis and the public client assets. No host ports;
-	# Caddy is the only ingress. Streaming must not be buffered.
-	handle /speech/* {
-		reverse_proxy speech:{$SPEECH_PORT:8083} {
-			flush_interval -1
-			header_up -X-Client-IP
-			header_up -X-Forwarded-For
-		}
-	}
-
-	# The auth service is backend-only: browsers never talk to it directly.
-	# The app proxies login/session/logout over the backend network.
-	handle /auth/* {
-		respond "not found" 404
-	}
-
-	# The message service is backend-only: capability- and service-token-gated
-	# APIs stay on the internal backend network. No browser route exists.
-	handle /message/* {
-		respond "not found" 404
-	}
+	# Per-service route snippets are owned in deploy/compose/caddy/services/
+	# and imported in deterministic order. Parents selecting a subset provide
+	# their own Caddyfile with only the selected snippets.
+	import /etc/caddy/services/media.caddy
+	import /etc/caddy/services/auth.caddy
+	import /etc/caddy/services/speech.caddy
+	import /etc/caddy/services/message.caddy
 
 	# Compression (skip already-compressed media and speech streaming)
 	@compressible not path /media/* /speech/*

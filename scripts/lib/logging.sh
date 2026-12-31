@@ -37,6 +37,10 @@ info() {
     fi
 }
 
+log() {
+    info "$@"
+}
+
 success() {
     if _log_color_enabled 1; then
         printf '%s✓%s %s\n' "$(_log_color success)" "$(_log_reset)" "$*"

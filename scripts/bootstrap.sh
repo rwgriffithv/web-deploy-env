@@ -33,6 +33,15 @@ source "${SUBMODULE_DIR}/scripts/lib/docker.sh"
 # shellcheck source=lib/host-guard.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/host-guard.sh"
+# shellcheck source=lib/deployment-name.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/deployment-name.sh"
+# shellcheck source=lib/host-timer.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/host-timer.sh"
+# shellcheck source=lib/backup-config.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/backup-config.sh"
 
 # Prefer the shared project-root helper (it handles invocation from a
 # subdirectory). On a first run the compose file does not exist yet, so the
@@ -129,35 +138,30 @@ build_image_if_needed "development base image" "${DEV_BASE_REF}" \
 # Create data directories
 ########################################
 
-HOST_APP_DATA_DIR="${HOST_APP_DATA_DIR:-./data/app}"
+HOST_POSTGRES_DATA_DIR="${HOST_POSTGRES_DATA_DIR:-./data/postgres}"
 HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
-HOST_AUTH_DATA_DIR="${HOST_AUTH_DATA_DIR:-./data/auth}"
-HOST_SPEECH_DATA_DIR="${HOST_SPEECH_DATA_DIR:-./data/speech}"
-HOST_MESSAGE_DATA_DIR="${HOST_MESSAGE_DATA_DIR:-./data/message}"
+HOST_AUTH_KEY_DIR="${HOST_AUTH_KEY_DIR:-./data/auth-keys}"
 
-# Keep data paths inside the operator's own account. The validator explains the
+# Keep host paths inside the operator's own account. The validator explains the
 # small, user-scoped rule; it is not a system-directory blocklist.
 validate_or_fail() {
     local name="$1" value="$2"
     validate_data_dir "$value" "$PROJECT_DIR" "$name"
 }
-if ! HOST_APP_DATA_DIR="$(validate_or_fail HOST_APP_DATA_DIR "$HOST_APP_DATA_DIR")"; then
-    fail "Refusing to use HOST_APP_DATA_DIR as a data directory."
+if ! HOST_POSTGRES_DATA_DIR="$(validate_or_fail HOST_POSTGRES_DATA_DIR "$HOST_POSTGRES_DATA_DIR")"; then
+    fail "Refusing to use HOST_POSTGRES_DATA_DIR as a data directory."
 fi
 if ! HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"; then
     fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
 fi
-if ! HOST_AUTH_DATA_DIR="$(validate_or_fail HOST_AUTH_DATA_DIR "$HOST_AUTH_DATA_DIR")"; then
-    fail "Refusing to use HOST_AUTH_DATA_DIR as a data directory."
-fi
-if ! HOST_SPEECH_DATA_DIR="$(validate_or_fail HOST_SPEECH_DATA_DIR "$HOST_SPEECH_DATA_DIR")"; then
-    fail "Refusing to use HOST_SPEECH_DATA_DIR as a data directory."
-fi
-if ! HOST_MESSAGE_DATA_DIR="$(validate_or_fail HOST_MESSAGE_DATA_DIR "$HOST_MESSAGE_DATA_DIR")"; then
-    fail "Refusing to use HOST_MESSAGE_DATA_DIR as a data directory."
+if ! HOST_AUTH_KEY_DIR="$(validate_or_fail HOST_AUTH_KEY_DIR "$HOST_AUTH_KEY_DIR")"; then
+    fail "Refusing to use HOST_AUTH_KEY_DIR as a key directory."
 fi
 
-mkdir -p "${HOST_APP_DATA_DIR}/sqlite" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_AUTH_DATA_DIR}/keys" "${HOST_SPEECH_DATA_DIR}" "${HOST_MESSAGE_DATA_DIR}"
+# Shared media filesystem: durable data/ and ephemeral tmp/ (including tus)
+# are siblings under one host root. Scratch is not wiped on deployment.
+mkdir -p "${HOST_MEDIA_DATA_DIR}/data" "${HOST_MEDIA_DATA_DIR}/tmp/tus"
+mkdir -p "${HOST_AUTH_KEY_DIR}" "${HOST_POSTGRES_DATA_DIR}"
 
 set_data_permissions() {
     local dir
@@ -167,21 +171,32 @@ set_data_permissions() {
     done
 }
 
-# Signing keys are stricter than ordinary auth data: the service requires a
-# 0700 key directory and 0600 private key files, and fails closed otherwise.
-secure_auth_keys() {
-    chmod 700 "${HOST_AUTH_DATA_DIR}/keys"
-    find "${HOST_AUTH_DATA_DIR}/keys" -type f -exec chmod 600 {} +
-}
-
-if chown -R 1000:1000 "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}" "${HOST_MESSAGE_DATA_DIR}" 2>/dev/null; then
-    set_data_permissions "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}" "${HOST_MESSAGE_DATA_DIR}"
+if chown -R 1000:1000 "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_KEY_DIR}" 2>/dev/null; then
+    set_data_permissions "${HOST_MEDIA_DATA_DIR}"
 else
-    warn "Could not chown ${HOST_APP_DATA_DIR}, ${HOST_MEDIA_DATA_DIR}, ${HOST_AUTH_DATA_DIR}, ${HOST_SPEECH_DATA_DIR}, and ${HOST_MESSAGE_DATA_DIR} to 1000:1000."
-    warn "Run: sudo chown -R 1000:1000 ${HOST_APP_DATA_DIR} ${HOST_MEDIA_DATA_DIR} ${HOST_AUTH_DATA_DIR} ${HOST_SPEECH_DATA_DIR} ${HOST_MESSAGE_DATA_DIR}"
-    set_data_permissions "${HOST_APP_DATA_DIR}" "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_DATA_DIR}" "${HOST_SPEECH_DATA_DIR}" "${HOST_MESSAGE_DATA_DIR}"
+    warn "Could not chown ${HOST_MEDIA_DATA_DIR} and ${HOST_AUTH_KEY_DIR} to 1000:1000."
+    warn "Run: sudo chown -R 1000:1000 ${HOST_MEDIA_DATA_DIR} ${HOST_AUTH_KEY_DIR}"
+    set_data_permissions "${HOST_MEDIA_DATA_DIR}"
 fi
-secure_auth_keys
+# Signing keys are stricter than ordinary media data: 0700 directory; key
+# files are 0600 and checked by the auth runtime/CLI.
+chmod 700 "${HOST_AUTH_KEY_DIR}"
+umask 077
+: >>"${HOST_AUTH_KEY_DIR}/.key-ops.lock"
+chmod 600 "${HOST_AUTH_KEY_DIR}/.key-ops.lock"
+umask 022
+find "${HOST_AUTH_KEY_DIR}" -maxdepth 1 -type f -exec chmod 600 {} +
+# PostgreSQL's official image runs as UID/GID 999 on Debian images. Root in
+# the container can adjust ownership on first boot; keep the host dir private.
+chmod 700 "${HOST_POSTGRES_DATA_DIR}"
+if ! chown 999:999 "${HOST_POSTGRES_DATA_DIR}" 2>/dev/null; then
+    warn "Could not chown ${HOST_POSTGRES_DATA_DIR} to 999:999; PostgreSQL container may require root/correct ownership."
+fi
+
+# Validate deployment backup configuration early (single owner: backup-config).
+if ! backup_config_init; then
+    fail "Invalid backup configuration in .env."
+fi
 
 ########################################
 # Ensure secrets
@@ -205,6 +220,30 @@ init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.auth.example" "
 init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.speech.example" "$SPEECH_ENV_FILE"
 init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.message.example" "$MESSAGE_ENV_FILE"
 
+ensure_env_secret "$ENV_FILE" POSTGRES_PASSWORD
+ensure_env_secret "$ENV_FILE" AUTH_DB_PASSWORD
+ensure_env_secret "$ENV_FILE" MEDIA_DB_PASSWORD
+ensure_env_secret "$ENV_FILE" MESSAGE_DB_PASSWORD
+ensure_env_secret "$ENV_FILE" SPEECH_DB_PASSWORD
+ensure_env_secret "$ENV_FILE" APP_DB_PASSWORD
+
+# Generate per-service PostgreSQL DSNs when missing. Existing non-empty DSNs
+# (potentially operator-tuned TLS parameters) are never overwritten.
+ensure_db_dsn() {
+    local key="$1" role="$2" db="$3" password_key="$4" password current
+    current="$(env_value "$ENV_FILE" "$key" || true)"
+    [[ -n "$current" ]] && return 0
+    password="$(env_value "$ENV_FILE" "$password_key" || true)"
+    [[ -n "$password" ]] || fail "${password_key} is required to build ${key}."
+    persist_env_value "$ENV_FILE" "$key" "postgres://${role}:${password}@postgres:5432/${db}?sslmode=disable"
+    info "Generated ${key} in .env."
+}
+ensure_db_dsn AUTH_DATABASE_URL auth_app auth AUTH_DB_PASSWORD
+ensure_db_dsn MEDIA_DATABASE_URL media_app media MEDIA_DB_PASSWORD
+ensure_db_dsn MESSAGE_DATABASE_URL message_app message MESSAGE_DB_PASSWORD
+ensure_db_dsn SPEECH_DATABASE_URL speech_app speech SPEECH_DB_PASSWORD
+ensure_db_dsn APP_DATABASE_URL app_app app APP_DB_PASSWORD
+
 ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
 ensure_env_secret "$ENV_FILE" AUTH_API_TOKEN
 ensure_env_secret "$ENV_FILE" SPEECH_API_TOKEN
@@ -212,12 +251,28 @@ ensure_env_secret "$ENV_FILE" MESSAGE_API_TOKEN
 ensure_env_secret "$ENV_FILE" MESSAGE_CONTENT_KEY
 ensure_env_secret "$MESSAGE_ENV_FILE" MESSAGE_CURSOR_KEY
 
-for var in DOMAIN TUNNEL_TOKEN; do
+for var in DOMAIN TUNNEL_TOKEN AUTH_KEY_ARCHIVE_RECIPIENT; do
     # Use the same parser as the services: `VAR= # comment` is unset.
     if ! env_value "$ENV_FILE" "$var" >/dev/null 2>&1; then
-        warn "${var} is not set in .env (required before deploying)."
+        warn "${var} is not set in .env (required before deploying/backing up)."
     fi
 done
+
+# Install/remove the host backup timer when systemd unit access is available.
+# setup-host.sh installs it on hosts it prepares; bootstrap/deploy re-assert
+# the rendered timer after configuration exists.
+if [[ -w "$(host_timer_unit_dir)" || -n "${WEB_DEPLOY_SYSTEMD_DIR:-}" || -n "${SYSTEMCTL_BIN:-}" ]]; then
+    if timer_domain="$(env_value "$ENV_FILE" DOMAIN)"; then
+        timer_deployment="$(deployment_name "$(basename "$PROJECT_DIR")" "$timer_domain")"
+        if ! install_host_backup_timer "web-deploy-backup-${timer_deployment}" "${SUBMODULE_DIR}/scripts/backup.sh"; then
+            fail "Could not render/install the host backup timer."
+        fi
+    else
+        warn "DOMAIN is not set; host backup timer installation deferred until deploy.sh."
+    fi
+else
+    warn "Host backup timer install skipped (run setup-host.sh as root or set WEB_DEPLOY_SYSTEMD_DIR)."
+fi
 
 
 ########################################
@@ -282,7 +337,7 @@ success "Templates synchronized."
 ########################################
 
 info "Linking utility scripts..."
-for script in deploy backup restore down; do
+for script in deploy backup restore down setup-host; do
     target_path="${PROJECT_DIR}/${script}.sh"
     # The names are reserved, but never silently replace a project-owned file.
     # A symlink (including one from a previous run) is toolkit-owned.

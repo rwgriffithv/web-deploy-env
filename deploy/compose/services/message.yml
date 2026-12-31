@@ -1,0 +1,60 @@
+services:
+  message:
+    build:
+      context: ./web-deploy-env
+      dockerfile: docker/Dockerfile.go-service
+      args:
+        - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
+        - SERVICE_DIR=services/message-server
+    image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-message:latest"
+    restart: unless-stopped
+    mem_limit: "${MESSAGE_MEM_LIMIT:-512m}"
+    cpus: "${MESSAGE_CPUS:-1.0}"
+    # 5 s readiness delay + 10 s HTTP + 40 s worker + 10 s maintenance,
+    # rounded within the grace contract.
+    stop_grace_period: 75s
+    logging: *default-logging
+    labels:
+      <<: *deployment-labels
+      com.web-deploy-env.role: "message"
+    env_file:
+      - .env.message
+    environment:
+      - MESSAGE_PORT=${MESSAGE_PORT:-8084}
+      - DATABASE_URL=${MESSAGE_DATABASE_URL:-}
+      - DATABASE_MAX_OPEN_CONNS=${DATABASE_MAX_OPEN_CONNS:-8}
+      - DATABASE_MAX_IDLE_CONNS=${DATABASE_MAX_IDLE_CONNS:-2}
+      - DATABASE_LOCK_MAX_CONNS=${DATABASE_LOCK_MAX_CONNS:-8}
+      - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
+      # Backend-only auth base URL used for issuer discovery and JWKS.
+      # Compose owns this value.
+      - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
+      # Shared canonical public origin used to validate verification-link
+      # origins. Compose owns this value.
+      - PUBLIC_ORIGIN=https://${DOMAIN}
+    networks:
+      - backend
+      # Outbound SMTP only; egress has no published ports or other services.
+      - egress
+    depends_on:
+      postgres:
+        condition: service_healthy
+      auth:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/app/server", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 3m
+
+  # The Speech Server (STT/phrases/interrupt/TTS; internal backend network,
+  # config-only volume; Caddy exposes the public recognition/synthesis/assets
+  # routes)

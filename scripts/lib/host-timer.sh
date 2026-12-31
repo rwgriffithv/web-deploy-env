@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+#
+# scripts/lib/host-timer.sh
+#
+# Renders and controls the host systemd backup oneshot/timer units. Source
+# this file; defines functions only.
+#
+# The caller sets PROJECT_DIR, DEPLOYMENT_NAME, BACKUP_PERIOD, BACKUP_SCRIPT,
+# and optionally WEB_DEPLOY_SYSTEMD_DIR (default /etc/systemd/system) and
+# SYSTEMCTL_BIN (default systemctl).
+#
+#   install_host_backup_timer <service-base> <backup-script>
+#       Render/install units from deploy/host/systemd templates, daemon-reload,
+#       enable+start timer, verify exactly one active timer. When
+#       BACKUP_PERIOD=off, stop/disable/remove the timer instead.
+#   host_backup_timer_active <service-base>
+#       Print systemctl is-active state (or fail when not installed).
+
+host_timer_unit_dir() {
+    printf '%s' "${WEB_DEPLOY_SYSTEMD_DIR:-/etc/systemd/system}"
+}
+
+host_timer_systemctl() {
+    local bin="${SYSTEMCTL_BIN:-systemctl}"
+    "$bin" "$@"
+}
+
+host_timer_write_file() {
+    local target="$1" content_file="$2" dir tmp
+    dir="$(dirname -- "$target")"
+    mkdir -p "$dir" || return 1
+    if [[ -w "$dir" ]]; then
+        tmp="$(mktemp "${target}.XXXXXX")" || return 1
+        cat "$content_file" >"$tmp" || { rm -f "$tmp"; return 1; }
+        chmod 644 "$tmp" || { rm -f "$tmp"; return 1; }
+        mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+        return 0
+    fi
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        sudo -n install -m 644 "$content_file" "$target"
+        return $?
+    fi
+    printf 'Cannot write systemd unit %s (run as root or configure sudo).\n' "$target" >&2
+    return 1
+}
+
+host_timer_remove_file() {
+    local target="$1" dir
+    [[ -e "$target" ]] || return 0
+    dir="$(dirname -- "$target")"
+    if [[ -w "$dir" ]]; then
+        rm -f "$target"
+        return 0
+    fi
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        sudo -n rm -f "$target"
+        return $?
+    fi
+    printf 'Cannot remove systemd unit %s (run as root or configure sudo).\n' "$target" >&2
+    return 1
+}
+
+render_host_backup_timer() {
+    local service_base="$1" backup_script="$2"
+    local templates="${SUBMODULE_DIR:-${PROJECT_DIR}/web-deploy-env}/deploy/host/systemd"
+    local unit_dir service_file timer_file tmp_service tmp_timer period boot_delay timeout
+    period="$(normalize_backup_period)" || return 1
+    [[ "$period" != "off" ]] || return 1
+    unit_dir="$(host_timer_unit_dir)"
+    [[ -f "${templates}/web-deploy-backup.service.tmpl" ]] || {
+        printf 'Missing systemd service template: %s\n' "${templates}/web-deploy-backup.service.tmpl" >&2
+        return 1
+    }
+    [[ -f "${templates}/web-deploy-backup.timer.tmpl" ]] || {
+        printf 'Missing systemd timer template: %s\n' "${templates}/web-deploy-backup.timer.tmpl" >&2
+        return 1
+    }
+    service_file="${unit_dir}/${service_base}.service"
+    timer_file="${unit_dir}/${service_base}.timer"
+    # Boot catch-up delay: 5 minutes, bounded by the period.
+    boot_delay="300s"
+    if [[ "$(backup_period_seconds)" -lt 300 ]]; then
+        boot_delay="60s"
+    fi
+    timeout=21600
+    tmp_service="$(mktemp)" || return 1
+    tmp_timer="$(mktemp)" || { rm -f "$tmp_service"; return 1; }
+    sed -e "s|@DEPLOYMENT_NAME@|${DEPLOYMENT_NAME}|g" \
+        -e "s|@PROJECT_DIR@|${PROJECT_DIR}|g" \
+        -e "s|@ENV_FILE@|${PROJECT_DIR}/.env|g" \
+        -e "s|@BACKUP_SCRIPT@|${backup_script}|g" \
+        -e "s|@TIMEOUT_START_SEC@|${timeout}|g" \
+        "${templates}/web-deploy-backup.service.tmpl" >"$tmp_service" || { rm -f "$tmp_service" "$tmp_timer"; return 1; }
+    sed -e "s|@DEPLOYMENT_NAME@|${DEPLOYMENT_NAME}|g" \
+        -e "s|@BACKUP_PERIOD@|${period}|g" \
+        -e "s|@BOOT_DELAY@|${boot_delay}|g" \
+        -e "s|@SERVICE_UNIT@|${service_base}.service|g" \
+        "${templates}/web-deploy-backup.timer.tmpl" >"$tmp_timer" || { rm -f "$tmp_service" "$tmp_timer"; return 1; }
+    host_timer_write_file "$service_file" "$tmp_service" || { rm -f "$tmp_service" "$tmp_timer"; return 1; }
+    host_timer_write_file "$timer_file" "$tmp_timer" || { rm -f "$tmp_service" "$tmp_timer"; return 1; }
+    rm -f "$tmp_service" "$tmp_timer"
+}
+
+install_host_backup_timer() {
+    local service_base="$1" backup_script="$2"
+    local period unit_dir service_file timer_file
+    period="$(normalize_backup_period)" || return 1
+    unit_dir="$(host_timer_unit_dir)"
+    service_file="${unit_dir}/${service_base}.service"
+    timer_file="${unit_dir}/${service_base}.timer"
+
+    if [[ "$period" == "off" ]]; then
+        host_timer_systemctl stop "${service_base}.timer" >/dev/null 2>&1 || true
+        host_timer_systemctl disable "${service_base}.timer" >/dev/null 2>&1 || true
+        host_timer_remove_file "$timer_file" || return 1
+        host_timer_remove_file "$service_file" || return 1
+        host_timer_systemctl daemon-reload >/dev/null 2>&1 || true
+        printf 'Backup timer disabled and removed (BACKUP_PERIOD=off).\n'
+        return 0
+    fi
+
+    render_host_backup_timer "$service_base" "$backup_script" || return 1
+    host_timer_systemctl daemon-reload || return 1
+    host_timer_systemctl enable --now "${service_base}.timer" || return 1
+    # Exactly one active timer for this deployment.
+    local active
+    active="$(host_timer_systemctl list-timers --all --no-legend 2>/dev/null | awk -v unit="${service_base}.timer" '$NF == unit { c++ } END { print c+0 }')"
+    if [[ "$active" != "1" ]]; then
+        printf 'Expected exactly one active %s timer, found %s.\n' "$service_base" "$active" >&2
+        return 1
+    fi
+    printf 'Backup timer active: %s.timer (every %s).\n' "$service_base" "$period"
+}

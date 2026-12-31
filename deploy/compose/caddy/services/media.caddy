@@ -1,0 +1,34 @@
+# Media service routes: public reads, capability-authorized private reads,
+# and resumable uploads (authorized by a short-lived media_upload capability).
+# Services never trust X-Client-IP or X-Forwarded-For; strip client-supplied
+# values so edge traffic cannot choose its rate-limit bucket.
+	handle /media/public/* {
+		reverse_proxy media:{$MEDIA_PORT:8081} {
+			header_up -X-Client-IP
+			header_up -X-Forwarded-For
+		}
+	}
+	handle /media/private/* {
+		reverse_proxy media:{$MEDIA_PORT:8081} {
+			header_up -X-Client-IP
+			header_up -X-Forwarded-For
+		}
+	}
+
+	# MEDIA_MAX_UPLOAD_MB here is the Caddy edge cap from .env. The media
+	# service has its own MEDIA_MAX_UPLOAD_MB in .env.media; the lower
+	# effective limit applies.
+	handle /media/uploads* {
+		request_body {
+			max_size {$MEDIA_MAX_UPLOAD_MB:100}MB
+		}
+		reverse_proxy media:{$MEDIA_PORT:8081} {
+			header_up -X-Client-IP
+			header_up -X-Forwarded-For
+		}
+	}
+
+	# The management API is internal-only (app over the backend network).
+	handle /media/api* {
+		respond "not found" 404
+	}
