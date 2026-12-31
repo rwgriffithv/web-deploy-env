@@ -259,6 +259,7 @@ fi
 key_decrypt_dir=""
 cleanup_restore_work() {
     [[ -n "${key_decrypt_dir:-}" && -d "$key_decrypt_dir" ]] && rm -rf "$key_decrypt_dir"
+    popd >/dev/null 2>&1 || true
 }
 trap cleanup_restore_work EXIT
 if [[ -n "$key_entry_path" ]]; then
