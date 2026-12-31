@@ -664,9 +664,12 @@ func TestChangePasswordBucketResetOnlyAfterCommit(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	if _, err := db.Exec(fmt.Sprintf(
 		`CREATE OR REPLACE FUNCTION block_password_update() RETURNS trigger LANGUAGE plpgsql AS $$
-		 BEGIN IF OLD.sub = '%s' THEN RAISE EXCEPTION 'password update blocked'; END IF; RETURN NEW; END $$;
-		 CREATE TRIGGER fail_password_update BEFORE UPDATE OF password_hash ON users
-		 FOR EACH ROW EXECUTE FUNCTION block_password_update();`, sub)); err != nil {
+		 BEGIN IF OLD.sub = '%s' THEN RAISE EXCEPTION 'password update blocked'; END IF; RETURN NEW; END $$;`, sub)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(
+		`CREATE TRIGGER fail_password_update BEFORE UPDATE OF password_hash ON users
+		 FOR EACH ROW EXECUTE FUNCTION block_password_update();`); err != nil {
 		t.Fatal(err)
 	}
 	valid := map[string]any{"currentPassword": "password123", "newPassword": "password456"}
@@ -674,7 +677,7 @@ func TestChangePasswordBucketResetOnlyAfterCommit(t *testing.T) {
 	if failed.status != 500 || failed.body["error"] != "internal_error" {
 		t.Fatalf("failed password update = %d %s, want 500 internal_error", failed.status, failed.raw)
 	}
-	if _, err := db.Exec("DROP TRIGGER fail_password_update"); err != nil {
+	if _, err := db.Exec("DROP TRIGGER fail_password_update ON users"); err != nil {
 		t.Fatal(err)
 	}
 	// The failed database update must not have cleared the charged account bucket.

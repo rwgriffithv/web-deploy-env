@@ -55,10 +55,10 @@ func TestKeysCLIProvisionRotateFinalizeAndRetiringWindow(t *testing.T) {
 	if retiring == nil || retiring.Status != keys.StatusRetiring || retiring.RetiresAt == nil {
 		t.Fatalf("old key metadata after rotate = %+v", retiring)
 	}
-	// The retirement window uses code-level maximum permitted TTL (24h max
+	// The retirement window uses code-level maximum permitted TTL (48h max
 	// capability TTL + 300s max skew + 300s grace), independent of mutable
 	// settings.
-	minWindow := int64(24*60*60 + 300 + 300)
+	minWindow := int64(48*60*60 + 300 + 300)
 	elapsed := *retiring.RetiresAt - before
 	if elapsed < minWindow-5 || elapsed > minWindow+60 {
 		t.Fatalf("retiresAt window = %ds from rotate start, want about %ds", elapsed, minWindow)

@@ -2,6 +2,7 @@ package access
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 )
 
 type deps struct {
+	dsn     string
 	db      *store.Store
 	policy  *settings.Store
 	manager *keys.Manager
@@ -28,7 +30,8 @@ type deps struct {
 func testDeps(t *testing.T) *deps {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := store.Open(context.Background(), store.Options{DSN: testdb.DSN(t)})
+	dsn := testdb.DSN(t)
+	db, err := store.Open(context.Background(), store.Options{DSN: dsn})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +57,33 @@ func testDeps(t *testing.T) *deps {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &deps{db: db, policy: policy, manager: manager, client: client, user: user}
+	return &deps{dsn: dsn, db: db, policy: policy, manager: manager, client: client, user: user}
+}
+
+func (d *deps) execSQL(t *testing.T, query string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("pgx", d.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (d *deps) nowUnix(t *testing.T) int64 {
+	t.Helper()
+	db, err := sql.Open("pgx", d.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	var now int64
+	if err := db.QueryRow(`SELECT EXTRACT(EPOCH FROM now())::bigint`).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	return now
 }
 
 func errStatus(t *testing.T, err error) (int, string) {
@@ -77,7 +106,7 @@ func scopeNames(n int) []string {
 func TestSessionLifecycle(t *testing.T) {
 	d := testDeps(t)
 	ctx := context.Background()
-	now := time.Unix(1_700_000_000, 0)
+	now := time.Now()
 	agent := "test-agent"
 	ip := "198.51.100.7"
 
@@ -88,7 +117,7 @@ func TestSessionLifecycle(t *testing.T) {
 	if raw == "" || record == nil || record.ID == "" {
 		t.Fatalf("session = %q %+v", raw, record)
 	}
-	if record.IdleExpiresAt != now.Unix()+1_800 || record.AbsoluteExpiresAt != now.Unix()+43_200 {
+	if record.IdleExpiresAt != record.CreatedAt+1_800 || record.AbsoluteExpiresAt != record.CreatedAt+43_200 {
 		t.Fatalf("session expiry: %+v", record)
 	}
 	if record.UserAgent == nil || *record.UserAgent != agent || record.ClientIP == nil || *record.ClientIP != ip {
@@ -109,7 +138,19 @@ func TestSessionLifecycle(t *testing.T) {
 	if _, err := ResolveSession(ctx, d.db, d.policy, "", now); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("empty token = %v", err)
 	}
-	if _, err := ResolveSessionByID(ctx, d.db, record.ID, now.Add(44_000*time.Second)); !errors.Is(err, ErrInvalidSession) {
+
+	rawExpired, expiredRecord, err := CreateSession(ctx, d.db, d.policy, d.client, d.user, nil, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.execSQL(t, `UPDATE sessions
+		SET idle_expires_at = now() - interval '1 second',
+		    absolute_expires_at = now() - interval '1 second'
+		WHERE id = $1`, expiredRecord.ID)
+	if _, err := ResolveSessionByID(ctx, d.db, expiredRecord.ID, now); !errors.Is(err, ErrInvalidSession) {
+		t.Fatalf("expired session by id = %v", err)
+	}
+	if _, err := ResolveSession(ctx, d.db, d.policy, rawExpired, now); !errors.Is(err, ErrInvalidSession) {
 		t.Fatalf("expired session = %v", err)
 	}
 
@@ -283,14 +324,16 @@ func TestMintAccessToken(t *testing.T) {
 func TestAccountTokens(t *testing.T) {
 	d := testDeps(t)
 	ctx := context.Background()
-	now := time.Unix(1_700_000_000, 0)
+	now := time.Now()
 
+	before := d.nowUnix(t)
 	raw, expiresAt, err := IssueAccountToken(ctx, d.db, d.policy, d.user, "password_reset", nil, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if expiresAt != now.Unix()+3_600 {
-		t.Fatalf("expiresAt = %d", expiresAt)
+	after := d.nowUnix(t)
+	if expiresAt < before+3_598 || expiresAt > after+3_602 {
+		t.Fatalf("expiresAt = %d, want ~3600s after database now (%d..%d)", expiresAt, before, after)
 	}
 	jti, user, err := ResolveAccountToken(ctx, d.db, raw, "password_reset", now)
 	if err != nil || user == nil || user.Sub != d.user.Sub || jti == "" {
@@ -319,7 +362,10 @@ func TestAccountTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ResolveAccountToken(ctx, d.db, expiring, "verify", now.Add(61*time.Second)); err == nil {
+	d.execSQL(t, `UPDATE account_tokens
+		SET expires_at = now() - interval '1 second'
+		WHERE sub = $1 AND purpose = 'verify'`, d.user.Sub)
+	if _, _, err := ResolveAccountToken(ctx, d.db, expiring, "verify", now); err == nil {
 		t.Fatal("expired token must not resolve")
 	}
 }

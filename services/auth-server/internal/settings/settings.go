@@ -166,15 +166,21 @@ func NewWithOptions(ctx context.Context, db *store.Store, seeds map[string]strin
 	}
 	if _, _, err := db.UpdateSettings(ctx, func(current map[string]string) (map[string]string, error) {
 		updates := map[string]string{}
+		values := make(map[string]int, len(definitions))
 		for _, def := range definitions {
-			value, ok := current[def.Key]
+			raw, ok := current[def.Key]
 			if !ok {
-				updates[def.Key] = seedUpdates[def.Key]
-				continue
+				raw = seedUpdates[def.Key]
+				updates[def.Key] = raw
 			}
-			if _, err := parseStored(def, value); err != nil {
+			value, err := parseStored(def, raw)
+			if err != nil {
 				return nil, err
 			}
+			values[def.Key] = value
+		}
+		if err := validateValues(values); err != nil {
+			return nil, err
 		}
 		return updates, nil
 	}); err != nil {

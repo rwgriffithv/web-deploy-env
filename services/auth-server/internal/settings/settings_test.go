@@ -119,6 +119,9 @@ func TestInvalidStoredSettingFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
+	if err := db.Startup(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := db.SetSettings(context.Background(), map[string]string{
 		"access_ttl_seconds": "not-a-number",

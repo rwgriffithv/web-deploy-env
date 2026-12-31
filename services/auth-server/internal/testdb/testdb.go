@@ -40,6 +40,7 @@ func DSN(t testing.TB) string {
 		_ = conn.Close(ctx)
 		t.Fatalf("create test schema: %v", err)
 	}
+	_ = conn.Close(ctx)
 	t.Cleanup(func() {
 		cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer ccancel()
