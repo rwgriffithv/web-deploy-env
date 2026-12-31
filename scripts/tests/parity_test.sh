@@ -110,20 +110,27 @@ make_tree "$tmp/base"
 run_parity "$tmp/base" >/dev/null || fail_test "baseline parity check failed"
 printf 'parity baseline passed\n'
 
-# Mutation harness.
+# Mutation harness. Each mutation must fail with the intended parity reason,
+# not a generic setup/runtime failure.
 mutation_index=0
 expect_failure() {
-    local label="$1" mutate_fn="$2" dir
+    local label="$1" expected="$2" mutate_fn="$3" dir stderr_file
     mutation_index=$((mutation_index + 1))
     dir="$tmp/mut-${mutation_index}"
     cp -a "$tmp/base" "$dir"
     "$mutate_fn" "$dir"
+    stderr_file="$dir/parity.stderr"
     if PATH="${dir}/bin:${PATH}" \
         PARITY_ROOT="$dir" PARITY_PROJECT_DIR="$dir" \
         PARITY_CADDYFILE_APP="${dir}/Caddyfile.app" \
         PARITY_FIXTURE_DIR="${dir}/fixtures" \
-        bash "${dir}/scripts/check-deploy-parity.sh" >/dev/null 2>&1; then
+        bash "${dir}/scripts/check-deploy-parity.sh" >/dev/null 2>"$stderr_file"; then
         fail_test "mutation '${label}' unexpectedly passed parity check"
+    fi
+    if ! grep -Eq -- "$expected" "$stderr_file"; then
+        printf 'parity stderr for mutation %s:\n' "$label" >&2
+        cat "$stderr_file" >&2
+        fail_test "mutation '${label}' failed for an unexpected reason; expected /${expected}/"
     fi
     printf 'mutation rejected: %s\n' "$label"
 }
@@ -244,22 +251,22 @@ data[0]["spec"]["template"]["spec"]["containers"][0]["env"].append({"name":"KUBE
 save("platform.json",data)'
 }
 
-expect_failure "one corrupted Caddy byte" m_corrupt_caddy
-expect_failure "wrong Caddy ConfigMap mode/file" m_caddy_mode
-expect_failure "missing Caddyfile.app mount" m_caddy_missing_app_mount
-expect_failure "injected deployment-mode env" m_deployment_mode_env
-expect_failure "duplicate init SQL" m_duplicate_initdb
-expect_failure "liveness changed to /healthz" m_liveness_healthz
-expect_failure "service DNS/port mismatch" m_port_mismatch
-expect_failure "composition selected-set mismatch" m_composition_mismatch
-expect_failure "old layout/SQLite token" m_sqlite_token
-expect_failure "grace below budget" m_grace_below_budget
-expect_failure "speech PDB blocks drain" m_speech_pdb_blocks_drain
-expect_failure "connection budget overflow" m_connection_budget_overflow
-expect_failure "missing image digest" m_missing_image_digest
-expect_failure "removed speech service" m_removed_speech
-expect_failure "writer-quiesce reintroduced in backup" m_writer_quiesce
-expect_failure "registry archive without read-only mode" m_registry_no_readonly
-expect_failure "unallowlisted env-key exception" m_unallowlisted_env
+expect_failure "one corrupted Caddy byte" "rendered caddy-config Caddyfile bytes differ" m_corrupt_caddy
+expect_failure "wrong Caddy ConfigMap mode/file" "caddy volume caddyfile defaultMode .* expected 0444" m_caddy_mode
+expect_failure "missing Caddyfile.app mount" "caddy Deployment missing mount /etc/caddy/Caddyfile.app" m_caddy_missing_app_mount
+expect_failure "injected deployment-mode env" "DEPLOYMENT_MODE" m_deployment_mode_env
+expect_failure "duplicate init SQL" "duplicate init SQL copy: docker/dup/01-provision.sh" m_duplicate_initdb
+expect_failure "liveness changed to /healthz" "auth liveness probe must be TCP" m_liveness_healthz
+expect_failure "service DNS/port mismatch" "auth Helm AUTH_PORT=.* expected 8082" m_port_mismatch
+expect_failure "composition selected-set mismatch" "composition selected-set mismatch" m_composition_mismatch
+expect_failure "old layout/SQLite token" "SQLite CLI/token token found in scripts/deploy.sh" m_sqlite_token
+expect_failure "grace below budget" "media Helm terminationGracePeriodSeconds 60 below Compose stop_grace_period" m_grace_below_budget
+expect_failure "speech PDB blocks drain" "speech PDB minAvailable=2 blocks drain" m_speech_pdb_blocks_drain
+expect_failure "connection budget overflow" "connection budget overflow: K3s max_connections" m_connection_budget_overflow
+expect_failure "missing image digest" "Deployment/auth image is not a real digest reference" m_missing_image_digest
+expect_failure "removed speech service" "composition selected-set mismatch|Caddy route snippet set mismatch" m_removed_speech
+expect_failure "writer-quiesce reintroduced in backup" "k3s-backup.sh must not scale writers to zero" m_writer_quiesce
+expect_failure "registry archive without read-only mode" "k3s-backup.sh missing registry read-only maintenance step" m_registry_no_readonly
+expect_failure "unallowlisted env-key exception" "unallowlisted Helm env-key exception: .*KUBE_MODE" m_unallowlisted_env
 
 printf 'parity tests passed\n'

@@ -13,15 +13,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Verify stage script contract
+      - name: Verify script executable contract
         run: |
-          test -x scripts/setup-host.sh
-          test -x scripts/bootstrap.sh
-      - name: ShellCheck
-        uses: ludeeus/action-shellcheck@2.0.0
+          for script in scripts/*.sh; do
+            if [[ ! -x "$script" ]]; then
+              echo "script is not executable in checkout: $script" >&2
+              exit 1
+            fi
+          done
       - name: ShellCheck scripts and tests (including sourced libs)
         run: |
-          shellcheck scripts/*.sh scripts/lib/*.sh scripts/tests/*.sh scripts/tests/parity_test.sh
+          shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/tests/*.sh \
+            docker/initdb/01-provision.sh services/speech-server/scripts/fetch-models.sh
 
   library-tests:
     runs-on: ubuntu-latest
@@ -39,8 +42,6 @@ jobs:
         run: bash scripts/tests/lifecycle_test.sh
       - name: Test app-service contract and templates
         run: bash scripts/tests/template_test.sh
-      - name: Test Compose/Helm/K3s deployment parity mutations
-        run: bash scripts/tests/parity_test.sh
 
   images:
     runs-on: ubuntu-latest

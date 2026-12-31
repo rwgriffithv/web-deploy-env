@@ -292,7 +292,7 @@ if [[ -n "$key_entry_path" ]]; then
     log "Key archive decrypted and verified."
 fi
 
-[[ -f "${SCRIPT_DIR}/lib/reconcile-refs.sh" ]] || fail "Missing reconcile-refs helper."
+[[ -f "${SCRIPT_DIR}/reconcile-refs.sh" ]] || fail "Missing reconcile-refs helper."
 
 # Resolve media/key targets and validate host paths.
 if ! media_data_resolved="$(validate_data_dir "$HOST_MEDIA_DATA_DIR" "$PROJECT_DIR" HOST_MEDIA_DATA_DIR)"; then
@@ -399,7 +399,7 @@ if service_in_list media "$compose_services_output"; then
     fi
 fi
 log "Running cross-service reference reconciliation report..."
-if ! bash "${SCRIPT_DIR}/lib/reconcile-refs.sh" "${compose_cmd[@]}"; then
+if ! bash "${SCRIPT_DIR}/reconcile-refs.sh" "${compose_cmd[@]}"; then
     drift=true
     warn "Cross-service reference reconciliation reported drift."
 fi

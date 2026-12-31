@@ -16,6 +16,41 @@ SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 ROOT="${PARITY_ROOT:-$SUBMODULE_DIR}"
 PROJECT_DIR="${PARITY_PROJECT_DIR:-$(dirname -- "$ROOT")}"
 
+usage() {
+    cat <<'USAGE'
+Usage: check-deploy-parity.sh [options]
+
+Renders the Compose model and K3s platform/app Helm releases and verifies
+service-selection, network, volume, environment, probe, PDB, backup/restore,
+Caddy, init-SQL, and deployment-agnostic boundary parity.
+
+Environment:
+  PARITY_ROOT             web-deploy-env root (default script parent)
+  PARITY_PROJECT_DIR      Parent project root (default parent of PARITY_ROOT)
+  PARITY_VALUES_FILE      K3s values file override
+  PARITY_CADDYFILE_APP    Parent Caddyfile.app override
+  PARITY_FIXTURE_DIR      Unused by the checker; set by tests for stubs
+
+Requires docker, helm, yq, and python3. Takes no positional arguments.
+
+Options:
+  -h, --help              Show this help and exit
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
 # shellcheck source=lib/k3s-config.sh
 # shellcheck disable=SC1091
 source "${ROOT}/scripts/lib/k3s-config.sh"
@@ -662,8 +697,6 @@ for script in ("scripts/setup-host.sh", "scripts/bootstrap.sh", "scripts/deploy.
 for script in ("scripts/k3s-setup-host.sh", "scripts/k3s-bootstrap.sh", "scripts/k3s-deploy.sh", "scripts/k3s-down.sh", "scripts/k3s-backup.sh", "scripts/k3s-restore.sh"):
     if not (root / script).is_file():
         fail(f"missing standard K3s lifecycle script {script}")
-for script in ("scripts/auth-key-script.sh", "scripts/lib/auth-key-script.sh"):
-    pass
 for cmd in ("provision", "rotate", "prune", "emergency-rotate", "finalize"):
     if cmd not in read(root / "services/auth-server/cmd/server/keys.go"):
         fail(f"auth keys CLI missing subcommand {cmd}")

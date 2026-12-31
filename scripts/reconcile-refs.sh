@@ -1,20 +1,95 @@
 #!/usr/bin/env bash
 #
-# scripts/lib/reconcile-refs.sh <compose-command...>
+# scripts/reconcile-refs.sh <compose-command...>
 #
 # Read-only cross-service restore reference reconciliation. Discovers every
 # auth-subject reference column (auth_sub or *_auth_sub) in the app, message,
 # and media databases and compares its non-empty values with auth.users.sub.
 # It never mutates data and exits 1 when any drift is reported.
+#
+# Modes:
+#   compose  (default)  Pass the pinned Compose command as positional args.
+#   kubectl             Set RECONCILE_PSQL_MODE=kubectl, RECONCILE_NAMESPACE,
+#                       and RECONCILE_PG_POD (no positional args).
 set -euo pipefail
 
+usage() {
+    cat <<'USAGE'
+Usage: reconcile-refs.sh [--] <compose-command> [args...]
+       RECONCILE_PSQL_MODE=kubectl reconcile-refs.sh
+
+Report-only cross-service auth-subject reference reconciliation. Discovers
+auth-subject reference columns in the app, message, and media databases and
+compares non-empty values with auth.users.sub. Never mutates data; exits 1
+when drift or an incomplete audit is reported.
+
+Environment:
+  RECONCILE_PSQL_MODE=compose|kubectl   Backend (default compose)
+  POSTGRES_USER=postgres                Database user
+  RECONCILE_KUBECTL_BIN=kubectl         Kubectl binary (kubectl mode)
+  RECONCILE_NAMESPACE                  Namespace (required in kubectl mode)
+  RECONCILE_PG_POD                     PostgreSQL pod name (required in kubectl mode)
+  RECONCILE_POSTGRES_USER              Database user override (kubectl mode)
+
+Options:
+  -h, --help                           Show this help and exit
+USAGE
+}
+
 PSQL_MODE="${RECONCILE_PSQL_MODE:-compose}"
-if [[ "$PSQL_MODE" == "compose" && $# -eq 0 ]]; then
-    printf 'usage: reconcile-refs.sh <compose-command> [args...]\n' >&2
-    exit 2
-fi
-compose_cmd=("$@")
 POSTGRES_USER="${POSTGRES_USER:-postgres}"
+compose_cmd=()
+collect_compose=false
+
+while [[ $# -gt 0 ]]; do
+    if [[ "$collect_compose" == true ]]; then
+        compose_cmd+=("$1")
+        shift
+        continue
+    fi
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            collect_compose=true
+            shift
+            ;;
+        -*)
+            printf 'Unknown option: %s\n' "$1" >&2
+            exit 2
+            ;;
+        *)
+            if [[ "$PSQL_MODE" == "kubectl" ]]; then
+                printf 'Unknown argument: %s\n' "$1" >&2
+                exit 2
+            fi
+            collect_compose=true
+            compose_cmd+=("$1")
+            shift
+            ;;
+    esac
+done
+
+case "$PSQL_MODE" in
+    compose)
+        if (( ${#compose_cmd[@]} == 0 )); then
+            printf 'usage: reconcile-refs.sh <compose-command> [args...]\n' >&2
+            exit 2
+        fi
+        ;;
+    kubectl)
+        [[ -n "${RECONCILE_NAMESPACE:-}" ]] ||
+            { printf 'reconcile-refs: RECONCILE_NAMESPACE is required in kubectl mode\n' >&2; exit 2; }
+        [[ -n "${RECONCILE_PG_POD:-}" ]] ||
+            { printf 'reconcile-refs: RECONCILE_PG_POD is required in kubectl mode\n' >&2; exit 2; }
+        ;;
+    *)
+        printf 'reconcile-refs: unsupported RECONCILE_PSQL_MODE: %s\n' "$PSQL_MODE" >&2
+        exit 2
+        ;;
+esac
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/reconcile-refs.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -23,8 +98,8 @@ psql_query() {
     local db="$1" sql="$2"
     if [[ "$PSQL_MODE" == "kubectl" ]]; then
         local kubectl_bin="${RECONCILE_KUBECTL_BIN:-kubectl}"
-        local namespace="${RECONCILE_NAMESPACE:?RECONCILE_NAMESPACE is required in kubectl mode}"
-        local pod="${RECONCILE_PG_POD:?RECONCILE_PG_POD is required in kubectl mode}"
+        local namespace="$RECONCILE_NAMESPACE"
+        local pod="$RECONCILE_PG_POD"
         local pg_user="${RECONCILE_POSTGRES_USER:-$POSTGRES_USER}"
         "$kubectl_bin" -n "$namespace" exec -i "$pod" -c database -- \
             psql -At -v ON_ERROR_STOP=1 -U "$pg_user" -d "$db" -c "$sql" 2>/dev/null || return 1

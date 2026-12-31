@@ -18,7 +18,7 @@ changed=false
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-# Committed helpers; CI runs plain shellcheck without -x.
+# Committed helper libraries; ShellCheck runs with -x to follow sourced files.
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/logging.sh"
@@ -149,7 +149,8 @@ if [[ -f "${PROJECT_DIR}/.env" ]]; then
     backup_config_init || fail "Invalid backup configuration in ${PROJECT_DIR}/.env."
     if [[ -w "$(host_timer_unit_dir)" || -n "${WEB_DEPLOY_SYSTEMD_DIR:-}" || -n "${SYSTEMCTL_BIN:-}" ]]; then
         (
-            cd "$PROJECT_DIR"
+            pushd "$PROJECT_DIR" >/dev/null
+            trap 'popd >/dev/null 2>&1 || true' EXIT
             DEPLOYMENT_NAME="${DEPLOYMENT_NAME:-}"
             if [[ -z "$DEPLOYMENT_NAME" ]]; then
                 domain="$(env_value "${PROJECT_DIR}/.env" DOMAIN || true)"

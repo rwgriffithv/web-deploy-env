@@ -11,7 +11,7 @@ set -euo pipefail
 ########################################
 
 SUBMODULE_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-# Committed helpers; CI runs plain shellcheck without -x.
+# Committed helper libraries; ShellCheck runs with -x to follow sourced files.
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/logging.sh"
@@ -186,11 +186,12 @@ umask 077
 chmod 600 "${HOST_AUTH_KEY_DIR}/.key-ops.lock"
 umask 022
 find "${HOST_AUTH_KEY_DIR}" -maxdepth 1 -type f -exec chmod 600 {} +
-# PostgreSQL's official image runs as UID/GID 999 on Debian images. Root in
-# the container can adjust ownership on first boot; keep the host dir private.
-chmod 700 "${HOST_POSTGRES_DATA_DIR}"
-if ! chown 999:999 "${HOST_POSTGRES_DATA_DIR}" 2>/dev/null; then
-    warn "Could not chown ${HOST_POSTGRES_DATA_DIR} to 999:999; PostgreSQL container may require root/correct ownership."
+# PostgreSQL's official image runs its entrypoint as root and manages the
+# bind-mount ownership (UID/GID 999 on Debian) on first boot. The host user
+# cannot chown to that UID, and after the first boot the directory is no
+# longer host-owned; keep it private only while the host user owns it.
+if [[ -O "${HOST_POSTGRES_DATA_DIR}" ]]; then
+    chmod 700 "${HOST_POSTGRES_DATA_DIR}"
 fi
 
 # Validate deployment backup configuration early (single owner: backup-config).

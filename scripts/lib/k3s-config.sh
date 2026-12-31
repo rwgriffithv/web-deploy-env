@@ -7,11 +7,10 @@
 # (hostRoles, exportHosts, hostPaths, composition.services, imageDigests, backup)
 # with yq when available and a small indentation-aware awk fallback.
 
-k3s_allowed_roles="k3s-control-plane k3s-agent nfs-media-export nfs-backup-export oci-registry-host auth-key-host backup-timer-host"
-
 k3s_role_valid() {
     local role="$1"
-    [[ " $k3s_allowed_roles " == *" $role "* ]]
+    local allowed_roles="k3s-control-plane k3s-agent nfs-media-export nfs-backup-export oci-registry-host auth-key-host backup-timer-host"
+    [[ " $allowed_roles " == *" $role "* ]]
 }
 
 k3s_values_awk() {

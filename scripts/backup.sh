@@ -46,6 +46,8 @@ HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
 HOST_AUTH_KEY_DIR="${HOST_AUTH_KEY_DIR:-./data/auth-keys}"
 DRY_RUN="${BACKUP_DRY_RUN:-false}"
 
+# Documented scripting.md §8.1 exception: this operational tool keeps a
+# prefixed local logger because cron/systemd consume its log output.
 log()  { printf '[backup] %s\n' "$*"; }
 warn() { printf '[backup] WARNING: %s\n' "$*" >&2; }
 fail() { printf '[backup] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -62,11 +64,17 @@ already holds the lock.
 USAGE
 }
 
-case "${1:-}" in
-    "") ;;
-    -h|--help) usage; exit 0 ;;
-    *) fail "This script takes no arguments; configure it with BACKUP_* environment variables." ;;
-esac
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            fail "This script takes no arguments; configure it with BACKUP_* environment variables."
+            ;;
+    esac
+done
 
 if ! backup_config_init; then
     fail "Invalid backup configuration."

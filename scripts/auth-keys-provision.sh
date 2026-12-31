@@ -34,6 +34,7 @@ source "${SCRIPT_DIR}/lib/key-ops.sh"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/auth-key-script.sh"
 
+auth_key_script_parse_args "provision" "$@"
 require_host "Auth key provision"
 auth_key_script_init
 auth_key_run_operation "provision" "provision" "false" "false"

@@ -10,7 +10,7 @@ set -euo pipefail
 # Resolve the real script directory so the committed helper is found when this
 # script is invoked through the root symlink created by bootstrap.sh.
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# Committed helpers; CI runs plain shellcheck without -x.
+# Committed helper libraries; ShellCheck runs with -x to follow sourced files.
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/logging.sh"

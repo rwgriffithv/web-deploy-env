@@ -7,6 +7,35 @@
 # SUBMODULE_DIR, PROJECT_DIR and source logging.sh, project-root.sh, env.sh,
 # env-init.sh, deployment-name.sh, docker.sh, host-guard.sh, key-ops.sh.
 
+auth_key_script_usage() {
+    local operation="$1" script_name="${2:-$(basename "$0")}"
+    cat <<EOF
+Usage: ${script_name} [options]
+
+Runs the Compose auth-key ${operation} maintenance-window operation against
+the current deployment. Configure with .env and HOST_AUTH_KEY_DIR.
+
+Options:
+  -h, --help  Show this help
+EOF
+}
+
+auth_key_script_parse_args() {
+    local operation="$1"
+    shift
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                auth_key_script_usage "$operation"
+                exit 0
+                ;;
+            *)
+                fail "Unknown argument: $1"
+                ;;
+        esac
+    done
+}
+
 auth_key_script_init() {
     PROJECT_DIR="$(project_root "${BASH_SOURCE[0]}")"
     if [[ "$PROJECT_DIR" == "$SUBMODULE_DIR" || "$PROJECT_DIR" == "$SUBMODULE_DIR"/* ]]; then

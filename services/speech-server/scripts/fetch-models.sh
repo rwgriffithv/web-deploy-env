@@ -26,9 +26,47 @@ fail() {
     exit 1
 }
 
+usage() {
+    cat <<'USAGE'
+Usage: fetch-models.sh [--] [role ...]
+
+Fetch and verify pinned speech model archives. With no roles, fetches every
+active entry in models.lock. Each archive is verified against its pinned
+SHA-256 before extraction.
+
+Options:
+  -h, --help  Show this help
+USAGE
+}
+
+roles=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            while [[ $# -gt 0 ]]; do
+                roles+=("$1")
+                shift
+            done
+            break
+            ;;
+        -*)
+            fail "unknown option: $1"
+            ;;
+        *)
+            roles+=("$1")
+            ;;
+    esac
+    shift
+done
+
 [[ -f "$LOCK_FILE" ]] || fail "missing lock file: $LOCK_FILE"
 
-requested=("$@")
+requested=("${roles[@]}")
 if [[ ${#requested[@]} -eq 0 ]]; then
     while IFS=$'\t' read -r role _rest; do
         [[ -z "$role" || "$role" == \#* ]] && continue

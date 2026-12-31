@@ -743,7 +743,7 @@ if ! RECONCILE_PSQL_MODE=kubectl \
     RECONCILE_NAMESPACE="$NAMESPACE" \
     RECONCILE_PG_POD="$PRIMARY_POD" \
     RECONCILE_POSTGRES_USER="${POSTGRES_USER:-postgres}" \
-    bash "${SCRIPT_DIR}/lib/reconcile-refs.sh"; then
+    bash "${SCRIPT_DIR}/reconcile-refs.sh"; then
     drift=true
     warn "Cross-service reference reconciliation reported drift."
 fi

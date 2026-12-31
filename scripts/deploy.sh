@@ -12,7 +12,7 @@ set -euo pipefail
 # script is invoked through the root symlink created by bootstrap.sh.
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-# Committed helpers; CI runs plain shellcheck without -x.
+# Committed helper libraries; ShellCheck runs with -x to follow sourced files.
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/logging.sh"
