@@ -122,10 +122,14 @@ key directory `${HOST_AUTH_KEY_DIR:-./data/auth-keys}` mounted read-only at
 write or self-initialize keys; provision/rotate/prune/emergency operations run
 through the one-shot `auth-keys` vehicle and the deployment scripts, with the
 key directory as the host source of truth. Services have no persistent app,
-speech, or message directory. `bootstrap.sh` creates these paths with the
-expected ownership/modes; the non-root service containers use process umask
-`007` for media scratch paths. Services reach each other over the backend
-network only (message alone also joins the SMTP `egress` network).
+speech, or message directory. `bootstrap.sh` creates these paths and enforces
+`1000:1000` ownership/modes for media and auth keys; PostgreSQL's official
+image entrypoint owns its data directory on first boot (UID/GID `999` on
+Debian), so the host script only adjusts its mode while the host user owns it
+and never attempts a host `chown` to the container UID. The non-root service
+containers use process umask `007` for media scratch paths. Services reach each
+other over the backend network only (message alone also joins the SMTP `egress`
+network).
 
 Every long-running service also has container memory/CPU caps through the standard optional Compose interpolation keys `<SERVICE>_MEM_LIMIT` and `<SERVICE>_CPUS` (`app`, `auth`, `media`, `message`, `speech`, `caddy`, and `tunnel`; the one-shot `seed` job is excluded). The template owns expressions and defaults, and [`deploy/compose/.env.example`](deploy/compose/.env.example) documents the optional keys; tune per host in `.env`. Raising a service's live concurrency, transform, upload, or password-work settings requires reviewing its cap; see [Service Protection](docs/service-protection.md#container-resource-caps).
 
@@ -390,8 +394,9 @@ and selection steps.
 | Step | Action |
 |------|--------|
 | 1 | **OS check** — Requires Debian or Ubuntu |
-| 2 | **Verify Docker** — Checks `docker` is installed; exits if missing |
-| 3 | **Cache images** — Pre-pulls the literal images declared in `deploy/compose/docker-compose.yml` (cloudflared) plus the pinned `CADDY_IMAGE` base from the Dockerfile template catalog for faster deploys |
+| 2 | **Verify Docker and Compose** — Checks `docker`, the daemon, and the Compose v2 plugin; exits if missing |
+| 3 | **Cache images** — Pre-pulls the literal images declared in `deploy/compose/docker-compose.yml` (`caddy`, `cloudflared`, `postgres`) plus the pinned `CADDY_IMAGE` base from the Dockerfile template catalog for faster deploys (`--force` re-pulls them) |
+| 4 | **Host backup timer** — When `.env` exists and systemd unit access is available (root, writable unit dir, or `WEB_DEPLOY_SYSTEMD_DIR`/`SYSTEMCTL_BIN` override), renders/enables the backup timer; otherwise warns and defers installation to `deploy.sh` on a host with systemd access |
 
 #### `bootstrap.sh`
 
@@ -401,11 +406,11 @@ and selection steps.
 | 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `docker/Dockerfile.ts-base` (runtime version owned there; skips if already exists; use `--force` after Dockerfile changes) |
 | 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `docker/Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
 | 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `docker/Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps + PostgreSQL client tools; used by the media and speech builders and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
-| 5 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR`, `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/tus/`), and the mode-`0700` `HOST_AUTH_KEY_DIR` exist with the required ownership/modes |
+| 5 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR` (left for the container entrypoint to own on first boot), `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/tus/` with `1000:1000` ownership/modes), and the mode-`0700` `HOST_AUTH_KEY_DIR` exist |
 | 6 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
 | 7 | **Generate secrets/DSNs** — Creates any missing shared/service secret, PostgreSQL password, and per-service `DATABASE_URL` in the file that owns it (idempotent) |
 | 8 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates a default template only when missing |
-| 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
+| 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, `restore.sh`, and `setup-host.sh` to project root |
 
 > **Important:** These scripts run on the **host machine**, not inside a devcontainer.
 > They verify Docker/Compose, pull and build images, and symlink infrastructure
@@ -550,7 +555,7 @@ deploys, and host checks are operator-run.
 | Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files | Local `go-authkit` replace in each service `go.mod`; no committed workspace (see below) | Audit with `GOWORK=off go list -m -u all` and `govulncheck ./...` where available per module; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
 | Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian base); `docker/Dockerfile.ts-base`; `docker/Dockerfile.dev-base`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (app image bases and `CADDY_IMAGE`/`GO_IMAGE` args); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | Parent `docs/architecture/node-runtime.md`; `docs/deployment-strategy.md`; `docs/app-service-contract.md`; CI `images` job checks | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract; keep deployment/host tooling out of development bases. |
 | Infrastructure/deployment images | `deploy/compose/docker-compose.yml` (`caddy`, `cloudflare/cloudflared`) | `agent-dev-env/remote-dev/docker-compose.yml`; README service table; `agent-dev-env/remote-dev/README.md` command example and docs references (`scripts/tests/docker_test.sh` fixture is test data, not an owner) | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. Update the README tables and references with the tag change. |
-| CI tools and actions | `.github/workflows/ci.yml` action tags, `staticcheck` install pins, and shellcheck action | Staticcheck must match `agent-dev-env/.devcontainer/base/Dockerfile` (the devcontainer is the source of truth) | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
+| CI tools and actions | `.github/workflows/ci.yml` action tags and `staticcheck` install pins | Staticcheck must match `agent-dev-env/.devcontainer/base/Dockerfile` (the devcontainer is the source of truth) | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
 | External data artifacts (speech models) | `services/speech-server/models.lock`; `services/speech-server/models/NOTICE-*` | `docs/speech-server.md`; Compose speech resource profile | **Report-only** in the dependency workflow: investigate and report candidates only; never edit here. An actual update requires a separate `design-change` with quality, checksum, license/NOTICE, resource-profile, and host voice evaluation. |
 | Unpinned system packages | Runtime/base Dockerfiles (for example media/speech apt packages) and Debian bases | CI `images` job | Report as base-image refresh items only; do not add version pins. Verify via operator/CI image builds and host deploy smoke. |
 
@@ -576,7 +581,7 @@ directory.
 - `services/auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `deploy/compose/.env.auth.example` / `deploy/compose/.env.example`
 - New/changed runtime behavior or protection behavior ↔ `docs/` runbooks, [`docs/service-protection.md`](docs/service-protection.md), and the parent app's maintenance notes
 
-Run `shellcheck` on `scripts/` (CI enforces this) and `./deploy.sh` on a host before committing template changes.
+Run `shellcheck -x` on `scripts/` and the other shell scripts (CI enforces this) and `./deploy.sh` on a host before committing template changes.
 
 ### Deployment & Backups
 

@@ -224,7 +224,7 @@ re-run emergency rotation when policy requires it.
    order. Compose invokes `deploy.sh --skip-build`; K3s resumes through
    `k3s-deploy.sh`.
 6. Run report-only `media-server reconcile --report` and
-   `scripts/lib/reconcile-refs.sh` cross-service reference reconciliation. A
+   `scripts/reconcile-refs.sh` cross-service reference reconciliation. A
    non-empty report requires explicit operator sign-off (`--accept-drift` or
    interactive confirmation) before exposing traffic. Reconcile never deletes
    or repairs.
@@ -233,7 +233,7 @@ re-run emergency rotation when policy requires it.
 compares size/hash/missing/orphan state with PostgreSQL metadata, printing
 JSON drift records plus a summary and exiting 0 clean / 1 drift.
 
-`scripts/lib/reconcile-refs.sh` is read-only and compares non-empty
+`scripts/reconcile-refs.sh` is read-only and compares non-empty
 auth-subject references (`auth_sub` and `*_auth_sub` columns) in app, message,
 and media databases against `auth.users.sub`, reporting drift and exiting 1
 when drift exists.
@@ -309,8 +309,11 @@ the latest successful base and within the media capture point.
 - `BACKUP_PERIOD=off` removes the host timer and (fleet) disables PGO WAL
   archiving through the guarded deploy path; existing artifacts/WAL stay until
   manually pruned.
-- On Compose, install `age` and `flock` on the host. `setup-host.sh`/`deploy.sh`
-  install/render the host timer when systemd unit access is available.
+- On Compose, install `age` and `flock` on the host. `setup-host.sh`/`bootstrap.sh`/`deploy.sh`
+  install/render the host timer when systemd unit access is available (root, a writable
+  `WEB_DEPLOY_SYSTEMD_DIR`, or `SYSTEMCTL_BIN`). Non-root `./setup.sh` runs skip timer
+  installation with a warning; scheduled backups stay disabled until the timer is installed
+  from a root/systemd-capable invocation or the unit directory override is provided.
 - On K3s, the host timer is installed only on the declared `backup-timer-host`.
   If that host is down, no automatic run occurs until it returns or the
   operator runs `k3s-backup.sh` manually from another admin host; stale
