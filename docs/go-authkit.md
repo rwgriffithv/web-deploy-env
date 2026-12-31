@@ -16,23 +16,23 @@ verified identity may use.
 
 ## Quick start
 
-The module requires the Go version pinned in `go-authkit/go.mod` and has no third-party dependencies. Add it to the
+The module requires the Go version pinned in `services/go-authkit/go.mod` and has no third-party dependencies. Add it to the
 consumer's `go.mod` and point the replace at the checked-out `go-authkit`
 directory:
 
 ```go
-require github.com/rwgriffithv/web-deploy-env/go-authkit v0.0.0
+require github.com/rwgriffithv/web-deploy-env/services/go-authkit v0.0.0
 
 // Relative to the consumer's go.mod. The services in this repository are
 // siblings of go-authkit; another backend points into its web-deploy-env
 // submodule instead.
-replace github.com/rwgriffithv/web-deploy-env/go-authkit => ../go-authkit
+replace github.com/rwgriffithv/web-deploy-env/services/go-authkit => ../go-authkit
 ```
 
-Docker builds must copy `go-authkit/` alongside the service, as
-[`templates/Dockerfile.go-service`](../templates/Dockerfile.go-service),
-[`media-server/Dockerfile`](../media-server/Dockerfile), and
-[`speech-server/Dockerfile`](../speech-server/Dockerfile) do.
+Docker builds must copy `services/go-authkit/` alongside the service, as
+[`docker/Dockerfile.go-service`](../docker/Dockerfile.go-service),
+[`services/media-server/Dockerfile`](../services/media-server/Dockerfile), and
+[`services/speech-server/Dockerfile`](../services/speech-server/Dockerfile) do.
 
 Create one verifier per service process and reuse it. The shared `verifier`
 owns issuer discovery, JWKS caching, purpose allowlisting, local or
@@ -45,7 +45,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/rwgriffithv/web-deploy-env/go-authkit/verifier"
+	"github.com/rwgriffithv/web-deploy-env/services/go-authkit/verifier"
 )
 
 func New(authServiceURL, jwksURL string, contract authContract) (*verifier.Verifier, error) {
@@ -77,7 +77,7 @@ request defeats caching and must not be created.
 Run the library suite from the `go-authkit` directory:
 
 ```bash
-cd web-deploy-env/go-authkit
+cd web-deploy-env/services/go-authkit
 GOWORK=off go test ./...
 ```
 
@@ -85,14 +85,14 @@ GOWORK=off go test ./...
 
 | Package | Purpose |
 | --- | --- |
-| [`jwt`](../go-authkit/jwt/) | EdDSA JWS signing and verification; token claim checks. |
-| [`jwks`](../go-authkit/jwks/) | JWKS fetch, validation, caching, failure cooldown, and key lookup. |
-| [`capability`](../go-authkit/capability/) | Capability claim schema, claim validation, and principal identity encoding. |
-| [`contract`](../go-authkit/contract/) | Versioned purpose contracts published by resource services. |
-| [`client`](../go-authkit/client/) | Bounded auth HTTP client for config discovery and capability introspection. |
-| [`httpauth`](../go-authkit/httpauth/) | Canonical HTTP `Authorization` parsing and constant-time secret comparison. |
-| [`verifier`](../go-authkit/verifier/) | Shared capability verification pipeline and error classification. |
-| [`ratelimit`](../go-authkit/ratelimit/) | Process-local bounded fixed-window bucket mechanics for service rate limits. |
+| [`jwt`](../services/go-authkit/jwt/) | EdDSA JWS signing and verification; token claim checks. |
+| [`jwks`](../services/go-authkit/jwks/) | JWKS fetch, validation, caching, failure cooldown, and key lookup. |
+| [`capability`](../services/go-authkit/capability/) | Capability claim schema, claim validation, and principal identity encoding. |
+| [`contract`](../services/go-authkit/contract/) | Versioned purpose contracts published by resource services. |
+| [`client`](../services/go-authkit/client/) | Bounded auth HTTP client for config discovery and capability introspection. |
+| [`httpauth`](../services/go-authkit/httpauth/) | Canonical HTTP `Authorization` parsing and constant-time secret comparison. |
+| [`verifier`](../services/go-authkit/verifier/) | Shared capability verification pipeline and error classification. |
+| [`ratelimit`](../services/go-authkit/ratelimit/) | Process-local bounded fixed-window bucket mechanics for service rate limits. |
 
 Treat the exported identifiers as the supported surface. Unexported internals
 may change with the repository's Go services.
@@ -362,7 +362,7 @@ synthesis domain gate in `speech-server`. It has no third-party dependencies.
 ## Development
 
 ```bash
-cd web-deploy-env/go-authkit
+cd web-deploy-env/services/go-authkit
 gofmt -l .
 GOWORK=off go vet ./...
 GOWORK=off go test -race ./...

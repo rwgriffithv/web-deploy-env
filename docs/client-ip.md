@@ -20,7 +20,7 @@ browser
 ```
 
 The diagram shows Compose interpolation variables; port defaults are owned by
-[`templates/.env.example`](../templates/.env.example).
+[`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 ## Trust table
 
@@ -46,7 +46,7 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 
 ## Edge (Caddy)
 
-`templates/Caddyfile` (and the parent-owned `Caddyfile.app` mounted at
+`deploy/compose/Caddyfile` (and the parent-owned `Caddyfile.app` mounted at
 `/etc/caddy/Caddyfile.app` and imported by it):
 
 - preserves `CF-Connecting-IP` for the app (via the shared `(app_proxy)`
@@ -63,10 +63,10 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 | Service | Exposure | Resolution (source) | Consequence |
 |---|---|---|---|
 | **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only for identity, validates it as an IP, and asserts it as `X-Client-IP` on auth session login (`POST /sessions`), verification token confirmation (`POST /admin/account-tokens/confirm`), and self-service display-name updates (`PATCH /me`) through its client-IP helper; reads `X-Forwarded-Host`/`Host` only for the same-origin CSRF check; private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
-| **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
-| **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
-| **speech** | edge-facing | `CF-Connecting-IP`, then socket; forwarded header only from a private peer, validated (`speech-server/internal/httpapi/client_ip.go` `ClientIP`) | edge per-IP flood buckets for client assets, recognition, and synthesis keyed by class plus resolved IP; never trusts `X-Client-IP` or `X-Forwarded-For`; capability/session identity remains the authorization authority (`speech-server/internal/httpapi/synthesis_limits.go`, `speech-server/internal/session`) |
-| **message** | backend-only | does not read `CF-Connecting-IP`, `X-Client-IP`, `X-Forwarded-For`, or the socket; rate limits key on the verified principal (`user:<auth_sub>` or `service:<source_app>`) (`message-server/internal/httpapi/server.go`) | no per-IP buckets; capabilities, the service token, and fixed-window principal limits bound use; an edge route would need a new exposure review |
+| **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`services/auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
+| **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`services/media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
+| **speech** | edge-facing | `CF-Connecting-IP`, then socket; forwarded header only from a private peer, validated (`services/speech-server/internal/httpapi/client_ip.go` `ClientIP`) | edge per-IP flood buckets for client assets, recognition, and synthesis keyed by class plus resolved IP; never trusts `X-Client-IP` or `X-Forwarded-For`; capability/session identity remains the authorization authority (`services/speech-server/internal/httpapi/synthesis_limits.go`, `services/speech-server/internal/session`) |
+| **message** | backend-only | does not read `CF-Connecting-IP`, `X-Client-IP`, `X-Forwarded-For`, or the socket; rate limits key on the verified principal (`user:<auth_sub>` or `service:<source_app>`) (`services/message-server/internal/httpapi/server.go`) | no per-IP buckets; capabilities, the service token, and fixed-window principal limits bound use; an edge route would need a new exposure review |
 
 Auth's per-identifier login limit counts **failed** attempts only and is cleared by a successful login, so a known username cannot be locked out. Per-IP buckets remain the per-client control.
 
@@ -100,7 +100,7 @@ This table is the requirement set, not a description of the starter: the starter
 
 - Bans in the auth service are **account-level** (`banned_until` on an identity), not IP-level. Any app that adds an IP-based block list must key it on the IP resolved here, never on a raw header.
 - Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Outside the deployed trust boundary, a local proxy may set forwarded headers; the services still only honor them from a private peer.
-- The resolution is pinned by unit tests in all four client-IP consumers: the parent app's client-IP trust-boundary test (`TestResolveClientIPTrustBoundary`), `auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`), and `speech-server/internal/httpapi/client_ip_test.go` (`TestClientIP`).
+- The resolution is pinned by unit tests in all four client-IP consumers: the parent app's client-IP trust-boundary test (`TestResolveClientIPTrustBoundary`), `services/auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `services/media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`), and `services/speech-server/internal/httpapi/client_ip_test.go` (`TestClientIP`).
 
 ## Related
 

@@ -1,13 +1,13 @@
 # Message Server
 
-The message service (`message-server/`) is an application-neutral Go service
+The message service (`services/message-server/`) is an application-neutral Go service
 that stores bounded opaque content envelopes, delivers inbox/outbox messages,
 owns durable groups (including direct groups), flat threads, send-time
 explicit audiences, asynchronous fan-out, recipient notification preferences,
 verification/notification email jobs, normalized block-word moderation,
 manual warnings, messaging-scoped timed bans, moderation audit history,
 sealed-cursor pagination, and retention. It is a Go service using `modernc.org/sqlite`
-and `go-authkit`, with its Go version pinned in `message-server/go.mod`.
+and `go-authkit`, with its Go version pinned in `services/message-server/go.mod`.
 
 The service is **backend-only**. There is no Caddy proxy route and no host
 port: `/message/*` returns 404 at the edge, no CORS headers are sent, and no
@@ -53,7 +53,7 @@ explicitly in `.env.message` and is not derived from `PUBLIC_ORIGIN`.
 
 ## Quick Start
 
-From `message-server/` in this repository:
+From `services/message-server/` in this repository:
 
 ```bash
 GOWORK=off go test ./...
@@ -203,14 +203,14 @@ Class: **backend-only** per [service-exposure.md](service-exposure.md).
 | `message_moderation` capability | `Authorization: Capability <jwt>` | `GET /moderation/status`, `POST /moderation/warnings/{id}/acknowledge` | Required `action`: `"status"` for status, `"acknowledge"` for acknowledgement (exact schema). Scoped to the verified `auth_sub`; missing/other-user/revoked warning returns 404. |
 
 Capability verification delegates the shared pipeline to
-`go-authkit/verifier`: issuer discovery, JWKS cache/forced refresh and failure
+`services/go-authkit/verifier`: issuer discovery, JWKS cache/forced refresh and failure
 cooldown, local or per-purpose introspection rules, principal identity pair
 and claim-schema validation, and invalid vs unavailable classification. The
 message wrapper retains only its five-purpose allowlist, grant extraction,
 session-minted user-principal policy (a `user:` principal requires a non-empty
 `sid`; a valid paired `client:` principal is rejected by message routes),
 `source_app` scoping, and route error envelopes. `Authorization: Capability`
-parsing uses shared `go-authkit/httpauth`: missing/wrong scheme maps to
+parsing uses shared `services/go-authkit/httpauth`: missing/wrong scheme maps to
 `401 capability_required`, while malformed matching schemes map to
 `401 invalid_capability`. See [go-authkit.md](go-authkit.md).
 
@@ -250,9 +250,9 @@ address. Rate-limit keys use the verified principal (`user:<auth_sub>` or
 `service:<source_app>`), verified service identity, or fixed shared-capacity
 keys, as described in [client-ip.md](client-ip.md). Concrete setting keys,
 defaults, ranges, and seed names are owned by
-[`message-server/internal/settings/settings.go`](../message-server/internal/settings/settings.go),
-[`message-server/internal/config/config.go`](../message-server/internal/config/config.go),
-and [`templates/.env.message.example`](../templates/.env.message.example).
+[`services/message-server/internal/settings/settings.go`](../services/message-server/internal/settings/settings.go),
+[`services/message-server/internal/config/config.go`](../services/message-server/internal/config/config.go),
+and [`deploy/compose/.env.message.example`](../deploy/compose/.env.message.example).
 
 Fixed-window buckets use the shared limiter with the live tracked-entry bound
 on every hit. Every response is `Cache-Control: no-store`; success and refusal
@@ -698,11 +698,11 @@ effective shapes with `GET /admin/settings`. The moderation additions are
 by the settings definitions linked below.
 
 The authoritative table of setting keys, labels, defaults, ranges, and units
-is [`message-server/internal/settings/settings.go`](../message-server/internal/settings/settings.go).
+is [`services/message-server/internal/settings/settings.go`](../services/message-server/internal/settings/settings.go).
 Environment seed names and mapping are owned by
-[`message-server/internal/config/config.go`](../message-server/internal/config/config.go),
+[`services/message-server/internal/config/config.go`](../services/message-server/internal/config/config.go),
 and first-boot seed examples by
-[`templates/.env.message.example`](../templates/.env.message.example). The
+[`deploy/compose/.env.message.example`](../deploy/compose/.env.message.example). The
 groups cover fixed-window rate limits and tracked-entry capacity, retention/GC,
 email delivery, and group/audience/fan-out admission.
 

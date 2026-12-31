@@ -13,7 +13,7 @@ The root `Dockerfile` must define two build targets:
 | Target | Purpose | Requirements |
 | --- | --- | --- |
 | `prod` | Long-running app service image | Runs as UID/GID 1000 (`developer`); reads `APP_SERVER_PORT`; provides executable `/app/start` (long-running server), `/app/healthcheck` (exits 0 when healthy), and `/app/seed` (one-shot Tier 3 initialization, or omit the `seed` service when the app has no seed); defines no wrapper `ENTRYPOINT` that conflicts with Compose invocation. |
-| `caddy` | Edge proxy image | Built from the pinned Caddy base (`CADDY_IMAGE`; defaults and comments are owned by [`templates/.env.example`](../templates/.env.example)); may bake built static assets (for example `/srv/app`); includes no application runtime such as Node or Go. |
+| `caddy` | Edge proxy image | Built from the pinned Caddy base (`CADDY_IMAGE`; defaults and comments are owned by [`deploy/compose/.env.example`](../deploy/compose/.env.example)); may bake built static assets (for example `/srv/app`); includes no application runtime such as Node or Go. |
 
 A runtime image must not require a toolchain it does not use. For example, a
 Go app-server `prod` image must not contain Node; a static SPA `caddy` image
@@ -31,26 +31,26 @@ Compose builds both targets from the root `Dockerfile`:
 ## Environment Contract
 
 The toolkit-owned `.env` keys and defaults are documented in
-[`templates/.env.example`](../templates/.env.example). The app contract keys
+[`deploy/compose/.env.example`](../deploy/compose/.env.example). The app contract keys
 are:
 
 | Key | Meaning |
 | --- | --- |
 | `APP_SERVER_PORT` | Listening port passed to `app`/`caddy`; Caddy proxies to `app:${APP_SERVER_PORT}`. No `PORT`/`APP_PORT` aliases exist. |
 | `APP_DEV_BASE_IMAGE` | Registry-relative build-stage base (parent Dockerfile consumes it). |
-| `APP_PROD_BASE_IMAGE` | Registry-relative `prod` runtime base. Compose's default targets the Go runtime base, so a Node/Next parent using `templates/Dockerfile.ts` must override it to the TypeScript base documented in [`templates/.env.example`](../templates/.env.example). |
+| `APP_PROD_BASE_IMAGE` | Registry-relative `prod` runtime base. Compose's default targets the Go runtime base, so a Node/Next parent using `templates/Dockerfile.ts` must override it to the TypeScript base documented in [`deploy/compose/.env.example`](../deploy/compose/.env.example). |
 | `GO_IMAGE` | Full Go builder image reference passed to the app build. |
 | `CADDY_IMAGE` | Full Caddy base image reference passed to the caddy build. |
 
 Base image names are registry-relative only where noted; `IMAGE_REGISTRY`
 remains the single registry prefix for toolkit-relative images. Toolkit base
-pins live in `Dockerfile.ts-base`, `Dockerfile.go-base`, `Dockerfile.dev-base`,
+pins live in `docker/Dockerfile.ts-base`, `docker/Dockerfile.go-base`, `docker/Dockerfile.dev-base`,
 and the Dockerfile templates; `setup-host.sh` pre-caches the Compose literal
 images plus the template `CADDY_IMAGE` base.
 
 ## Caddy Contract
 
-`templates/Caddyfile` (symlinked to the parent root `Caddyfile`) owns the
+`deploy/compose/Caddyfile` (symlinked to the parent root `Caddyfile`) owns the
 shared edge behavior:
 
 - localhost `/healthz` health site;
@@ -108,7 +108,7 @@ template or fully custom).
 TypeScript base, but Compose supplies its own default (the Go runtime base)
 to every app build; a Node/Next parent must therefore override
 `APP_PROD_BASE_IMAGE` in `.env` to the TypeScript base documented in
-[`templates/.env.example`](../templates/.env.example).
+[`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 ### Selection and Bootstrap
 
@@ -128,7 +128,7 @@ git add Dockerfile
 
 ## Shared Compose Boundaries
 
-`templates/docker-compose.yml` intentionally contains no Node/Next or Go
+`deploy/compose/docker-compose.yml` intentionally contains no Node/Next or Go
 application commands for the app, seed, or caddy services; it only invokes the
 image contract executables/entrypoints. Toolkit services (`auth`, `media`,
 `speech`, `message`) keep their own `/app/server healthcheck` probes. The

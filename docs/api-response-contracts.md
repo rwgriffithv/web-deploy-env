@@ -2,8 +2,8 @@
 
 - **Date:** 2026-12-30
 - **Status:** Active.
-- **Scope:** `auth-server/internal/httpapi`, `media-server/internal/httpapi`,
-  and `message-server/internal/httpapi`.
+- **Scope:** `services/auth-server/internal/httpapi`, `services/media-server/internal/httpapi`,
+  and `services/message-server/internal/httpapi`.
 - **Consumers:** the parent app server's typed clients and contract guards
   (auth, media, speech, and message), plus the parent application's browser-safe
   response guards for feature API modules and media manifests that validate
@@ -99,7 +99,7 @@ structs, their contract tests, and the web client guards together.
 | `deleteMedia` | `deleteMediaResponse` |
 | `getManifest` | `derivatives.Manifest` (plan-derived, nullable sizes/dimensions/duration, enum statuses/format variants) |
 | `batchManifests` | `manifestBatchResponse` (`items` array of `derivatives.Manifest`; deduped order, missing ids omitted) |
-| `capabilityContract` | `contract.Contract` from `go-authkit/contract` |
+| `capabilityContract` | `contract.Contract` from `services/go-authkit/contract` |
 | `listTags` | `tagListResponse` (`store.Tag`); empty `items` is `[]` |
 | `createTag`, `getTag`, `patchTag` | `store.Tag` (`id`, `namespace`, `name`, `referenceCount`, `createdAt`, `updatedAt`) |
 | `deleteTag` | `successResponse` |
@@ -140,7 +140,7 @@ responses may include an integer delta-seconds `Retry-After` header (at least
 |---|---|
 | `GET /healthz` | `healthResponse` |
 | API errors | `errorResponse` |
-| `GET /capability-contract` | `contract.Contract` from `go-authkit/contract` |
+| `GET /capability-contract` | `contract.Contract` from `services/go-authkit/contract` |
 | `sendServiceMessage` | `sendResponse` (`message`, `deliveries`, `idempotentReplay`); service-token sync plaintext only |
 | `listInbox` | `inboxListResponse` (`items` of `inboxItemResponse`, optional `nextCursor`); strict `includeContent=false` default omits `message.contentEnvelope` |
 | `getInboxItem` | `inboxDetailResponse` (`delivery`, `message`) |
@@ -217,7 +217,7 @@ GC run/status wire contract:
   and `errorCode:"interrupted"`. No `hasMore` field exists; the internal pass
   continuation flag never serializes.
 - Stats `counters` is the exact closed flat 15-key object owned by
-  `message-server/internal/metrics`: `requests`, `rateLimited`,
+  `services/message-server/internal/metrics`: `requests`, `rateLimited`,
   `httpServerErrors`, `emailSent`, `emailRetried`, `emailFailed`,
   `emailSkipped`, `emailReclaimed`, `fanoutBatches`, `fanoutCompleted`,
   `fanoutFailed`, `gcStarted`, `gcCompleted`, `gcFailed`, and `gcInterrupted`

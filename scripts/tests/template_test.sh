@@ -42,8 +42,8 @@ stage_lines() {
 
 vite_go="${ROOT}/templates/Dockerfile.vite-go"
 dockerfile_ts="${ROOT}/templates/Dockerfile.ts"
-compose="${ROOT}/templates/docker-compose.yml"
-env_example="${ROOT}/templates/.env.example"
+compose="${ROOT}/deploy/compose/docker-compose.yml"
+env_example="${ROOT}/deploy/compose/.env.example"
 
 for file in "$vite_go" "$dockerfile_ts"; do
     for pattern in \
@@ -121,7 +121,7 @@ for pattern in \
     "GO_IMAGE=.*GO_IMAGE:-${go_base}}" \
     'APP_DEV_BASE_IMAGE=.*APP_DEV_BASE_IMAGE:-web-deploy-ts-base:latest}' \
     'APP_PROD_BASE_IMAGE=.*APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest}'; do
-    assert_grep "$pattern" "$compose" "templates/docker-compose.yml"
+    assert_grep "$pattern" "$compose" "deploy/compose/docker-compose.yml"
 done
 for line in \
     "# CADDY_IMAGE=${caddy_base}" \
@@ -129,16 +129,14 @@ for line in \
     "# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest" \
     "# APP_PROD_BASE_IMAGE=web-deploy-go-base:latest"; do
     grep -Fqx -- "$line" "$env_example" ||
-        fail_test "templates/.env.example must document '${line}'"
+        fail_test "deploy/compose/.env.example must document '${line}'"
 done
 
 # --- Bootstrap preservation behavior (stubbed Docker, no daemon) -----------
 setup_bootstrap_project() {
     local dir="$1"
     mkdir -p "$dir/web-deploy-env" "$dir/bin"
-    cp -a "$ROOT/scripts" "$ROOT/templates" "$dir/web-deploy-env/"
-    cp -a "$ROOT/Dockerfile.ts-base" "$ROOT/Dockerfile.go-base" "$ROOT/Dockerfile.dev-base" \
-        "$dir/web-deploy-env/"
+    cp -a "$ROOT/scripts" "$ROOT/templates" "$ROOT/docker" "$ROOT/deploy" "$dir/web-deploy-env/"
     cat >"$dir/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -215,7 +213,7 @@ handle {
 }
 CADDY
     docker run --rm \
-        -v "${ROOT}/templates/Caddyfile:/etc/caddy/Caddyfile:ro" \
+        -v "${ROOT}/deploy/compose/Caddyfile:/etc/caddy/Caddyfile:ro" \
         -v "${fixture}:/etc/caddy/Caddyfile.app:ro" \
         caddy:2.11.9-alpine \
         caddy validate --config /etc/caddy/Caddyfile >/dev/null ||

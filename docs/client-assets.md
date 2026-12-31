@@ -16,7 +16,7 @@ per-service decision and does not restate those rules.
 
 The speech client is embedded in the speech binary and served same-origin from
 `/speech/client/v1/`. Its source, caching contract, and codec policy are in
-[`speech-server/clientassets/README.md`](../speech-server/clientassets/README.md).
+[`services/speech-server/clientassets/README.md`](../services/speech-server/clientassets/README.md).
 Route exposure for every service is owned by the
 [Service Exposure Model](service-exposure.md).
 

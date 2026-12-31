@@ -1,6 +1,6 @@
 # Media Server
 
-The shared media service for every site deployed with `web-deploy-env`. One container (`media`), built from `media-server/`, serving public and private media, generating image derivatives, producing durable video/audio derivatives, exposing plan-derived manifests, and accepting resumable uploads.
+The shared media service for every site deployed with `web-deploy-env`. One container (`media`), built from `services/media-server/`, serving public and private media, generating image derivatives, producing durable video/audio derivatives, exposing plan-derived manifests, and accepting resumable uploads.
 
 ## Data initialization
 
@@ -49,7 +49,7 @@ as one coordinated cutover with no concurrent writes from another version.
 
    `AUTH_PORT` and the other service ports are Compose interpolation
    variables; their defaults are owned by
-   [`templates/.env.example`](../templates/.env.example).
+   [`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
    The response `token` is a short-lived `cap+jwt` capability. Send it to media as `?cap=<token>` for a private read or as `Authorization: Upload <token>` for tus. The app never signs tokens and never stores media signing keys.
 
@@ -99,14 +99,14 @@ Caddy
   app routes        -> app:${APP_SERVER_PORT} (parent Caddyfile.app policy)
 ```
 
-Port defaults are owned by [`templates/.env.example`](../templates/.env.example).
+Port defaults are owned by [`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 - `media` joins only the `backend` network (no internet access).
 - One process: Go (`net/http`) + libvips via govips (cgo) + one ffmpeg/ffprobe adapter (`internal/transcode`) + SQLite. No Redis; file deletion runs in an in-process background worker.
 - `internal/derivatives` is the single owner of format/MIME/codec/filename tables, deterministic derivative plans, quality presets, and manifest projection. `ingest`, `variants`, `transcode`, `jobs`, `serve`, and `httpapi` consume that package rather than keeping duplicate format tables.
 - Synchronous image sanitize, lazy image variants, poster encoding, and ingest validation share one bounded transform semaphore/queue (`transform_concurrency`/`transform_queue`). Slow video and audio transcodes run in separate durable worker classes with independent concurrency and queue caps.
-- Capability handlers verify through a narrow verifier port (`internal/authcap`) backed by the shared `go-authkit/verifier`: media passes its service contract and explicit `media` audience, the shared verifier validates paired `user:`/`client:` identities and claims, and media maps its invalid/unavailable classes to `401 invalid_capability` / `503 auth_unavailable`. Local JWKS verification is the default and the current contract is TTL-only (`revocable:false`, `requireIntrospection:false`); a purpose can opt into introspection in the contract, and the shared verifier constructor then requires `AUTH_VERIFIER_CLIENT_SECRET`. Local verification does not check session liveness; TTL and the live capability lifetime caps are the revocation control. See [go-authkit.md](go-authkit.md).
-- Management `Bearer` and upload `Upload` credentials are parsed with shared `go-authkit/httpauth` semantics (single `Authorization` field value, ASCII SP/HTAB OWS, case-insensitive scheme, visible-ASCII opaque credential, constant-time secret comparison); service route mappings remain media-owned.
+- Capability handlers verify through a narrow verifier port (`internal/authcap`) backed by the shared `services/go-authkit/verifier`: media passes its service contract and explicit `media` audience, the shared verifier validates paired `user:`/`client:` identities and claims, and media maps its invalid/unavailable classes to `401 invalid_capability` / `503 auth_unavailable`. Local JWKS verification is the default and the current contract is TTL-only (`revocable:false`, `requireIntrospection:false`); a purpose can opt into introspection in the contract, and the shared verifier constructor then requires `AUTH_VERIFIER_CLIENT_SECRET`. Local verification does not check session liveness; TTL and the live capability lifetime caps are the revocation control. See [go-authkit.md](go-authkit.md).
+- Management `Bearer` and upload `Upload` credentials are parsed with shared `services/go-authkit/httpauth` semantics (single `Authorization` field value, ASCII SP/HTAB OWS, case-insensitive scheme, visible-ASCII opaque credential, constant-time secret comparison); service route mappings remain media-owned.
 - Runs as the `developer` user (UID 1000), like the other containers.
 
 ## Runtime permissions and at-rest boundary
@@ -155,7 +155,7 @@ Only `ready` derivative rows own files; `pending`, `running`, and `failed` rows 
 
 ## Configuration
 
-The authoritative variable names, defaults, and comments are [`templates/.env.media.example`](../templates/.env.media.example) for service-only values and [`templates/.env.example`](../templates/.env.example) for shared values (the service token, port, and edge upload cap). Container-internal paths are fixed in [`templates/docker-compose.yml`](../templates/docker-compose.yml). This document describes behavior, not a second copy of that list.
+The authoritative variable names, defaults, and comments are [`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example) for service-only values and [`deploy/compose/.env.example`](../deploy/compose/.env.example) for shared values (the service token, port, and edge upload cap). Container-internal paths are fixed in [`deploy/compose/docker-compose.yml`](../deploy/compose/docker-compose.yml). This document describes behavior, not a second copy of that list.
 
 The service reads only `.env.media` plus the shared values Compose forwards explicitly. Runtime limits are stored in SQLite and can be changed by an admin at any time (Admin → Media in the web app, or `PATCH /media/api/v1/settings`). Environment values seed the defaults on first boot; after that the database is authoritative, except deployment-enforced caps such as `MEDIA_MAX_UPLOAD_MB`, which continue to bound stored values. Changing concurrency settings applies to subsequent claims; lowering a value does not interrupt in-flight jobs. Queue caps apply to subsequent admissions.
 
@@ -166,11 +166,11 @@ Runtime image/video/audio configuration:
 - `MEDIA_POSTER_WIDTH` and `MEDIA_POSTER_SEEK_MS` configure video poster extraction. Poster quality is not configurable: image sanitize, lazy variants, and posters share one fixed code-owned quality preset table (AVIF 55, poster AVIF 60, WebP 80, JPEG 82). The `poster` variant name stays reserved from `MEDIA_VARIANTS`.
 
 The setting keys, labels, defaults, ranges, and units are owned by
-[`media-server/internal/settings/settings.go`](../media-server/internal/settings/settings.go),
+[`services/media-server/internal/settings/settings.go`](../services/media-server/internal/settings/settings.go),
 environment seed names and mapping by
-[`media-server/internal/config/config.go`](../media-server/internal/config/config.go),
+[`services/media-server/internal/config/config.go`](../services/media-server/internal/config/config.go),
 and first-boot seed examples by
-[`templates/.env.media.example`](../templates/.env.media.example). The
+[`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example). The
 definitions cover transform/transcode concurrency and queue admission, video
 and audio ingest caps, tus expiration, upload session and byte pacing for the
 capability and internal service profiles, and terminal upload-session
@@ -189,7 +189,7 @@ Two body limits apply inside the media service: JSON and form bodies are capped 
 
 Capability verification configuration:
 
-- `AUTH_SERVICE_URL` is Compose-owned and derived from `AUTH_PORT` (see [`templates/.env.example`](../templates/.env.example)). Media uses it to discover the issuer from `GET /config`; there is deliberately no `AUTH_ISSUER` override.
+- `AUTH_SERVICE_URL` is Compose-owned and derived from `AUTH_PORT` (see [`deploy/compose/.env.example`](../deploy/compose/.env.example)). Media uses it to discover the issuer from `GET /config`; there is deliberately no `AUTH_ISSUER` override.
 - `AUTH_JWKS_URL` optionally overrides the internal JWKS URL. The default is `${AUTH_SERVICE_URL}/auth/api/v1/jwks.json`, not the issuer-derived `jwksUrl`.
 - `MEDIA_AUTH_CLOCK_SKEW_SECONDS` defaults to `60` (range 0–300).
 - `AUTH_VERIFIER_CLIENT_SECRET` is optional and needed only if a purpose sets `requireIntrospection`. Set the same value in `.env.seed`; the deployment seed fails before registration when a purpose requires introspection and the verifier secret is absent, and the shared verifier constructor fails at startup if a purpose requires introspection without the secret. The current media contract is TTL-only and verifies locally; non-empty optional secrets are still accepted for future contract flips. Shared verifier semantics are documented in [go-authkit.md](go-authkit.md).
@@ -302,7 +302,7 @@ GET /media/public/:mediaId/:file
 GET /media/private/:mediaId/:file?cap=<capability JWT>
 ```
 
-A private read requires a `cap+jwt` capability issued by auth for the `media` audience. The media service verifies it through the shared `go-authkit/verifier` (contract and explicit `media` audience, paired principal identity, claim schema; local JWKS by default, or introspection when the purpose requires it), checks the lifetime against the live `private_url_ttl` setting, and enforces the grant's scope:
+A private read requires a `cap+jwt` capability issued by auth for the `media` audience. The media service verifies it through the shared `services/go-authkit/verifier` (contract and explicit `media` audience, paired principal identity, claim schema; local JWKS by default, or introspection when the purpose requires it), checks the lifetime against the live `private_url_ttl` setting, and enforces the grant's scope:
 
 | Purpose | Claims | Scope check |
 |---|---|---|
@@ -555,7 +555,7 @@ GET /healthz -> { "status": "ok" }
 ```
 
 Every fixed-shape response envelope is a named Go type in
-`media-server/internal/httpapi/responses.go`, pinned by contract tests. See
+`services/media-server/internal/httpapi/responses.go`, pinned by contract tests. See
 [`api-response-contracts.md`](api-response-contracts.md) for the inventory,
 the `settings` map exception, and how to change a response safely.
 
@@ -597,7 +597,7 @@ Three credential classes, each with a different holder and lifetime:
 - An **upload capability** is issued by auth after the app authorizes an upload. It carries a byte cap, required visibility, and optional kind; media compares those claims with the tus metadata and binds its `jti` to one upload.
 
 Only auth holds signing keys. Media delegates capability verification to the
-shared [`web-deploy-env/go-authkit`](go-authkit.md) `verifier` (explicit service
+shared [`web-deploy-env/services/go-authkit`](go-authkit.md) `verifier` (explicit service
 contract and `media` audience, paired principal identity, local JWKS by default
 or per-purpose introspection when the contract requires it; all current
 purposes are TTL-only). Management `Bearer` and upload `Upload` `Authorization`
@@ -700,11 +700,11 @@ client keys:
 | Exempt | `/healthz` |
 
 The live setting definitions are owned by
-[`media-server/internal/settings/settings.go`](../media-server/internal/settings/settings.go),
+[`services/media-server/internal/settings/settings.go`](../services/media-server/internal/settings/settings.go),
 env seed names by
-[`media-server/internal/config/config.go`](../media-server/internal/config/config.go),
+[`services/media-server/internal/config/config.go`](../services/media-server/internal/config/config.go),
 and first-boot seed examples by
-[`templates/.env.media.example`](../templates/.env.media.example).
+[`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example).
 Per-IP buckets are flood backstops; per-subject upload session/byte/concurrency
 profiles remain the meaningful per-user controls.
 
@@ -767,7 +767,7 @@ Run on the operator/CI host after a coordinated cutover with no concurrent write
 ## Development
 
 ```bash
-cd media-server
+cd services/media-server
 GOWORK=off go run ./cmd/server   # or: GOWORK=off go build -o server ./cmd/server && ./server
 gofmt -l .
 GOWORK=off go vet ./...

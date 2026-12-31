@@ -30,7 +30,7 @@ assert_file_grep() {
 
 # Compose's top-level service set is exact; adding a service requires updating
 # the service table, env wiring, and health checks deliberately.
-compose="${ROOT}/templates/docker-compose.yml"
+compose="${ROOT}/deploy/compose/docker-compose.yml"
 actual_services="$(
     awk '
         /^services:/ { in_services = 1; next }
@@ -105,12 +105,12 @@ expected_capped="$(printf '%s\n' app auth caddy media message speech tunnel | so
 
 # The optional cap keys are documented commented with the same defaults in
 # .env.example and nowhere in service runtime env templates.
-env_example="${ROOT}/templates/.env.example"
+env_example="${ROOT}/deploy/compose/.env.example"
 while read -r prefix mem cpu; do
-    assert_grep "^# ${prefix}_MEM_LIMIT=${mem}$" "$env_example" "templates/.env.example (${prefix}_MEM_LIMIT)"
-    assert_grep "^# ${prefix}_CPUS=${cpu}$" "$env_example" "templates/.env.example (${prefix}_CPUS)"
+    assert_grep "^# ${prefix}_MEM_LIMIT=${mem}$" "$env_example" "deploy/compose/.env.example (${prefix}_MEM_LIMIT)"
+    assert_grep "^# ${prefix}_CPUS=${cpu}$" "$env_example" "deploy/compose/.env.example (${prefix}_CPUS)"
     if grep -Eq "^[[:space:]]*(export[[:space:]]+)?${prefix}_(MEM_LIMIT|CPUS)=" "$env_example"; then
-        fail_test "templates/.env.example must document ${prefix} cap keys as optional comments"
+        fail_test "deploy/compose/.env.example must document ${prefix} cap keys as optional comments"
     fi
 done <<'CAPS'
 APP 768m 1.0
@@ -121,7 +121,7 @@ SPEECH 2g 2.0
 CADDY 256m 0.5
 TUNNEL 256m 0.5
 CAPS
-for example in "$ROOT"/templates/.env.*.example; do
+for example in "$ROOT"/deploy/compose/.env.*.example; do
     [[ -f "$example" ]] || continue
     [[ "$(basename "$example")" == ".env.example" ]] && continue
     if grep -Eq '(APP|AUTH|MEDIA|MESSAGE|SPEECH|CADDY|TUNNEL)_(MEM_LIMIT|CPUS)=' "$example"; then
@@ -136,7 +136,7 @@ done
 message_block="$(awk '/^  message:$/{flag=1} flag && /^  [a-zA-Z0-9_-]+:$/ && !/^  message:$/{exit} flag{print}' "$compose")"
 [[ -n "$message_block" ]] || fail_test "message service block not found"
 for pattern in \
-    'SERVICE_DIR=message-server' \
+    'SERVICE_DIR=services/message-server' \
     'HOST_MESSAGE_DATA_DIR:-\./data/message}:/app/data/message' \
     '\.env\.message' \
     'MESSAGE_PORT=\$\{MESSAGE_PORT:-8084\}' \
@@ -179,26 +179,26 @@ if ! grep -Eq -- '^      message:$' <<<"$seed_block" ||
 fi
 
 # Caddy keeps /message/* behind an explicit 404 boundary.
-caddy="${ROOT}/templates/Caddyfile"
+caddy="${ROOT}/deploy/compose/Caddyfile"
 message_route="$(awk '/handle \/message\/\*/{flag=1} flag{print} flag && /^\t}$/{exit}' "$caddy")"
 grep -Eq -- 'respond "not found" 404' <<<"$message_route" ||
     fail_test "Caddy must return 404 for /message/*"
 
 # Shared env template documents the message port, data dir, token, env file,
 # and the Compose-derived shared public origin.
-env_example="${ROOT}/templates/.env.example"
+env_example="${ROOT}/deploy/compose/.env.example"
 for pattern in '# MESSAGE_PORT=8084' '# HOST_MESSAGE_DATA_DIR=\./data/message' '# MESSAGE_API_TOKEN=' '\.env\.message' 'PUBLIC_ORIGIN'; do
-    assert_grep "$pattern" "$env_example" "templates/.env.example"
+    assert_grep "$pattern" "$env_example" "deploy/compose/.env.example"
 done
 for example in .env.app.example .env.message.example .env.speech.example; do
-    if grep -Eq '^[[:space:]]*(#[[:space:]]*)?(export[[:space:]]+)?PUBLIC_ORIGIN=' "${ROOT}/templates/${example}"; then
-        fail_test "templates/${example} must not define PUBLIC_ORIGIN; Compose supplies it from DOMAIN"
+    if grep -Eq '^[[:space:]]*(#[[:space:]]*)?(export[[:space:]]+)?PUBLIC_ORIGIN=' "${ROOT}/deploy/compose/${example}"; then
+        fail_test "deploy/compose/${example} must not define PUBLIC_ORIGIN; Compose supplies it from DOMAIN"
     fi
 done
 
 # Message env template carries all 38 first-boot settings seeds and no active
 # MESSAGE_API_TOKEN assignment (the token is owned by .env).
-message_example="${ROOT}/templates/.env.message.example"
+message_example="${ROOT}/deploy/compose/.env.message.example"
 for var in \
     MESSAGE_RATE_LIMIT_SEND \
     MESSAGE_RATE_LIMIT_SEND_GLOBAL \
@@ -238,24 +238,24 @@ for var in \
     MESSAGE_RATE_LIMIT_GROUP_MANAGE \
     MESSAGE_RATE_LIMIT_GROUP_SEND \
     MESSAGE_RATE_LIMIT_GROUP_SEND_GLOBAL; do
-    assert_grep "^# ${var}=" "$message_example" "templates/.env.message.example (${var})"
+    assert_grep "^# ${var}=" "$message_example" "deploy/compose/.env.message.example (${var})"
 done
 if grep -Eq '^MESSAGE_API_TOKEN=' "$message_example"; then
-    fail_test "templates/.env.message.example must not actively assign MESSAGE_API_TOKEN"
+    fail_test "deploy/compose/.env.message.example must not actively assign MESSAGE_API_TOKEN"
 fi
 # The message-only cursor key is documented as a generated value with the
 # standard marker and must not be forwarded to app/seed through Compose.
-assert_grep '^# MESSAGE_CURSOR_KEY=<openssl rand -hex 32>$' "$message_example" "templates/.env.message.example (MESSAGE_CURSOR_KEY)"
-assert_grep '# MESSAGE_API_TOKEN=<openssl rand -hex 32>' "$env_example" "templates/.env.example (MESSAGE_API_TOKEN)"
+assert_grep '^# MESSAGE_CURSOR_KEY=<openssl rand -hex 32>$' "$message_example" "deploy/compose/.env.message.example (MESSAGE_CURSOR_KEY)"
+assert_grep '# MESSAGE_API_TOKEN=<openssl rand -hex 32>' "$env_example" "deploy/compose/.env.example (MESSAGE_API_TOKEN)"
 for var in MESSAGE_SMTP_FROM MESSAGE_SMTP_USERNAME MESSAGE_SMTP_PASSWORD; do
-    assert_grep "^# ${var}=.*required to enable SMTP" "$message_example" "templates/.env.message.example (${var} required to enable SMTP)"
+    assert_grep "^# ${var}=.*required to enable SMTP" "$message_example" "deploy/compose/.env.message.example (${var} required to enable SMTP)"
 done
-assert_grep 'shared canonical PUBLIC_ORIGIN' "$message_example" "templates/.env.message.example (PUBLIC_ORIGIN requirement)"
+assert_grep 'shared canonical PUBLIC_ORIGIN' "$message_example" "deploy/compose/.env.message.example (PUBLIC_ORIGIN requirement)"
 if grep -Eq 'MESSAGE_EMAIL_ALLOWED_ORIGINS' "$message_example" "$compose"; then
-    fail_test "MESSAGE_EMAIL_ALLOWED_ORIGINS is removed; message-server validates against PUBLIC_ORIGIN"
+    fail_test "MESSAGE_EMAIL_ALLOWED_ORIGINS is removed; services/message-server validates against PUBLIC_ORIGIN"
 fi
 if grep -Eq '^# MESSAGE_SMTP_(FROM|USERNAME|PASSWORD)=.*default:|derives the default Gmail|noreply\.' "$message_example"; then
-    fail_test "templates/.env.message.example must not derive or hardcode Gmail sender defaults"
+    fail_test "deploy/compose/.env.message.example must not derive or hardcode Gmail sender defaults"
 fi
 if grep -Eq 'MESSAGE_CURSOR_KEY' "$compose"; then
     fail_test "Compose must not forward MESSAGE_CURSOR_KEY; .env.message owns it"
@@ -362,13 +362,13 @@ for pattern in \
     '^[[:space:]]*import /etc/caddy/Caddyfile\.app$' \
     '^[[:space:]]*@internal path .*api/health' \
     'respond "not found" 404'; do
-    assert_grep "$pattern" "$caddy" "templates/Caddyfile"
+    assert_grep "$pattern" "$caddy" "deploy/compose/Caddyfile"
 done
 if grep -Eq '[$]APP_PORT' "$caddy"; then
-    fail_test "templates/Caddyfile must use APP_SERVER_PORT"
+    fail_test "deploy/compose/Caddyfile must use APP_SERVER_PORT"
 fi
 [[ "$(grep -Ec 'reverse_proxy app:' "$caddy")" == "1" ]] ||
-    fail_test "templates/Caddyfile must define the app reverse proxy only in the shared snippet"
+    fail_test "deploy/compose/Caddyfile must define the app reverse proxy only in the shared snippet"
 
 # Env example documents the contract keys and drops stale Next/port keys.
 for pattern in \
@@ -378,13 +378,13 @@ for pattern in \
     '^# GO_IMAGE=golang:1\.27\.5-trixie$' \
     '^# CADDY_IMAGE=caddy:2\.11\.9-alpine$' \
     'Caddyfile\.app'; do
-    assert_grep "$pattern" "$env_example" "templates/.env.example"
+    assert_grep "$pattern" "$env_example" "deploy/compose/.env.example"
 done
 if grep -Eq '^# PORT=3000$' "$env_example"; then
-    fail_test "templates/.env.example must not document the removed PORT key"
+    fail_test "deploy/compose/.env.example must not document the removed PORT key"
 fi
 if grep -Eq 'APP_VITE_PORT' "$env_example"; then
-    fail_test "templates/.env.example must not document parent-owned local dev port APP_VITE_PORT"
+    fail_test "deploy/compose/.env.example must not document parent-owned local dev port APP_VITE_PORT"
 fi
 
 # Bootstrap preserves a parent-selected Dockerfile and never manages
@@ -393,8 +393,8 @@ for pattern in \
     'DOCKERFILE_PATH=' \
     'Preserving existing Dockerfile' \
     'templates/Dockerfile\.ts" "' \
-    'sync_template "templates/docker-compose\.yml" "docker-compose\.yml"' \
-    'sync_template "templates/Caddyfile" "Caddyfile"' \
+    'sync_template "deploy/compose/docker-compose\.yml" "docker-compose\.yml"' \
+    'sync_template "deploy/compose/Caddyfile" "Caddyfile"' \
     'sync_template "templates/\.dockerignore" "\.dockerignore"'; do
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done

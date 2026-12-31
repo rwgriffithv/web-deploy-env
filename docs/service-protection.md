@@ -29,7 +29,7 @@ those outcomes.
 
 ## Shared limiter
 
-[`go-authkit/ratelimit`](../go-authkit/ratelimit/ratelimit.go) owns the
+[`services/go-authkit/ratelimit`](../services/go-authkit/ratelimit/ratelimit.go) owns the
 process-local fixed-window bucket mechanics used across services:
 
 - callers provide the key, limit, window, live max-entries bound, and timestamp;
@@ -52,9 +52,9 @@ key composition, policy, and live settings reads.
 Capability-gated services delegate issuer discovery, JWKS cache refresh and
 failure cooldown, purpose/identity/claim-schema validation, optional
 per-purpose introspection, and invalid-versus-unavailable classification to
-[`go-authkit/verifier`](../go-authkit/verifier/verifier.go). HTTP `Authorization`
-credentials use [`go-authkit/httpauth`](../go-authkit/httpauth/httpauth.go), and
-principal encoding follows [`go-authkit/capability`](../go-authkit/capability/identity.go).
+[`services/go-authkit/verifier`](../services/go-authkit/verifier/verifier.go). HTTP `Authorization`
+credentials use [`services/go-authkit/httpauth`](../services/go-authkit/httpauth/httpauth.go), and
+principal encoding follows [`services/go-authkit/capability`](../services/go-authkit/capability/identity.go).
 Services retain only their purpose allowlists, grant extraction, principal-kind
 policy, and route error envelopes. Verification fails closed: auth/JWKS/
 introspection outages map to the service's unavailable class with no
@@ -65,13 +65,13 @@ envelopes.
 ## Container resource caps
 
 Every long-running service in
-[`templates/docker-compose.yml`](../templates/docker-compose.yml) sets both
+[`deploy/compose/docker-compose.yml`](../deploy/compose/docker-compose.yml) sets both
 `mem_limit` and `cpus` through the standard optional interpolation form
 `${<SERVICE>_MEM_LIMIT:-<default>}` and `${<SERVICE>_CPUS:-<default>}`: app,
 auth, media, message, speech, caddy, and tunnel. The one-shot `seed` job is
 excluded. Exact expressions and defaults live in the Compose template and are
 documented as optional commented keys in
-[`templates/.env.example`](../templates/.env.example); this runbook does not
+[`deploy/compose/.env.example`](../deploy/compose/.env.example); this runbook does not
 copy a second value table.
 
 Empty or unset keys use the template default; per-host tuning belongs in `.env`
@@ -91,10 +91,10 @@ tests do not prove container caps.
 
 | Service | Exposure and protection | Published behavior and value owners |
 |---|---|---|
-| [Auth server](auth-server.md) | Backend-only control plane plus the public JWKS document. Per-IP and per-identifier login limits, authenticated-mutation limits, per-client mint limits, a live tracked-entry bound, and a shared password-work gate (bounded active Argon2id slots and strict-FIFO wait queue) returning `503 password_busy` when capacity is full. | [Auth server](auth-server.md) for routes, error codes, admission order, gate semantics, and trust rules; settings definitions in [`auth-server/internal/settings`](../auth-server/internal/settings/settings.go), env mapping in [`auth-server/internal/config`](../auth-server/internal/config/config.go), and seeds in [`templates/.env.auth.example`](../templates/.env.auth.example). |
-| [Media server](media-server.md) | Edge-facing public/private/upload routes plus backend-only management. Per-IP route-class flood buckets, per-subject upload session/byte/concurrency caps, and shared transform/transcode queue caps. | [Media server](media-server.md) for route classes, error codes, backoff behavior, and cache rules; settings definitions in [`media-server/internal/settings`](../media-server/internal/settings/settings.go), env mapping in [`media-server/internal/config`](../media-server/internal/config/config.go), and seeds in [`templates/.env.media.example`](../templates/.env.media.example). |
-| [Speech server](speech-server.md) | Edge-facing recognition, synthesis, and client assets plus backend-only management/health. Class-prefixed per-IP flood buckets on the three edge route families, pre-upgrade recognition rejection, per-subject synthesis rate, per-JTI lease budget clamped by the live server ceiling, and synthesis concurrency/queue plus recognition session caps. | [Speech server](speech-server.md) for routes, error codes, pre/post-upgrade boundaries, and stale-seed behavior; settings definitions in [`speech-server/internal/settings`](../speech-server/internal/settings/definitions.go), env mapping in [`speech-server/internal/config`](../speech-server/internal/config/config.go), and seeds in [`templates/.env.speech.example`](../templates/.env.speech.example). |
-| [Message server](message-server.md) | Backend-only capability and service-token API. Fixed-window principal/global request buckets, resend cooldown, per-principal and shared fan-out admission limits, and audience quota. | [Message server](message-server.md) for routes, error codes, and fan-out status split; settings definitions in [`message-server/internal/settings`](../message-server/internal/settings/settings.go), env mapping in [`message-server/internal/config`](../message-server/internal/config/config.go), and seeds in [`templates/.env.message.example`](../templates/.env.message.example). |
+| [Auth server](auth-server.md) | Backend-only control plane plus the public JWKS document. Per-IP and per-identifier login limits, authenticated-mutation limits, per-client mint limits, a live tracked-entry bound, and a shared password-work gate (bounded active Argon2id slots and strict-FIFO wait queue) returning `503 password_busy` when capacity is full. | [Auth server](auth-server.md) for routes, error codes, admission order, gate semantics, and trust rules; settings definitions in [`services/auth-server/internal/settings`](../services/auth-server/internal/settings/settings.go), env mapping in [`services/auth-server/internal/config`](../services/auth-server/internal/config/config.go), and seeds in [`deploy/compose/.env.auth.example`](../deploy/compose/.env.auth.example). |
+| [Media server](media-server.md) | Edge-facing public/private/upload routes plus backend-only management. Per-IP route-class flood buckets, per-subject upload session/byte/concurrency caps, and shared transform/transcode queue caps. | [Media server](media-server.md) for route classes, error codes, backoff behavior, and cache rules; settings definitions in [`services/media-server/internal/settings`](../services/media-server/internal/settings/settings.go), env mapping in [`services/media-server/internal/config`](../services/media-server/internal/config/config.go), and seeds in [`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example). |
+| [Speech server](speech-server.md) | Edge-facing recognition, synthesis, and client assets plus backend-only management/health. Class-prefixed per-IP flood buckets on the three edge route families, pre-upgrade recognition rejection, per-subject synthesis rate, per-JTI lease budget clamped by the live server ceiling, and synthesis concurrency/queue plus recognition session caps. | [Speech server](speech-server.md) for routes, error codes, pre/post-upgrade boundaries, and stale-seed behavior; settings definitions in [`services/speech-server/internal/settings`](../services/speech-server/internal/settings/definitions.go), env mapping in [`services/speech-server/internal/config`](../services/speech-server/internal/config/config.go), and seeds in [`deploy/compose/.env.speech.example`](../deploy/compose/.env.speech.example). |
+| [Message server](message-server.md) | Backend-only capability and service-token API. Fixed-window principal/global request buckets, resend cooldown, per-principal and shared fan-out admission limits, and audience quota. | [Message server](message-server.md) for routes, error codes, and fan-out status split; settings definitions in [`services/message-server/internal/settings`](../services/message-server/internal/settings/settings.go), env mapping in [`services/message-server/internal/config`](../services/message-server/internal/config/config.go), and seeds in [`deploy/compose/.env.message.example`](../deploy/compose/.env.message.example). |
 
 ## Process state and reset behavior
 
@@ -116,7 +116,7 @@ tests do not prove container caps.
 
 ## Operator verification checklist
 
-- Run the shared limiter tests from `go-authkit/`: `GOWORK=off go test -race ./...`.
+- Run the shared limiter tests from `services/go-authkit/`: `GOWORK=off go test -race ./...`.
 - Run `GOWORK=off go test -race ./...` and, where established, `GOWORK=off go vet ./...`
   in each changed service.
 - Verify each changed service's documented allowed/refused boundaries, status

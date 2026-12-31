@@ -140,7 +140,7 @@ also runs the shared library tests.
 - `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
 - `agent-dev-env/scripts/lib/paths.sh`
 - `setup.sh` (`--check`, stage contract)
-- `web-deploy-env/templates/.env*.example`,
+- `web-deploy-env/deploy/compose/.env*.example`,
   `agent-dev-env/remote-dev/.env.remote-dev.example`
 
 ## Compliance

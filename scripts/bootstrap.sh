@@ -109,12 +109,12 @@ IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
 # release process: after pulling toolkit updates, rerun bootstrap.sh --force.
 DEFAULT_TS_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-ts-base:latest"
 build_image_if_needed "app base image" "${DEFAULT_TS_BASE_IMAGE}" \
-    "${SUBMODULE_DIR}/Dockerfile.ts-base" "${SUBMODULE_DIR}"
+    "${SUBMODULE_DIR}/docker/Dockerfile.ts-base" "${SUBMODULE_DIR}"
 
 # Go service runtime base (never the Node app image).
 DEFAULT_GO_BASE_IMAGE="${IMAGE_REGISTRY}/web-deploy-go-base:latest"
 build_image_if_needed "Go service base image" "${DEFAULT_GO_BASE_IMAGE}" \
-    "${SUBMODULE_DIR}/Dockerfile.go-base" "${SUBMODULE_DIR}"
+    "${SUBMODULE_DIR}/docker/Dockerfile.go-base" "${SUBMODULE_DIR}"
 
 # Development/toolchain base (TS + Go + libvips). Built from the app base and
 # never deployed. The media service uses it as its cgo builder, and parent
@@ -122,7 +122,7 @@ build_image_if_needed "Go service base image" "${DEFAULT_GO_BASE_IMAGE}" \
 # IMAGE_REGISTRY relocates it. Consumers own any custom base they choose.
 DEV_BASE_REF="${IMAGE_REGISTRY}/web-deploy-dev-base:latest"
 build_image_if_needed "development base image" "${DEV_BASE_REF}" \
-    "${SUBMODULE_DIR}/Dockerfile.dev-base" "${SUBMODULE_DIR}" \
+    "${SUBMODULE_DIR}/docker/Dockerfile.dev-base" "${SUBMODULE_DIR}" \
     --build-arg IMAGE_REGISTRY="${IMAGE_REGISTRY}"
 
 ########################################
@@ -197,13 +197,13 @@ MESSAGE_ENV_FILE="${PROJECT_DIR}/.env.message"
 
 # Real env files are provisioned from the authoritative examples on first run.
 # Existing files are never overwritten, modified, merged, or migrated.
-init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.example" "$ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.app.example" "$APP_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.seed.example" "$SEED_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.media.example" "$MEDIA_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.auth.example" "$AUTH_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.speech.example" "$SPEECH_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/templates/.env.message.example" "$MESSAGE_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.example" "$ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.app.example" "$APP_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.seed.example" "$SEED_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.media.example" "$MEDIA_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.auth.example" "$AUTH_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.speech.example" "$SPEECH_ENV_FILE"
+init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.message.example" "$MESSAGE_ENV_FILE"
 
 ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
 ensure_env_secret "$ENV_FILE" AUTH_API_TOKEN
@@ -257,8 +257,8 @@ sync_template() {
 }
 
 info "Syncing infrastructure templates (${MODE})..."
-sync_template "templates/docker-compose.yml" "docker-compose.yml"
-sync_template "templates/Caddyfile" "Caddyfile"
+sync_template "deploy/compose/docker-compose.yml" "docker-compose.yml"
+sync_template "deploy/compose/Caddyfile" "Caddyfile"
 sync_template "templates/.dockerignore" ".dockerignore"
 
 # Dockerfile selection is parent-owned. Preserve an existing symlink (to any

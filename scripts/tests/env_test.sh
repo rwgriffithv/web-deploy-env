@@ -185,7 +185,7 @@ assert_eq "$force_before" "$force_after" "env bytes after a simulated --force re
 
 # Active assignments in committed templates are required and must ship empty;
 # the example owns the no-value contract.
-templates_dir="${SCRIPT_DIR}/../../templates"
+templates_dir="${SCRIPT_DIR}/../../deploy/compose"
 while IFS= read -r example_file; do
     example_name="$(basename "$example_file")"
     while IFS= read -r line || [[ -n "$line" ]]; do

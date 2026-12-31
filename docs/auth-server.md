@@ -1,7 +1,7 @@
 # Auth Server
 
 The shared identity service for every site deployed with `web-deploy-env`. One
-container (`auth`) built from `auth-server/`, backend-only, owning user
+container (`auth`) built from `services/auth-server/`, backend-only, owning user
 accounts, password login, sessions, and derived credentials. It answers **"who
 is calling?"** — each web app still answers **"what may they do here?"** with
 its own roles, assignments, and permission checks.
@@ -57,7 +57,7 @@ The current design is session-rooted and asymmetric:
 
 `AUTH_PORT` and the other service ports are Compose interpolation variables;
 their defaults are owned by
-[`templates/.env.example`](../templates/.env.example).
+[`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 The auth service is a **backend-only control plane**: Caddy answers 404 for
 every public `/auth/*` path except the exact public JWKS route. The app proxies
@@ -143,10 +143,10 @@ Tables:
 
 ## Configuration
 
-[`templates/.env.auth.example`](../templates/.env.auth.example) is the
-authoritative list of service-only variables; [`templates/.env.example`](../templates/.env.example)
+[`deploy/compose/.env.auth.example`](../deploy/compose/.env.auth.example) is the
+authoritative list of service-only variables; [`deploy/compose/.env.example`](../deploy/compose/.env.example)
 owns shared values such as `AUTH_API_TOKEN` and `AUTH_PORT`.
-[`templates/docker-compose.yml`](../templates/docker-compose.yml) fixes the
+[`deploy/compose/docker-compose.yml`](../deploy/compose/docker-compose.yml) fixes the
 container paths and mounts.
 
 Only a few values are deployment environment:
@@ -157,7 +157,7 @@ Only a few values are deployment environment:
 | `AUTH_ISSUER` | `.env.auth` (optional) | `iss` value; defaults to the internal service URL. Set the public origin when external verifiers validate tokens. Must be an `http`/`https` origin with no path, query, fragment, or userinfo; malformed values fail startup. |
 | `AUTH_KEY_DIR` | `.env.auth` (optional) | Key directory; defaults to `AUTH_DATA_DIR/keys`. Compose fixes it at `/app/data/auth/keys`. |
 | `AUTH_DATA_DIR` / `AUTH_DB_PATH` | Compose | Fixed container paths. |
-| `AUTH_PORT` | `.env` | Internal listen port (default documented in [`templates/.env.example`](../templates/.env.example)). |
+| `AUTH_PORT` | `.env` | Internal listen port (default documented in [`deploy/compose/.env.example`](../deploy/compose/.env.example)). |
 | `LOG_LEVEL` | `.env.auth` (optional) | Generic service log level; see [Service Logging](service-logging.md). |
 
 Everything else — session/access/capability TTLs, password minimum, password
@@ -194,7 +194,7 @@ There is no `AUTH_SIGNING_SECRET` and no refresh setting.
 - Management credentials have no user identity. Audit events describe the actor
   in metadata (`self`, `admin`, `system`), never by pretending it is a `sub`.
 - All `Authorization` headers use the shared
-  [`go-authkit/httpauth`](go-authkit.md#httpauth) parser: one field value,
+  [`services/go-authkit/httpauth`](go-authkit.md#httpauth) parser: one field value,
   case-insensitive scheme, ASCII SP/HTAB OWS trimming, and one non-empty
   visible-ASCII credential. Duplicate or malformed headers are refused;
   secrets are compared with the shared constant-time comparison. Management,
@@ -202,7 +202,7 @@ There is no `AUTH_SIGNING_SECRET` and no refresh setting.
   session routes return `401 invalid_session`; logout treats a non-matching or
   malformed credential like an absent one.
 - Capability principals follow the shared
-  [`go-authkit/capability`](go-authkit.md#capability) identity rules: minting
+  [`services/go-authkit/capability`](go-authkit.md#capability) identity rules: minting
   constructs `user:<sub>` (with session id) or `client:<clientId>` (without
   session id) through the shared constructors, and capability introspection
   rejects pair mismatches or invisible/overlong identity claims as
@@ -289,14 +289,14 @@ applied. The same limit applies when registering a client's scope allowlist.
 
 Password hashing and verification use Argon2id in the canonical PHC format
 `$argon2id$v=19$m=<m>,t=<t>,p=<p>$<salt>$<hash>` owned by
-[`auth-server/internal/password`](../auth-server/internal/password/password.go).
+[`services/auth-server/internal/password`](../services/auth-server/internal/password/password.go).
 The stored parser accepts only that exact canonical grammar: six parts, exact
 version `v=19`, parameters in `m,t,p` order as canonical base-10 integers with
 the existing parameter bounds, and canonical raw-standard base64 salt/hash
 with re-encode equality and the existing length bounds. Non-canonical stored
 hashes fail closed; an administrator password reset is the recovery path.
 
-Request validation reuses [`validate.Password`](../auth-server/internal/validate/validate.go)
+Request validation reuses [`validate.Password`](../services/auth-server/internal/validate/validate.go)
 with no separate maximum constant:
 
 - Login calls it with a zero minimum for `password`, and change-password does
@@ -317,12 +317,12 @@ with no separate maximum constant:
   after updating the password and revoking sessions.
 
 Every Argon2id route uses a shared in-process password-work gate owned by
-[`auth-server/internal/password/gate.go`](../auth-server/internal/password/gate.go)
+[`services/auth-server/internal/password/gate.go`](../services/auth-server/internal/password/gate.go)
 and configured live by `password_concurrency` and `password_queue`. Their
 definitions, defaults, ranges, and units live in
-[`auth-server/internal/settings/settings.go`](../auth-server/internal/settings/settings.go),
-env seed mapping in [`auth-server/internal/config/config.go`](../auth-server/internal/config/config.go),
-and first-boot examples in [`templates/.env.auth.example`](../templates/.env.auth.example).
+[`services/auth-server/internal/settings/settings.go`](../services/auth-server/internal/settings/settings.go),
+env seed mapping in [`services/auth-server/internal/config/config.go`](../services/auth-server/internal/config/config.go),
+and first-boot examples in [`deploy/compose/.env.auth.example`](../deploy/compose/.env.auth.example).
 The gate reads one settings snapshot per acquisition and is strict FIFO with
 no bypass while waiters are queued: lowering concurrency stops new grants until
 active work drains below the new limit, lowering queue length applies only to
@@ -343,7 +343,7 @@ events, or mutate the database. Login rehash makes a nonblocking gate attempt:
 if no slot is available it logs and skips rehash without failing or delaying a
 valid login. Context cancellation is returned as cancellation, never mapped to
 `password_busy`. The `Retry-After` header is owned by
-[`httpapi.writeError`](../auth-server/internal/httpapi/server.go) via
+[`httpapi.writeError`](../services/auth-server/internal/httpapi/server.go) via
 `internal/apierr.RetryAfter`; both caller-scoped `429 {"error":"rate_limited"}`
 and `503 password_busy` use it, and non-capacity errors omit it.
 
@@ -525,7 +525,7 @@ and that the token's purpose still exists and is enabled. When `purpose` is
 supplied, the token's purpose must match; omit it only when any purpose for
 that audience is acceptable. Invalid tokens return `{"active": false}`. Active
 responses include the claims payload. Service-side local verification uses the
-shared [`go-authkit/verifier`](go-authkit.md#verifier) contract.
+shared [`services/go-authkit/verifier`](go-authkit.md#verifier) contract.
 
 Revocation: short TTL is the primary control. Revoked `jti` values are stored
 for every verified capability and checked on introspection; a row for a
@@ -655,7 +655,7 @@ endpoint remains available for manual runs.
 ## Key management
 
 Keys live in `AUTH_KEY_DIR` (default `AUTH_DATA_DIR/keys`) and are owned by
-[`auth-server/internal/keys`](../auth-server/internal/keys/keys.go):
+[`services/auth-server/internal/keys`](../services/auth-server/internal/keys/keys.go):
 
 - The service self-initializes an empty directory with one active Ed25519 key.
 - Metadata `keys.json` records version `1`, active `kid`, and per-key status
@@ -848,10 +848,10 @@ Fixed-window buckets use the shared limiter described in
 [Service Protection](service-protection.md#shared-limiter), with the tracked
 entry bound read live from auth's settings store on every hit. Concrete
 setting keys, defaults, and ranges are owned by
-[`auth-server/internal/settings/settings.go`](../auth-server/internal/settings/settings.go),
+[`services/auth-server/internal/settings/settings.go`](../services/auth-server/internal/settings/settings.go),
 env seed names by
-[`auth-server/internal/config/config.go`](../auth-server/internal/config/config.go),
-and first-boot examples by [`templates/.env.auth.example`](../templates/.env.auth.example).
+[`services/auth-server/internal/config/config.go`](../services/auth-server/internal/config/config.go),
+and first-boot examples by [`deploy/compose/.env.auth.example`](../deploy/compose/.env.auth.example).
 
 | Route class | Key scope | Clearing behavior |
 |---|---|---|
@@ -878,8 +878,8 @@ Every caller-scoped refusal is `429 {"error":"rate_limited"}` with
 `Cache-Control: no-store`, an integer `Retry-After` computed by rounding the
 reset delay up with a minimum of one second, and no `RateLimit-*` quota
 headers. Both `429 rate_limited` and `503 password_busy` emit `Retry-After`
-through the single [`httpapi.writeError`](../auth-server/internal/httpapi/server.go)
-owner using [`apierr.RetryAfter`](../auth-server/internal/apierr/apierr.go);
+through the single [`httpapi.writeError`](../services/auth-server/internal/httpapi/server.go)
+owner using [`apierr.RetryAfter`](../services/auth-server/internal/apierr/apierr.go);
 non-capacity errors omit it. Missing or malformed credentials and unknown
 identifiers keep their generic error contract; the rate-limit response never
 reveals whether an account exists. Successful login and password-change resets
@@ -915,7 +915,7 @@ clear only the failed-attempt bucket, not the per-IP flood bucket.
 ## Development
 
 ```bash
-cd auth-server
+cd services/auth-server
 GOWORK=off go run ./cmd/server          # or: GOWORK=off go build -o server ./cmd/server && ./server
 GOWORK=off go vet ./...
 GOWORK=off go test -race ./...

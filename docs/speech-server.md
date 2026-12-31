@@ -1,6 +1,6 @@
 # Speech Server
 
-`speech-server/` is the shared, self-hosted speech service for web projects in
+`services/speech-server/` is the shared, self-hosted speech service for web projects in
 this toolkit. It provides streaming speech-to-text (STT), detection-only phrase
 matches on finalized text, and ASR-based interrupt phrase detection; the
 release image adds Piper/VITS text-to-speech (TTS). Its recognition, synthesis,
@@ -42,7 +42,7 @@ single-deployment service, not a multi-tenant public API.
 
 Caddy forwards `/speech/*` to `speech:${SPEECH_PORT}` with streaming
 flushing and gzip disabled. No host port is published; the port default is owned
-by [`templates/.env.example`](../templates/.env.example).
+by [`deploy/compose/.env.example`](../deploy/compose/.env.example).
 
 ### Protection route classes
 
@@ -64,11 +64,11 @@ checks. Over-limit requests receive `429 {"error":"rate_limited"}` with
 `Cache-Control: no-store`, a computed whole-second ceiling `Retry-After` with a
 minimum of one second, and no `RateLimit-*` quota headers. Limits, window, and tracked
 entry bound are live settings owned by
-[`speech-server/internal/settings/definitions.go`](../speech-server/internal/settings/definitions.go),
+[`services/speech-server/internal/settings/definitions.go`](../services/speech-server/internal/settings/definitions.go),
 env seed names by
-[`speech-server/internal/config/config.go`](../speech-server/internal/config/config.go),
+[`services/speech-server/internal/config/config.go`](../services/speech-server/internal/config/config.go),
 and first-boot examples by
-[`templates/.env.speech.example`](../templates/.env.speech.example).
+[`deploy/compose/.env.speech.example`](../deploy/compose/.env.speech.example).
 
 Recognition is a WebSocket upgrade route. An over-limit `GET
 /speech/recognition` is rejected with the HTTP 429 JSON response before
@@ -79,15 +79,15 @@ new post-upgrade rate-limit protocol message exists.
 Client IP resolution follows [client-ip.md](client-ip.md): the socket peer wins
 unless it is private, loopback, or link-local unicast, in which case a validated
 `CF-Connecting-IP` is used. `X-Client-IP`, `X-Forwarded-For`, and values from a
-public peer are never trusted (`speech-server/internal/httpapi/client_ip.go`).
+public peer are never trusted (`services/speech-server/internal/httpapi/client_ip.go`).
 
 ## Capability contract
 
 Auth owns identities and signing keys; this service verifies auth-issued
-capabilities through the shared [`go-authkit/verifier`](go-authkit.md)
+capabilities through the shared [`services/go-authkit/verifier`](go-authkit.md)
 pipeline. Speech owns only its purpose allowlists, grant extraction, and route
 error mappings. The contract is code-owned
-([`speech-server/internal/authcontract`](../speech-server/internal/authcontract/contract.go)),
+([`services/speech-server/internal/authcontract`](../services/speech-server/internal/authcontract/contract.go)),
 versioned `1` with audience `speech`, and registered in auth by the parent
 app's one-shot seed. Startup computes one exposed contract value after TTS
 engine loading and passes that same value to the verifier and HTTP server; the
@@ -232,7 +232,7 @@ controller.stop();
   speech management token.
 
 The full controller, notice, and test contract is in
-[`clientassets/README.md`](../speech-server/clientassets/README.md).
+[`clientassets/README.md`](../services/speech-server/clientassets/README.md).
 
 ## Recognition protocol (v1)
 
@@ -434,7 +434,7 @@ matching, replacement, action mapping, or command grammar is provided.
 
 All management endpoints require `Authorization: Bearer $SPEECH_API_TOKEN`
 (constant-time compare). If the token is unset, they return 503. Management
-and synthesis HTTP bearer credentials use shared `go-authkit/httpauth` parsing:
+and synthesis HTTP bearer credentials use shared `services/go-authkit/httpauth` parsing:
 one `Authorization` field value, ASCII SP/HTAB OWS, case-insensitive `Bearer`
 scheme, and a visible-ASCII credential; malformed or missing credentials map
 to each route's existing `401 unauthorized` response. WebSocket `bearer.<jwt>`
@@ -518,11 +518,11 @@ line, because `bootstrap.sh` never rewrites an existing env file.
   abort is not an error.
 - The values above are live runtime settings whose keys, defaults, and ranges
   are owned by
-  [`speech-server/internal/settings/definitions.go`](../speech-server/internal/settings/definitions.go),
+  [`services/speech-server/internal/settings/definitions.go`](../services/speech-server/internal/settings/definitions.go),
   env seed names by
-  [`speech-server/internal/config/config.go`](../speech-server/internal/config/config.go),
+  [`services/speech-server/internal/config/config.go`](../services/speech-server/internal/config/config.go),
   and first-boot examples by
-  [`templates/.env.speech.example`](../templates/.env.speech.example).
+  [`deploy/compose/.env.speech.example`](../deploy/compose/.env.speech.example).
   The one-time seed gate applies: an existing database ignores new env seeds
   and uses current definitions' defaults in memory until the operator PATCHes
   values; fresh databases receive env seeds.
@@ -577,10 +577,10 @@ never downloads models.
 | ASR | `sherpa-onnx-streaming-zipformer-en-2023-06-21` | `455f40e556aa2b20ac9d3bffd603b58002075c1193b4070938540c11efe0a4da` |
 | TTS | `vits-piper-en_US-ljspeech-medium` | `3dfb4b759d8be032a4903a9538d128b0fda2a06ab1de6cbc2d93a97e2dd83dba` |
 
-`speech-server/scripts/fetch-models.sh` verifies each archive before extraction
+`services/speech-server/scripts/fetch-models.sh` verifies each archive before extraction
 and reuses a matching `.archive.sha256` marker. `internal/models` validates the
 required files; profiles are compiled from plain phrases without a model.
-Licenses and notices are in `speech-server/models/`.
+Licenses and notices are in `services/speech-server/models/`.
 
 ## Health and limits
 
@@ -594,15 +594,15 @@ Global and per-subject session limits, session duration, frame size, queued
 audio, idle timeout, mode-switch rate, interrupt confirmation timing/budget,
 synthesis gates, and edge per-IP limits are typed settings with first-boot env
 seeds. The value tables are owned by
-[`speech-server/internal/settings/definitions.go`](../speech-server/internal/settings/definitions.go)
+[`services/speech-server/internal/settings/definitions.go`](../services/speech-server/internal/settings/definitions.go)
 and first-boot examples by
-[`templates/.env.speech.example`](../templates/.env.speech.example). The event
+[`deploy/compose/.env.speech.example`](../deploy/compose/.env.speech.example). The event
 channel is bounded; a full queue closes with `queue_overflow` rather than
 growing without limit. One reader parses frames and pushes ordered events; one
 decoder consumes them, so mode changes and audio stay ordered.
 
 The Compose template owns speech's resource-cap expressions and defaults, and
-`templates/.env.example` documents the optional `SPEECH_MEM_LIMIT`/`SPEECH_CPUS`
+`deploy/compose/.env.example` documents the optional `SPEECH_MEM_LIMIT`/`SPEECH_CPUS`
 interpolation keys for per-host tuning; see
 [Service Protection](service-protection.md) and retune only with fresh
 host-smoke evidence.
@@ -618,7 +618,7 @@ switches and `gap`, and never prints transcript text or tokens.
 Build it from this repository:
 
 ```bash
-cd web-deploy-env/speech-server
+cd web-deploy-env/services/speech-server
 GOWORK=off go build -o /tmp/speech-smoke ./cmd/smoke
 ```
 
@@ -652,7 +652,7 @@ source ./web-deploy-env/scripts/lib/env.sh
 load_env .env
 load_env .env.app
 load_env .env.seed
-# Optional service ports default as documented in templates/.env.example; export
+# Optional service ports default as documented in deploy/compose/.env.example; export
 # the deployment's effective AUTH_PORT and SPEECH_PORT if .env leaves them unset.
 export SPEECH_SMOKE_IDENTIFIER="${ADMIN_USERNAME:?ADMIN_USERNAME is missing from .env.seed}"
 export SPEECH_SMOKE_PASSWORD="${ADMIN_PASSWORD:?ADMIN_PASSWORD is missing from .env.seed}"
@@ -663,7 +663,7 @@ docker run --rm \
   --env-file .env \
   -e SPEECH_SMOKE_IDENTIFIER -e SPEECH_SMOKE_PASSWORD \
   -v /tmp/speech-smoke:/smoke:ro \
-  -v "$PWD/web-deploy-env/speech-server/testdata:/fixtures:ro" \
+  -v "$PWD/web-deploy-env/services/speech-server/testdata:/fixtures:ro" \
   "${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest" /smoke \
   -auth-url "http://auth:${AUTH_PORT}" \
   -client-id "${AUTH_CLIENT_ID:-app}" \
@@ -835,5 +835,5 @@ has only one active mode/ASR stream at a time.
   capability-gated, and backend-only classes and rationale.
 - [Deploy script](deploy-script.md) — seed and health stages.
 - [Auth server](auth-server.md) — capability/JWKS model.
-- [Browser client](../speech-server/clientassets/README.md) — controller
+- [Browser client](../services/speech-server/clientassets/README.md) — controller
   API, notices, Opus policy, and tests.

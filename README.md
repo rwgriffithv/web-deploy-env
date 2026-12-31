@@ -63,16 +63,16 @@ Seven long-running Docker services plus a one-shot seed job, connected over thre
 
 | Service | Image | Networks | Purpose |
 |---------|-------|----------|---------|
-| **tunnel** | `cloudflare/cloudflared` (tag pinned in `templates/docker-compose.yml`) | frontend only | Outbound-only connection to Cloudflare edge |
-| **caddy** | Build from `Dockerfile` target `caddy` (pinned `CADDY_IMAGE` base; default in [`templates/.env.example`](templates/.env.example)) | frontend + backend | Security gateway — shared edge routes, reverse proxy, security headers, network isolation; imports parent-owned `Caddyfile.app` |
+| **tunnel** | `cloudflare/cloudflared` (tag pinned in `deploy/compose/docker-compose.yml`) | frontend only | Outbound-only connection to Cloudflare edge |
+| **caddy** | Build from `Dockerfile` target `caddy` (pinned `CADDY_IMAGE` base; default in [`deploy/compose/.env.example`](deploy/compose/.env.example)) | frontend + backend | Security gateway — shared edge routes, reverse proxy, security headers, network isolation; imports parent-owned `Caddyfile.app` |
 | **app** | Build from `Dockerfile` target `prod` | backend only | Application server implementing the app-service contract (`/app/start`, `/app/healthcheck`, `/app/seed`) on `APP_SERVER_PORT`; isolated from the internet |
-| **media** | Build from `media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, tus uploads, capability-gated private reads |
-| **auth** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
-| **speech** | Build from `speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
-| **message** | Build from `templates/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=message-server` (Go) | backend + egress | Opaque-envelope inbox/outbox, durable groups/flat threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, recipient notification preferences, optional metadata-only notification email with double opt-in address verification, durable email job queue, and backend-only capability/service-token API; no Caddy route, no content key. `egress` carries outbound SMTP only and is not published |
+| **media** | Build from `services/media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, tus uploads, capability-gated private reads |
+| **auth** | Build from `docker/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=services/auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
+| **speech** | Build from `services/speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
+| **message** | Build from `docker/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=services/message-server` (Go) | backend + egress | Opaque-envelope inbox/outbox, durable groups/flat threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, recipient notification preferences, optional metadata-only notification email with double opt-in address verification, durable email job queue, and backend-only capability/service-token API; no Caddy route, no content key. `egress` carries outbound SMTP only and is not published |
 | **seed** | Same as `app` (one-shot, profile `seed`, entrypoint `/app/seed`) | backend only | First-party client registration, first-account initialization, media/speech/message capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after present backend services are healthy and before the app is (re)started (skipped when the service is absent from the Compose model) |
 
-Each service port is configurable in `.env`; defaults are owned by [`templates/.env.example`](templates/.env.example) (see [Configuration](#1-configuration)).
+Each service port is configurable in `.env`; defaults are owned by [`deploy/compose/.env.example`](deploy/compose/.env.example) (see [Configuration](#1-configuration)).
 
 The **frontend** network has external access (for tunnel outbound). The **backend** network is `internal: true` — the app, media, auth, speech, and message services have no inbound internet exposure, and only caddy can reach them (and message has no caddy route). The **egress** network is non-internal but private to `message`: it has no published ports and no other service joins it, giving only the message SMTP worker outbound access to Gmail SMTP while all other services remain without internet egress.
 
@@ -113,7 +113,7 @@ Keep the five host data directories distinct. Each service expects its own direc
 
 Runtime-created paths keep the same no-world-bit policy without migration logic: services set process umask `007` before database/storage/worker initialization, so owned directories are created `0770` and owned files `0660` (SQLite/WAL/SHM, tus upload, and variant outputs inherit the restrictive umask). Auth signing keys remain `0700`/`0600`. The documented `0770`/`0660` policy trusts host GID 1000 group access; use container exec or sudo with other host UIDs rather than broadening modes. `bootstrap.sh` and `restore.sh` remain the owners for provisioning and re-applying `0770`/`0660` to existing host paths; application code performs no permission rewrite or migration.
 
-Every long-running service also has container memory/CPU caps through the standard optional Compose interpolation keys `<SERVICE>_MEM_LIMIT` and `<SERVICE>_CPUS` (`app`, `auth`, `media`, `message`, `speech`, `caddy`, and `tunnel`; the one-shot `seed` job is excluded). The template owns expressions and defaults, and [`templates/.env.example`](templates/.env.example) documents the optional keys; tune per host in `.env`. Raising a service's live concurrency, transform, upload, or password-work settings requires reviewing its cap; see [Service Protection](docs/service-protection.md#container-resource-caps).
+Every long-running service also has container memory/CPU caps through the standard optional Compose interpolation keys `<SERVICE>_MEM_LIMIT` and `<SERVICE>_CPUS` (`app`, `auth`, `media`, `message`, `speech`, `caddy`, and `tunnel`; the one-shot `seed` job is excluded). The template owns expressions and defaults, and [`deploy/compose/.env.example`](deploy/compose/.env.example) documents the optional keys; tune per host in `.env`. Raising a service's live concurrency, transform, upload, or password-work settings requires reviewing its cap; see [Service Protection](docs/service-protection.md#container-resource-caps).
 
 ### Data Initialization (Three Tiers)
 
@@ -181,12 +181,12 @@ parent-project/
 
 ### Caddy Configuration
 
-The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`) configures:
+The template `Caddyfile` (at project root, symlinked from `deploy/compose/Caddyfile`) configures:
 
 | Setting | Value |
 |---------|-------|
 | TLS | None — Cloudflare terminates TLS at the edge. Traffic arrives at Caddy over HTTP through the tunnel. |
-| App route policy | The shared `Caddyfile` owns the localhost health site, `@internal` boundary, media/speech/JWKS/auth/message blocks, security headers, and the `(app_proxy)` snippet (upstream `app:${APP_SERVER_PORT}` and CF header rules), then `import /etc/caddy/Caddyfile.app`. The parent-owned `Caddyfile.app` routes app paths (for example `/api/*`, `/assets/*`, and the SPA fallback) with `import app_proxy`. `/media/*` routes to `media:${MEDIA_PORT}` (see [docs/media-server.md](docs/media-server.md)); `/speech/*` routes to `speech:${SPEECH_PORT}` (see [docs/speech-server.md](docs/speech-server.md)); `/auth/*` and `/message/*` return 404 (backend-only; see [docs/message-server.md](docs/message-server.md)). Port defaults live in [`templates/.env.example`](templates/.env.example) |
+| App route policy | The shared `Caddyfile` owns the localhost health site, `@internal` boundary, media/speech/JWKS/auth/message blocks, security headers, and the `(app_proxy)` snippet (upstream `app:${APP_SERVER_PORT}` and CF header rules), then `import /etc/caddy/Caddyfile.app`. The parent-owned `Caddyfile.app` routes app paths (for example `/api/*`, `/assets/*`, and the SPA fallback) with `import app_proxy`. `/media/*` routes to `media:${MEDIA_PORT}` (see [docs/media-server.md](docs/media-server.md)); `/speech/*` routes to `speech:${SPEECH_PORT}` (see [docs/speech-server.md](docs/speech-server.md)); `/auth/*` and `/message/*` return 404 (backend-only; see [docs/message-server.md](docs/message-server.md)). Port defaults live in [`deploy/compose/.env.example`](deploy/compose/.env.example) |
 | Client IP forwarding | Preserves `CF-Connecting-IP`, strips `X-Client-IP` and `X-Forwarded-For` (see [docs/client-ip.md](docs/client-ip.md)) |
 | Compression | `gzip` (skipped for media and speech responses) |
 | HSTS | `max-age=31536000; includeSubDomains; preload` |
@@ -194,7 +194,7 @@ The template `Caddyfile` (at project root, symlinked from `templates/Caddyfile`)
 | X-Frame-Options | `DENY` |
 | Referrer-Policy | `strict-origin-when-cross-origin` |
 | Permissions-Policy | `camera=(), microphone=(self), geolocation=()` |
-| CSP | See `templates/Caddyfile` (allows required Google Fonts/image/media sources used by starter apps; tighten per app) |
+| CSP | See `deploy/compose/Caddyfile` (allows required Google Fonts/image/media sources used by starter apps; tighten per app) |
 
 ### Client IP Forwarding
 
@@ -223,7 +223,7 @@ deploy script waits for it to exit successfully instead):
 | **tunnel** | None — the deploy script requires the container to be `running` |
 
 Health-check intervals, retries, and start periods are owned by
-`templates/docker-compose.yml`.
+`deploy/compose/docker-compose.yml`.
 
 Check health status at any time (these commands require `DEPLOYMENT_NAME` in
 `.env`; run `./deploy.sh` first — see [Deployment identity](docs/deployment-identity.md#direct-compose-commands)):
@@ -251,11 +251,11 @@ jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
 | --- | --- |
 | **Configuration** | Setup the host with dependencies and bootstrap project configs. |
 | **Templates** | Stack-neutral `Caddyfile` (with shared `(app_proxy)` snippet and `Caddyfile.app` import), `docker-compose.yml`, optional app Dockerfile catalog (`Dockerfile.ts` for Node/Next, `Dockerfile.vite-go` for Vue/Vite + Go), `Dockerfile.go-service` (Go services), and `.dockerignore`. See [App Service Contract](docs/app-service-contract.md). |
-| **Media service** | Shared media file server (`media-server/`): content-addressed storage, image/video/audio derivatives with durable workers and manifest API, tus uploads, capability-gated private reads. |
-| **Auth service** | Shared identity server (`auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
-| **Auth library** | Shared Go backend library (`go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, a bounded auth API client, and the process-local fixed-window rate limiter for services consuming `auth-server`. |
-| **Speech service** | Shared speech server (`speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
-| **Message service** | Shared message server (`message-server/`): backend-only opaque-envelope inbox/outbox, durable groups/flat threads, send-time explicit audiences, fan-out worker, recipient notification preferences, metadata-only notification email over optional verified SMTP, durable email job queue, sealed cursor pagination, normalized block-word moderation, manual warnings, and messaging-scoped bans with admin controls, and capability/service-token API (contract revision 3, five purposes: `message_box`, `message_send`, `message_notifications`, `message_group_manage`, `message_moderation`). |
+| **Media service** | Shared media file server (`services/media-server/`): content-addressed storage, image/video/audio derivatives with durable workers and manifest API, tus uploads, capability-gated private reads. |
+| **Auth service** | Shared identity server (`services/auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
+| **Auth library** | Shared Go backend library (`services/go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, a bounded auth API client, and the process-local fixed-window rate limiter for services consuming `auth-server`. |
+| **Speech service** | Shared speech server (`services/speech-server/`): streaming STT with detection-only phrase matching and ASR interrupt detection over WebSocket, Piper/VITS TTS over HTTP streaming, capability-gated edge data plane with backend-only management. |
+| **Message service** | Shared message server (`services/message-server/`): backend-only opaque-envelope inbox/outbox, durable groups/flat threads, send-time explicit audiences, fan-out worker, recipient notification preferences, metadata-only notification email over optional verified SMTP, durable email job queue, sealed cursor pagination, normalized block-word moderation, manual warnings, and messaging-scoped bans with admin controls, and capability/service-token API (contract revision 3, five purposes: `message_box`, `message_send`, `message_notifications`, `message_group_manage`, `message_moderation`). |
 | **Deployment** | Multi-stage build and container orchestration logic. |
 | **Backup** | Automated snapshots with rotation and integrity verification. |
 
@@ -292,7 +292,7 @@ Configuration is split across seven files, all created by `bootstrap.sh` (mode 6
 | `.env.speech` | `speech` only | Speech runtime, tuning, recognition/persona limits, and phrase-profile policy |
 | `.env.message` | `message` only | Message SMTP notification settings, required service-only `MESSAGE_CURSOR_KEY`, and first-boot rate-limit/retention/email/moderation seeds (no content key) |
 
-The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`templates/.env.example`](templates/.env.example), [`templates/.env.app.example`](templates/.env.app.example), [`templates/.env.seed.example`](templates/.env.seed.example), [`templates/.env.media.example`](templates/.env.media.example), [`templates/.env.auth.example`](templates/.env.auth.example), [`templates/.env.speech.example`](templates/.env.speech.example), and [`templates/.env.message.example`](templates/.env.message.example). This README describes ownership and precedence, not a second copy of that list.
+The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`deploy/compose/.env.example`](deploy/compose/.env.example), [`deploy/compose/.env.app.example`](deploy/compose/.env.app.example), [`deploy/compose/.env.seed.example`](deploy/compose/.env.seed.example), [`deploy/compose/.env.media.example`](deploy/compose/.env.media.example), [`deploy/compose/.env.auth.example`](deploy/compose/.env.auth.example), [`deploy/compose/.env.speech.example`](deploy/compose/.env.speech.example), and [`deploy/compose/.env.message.example`](deploy/compose/.env.message.example). This README describes ownership and precedence, not a second copy of that list.
 
 The shared configuration model and format-selection rules are in [`agent-dev-env/rules/config.md`](../agent-dev-env/rules/config.md). It explains when a value belongs in an env file, Compose, service code, or the database settings store. Lifecycle scripts and Compose do not preflight consumer-owned configuration: each application/service and cloudflared owns its validation and error messages, `deploy.sh` only requires a non-empty `DOMAIN` to derive the deployment identity, and `bootstrap.sh` warnings are informational.
 
@@ -338,7 +338,7 @@ Run these two scripts in order **on the host machine** (not inside a devcontaine
 Both scripts are idempotent — running them multiple times is safe. On first run
 `bootstrap.sh` creates `.env`, `.env.app`, `.env.seed`, `.env.media`,
 `.env.auth`, `.env.speech`, and `.env.message` from the matching
-`templates/.env*.example` files, with required
+`deploy/compose/.env*.example` files, with required
 values left empty and generated secrets filled in. Existing env files are never
 overwritten, modified, merged, or migrated; `--force` may replace project-owned
 templates and rebuild images, but never touches an env file. Edit the real files
@@ -366,18 +366,18 @@ and selection steps.
 |------|--------|
 | 1 | **OS check** — Requires Debian or Ubuntu |
 | 2 | **Verify Docker** — Checks `docker` is installed; exits if missing |
-| 3 | **Cache images** — Pre-pulls the literal images declared in `templates/docker-compose.yml` (cloudflared) plus the pinned `CADDY_IMAGE` base from the Dockerfile template catalog for faster deploys |
+| 3 | **Cache images** — Pre-pulls the literal images declared in `deploy/compose/docker-compose.yml` (cloudflared) plus the pinned `CADDY_IMAGE` base from the Dockerfile template catalog for faster deploys |
 
 #### `bootstrap.sh`
 
 | Step | Action |
 |------|--------|
 | 1 | **Project-root resolution** — Resolves the project root from the invocation path; running from the submodule or a subdirectory is supported |
-| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `Dockerfile.ts-base` (runtime version owned there; skips if already exists; use `--force` after Dockerfile changes) |
-| 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
-| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media and speech builders and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
+| 2 | **Build app base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-ts-base:latest` from `docker/Dockerfile.ts-base` (runtime version owned there; skips if already exists; use `--force` after Dockerfile changes) |
+| 3 | **Build Go service base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-go-base:latest` from `docker/Dockerfile.go-base` (Debian 13 trixie; separate from the Node app image; skips if already exists; use `--force` after Dockerfile changes) |
+| 4 | **Build development base image** — Builds `${IMAGE_REGISTRY:-local}/web-deploy-dev-base:latest` from `docker/Dockerfile.dev-base` (TS/Node base + Go toolchain + native build deps; used by the media and speech builders and parent devcontainers, never deployed; skips if already exists; use `--force` after Dockerfile changes) |
 | 5 | **Create `data/` directories** — Ensures `HOST_APP_DATA_DIR/sqlite`, `HOST_MEDIA_DATA_DIR`, `HOST_AUTH_DATA_DIR`, `HOST_SPEECH_DATA_DIR`, `HOST_MESSAGE_DATA_DIR`, and the empty mode-`0700` auth key directory exist and are owned by UID/GID 1000 |
-| 6 | **Create env files** — Copies `templates/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
+| 6 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
 | 7 | **Generate secrets** — Creates any missing shared or service secret in the file that owns it (idempotent) |
 | 8 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates a default template only when missing |
 | 9 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to project root |
@@ -502,7 +502,7 @@ The shared audit and update workflow is owned by
 [`agent-dev-env/skills/update-dependencies/SKILL.md`](../agent-dev-env/skills/update-dependencies/SKILL.md).
 This map lists `web-deploy-env`-owned pin locations and checks; the owning files
 hold the version values. Infrastructure images (`cloudflare/cloudflared` in
-`templates/docker-compose.yml`; `caddy` base via the `CADDY_IMAGE` arg in the
+`deploy/compose/docker-compose.yml`; `caddy` base via the `CADDY_IMAGE` arg in the
 Dockerfile templates) are pinned to version tags; they do not auto-update, and
 `setup-host.sh` derives its pre-cache list from the Compose literal images plus
 the template `CADDY_IMAGE` default. Locally
@@ -513,13 +513,13 @@ deploys, and host checks are operator-run.
 
 | Pin class | Authoritative owner(s) | Mirrors / references | Agent audit / operator verification |
 |---|---|---|---|
-| Node/TypeScript base | `Dockerfile.ts-base` (`NODE_VERSION`) | Coupled owners: parent `.nvmrc`/`package.json`; this README's build/lifecycle references; `.github/workflows/ci.yml` verifies base runtime against `NODE_VERSION`; parent README/AGENTS and `docs/architecture/` references (see parent map) | Run `npm run check:node` and parent checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
-| Go toolchain | `go-authkit`, `auth-server`, `media-server`, `message-server`, `speech-server` `go.mod` files; `Dockerfile.dev-base` (`GO_VERSION`); `templates/Dockerfile.go-service` (`GO_IMAGE`) | `agent-dev-env/remote-dev/go.mod` and `agent-dev-env/remote-dev/Dockerfile` Go pins; `.github/workflows/ci.yml` `go-version` pins; `docs/deployment-strategy.md`, `docs/message-server.md`, `docs/go-authkit.md` references | Run `gofmt -l .` plus `go vet`, `staticcheck`, `go test -race`, and `go build` per module with `GOWORK=off` (speech with its documented tags) in the devcontainer; operator rebuilds bases/images and runs host checks. |
+| Node/TypeScript base | `docker/Dockerfile.ts-base` (`NODE_VERSION`) | Coupled owners: parent `.nvmrc`/`package.json`; this README's build/lifecycle references; `.github/workflows/ci.yml` verifies base runtime against `NODE_VERSION`; parent README/AGENTS and `docs/architecture/` references (see parent map) | Run `npm run check:node` and parent checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
+| Go toolchain | `go-authkit`, `auth-server`, `media-server`, `message-server`, `speech-server` `go.mod` files; `docker/Dockerfile.dev-base` (`GO_VERSION`); `docker/Dockerfile.go-service` (`GO_IMAGE`) | `agent-dev-env/remote-dev/go.mod` and `agent-dev-env/remote-dev/Dockerfile` Go pins; `.github/workflows/ci.yml` `go-version` pins; `docs/deployment-strategy.md`, `docs/message-server.md`, `docs/go-authkit.md` references | Run `gofmt -l .` plus `go vet`, `staticcheck`, `go test -race`, and `go build` per module with `GOWORK=off` (speech with its documented tags) in the devcontainer; operator rebuilds bases/images and runs host checks. |
 | Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files | Local `go-authkit` replace in each service `go.mod`; no committed workspace (see below) | Audit with `GOWORK=off go list -m -u all` and `govulncheck ./...` where available per module; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
-| Runtime/base images and native system packages | `Dockerfile.go-base` (dated Debian base); `Dockerfile.ts-base`; `Dockerfile.dev-base`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (app image bases and `CADDY_IMAGE`/`GO_IMAGE` args); `media-server/Dockerfile`; `speech-server/Dockerfile` | Parent `docs/architecture/node-runtime.md`; `docs/deployment-strategy.md`; `docs/app-service-contract.md`; CI `images` job checks | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract. |
-| Infrastructure/deployment images | `templates/docker-compose.yml` (`caddy`, `cloudflare/cloudflared`) | `agent-dev-env/remote-dev/docker-compose.yml`; README service table; `agent-dev-env/remote-dev/README.md` command example and docs references (`scripts/tests/docker_test.sh` fixture is test data, not an owner) | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. Update the README tables and references with the tag change. |
+| Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian base); `docker/Dockerfile.ts-base`; `docker/Dockerfile.dev-base`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (app image bases and `CADDY_IMAGE`/`GO_IMAGE` args); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | Parent `docs/architecture/node-runtime.md`; `docs/deployment-strategy.md`; `docs/app-service-contract.md`; CI `images` job checks | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract. |
+| Infrastructure/deployment images | `deploy/compose/docker-compose.yml` (`caddy`, `cloudflare/cloudflared`) | `agent-dev-env/remote-dev/docker-compose.yml`; README service table; `agent-dev-env/remote-dev/README.md` command example and docs references (`scripts/tests/docker_test.sh` fixture is test data, not an owner) | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. Update the README tables and references with the tag change. |
 | CI tools and actions | `.github/workflows/ci.yml` action tags, `staticcheck` install pins, and shellcheck action | Staticcheck must match `agent-dev-env/.devcontainer/base/Dockerfile` (the devcontainer is the source of truth) | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
-| External data artifacts (speech models) | `speech-server/models.lock`; `speech-server/models/NOTICE-*` | `docs/speech-server.md`; Compose speech resource profile | **Report-only** in the dependency workflow: investigate and report candidates only; never edit here. An actual update requires a separate `design-change` with quality, checksum, license/NOTICE, resource-profile, and host voice evaluation. |
+| External data artifacts (speech models) | `services/speech-server/models.lock`; `services/speech-server/models/NOTICE-*` | `docs/speech-server.md`; Compose speech resource profile | **Report-only** in the dependency workflow: investigate and report candidates only; never edit here. An actual update requires a separate `design-change` with quality, checksum, license/NOTICE, resource-profile, and host voice evaluation. |
 | Unpinned system packages | Runtime/base Dockerfiles (for example media/speech apt packages) and Debian bases | CI `images` job | Report as base-image refresh items only; do not add version pins. Verify via operator/CI image builds and host deploy smoke. |
 
 #### Go modules and workspaces
@@ -536,12 +536,12 @@ directory.
 
 **Template change checklist** — whenever `templates/` changes, keep these in sync:
 
-- `templates/Caddyfile` ↔ this README's **Caddy Configuration** table (CSP, security headers)
+- `deploy/compose/Caddyfile` ↔ this README's **Caddy Configuration** table (CSP, security headers)
 - `templates/Dockerfile.ts` / `templates/Dockerfile.vite-go` / `templates/.dockerignore` ↔ deployment architecture docs and `docs/app-service-contract.md`
-- `media-server/` changes ↔ `docs/media-server.md` and the media env vars in `templates/.env.media.example`
-- `speech-server/` changes ↔ `docs/speech-server.md` and the speech env vars in `templates/.env.speech.example` / `templates/.env.example`
-- `message-server/` changes ↔ `docs/message-server.md` and the message env vars in `templates/.env.message.example` / `templates/.env.example`
-- `auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `templates/.env.auth.example` / `templates/.env.example`
+- `services/media-server/` changes ↔ `docs/media-server.md` and the media env vars in `deploy/compose/.env.media.example`
+- `services/speech-server/` changes ↔ `docs/speech-server.md` and the speech env vars in `deploy/compose/.env.speech.example` / `deploy/compose/.env.example`
+- `services/message-server/` changes ↔ `docs/message-server.md` and the message env vars in `deploy/compose/.env.message.example` / `deploy/compose/.env.example`
+- `services/auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `deploy/compose/.env.auth.example` / `deploy/compose/.env.example`
 - New/changed runtime behavior or protection behavior ↔ `docs/` runbooks, [`docs/service-protection.md`](docs/service-protection.md), and the parent app's maintenance notes
 
 Run `shellcheck` on `scripts/` (CI enforces this) and `./deploy.sh` on a host before committing template changes.

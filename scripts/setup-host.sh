@@ -104,7 +104,7 @@ pull_image() {
 # The Caddy service is built from the parent Dockerfile target `caddy`; its
 # pinned base image comes from the Dockerfile template catalog and is cached
 # here so the first build does not pull it unexpectedly.
-compose_file="${SUBMODULE_DIR}/templates/docker-compose.yml"
+compose_file="${SUBMODULE_DIR}/deploy/compose/docker-compose.yml"
 [[ -f "$compose_file" ]] || fail "Missing Compose template: ${compose_file}."
 caddy_base="$(dockerfile_arg_default "${SUBMODULE_DIR}/templates/Dockerfile.vite-go" CADDY_IMAGE 2>/dev/null || true)"
 if [[ -z "$caddy_base" ]]; then

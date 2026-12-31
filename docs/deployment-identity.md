@@ -130,6 +130,6 @@ at the required `DEPLOYMENT_NAME` interpolation.
 ## Related
 
 - [README](../README.md) — service architecture and operation
-- [`.env.example`](../templates/.env.example) — authoritative variable list
+- [`.env.example`](../deploy/compose/.env.example) — authoritative variable list
 - [Cloudflare setup](cloudflare-setup.md) — one tunnel per deployment
 - [Multiple deployments on one host](host-multi-deployment.md) — procedure and verification

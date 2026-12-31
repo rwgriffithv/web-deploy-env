@@ -42,26 +42,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Build Node/TypeScript base
-        run: docker build -t local/web-deploy-ts-base:latest -f Dockerfile.ts-base .
+        run: docker build -t local/web-deploy-ts-base:latest -f docker/Dockerfile.ts-base .
       - name: Build Go service base
-        run: docker build -t local/web-deploy-go-base:latest -f Dockerfile.go-base .
+        run: docker build -t local/web-deploy-go-base:latest -f docker/Dockerfile.go-base .
       - name: Build development base
-        run: docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f Dockerfile.dev-base .
+        run: docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f docker/Dockerfile.dev-base .
       - name: Build media image
-        run: docker build -t local/media:trixie-ci -f media-server/Dockerfile .
+        run: docker build -t local/media:trixie-ci -f services/media-server/Dockerfile .
       - name: Build speech release image
-        run: docker build -t local/speech:trixie-ci -f speech-server/Dockerfile .
+        run: docker build -t local/speech:trixie-ci -f services/speech-server/Dockerfile .
       - name: Build static Go service images
         run: |
           for service in auth-server message-server; do
             docker build -t "local/${service}:trixie-ci" \
               --build-arg IMAGE_REGISTRY=local \
-              --build-arg SERVICE_DIR="${service}" \
-              -f templates/Dockerfile.go-service .
+              --build-arg SERVICE_DIR="services/${service}" \
+              -f docker/Dockerfile.go-service .
           done
       - name: Verify the Node runtime in the bases
         run: |
-          node_version="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' Dockerfile.ts-base)"
+          node_version="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' docker/Dockerfile.ts-base)"
           test -n "$node_version"
           test "$(docker run --rm --entrypoint node local/web-deploy-ts-base:latest --version)" = "v${node_version}"
           test "$(docker run --rm --entrypoint node local/web-deploy-dev-base:latest --version)" = "v${node_version}"
@@ -86,23 +86,23 @@ jobs:
         with:
           filters: |
             media:
-              - 'media-server/**'
-              - 'go-authkit/**'
+              - 'services/media-server/**'
+              - 'services/go-authkit/**'
               - '.github/workflows/**'
             auth:
-              - 'auth-server/**'
-              - 'go-authkit/**'
+              - 'services/auth-server/**'
+              - 'services/go-authkit/**'
               - '.github/workflows/**'
             speech:
-              - 'speech-server/**'
-              - 'go-authkit/**'
+              - 'services/speech-server/**'
+              - 'services/go-authkit/**'
               - '.github/workflows/**'
             message:
-              - 'message-server/**'
-              - 'go-authkit/**'
+              - 'services/message-server/**'
+              - 'services/go-authkit/**'
               - '.github/workflows/**'
             authkit:
-              - 'go-authkit/**'
+              - 'services/go-authkit/**'
               - '.github/workflows/**'
 
   authkit:
@@ -111,7 +111,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: go-authkit
+        working-directory: services/go-authkit
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
@@ -134,13 +134,13 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: media-server
+        working-directory: services/media-server
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
-          cache-dependency-path: media-server/go.sum
+          cache-dependency-path: services/media-server/go.sum
       # govips is CGO and needs libvips headers; the aomenc plugin provides the AVIF
       # encoder used by tests and production, and ffmpeg drives video/audio poster
       # extraction. The runtime libraries come from the service image.
@@ -161,13 +161,13 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: auth-server
+        working-directory: services/auth-server
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
-          cache-dependency-path: auth-server/go.sum
+          cache-dependency-path: services/auth-server/go.sum
       - name: Format
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
@@ -184,13 +184,13 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: message-server
+        working-directory: services/message-server
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
-          cache-dependency-path: message-server/go.sum
+          cache-dependency-path: services/message-server/go.sum
       - name: Format
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
@@ -208,21 +208,21 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: speech-server
+        working-directory: services/speech-server
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.5'
-          cache-dependency-path: speech-server/go.sum
+          cache-dependency-path: services/speech-server/go.sum
       # Opus decode and TTS encode use cgo; sherpa-onnx ships prebuilt
       # libraries through its Go module.
       - run: sudo apt-get update && sudo apt-get install -y libopus-dev
       - name: Cache pinned models
         uses: actions/cache@v6.1.0
         with:
-          path: speech-server/models
-          key: speech-models-${{ hashFiles('speech-server/models.lock') }}
+          path: services/speech-server/models
+          key: speech-models-${{ hashFiles('services/speech-server/models.lock') }}
       - name: Fetch pinned models
         run: bash scripts/fetch-models.sh asr tts
       - name: Format
@@ -234,8 +234,8 @@ jobs:
           staticcheck -tags nolibopusfile ./...
       - name: Tests with model fixtures
         env:
-          SPEECH_ASR_MODEL_DIR: ${{ github.workspace }}/speech-server/models/asr
-          SPEECH_TTS_MODEL_DIR: ${{ github.workspace }}/speech-server/models/tts
+          SPEECH_ASR_MODEL_DIR: ${{ github.workspace }}/services/speech-server/models/asr
+          SPEECH_TTS_MODEL_DIR: ${{ github.workspace }}/services/speech-server/models/tts
         run: |
           go test -race ./...
           go test -tags nolibopusfile ./...

@@ -40,7 +40,7 @@ Each backup is accompanied by a SHA-256 checksum for integrity verification. Bac
 
 ### Configuration
 
-`backup.sh` reads the host data paths and backup settings from `.env` using the same keys as `bootstrap.sh`, `deploy.sh`, and `restore.sh`. The authoritative names, defaults, and comments live in [`templates/.env.example`](../templates/.env.example); this runbook does not keep a second table. The settings cover the host data roots, the backup directory, rotation retention, and the dry-run switch.
+`backup.sh` reads the host data paths and backup settings from `.env` using the same keys as `bootstrap.sh`, `deploy.sh`, and `restore.sh`. The authoritative names, defaults, and comments live in [`deploy/compose/.env.example`](../deploy/compose/.env.example); this runbook does not keep a second table. The settings cover the host data roots, the backup directory, rotation retention, and the dry-run switch.
 
 ### Dry Run
 
