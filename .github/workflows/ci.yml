@@ -53,6 +53,10 @@ jobs:
         run: |
           bash scripts/tests/k3s_config_test.sh
           bash scripts/tests/k3s_runtime_test.sh
+      - name: Test K3s convergence and idempotency contracts
+        run: bash scripts/tests/k3s_idempotency_test.sh
+      - name: Test K3s fleet commander contracts
+        run: bash scripts/tests/k3s_fleet_setup_test.sh
       - name: Test app-service contract and templates
         run: bash scripts/tests/template_test.sh
 
