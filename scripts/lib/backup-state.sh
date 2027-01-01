@@ -6,9 +6,6 @@
 # defines functions only. Requires lib/state.sh and lib/catalog.sh sourced first
 # (or callers source them before this file).
 
-BACKUP_FREE_RESERVE_BYTES=1073741824
-BACKUP_MANIFEST_OVERHEAD_BYTES=67108864
-
 backup_bytes_is_uint() {
     [[ "${1:-}" =~ ^[0-9]+$ ]]
 }
@@ -67,7 +64,8 @@ backup_estimate_new_set_bytes() {
         printf 'backup estimate: live byte estimate must be a non-negative integer.\n' >&2
         return 1
     }
-    printf '%s' "$((live_bytes + BACKUP_MANIFEST_OVERHEAD_BYTES))"
+    local manifest_overhead_bytes=67108864
+    printf '%s' "$((live_bytes + manifest_overhead_bytes))"
 }
 
 # backup_check_pre_capture <backup-root> <estimated-new-set-bytes> <max-bytes> [free-bytes]
@@ -96,7 +94,8 @@ backup_check_pre_capture() {
         printf 'backup free space: free bytes must be a non-negative integer.\n' >&2
         return 1
     }
-    local required=$((estimated + BACKUP_FREE_RESERVE_BYTES))
+    local reserve_bytes=1073741824
+    local required=$((estimated + reserve_bytes))
     if (( free_bytes < required )); then
         printf 'backup free space: %s bytes free is below required %s bytes (estimated new set %s + 1 GiB reserve); failing before capture.\n' \
             "$free_bytes" "$required" "$estimated" >&2
@@ -116,7 +115,8 @@ backup_check_post_capture() {
         printf 'backup free space: free bytes must be a non-negative integer.\n' >&2
         return 1
     }
-    if (( free_bytes < BACKUP_FREE_RESERVE_BYTES )); then
+    local reserve_bytes=1073741824
+    if (( free_bytes < reserve_bytes )); then
         printf 'backup free space: %s bytes free after capture is below the required 1 GiB reserve.\n' "$free_bytes" >&2
         return 1
     fi

@@ -7,8 +7,6 @@
 # the narrow stdlib-only scripts/lib/state_helper.py (python3 is a host
 # prerequisite shared with lib/catalog.sh).
 
-_STATE_LIB_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-
 state_require_python3() {
     command -v python3 >/dev/null 2>&1 || {
         printf 'state: python3 is required for lifecycle state/manifest handling.\n' >&2
@@ -17,8 +15,10 @@ state_require_python3() {
 }
 
 state_helper() {
+    local lib_dir
     state_require_python3 || return 1
-    python3 "${_STATE_LIB_DIR}/state_helper.py" "$@"
+    lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    python3 "${lib_dir}/state_helper.py" "$@"
 }
 
 state_utc_now() {
