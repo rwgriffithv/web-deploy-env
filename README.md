@@ -25,7 +25,7 @@ From the project root, with this repository present as `web-deploy-env/`:
 ```bash
 ./web-deploy-env/scripts/setup-host.sh
 ./web-deploy-env/scripts/bootstrap.sh
-# bootstrap created .env, .env.app, .env.seed, .env.media, .env.auth, .env.speech, and .env.message from the examples.
+# bootstrap created .env, .env.app, .env.seed, .env.media, .env.auth, .env.speech, and .env.message from the examples (new .env.app/.env.seed include parent example guidance when present).
 # Set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
 ./deploy.sh   # starts present backend services, runs the seed job when present, then starts the stack
 ```
@@ -123,11 +123,13 @@ write or self-initialize keys; provision/rotate/prune/emergency operations run
 through the one-shot `auth-keys` vehicle and the deployment scripts, with the
 key directory as the host source of truth. Services have no persistent app,
 speech, or message directory. `bootstrap.sh` creates these paths and enforces
-`1000:1000` ownership/modes for media and auth keys; PostgreSQL's official
-image entrypoint owns its data directory on first boot (UID/GID `999` on
-Debian), so the host script only adjusts its mode while the host user owns it
-and never attempts a host `chown` to the container UID. The non-root service
-containers use process umask `007` for media scratch paths. Services reach each
+`1000:1000` ownership/modes for PostgreSQL data (mode `0700`), media, and auth
+keys. Compose runs PostgreSQL as `1000:1000` through the official image's
+supported arbitrary-`--user` mode so the bind-mounted data directory remains
+host-user-owned and removable with ordinary user permissions; old data
+directories owned by the container UID (`999`) are unsupported and must be
+removed before rerunning bootstrap. The non-root service containers use process
+umask `007` for media scratch paths. Services reach each
 other over the backend network only (message alone also joins the SMTP `egress`
 network).
 
@@ -384,11 +386,13 @@ project-root utility links yet.
 Both scripts are idempotent — running them multiple times is safe. On first run
 `bootstrap.sh` creates `.env`, `.env.app`, `.env.seed`, `.env.media`,
 `.env.auth`, `.env.speech`, and `.env.message` from the matching
-`deploy/compose/.env*.example` files, with required
-values left empty and generated secrets filled in. Existing env files are never
-overwritten, modified, merged, or migrated; `--force` may replace project-owned
-templates and rebuild images, but never touches an env file. Edit the real files
-in the project root, not the examples.
+`deploy/compose/.env*.example` files, with required values left empty and
+generated secrets filled in. A new `.env.app` also includes the parent
+`.env.example` guidance verbatim; a new `.env.seed` uses the parent
+`.env.seed.example` verbatim when present, falling back to the toolkit template.
+Existing env files are never overwritten, modified, merged, or migrated;
+`--force` may replace project-owned templates and rebuild images, but never
+touches an env file. Edit the real files in the project root, not the examples.
 
 Env files are not migrated or merged. If their layout changes, recreate them
 from the current templates; do not add compatibility branches for old layouts.
@@ -426,8 +430,8 @@ and selection steps.
 |------|--------|
 | 1 | **Project-root resolution** — Resolves the project root from the invocation path; running from the submodule or a subdirectory is supported |
 | 2 | **Build toolkit base images in dependency order** — Builds `web-deploy-ts-base` (Node owner `Dockerfile.ts-base`), `web-deploy-go-toolchain` (Go owner `Dockerfile.go-toolchain`), `web-deploy-go-base` (Debian runtime owner `Dockerfile.go-base`), then `web-deploy-dev-base` (inherits ts-base, copies Go from go-toolchain, adds native build deps and PostgreSQL client tools; used by media/speech builders and devcontainers, never deployed). All are `${IMAGE_REGISTRY:-local}/...:latest`; skips existing images unless `--force` is passed after owner/Dockerfile changes |
-| 3 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR` (left for the container entrypoint to own on first boot), `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/` with `1000:1000` ownership/modes), and the mode-`0700` `HOST_AUTH_KEY_DIR` exist |
-| 4 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
+| 3 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR` (mode `0700`, `1000:1000` host ownership; Compose runs PostgreSQL as `1000:1000`), `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/` with `1000:1000` ownership/modes), and the mode-`0700` `HOST_AUTH_KEY_DIR` exist |
+| 4 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent; a new `.env.app` also appends the parent `.env.example` guidance, and a new `.env.seed` uses the parent `.env.seed.example` (toolkit template fallback). Required active values ship empty, mode is 600, and existing files are never rewritten |
 | 5 | **Generate secrets/DSNs** — Creates any missing shared/service secret, PostgreSQL password, and per-service `DATABASE_URL` in the file that owns it (idempotent) |
 | 6 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates a default template only when missing |
 | 7 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to the project root |
@@ -673,7 +677,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.
 * **`docs/media-server.md`**: Media service API (including manifests), storage/schema layout, derivative processing, uploads, and private-media access.
-* **`docs/speech-server.md`**: Speech service API, recognition and synthesis protocols, phrase profiles, and limits.
+* **`docs/speech-server.md`**: Speech service API, recognition and synthesis protocols, phrase profiles, configuration and first-boot seeding contract, and limits.
 * **`docs/message-server.md`**: Message service API, credentials, exposure, opaque envelopes/groups/threads, notification preferences/email queue, retention, rate limits, and failure modes.
 * **`docs/auth-server.md`**: Auth service API, session/JWKS/capability model, key management, revocation, identity-vs-roles boundary, and app integration.
 * **`docs/go-authkit.md`**: Shared Go backend library for services consuming `auth-server`: packages, public options/accessors, JWKS cache behavior, and backend-only scope.
