@@ -19,6 +19,12 @@ source "${ROOT}/scripts/lib/env-init.sh"
 # shellcheck source=../lib/k3s-runtime.sh
 # shellcheck disable=SC1091
 source "${ROOT}/scripts/lib/k3s-runtime.sh"
+# shellcheck source=../lib/k3s-config.sh
+# shellcheck disable=SC1091
+source "${ROOT}/scripts/lib/k3s-config.sh"
+# shellcheck source=../lib/k3s-readiness.sh
+# shellcheck disable=SC1091
+source "${ROOT}/scripts/lib/k3s-readiness.sh"
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -83,6 +89,68 @@ fi
 
 if k3s_render_template "$template" "$unresolved" "bad-key=x" >/dev/null 2>&1; then
     fail_test "k3s_render_template accepted an invalid placeholder key"
+fi
+
+# Declared-node readiness barrier owner.
+readiness_bin="${tmp_dir}/readiness-bin"
+mkdir -p "$readiness_bin"
+cat >"${readiness_bin}/kubectl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "get" && "${2:-}" == "nodes" ]]; then
+    printf '%b' "${READINESS_STUB_OUTPUT:-}"
+    exit 0
+fi
+exit 2
+STUB
+chmod +x "${readiness_bin}/kubectl"
+readiness_values="${ROOT}/deploy/k3s/values/starter-values.yaml"
+healthy_nodes=$'node-a True\nnode-b True\nnode-c True\n'
+
+if ! READINESS_STUB_OUTPUT="$healthy_nodes" \
+    k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/ready.err"; then
+    fail_test "healthy declared nodes should pass readiness: $(cat "${tmp_dir}/ready.err")"
+fi
+
+if READINESS_STUB_OUTPUT=$'node-a True\nnode-b True\n' \
+    k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/missing-node.err"; then
+    fail_test "missing declared node should fail readiness"
+fi
+grep -Fq "Declared host 'node-c' is not a registered Kubernetes node" "${tmp_dir}/missing-node.err" ||
+    fail_test "missing node diagnostic should name node-c"
+
+if READINESS_STUB_OUTPUT=$'node-a True\nnode-b False\nnode-c True\n' \
+    k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/notready.err"; then
+    fail_test "NotReady declared node should fail readiness"
+fi
+grep -Fq "Declared host 'node-b' is NotReady" "${tmp_dir}/notready.err" ||
+    fail_test "NotReady diagnostic should name node-b"
+
+if READINESS_STUB_OUTPUT="" \
+    k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/no-nodes.err"; then
+    fail_test "empty node list should fail readiness"
+fi
+grep -Fq "No Kubernetes nodes found" "${tmp_dir}/no-nodes.err" ||
+    fail_test "empty node list diagnostic missing"
+
+READINESS_STUB_OUTPUT="$healthy_nodes" \
+    k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 5 1 ||
+    fail_test "healthy readiness wait should succeed immediately"
+
+if READINESS_STUB_OUTPUT=$'node-a True\nnode-b False\nnode-c True\n' \
+    k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 1 1 >/dev/null 2>"${tmp_dir}/wait-timeout.err"; then
+    fail_test "NotReady readiness wait should time out"
+fi
+grep -Fq "Declared host 'node-b' is NotReady" "${tmp_dir}/wait-timeout.err" ||
+    fail_test "readiness wait timeout should preserve named missing/NotReady diagnostics"
+grep -Fq "Timed out after 1s" "${tmp_dir}/wait-timeout.err" ||
+    fail_test "readiness wait timeout diagnostic missing"
+
+if k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 0 1 >/dev/null 2>&1; then
+    fail_test "zero readiness timeout should fail"
+fi
+if k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 1 0 >/dev/null 2>&1; then
+    fail_test "zero readiness poll should fail"
 fi
 
 # Script contract regressions.

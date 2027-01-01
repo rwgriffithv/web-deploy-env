@@ -61,6 +61,11 @@ state_write_restore_report() {
 
 state_write_restore_target() {
     local path="$1" backup_id="$2" target="$3" started_at="$4" target_time="${5:-}"
+    local accept_drift="${6:-}" age_identity_secret="${7:-}"
     state_prepare_dir "$(dirname -- "$path")" || return 1
-    state_helper write-target "$path" "$backup_id" "$target" "$started_at" "$target_time"
+    if [[ -n "$accept_drift" ]]; then
+        state_helper write-target "$path" "$backup_id" "$target" "$started_at" "$target_time" "$accept_drift" "$age_identity_secret"
+    else
+        state_helper write-target "$path" "$backup_id" "$target" "$started_at" "$target_time"
+    fi
 }

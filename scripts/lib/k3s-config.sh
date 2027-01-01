@@ -75,8 +75,54 @@ k3s_composition_services() {
     fi
 }
 
+# Single owner for declared host ordering, bare-key grammar, and duplicate
+# rejection. Hostnames must be bare YAML map keys matching
+# [A-Za-z0-9][A-Za-z0-9._-]*; quoted/non-grammar keys and duplicates fail closed.
+k3s_hosts() {
+    local file="$1"
+    [[ -f "$file" ]] || {
+        printf 'K3s values file not found: %s\n' "$file" >&2
+        return 1
+    }
+    awk '
+        function fail(msg) { print "hostRoles: " msg > "/dev/stderr"; exit 2 }
+        BEGIN { in_sec = 0; found = 0; count = 0 }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/[[:space:]]*#.*$/, "", line)
+            if (line ~ /^[[:space:]]*$/) next
+            if (line ~ /^hostRoles:/) {
+                rest = line; sub(/^hostRoles:/, "", rest); gsub(/[[:space:]]/, "", rest)
+                if (rest != "") fail("must be a block map (inline hostRoles is not supported)")
+                in_sec = 1; found = 1; next
+            }
+            if (!in_sec) next
+            if (line ~ /^[^[:space:]]/) { in_sec = 0; next }
+            if (line ~ /^  [^[:space:]]/) {
+                keyline = line
+                sub(/[[:space:]]+$/, "", keyline)
+                if (keyline !~ /^  [A-Za-z0-9][A-Za-z0-9._-]*:[[:space:]]*$/) {
+                    fail("declared host key must be a bare hostname matching [A-Za-z0-9][A-Za-z0-9._-]* (got: " keyline ")")
+                }
+                name = keyline
+                sub(/^  /, "", name)
+                sub(/:.*/, "", name)
+                if (seen[name]++) fail("duplicate declared host key: " name)
+                print name
+                count++
+            }
+        }
+        END {
+            if (!found) fail("hostRoles map is missing")
+            if (count == 0) fail("hostRoles map is empty")
+        }
+    ' "$file"
+}
+
 k3s_host_roles() {
     local file="$1" host="$2"
+    k3s_hosts "$file" >/dev/null || return 1
     if command -v yq >/dev/null 2>&1; then
         yq -r ".hostRoles[\"${host}\"][]" "$file" 2>/dev/null
     else
@@ -87,7 +133,7 @@ k3s_host_roles() {
               if (line ~ /^hostRoles:/) { in_sec=1; next }
               if (in_sec && line ~ /^[^[:space:]]/) { in_sec=0 }
               if (!in_sec) next
-              if (line ~ /^  [A-Za-z0-9._-]+:/) {
+              if (line ~ /^  [A-Za-z0-9][A-Za-z0-9._-]*:/) {
                   name=line; sub(/^  /, "", name); sub(/:.*/, "", name); in_host=(name==host); next
               }
               if (in_host && line ~ /^    - /) { v=line; sub(/^    - /, "", v); print unquote(v) }
@@ -226,6 +272,7 @@ k3s_backup_config_init() {
 
 k3s_hosts_json() {
     local file="$1"
+    k3s_hosts "$file" >/dev/null || return 1
     if command -v yq >/dev/null 2>&1; then
         yq -o=json '.hostRoles' "$file"
         return 0
@@ -247,7 +294,7 @@ k3s_hosts_json() {
           if (line ~ /^hostRoles:/) { in_sec=1; next }
           if (in_sec && line ~ /^[^[:space:]]/) { flush_host(); host=""; in_sec=0 }
           if (!in_sec) next
-          if (line ~ /^  [A-Za-z0-9._-]+:/) {
+          if (line ~ /^  [A-Za-z0-9][A-Za-z0-9._-]*:/) {
               flush_host()
               host=line; sub(/^  /, "", host); sub(/:.*/, "", host); next
           }
@@ -259,18 +306,15 @@ k3s_hosts_json() {
 }
 
 k3s_host_with_role() {
-    local file="$1" want="$2" host
+    local file="$1" want="$2" host hosts
+    hosts="$(k3s_hosts "$file")" || return 1
     while IFS= read -r host; do
         [[ -n "$host" ]] || continue
         if k3s_host_roles "$file" "$host" | grep -Fxq "$want"; then
             printf '%s\n' "$host"
             return 0
         fi
-    done < <(awk '
-        /^hostRoles:/ { in_sec=1; next }
-        in_sec && /^[^[:space:]]/ { in_sec=0 }
-        in_sec && /^  [A-Za-z0-9._-]+:/ { h=$0; sub(/^  /, "", h); sub(/:.*/, "", h); print h }
-    ' "$file")
+    done <<<"$hosts"
     return 1
 }
 
@@ -278,11 +322,7 @@ k3s_validate_role_topology() {
     local file="$1" host role control=0 agent=0
     local -A singleton_seen=()
     local hosts
-    hosts="$(awk '
-        /^hostRoles:/ { in_sec=1; next }
-        in_sec && /^[^[:space:]]/ { in_sec=0 }
-        in_sec && /^  [A-Za-z0-9._-]+:/ { h=$0; sub(/^  /, "", h); sub(/:.*/, "", h); print h }
-    ' "$file")"
+    hosts="$(k3s_hosts "$file")" || return 1
     [[ -n "$hosts" ]] || {
         printf 'hostRoles map is missing or empty.\n' >&2
         return 1
@@ -345,13 +385,10 @@ k3s_validate_role_topology() {
 }
 
 k3s_host_in_roles_map() {
-    local file="$1" host="$2"
-    awk -v host="$host" '
-        /^hostRoles:/ { in_sec=1; next }
-        in_sec && /^[^[:space:]]/ { in_sec=0 }
-        in_sec && /^  [A-Za-z0-9._-]+:/ {
-            h=$0; sub(/^  /, "", h); sub(/:.*/, "", h); if (h==host) found=1
-        }
-        END { exit !found }
-    ' "$file"
+    local file="$1" host="$2" candidate hosts
+    hosts="$(k3s_hosts "$file")" || return 1
+    while IFS= read -r candidate; do
+        [[ "$candidate" == "$host" ]] && return 0
+    done <<<"$hosts"
+    return 1
 }

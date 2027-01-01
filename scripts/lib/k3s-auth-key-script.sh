@@ -194,14 +194,13 @@ k3s_auth_key_run_job() {
     esac
 }
 
-k3s_auth_key_package_secret_once() {
-    local operation_id="$1"
+k3s_auth_key_secret_apply_and_verify() {
+    local label="$1"
     local secret="auth-signing-keys"
     local dir="$HOST_AUTH_KEY_DIR"
     [[ -f "${dir}/keys.json" ]] || fail "Cannot package ${secret}: ${dir}/keys.json is missing."
     [[ ! -e "${dir}/pending-operation.json" ]] ||
         fail "Refusing to package ${secret} while pending-operation.json exists in ${dir}."
-    k3s_auth_key_delete_sentinel
     [[ -f "${dir}/keys.json" && ! -L "${dir}/keys.json" ]] ||
         fail "keys.json must be a regular non-symlink file: ${dir}/keys.json"
     [[ "$(stat -c '%a' "${dir}/keys.json")" == "600" ]] ||
@@ -246,9 +245,20 @@ k3s_auth_key_package_secret_once() {
     for f in "${files[@]}"; do
         from_args+=(--from-file="$f")
     done
-    "${KUBECTL_BIN}" -n "$NAMESPACE" create secret generic "$secret" \
-        "${from_args[@]}" --dry-run=client -o yaml |
-        "${KUBECTL_BIN}" -n "$NAMESPACE" apply -f - >/dev/null
+    local desired_file
+    desired_file="$(mktemp "${TMPDIR:-/tmp}/k3s-auth-secret.XXXXXX")" ||
+        fail "Could not create temporary Secret manifest for ${secret}."
+    chmod 600 "$desired_file" 2>/dev/null || true
+    if ! "${KUBECTL_BIN}" -n "$NAMESPACE" create secret generic "$secret" \
+        "${from_args[@]}" --dry-run=client -o yaml >"$desired_file"; then
+        rm -f "$desired_file"
+        fail "Could not render desired ${secret} manifest."
+    fi
+    if ! k3s_ops_apply_secret_yaml_if_changed "$secret" "$desired_file"; then
+        rm -f "$desired_file"
+        fail "Could not apply ${secret} Secret."
+    fi
+    rm -f "$desired_file"
 
     # Verify byte parity between the finalized host directory and the Secret.
     local names expected expected_sha actual_sha
@@ -267,7 +277,17 @@ k3s_auth_key_package_secret_once() {
     if "${KUBECTL_BIN}" -n "$NAMESPACE" get secret "$secret" -o jsonpath='{.data.pending-operation\.json}' 2>/dev/null | grep -q .; then
         fail "auth-signing-keys Secret must never contain pending-operation.json."
     fi
-    success "Packaged ${secret} from ${dir} with verified host/Secret byte parity (operation ${operation_id})."
+    if [[ "${K3S_OPS_CHANGED:-false}" == true ]]; then
+        success "Packaged ${secret} from ${dir} with verified host/Secret byte parity (${label})."
+    else
+        log "${secret} already matches ${dir}; no Secret write needed (${label})."
+    fi
+}
+
+k3s_auth_key_package_secret_once() {
+    local operation_id="$1"
+    k3s_auth_key_delete_sentinel
+    k3s_auth_key_secret_apply_and_verify "operation ${operation_id}"
 }
 
 k3s_auth_key_verify_jwks() {
@@ -412,6 +432,7 @@ k3s_auth_key_run_operation() {
     local kind="$1" cli_command="$2" stop_auth="$3" start_auth="$4"
     k3s_auth_key_script_init
     key_ops_fail_closed_state || fail "Key operation state is inconsistent; refusing to proceed."
+    key_ops_lock 120 || fail "Could not acquire the shared key-operation lock on ${LOCAL_HOSTNAME}."
 
     local operation_id status=0
     operation_id="$(k3s_auth_key_find_resume_operation "$kind")" || status=$?
@@ -421,13 +442,23 @@ k3s_auth_key_run_operation() {
     if (( status == 1 )); then
         [[ ! -e "$(key_ops_marker_path)" ]] ||
             fail "pending-operation.json exists without a matching script run state; named recovery action: restore the run state or contact the operator before retrying."
+        if [[ "$kind" == "provision" ]]; then
+            local provision_status
+            provision_status="$(key_ops_provision_noop_status "$HOST_AUTH_KEY_DIR")" ||
+                fail "Auth key provision state is invalid; refusing to start a new operation."
+            if [[ "$provision_status" == "noop" ]]; then
+                k3s_auth_key_secret_apply_and_verify "provision no-op"
+                key_ops_unlock
+                success "Initial auth signing keys are already provisioned; skipping provision (auth-signing-keys Secret converged)."
+                return 0
+            fi
+        fi
         operation_id="$(key_ops_new_operation_id "$kind")"
         key_ops_write_run_state "$operation_id" "$kind" "started" false
     else
         info "Resuming key operation ${operation_id} (${kind})."
     fi
 
-    key_ops_lock 120 || fail "Could not acquire the shared key-operation lock on ${LOCAL_HOSTNAME}."
     if [[ "$stop_auth" == "true" ]]; then
         k3s_auth_key_stop_auth "$operation_id"
     fi

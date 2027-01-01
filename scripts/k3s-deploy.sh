@@ -30,6 +30,9 @@ source "${SCRIPT_DIR}/lib/k3s-config.sh"
 # shellcheck source=lib/k3s-runtime.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+# shellcheck source=lib/k3s-idempotency.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/k3s-idempotency.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-ops.sh"
@@ -382,14 +385,22 @@ else
         fail "Registry returned invalid digest for postgres-initdb: '${postgres_digest}'."
     IMAGE_DIGEST_OVERRIDES[postgresInitdb]="$postgres_digest"
 
-    digest_file_tmp="$(mktemp "$(k3s_ops_image_digest_file).XXXXXX")"
+    digest_file="$(k3s_ops_image_digest_file)"
+    digest_file_tmp="$(mktemp "${digest_file}.XXXXXX")"
     {
         for svc in "${REQUIRED_IMAGES[@]}"; do
             printf '%s_DIGEST=%s\n' "$svc" "${IMAGE_DIGEST_OVERRIDES[$svc]}"
         done
     } >"$digest_file_tmp"
     chmod 600 "$digest_file_tmp"
-    mv -f "$digest_file_tmp" "$(k3s_ops_image_digest_file)"
+    idempotency_write_if_changed "$digest_file" "$digest_file_tmp" 600 ||
+        { rm -f "$digest_file_tmp"; fail "Could not write image digest file ${digest_file}."; }
+    rm -f "$digest_file_tmp"
+    if [[ "$IDEMPOTENCY_CHANGED" == true ]]; then
+        info "Updated image digest file: ${digest_file}"
+    else
+        info "Image digest file unchanged: ${digest_file}"
+    fi
 fi
 
 declare -A DIGESTS=()

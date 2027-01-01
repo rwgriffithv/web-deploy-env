@@ -36,6 +36,9 @@ source "${SCRIPT_DIR}/lib/k3s-config.sh"
 # shellcheck source=lib/k3s-runtime.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+# shellcheck source=lib/k3s-idempotency.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/k3s-idempotency.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-ops.sh"
@@ -520,11 +523,21 @@ MARKER="${STATE_DIR}/restore-target-${NAMESPACE}.json"
 if [[ -f "$MARKER" ]]; then
     marker_id="$(state_json_get "$MARKER" backupId 2>/dev/null || true)"
     marker_target="$(state_json_get "$MARKER" target 2>/dev/null || true)"
+    marker_time="$(state_json_get "$MARKER" targetTime 2>/dev/null || true)"
+    marker_drift="$(state_json_get "$MARKER" acceptDrift 2>/dev/null || true)"
+    marker_age="$(state_json_get "$MARKER" ageIdentitySecret 2>/dev/null || true)"
     [[ "$marker_id" == "$BACKUP_ID" && "$marker_target" == "$NAMESPACE" ]] ||
         restore_fail "A restore marker for ${marker_id:-unknown} in ${marker_target:-?} exists; finish that restore before restoring ${BACKUP_ID} in ${NAMESPACE}."
+    [[ "$marker_time" == "$TARGET_TIME" ]] ||
+        restore_fail "Restore marker targetTime (${marker_time:-unset}) differs from requested ${TARGET_TIME}; rerun with the same --target-time or complete the interrupted restore."
+    [[ "$marker_drift" == "$ACCEPT_DRIFT" ]] ||
+        restore_fail "Restore marker accept-drift (${marker_drift:-unset}) differs from requested ${ACCEPT_DRIFT}; rerun with the same drift option or complete the interrupted restore."
+    [[ "$marker_age" == "$AGE_IDENTITY_SECRET" ]] ||
+        restore_fail "Restore marker age-identity-secret (${marker_age:-unset}) differs from requested ${AGE_IDENTITY_SECRET}; rerun with the same --age-identity-secret or complete the interrupted restore."
     log "Resuming interrupted restore of ${BACKUP_ID} in ${NAMESPACE} from target marker."
 else
-    state_write_restore_target "$MARKER" "$BACKUP_ID" "$NAMESPACE" "$STARTED_AT" "$TARGET_TIME" ||
+    state_write_restore_target "$MARKER" "$BACKUP_ID" "$NAMESPACE" "$STARTED_AT" "$TARGET_TIME" \
+        "$ACCEPT_DRIFT" "$AGE_IDENTITY_SECRET" ||
         restore_fail "Could not write restore target marker."
 fi
 

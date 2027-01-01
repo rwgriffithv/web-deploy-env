@@ -132,6 +132,80 @@ YAML
         fail_test "invalid values backup period should fail"
     fi
 
+    # k3s_hosts is the single owner for ordered host enumeration, bare-key
+    # grammar, and duplicate rejection (both awk and yq paths call it first).
+    mapfile -t ordered_hosts < <(k3s_hosts "$values")
+    assert_eq "${ordered_hosts[*]}" "node-a node-b node-c" "k3s_hosts order"
+    assert_eq "$(k3s_host_in_roles_map "$values" node-b && echo yes)" "yes" "host in roles map"
+    if k3s_host_in_roles_map "$values" node-z >/dev/null 2>&1; then
+        fail_test "undeclared host should not be in roles map"
+    fi
+
+    quoted_hosts="${tmp_dir}/quoted-hosts.yaml"
+    cat >"$quoted_hosts" <<'YAML'
+hostRoles:
+  "node-a":
+    - k3s-control-plane
+YAML
+    if (k3s_hosts "$quoted_hosts") >/dev/null 2>"${tmp_dir}/quoted.err"; then
+        fail_test "quoted hostRoles key should fail"
+    fi
+    grep -Fq "bare hostname" "${tmp_dir}/quoted.err" ||
+        fail_test "quoted hostRoles key diagnostic missing bare-name message"
+    if (k3s_host_roles "$quoted_hosts" node-a) >/dev/null 2>&1; then
+        fail_test "k3s_host_roles must reject quoted hostRoles keys"
+    fi
+    if (k3s_host_in_roles_map "$quoted_hosts" node-a) >/dev/null 2>&1; then
+        fail_test "k3s_host_in_roles_map must reject quoted hostRoles keys"
+    fi
+
+    bad_key_hosts="${tmp_dir}/bad-key-hosts.yaml"
+    cat >"$bad_key_hosts" <<'YAML'
+hostRoles:
+  node/a:
+    - k3s-control-plane
+YAML
+    if (k3s_hosts "$bad_key_hosts") >/dev/null 2>&1; then
+        fail_test "hostRoles key outside grammar should fail"
+    fi
+
+    dup_hosts="${tmp_dir}/dup-hosts.yaml"
+    cat >"$dup_hosts" <<'YAML'
+hostRoles:
+  node-a:
+    - k3s-control-plane
+  node-a:
+    - k3s-agent
+YAML
+    if (k3s_hosts "$dup_hosts") >/dev/null 2>"${tmp_dir}/dup.err"; then
+        fail_test "duplicate hostRoles key should fail"
+    fi
+    grep -Fq "duplicate declared host key: node-a" "${tmp_dir}/dup.err" ||
+        fail_test "duplicate hostRoles key diagnostic missing"
+
+    inline_hosts="${tmp_dir}/inline-hosts.yaml"
+    cat >"$inline_hosts" <<'YAML'
+hostRoles: {node-a: [k3s-control-plane]}
+YAML
+    if (k3s_hosts "$inline_hosts") >/dev/null 2>&1; then
+        fail_test "inline hostRoles map should fail"
+    fi
+
+    missing_hosts="${tmp_dir}/missing-hosts.yaml"
+    cat >"$missing_hosts" <<'YAML'
+composition:
+  services: [auth]
+YAML
+    if (k3s_hosts "$missing_hosts") >/dev/null 2>&1; then
+        fail_test "missing hostRoles map should fail"
+    fi
+
+    export_mismatch="${tmp_dir}/export-mismatch.yaml"
+    sed 's/^  backupTimer: node-b$/  backupTimer: node-c/' "$values" >"$export_mismatch"
+    if k3s_validate_role_topology "$export_mismatch" >/dev/null 2>&1; then
+        fail_test "exportHosts disagreement should fail topology validation"
+    fi
+
     # Topology failures: fewer than three control planes and missing singleton.
     fewer_controls="${tmp_dir}/fewer-controls.yaml"
     sed 's/    - k3s-control-plane/    - k3s-agent/' "$values" >"$fewer_controls"

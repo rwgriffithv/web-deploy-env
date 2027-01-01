@@ -34,8 +34,38 @@ host_timer_systemctl() {
     return 1
 }
 
+host_timer_file_matches() {
+    local target="$1" content_file="$2"
+    if [[ -f "$target" && ! -L "$target" && "$(stat -c '%a' "$target" 2>/dev/null || true)" == "644" ]] &&
+        cmp -s -- "$content_file" "$target"; then
+        return 0
+    fi
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        if sudo -n test -f "$target" && ! sudo -n test -L "$target" &&
+            [[ "$(sudo -n stat -c '%a' "$target" 2>/dev/null || true)" == "644" ]] &&
+            sudo -n cmp -s -- "$content_file" "$target"; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+host_timer_file_exists() {
+    local target="$1"
+    [[ -e "$target" ]] && return 0
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        sudo -n test -e "$target"
+        return $?
+    fi
+    return 1
+}
+
 host_timer_write_file() {
     local target="$1" content_file="$2" dir tmp
+    HOST_TIMER_FILE_CHANGED=false
+    if host_timer_file_matches "$target" "$content_file"; then
+        return 0
+    fi
     dir="$(dirname -- "$target")"
     mkdir -p "$dir" || return 1
     if [[ -w "$dir" ]]; then
@@ -43,11 +73,13 @@ host_timer_write_file() {
         cat "$content_file" >"$tmp" || { rm -f "$tmp"; return 1; }
         chmod 644 "$tmp" || { rm -f "$tmp"; return 1; }
         mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+        HOST_TIMER_FILE_CHANGED=true
         return 0
     fi
     if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
-        sudo -n install -m 644 "$content_file" "$target"
-        return $?
+        sudo -n install -m 644 "$content_file" "$target" || return 1
+        HOST_TIMER_FILE_CHANGED=true
+        return 0
     fi
     printf 'Cannot write systemd unit %s (run as root or configure sudo).\n' "$target" >&2
     return 1
@@ -115,8 +147,11 @@ render_host_backup_timer() {
         -e "s|@BOOT_DELAY@|${boot_delay}|g" \
         -e "s|@SERVICE_UNIT@|${service_base}.service|g" \
         "${templates}/web-deploy-backup.timer.tmpl" >"$tmp_timer" || { rm -f "$tmp_service" "$tmp_timer"; return 1; }
+    HOST_TIMER_UNITS_CHANGED=false
     host_timer_write_file "$service_file" "$tmp_service" || { rm -f "$tmp_service" "$tmp_timer"; return 1; }
+    [[ "$HOST_TIMER_FILE_CHANGED" == true ]] && HOST_TIMER_UNITS_CHANGED=true
     host_timer_write_file "$timer_file" "$tmp_timer" || { rm -f "$tmp_service" "$tmp_timer"; return 1; }
+    [[ "$HOST_TIMER_FILE_CHANGED" == true ]] && HOST_TIMER_UNITS_CHANGED=true
     rm -f "$tmp_service" "$tmp_timer"
 }
 
@@ -129,18 +164,42 @@ install_host_backup_timer() {
     timer_file="${unit_dir}/${service_base}.timer"
 
     if [[ "$period" == "off" ]]; then
-        host_timer_systemctl stop "${service_base}.timer" >/dev/null 2>&1 || true
-        host_timer_systemctl disable "${service_base}.timer" >/dev/null 2>&1 || true
-        host_timer_remove_file "$timer_file" || return 1
-        host_timer_remove_file "$service_file" || return 1
-        host_timer_systemctl daemon-reload >/dev/null 2>&1 || true
+        local existed=false
+        if host_timer_file_exists "$timer_file" || host_timer_file_exists "$service_file"; then
+            existed=true
+            host_timer_systemctl stop "${service_base}.timer" >/dev/null 2>&1 || true
+            host_timer_systemctl disable "${service_base}.timer" >/dev/null 2>&1 || true
+        fi
+        if host_timer_file_exists "$timer_file"; then
+            host_timer_remove_file "$timer_file" || return 1
+            existed=true
+        fi
+        if host_timer_file_exists "$service_file"; then
+            host_timer_remove_file "$service_file" || return 1
+            existed=true
+        fi
+        if [[ "$existed" == true ]]; then
+            host_timer_systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
         printf 'Backup timer disabled and removed (BACKUP_PERIOD=off).\n'
         return 0
     fi
 
     render_host_backup_timer "$service_base" "$backup_script" || return 1
-    host_timer_systemctl daemon-reload || return 1
-    host_timer_systemctl enable --now "${service_base}.timer" || return 1
+    if [[ "${HOST_TIMER_UNITS_CHANGED:-false}" == true ]]; then
+        host_timer_systemctl daemon-reload || return 1
+        host_timer_systemctl enable "${service_base}.timer" || return 1
+        # Reloading a changed timer definition does not reschedule an already
+        # active timer; restart only when the rendered unit actually changed.
+        host_timer_systemctl restart "${service_base}.timer" || return 1
+    else
+        if ! host_timer_systemctl is-enabled --quiet "${service_base}.timer" 2>/dev/null; then
+            host_timer_systemctl enable "${service_base}.timer" || return 1
+        fi
+        if ! host_timer_systemctl is-active --quiet "${service_base}.timer" 2>/dev/null; then
+            host_timer_systemctl start "${service_base}.timer" || return 1
+        fi
+    fi
     # Exactly one active timer for this deployment (unit names contain no
     # spaces; match the UNIT column, not the pager/activation column).
     local active

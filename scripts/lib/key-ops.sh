@@ -9,6 +9,166 @@
 # Host key directory marker: pending-operation.json (owned by the auth CLI).
 # Script run state lives outside the key directory under .state/key-ops/.
 
+
+# Shared provision validation/no-op check. Call under the key-operation lock
+# before creating any run state. Prints "noop" when valid completed keys exist
+# (keys.json + exactly one active KID + referenced non-symlink 0600 .pem files,
+# no pending marker/sentinel/run state/unexpected files), prints "absent" when
+# no keys.json and no stray key files exist, and fails closed with diagnostics
+# for invalid/conflicting state. Never generates keys or repairs metadata.
+key_ops_provision_noop_status() {
+    local dir="${1:?key_ops_provision_noop_status: key dir required}"
+    local state_dir
+    [[ -d "$dir" ]] || {
+        printf 'Auth key directory is missing: %s\n' "$dir" >&2
+        return 1
+    }
+    [[ ! -e "${dir}/pending-operation.json" ]] || {
+        printf 'Auth key provision no-op refused: pending-operation.json exists in %s.\n' "$dir" >&2
+        return 1
+    }
+    [[ ! -e "${dir}/.k3s-operation-sentinel" ]] || {
+        printf 'Auth key provision no-op refused: leftover .k3s-operation-sentinel exists in %s.\n' "$dir" >&2
+        return 1
+    }
+    state_dir="$(key_ops_state_dir)"
+    if [[ -d "$state_dir" ]]; then
+        shopt -s nullglob
+        local states=("$state_dir"/*.json)
+        shopt -u nullglob
+        if (( ${#states[@]} > 0 )); then
+            printf 'Auth key provision no-op refused: run state exists in %s.\n' "$state_dir" >&2
+            return 1
+        fi
+    fi
+    if [[ ! -e "${dir}/keys.json" && ! -L "${dir}/keys.json" ]]; then
+        local stray
+        while IFS= read -r stray; do
+            [[ -n "$stray" ]] || continue
+            [[ "$(basename "$stray")" == ".key-ops.lock" ]] && continue
+            printf 'Auth key provision refused: key directory has unexpected file without keys.json: %s\n' "$stray" >&2
+            return 1
+        done < <(find "$dir" -maxdepth 1 -mindepth 1 -print)
+        printf 'absent'
+        return 0
+    fi
+    [[ -f "${dir}/keys.json" && ! -L "${dir}/keys.json" ]] || {
+        printf 'Auth key provision no-op refused: keys.json is missing or not a regular non-symlink file.\n' >&2
+        return 1
+    }
+    [[ "$(stat -c '%a' "${dir}/keys.json")" == "600" ]] || {
+        printf 'Auth key provision no-op refused: keys.json must be mode 0600.\n' >&2
+        return 1
+    }
+    command -v python3 >/dev/null 2>&1 || {
+        printf 'Auth key provision no-op requires python3 for keys.json validation.\n' >&2
+        return 1
+    }
+    local rc=0
+    python3 - "${dir}/keys.json" <<'PYKEY' || rc=$?
+import json, re, sys
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception as exc:
+    print(f"Auth key provision no-op refused: keys.json is not valid JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(data, dict):
+    print("Auth key provision no-op refused: keys.json must be a JSON object.", file=sys.stderr)
+    sys.exit(1)
+if data.get("version") != 1:
+    print("Auth key provision no-op refused: keys.json version must be 1.", file=sys.stderr)
+    sys.exit(1)
+active = data.get("activeKid")
+if not isinstance(active, str) or not re.match(r"^[A-Za-z0-9_-]+$", active):
+    print("Auth key provision no-op refused: keys.json activeKid is invalid.", file=sys.stderr)
+    sys.exit(1)
+keys = data.get("keys")
+if not isinstance(keys, list) or not keys:
+    print("Auth key provision no-op refused: keys.json keys must be a non-empty list.", file=sys.stderr)
+    sys.exit(1)
+seen = set()
+active_count = 0
+for entry in keys:
+    if not isinstance(entry, dict):
+        print("Auth key provision no-op refused: keys.json key entry is not an object.", file=sys.stderr)
+        sys.exit(1)
+    kid = entry.get("kid")
+    status = entry.get("status")
+    if not isinstance(kid, str) or not re.match(r"^[A-Za-z0-9_-]+$", kid):
+        print("Auth key provision no-op refused: keys.json contains an invalid kid.", file=sys.stderr)
+        sys.exit(1)
+    if kid in seen:
+        print(f"Auth key provision no-op refused: duplicate kid {kid}.", file=sys.stderr)
+        sys.exit(1)
+    seen.add(kid)
+    if status not in ("active", "retiring", "retired"):
+        print(f"Auth key provision no-op refused: invalid status for kid {kid}.", file=sys.stderr)
+        sys.exit(1)
+    if status == "active":
+        active_count += 1
+if active_count != 1:
+    print("Auth key provision no-op refused: keys.json must have exactly one active key.", file=sys.stderr)
+    sys.exit(1)
+if active not in seen:
+    print("Auth key provision no-op refused: activeKid is not present in keys.", file=sys.stderr)
+    sys.exit(1)
+active_entries = [e for e in keys if e.get("kid") == active and e.get("status") == "active"]
+if len(active_entries) != 1:
+    print("Auth key provision no-op refused: activeKid must be the active key entry.", file=sys.stderr)
+    sys.exit(1)
+PYKEY
+    (( rc == 0 )) || return 1
+    local kid expected=false
+    declare -A referenced=()
+    while IFS= read -r kid; do
+        [[ -n "$kid" ]] || continue
+        referenced["$kid"]=1
+        [[ -f "${dir}/${kid}.pem" && ! -L "${dir}/${kid}.pem" ]] || {
+            printf 'Auth key provision no-op refused: referenced key file missing or not regular: %s/%s.pem\n' "$dir" "$kid" >&2
+            return 1
+        }
+        [[ "$(stat -c '%a' "${dir}/${kid}.pem")" == "600" ]] || {
+            printf 'Auth key provision no-op refused: key file must be mode 0600: %s/%s.pem\n' "$dir" "$kid" >&2
+            return 1
+        }
+        expected=true
+    done < <(grep -oE '"kid"[[:space:]]*:[[:space:]]*"[^"]+"' "${dir}/keys.json" |
+        sed -E 's/.*"([^"]+)"$/\1/' | sort -u)
+    [[ "$expected" == true ]] || {
+        printf 'Auth key provision no-op refused: keys.json references no keys.\n' >&2
+        return 1
+    }
+    local entry base
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        base="$(basename "$entry")"
+        case "$base" in
+            keys.json|.key-ops.lock) ;;
+            *.pem)
+                [[ -n "${referenced[${base%.pem}]:-}" ]] || {
+                    printf 'Auth key provision no-op refused: unexpected unreferenced key file %s.\n' "$entry" >&2
+                    return 1
+                }
+                ;;
+            *)
+                printf 'Auth key provision no-op refused: unexpected file in key directory: %s\n' "$entry" >&2
+                return 1
+                ;;
+        esac
+        [[ ! -L "$entry" ]] || {
+            printf 'Auth key provision no-op refused: symlink in key directory: %s\n' "$entry" >&2
+            return 1
+        }
+        [[ ! -d "$entry" ]] || {
+            printf 'Auth key provision no-op refused: unexpected directory in key directory: %s\n' "$entry" >&2
+            return 1
+        }
+    done < <(find "$dir" -maxdepth 1 -mindepth 1 -print)
+    printf 'noop'
+}
+
 key_ops_lock_path() {
     printf '%s/.key-ops.lock' "$HOST_AUTH_KEY_DIR"
 }
@@ -29,7 +189,7 @@ key_ops_lock() {
     fi
     exec 8>"$lock" || return 1
     if ! flock -w "$timeout" 8; then
-        exec 8>&- 2>/dev/null || true
+        { exec 8>&-; } 2>/dev/null || true
         printf 'Key-operation lock is busy (%s); another key operation or archive capture is in progress.\n' "$lock" >&2
         return 1
     fi
@@ -39,7 +199,7 @@ key_ops_lock() {
 key_ops_unlock() {
     if [[ "${KEY_OPS_LOCK_HELD:-false}" == "true" ]]; then
         flock -u 8 2>/dev/null || true
-        exec 8>&- 2>/dev/null || true
+        { exec 8>&-; } 2>/dev/null || true
         KEY_OPS_LOCK_HELD=false
     fi
 }

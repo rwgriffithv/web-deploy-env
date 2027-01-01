@@ -30,6 +30,9 @@ source "${SCRIPT_DIR}/lib/k3s-config.sh"
 # shellcheck source=lib/k3s-runtime.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+# shellcheck source=lib/k3s-idempotency.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/k3s-idempotency.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-ops.sh"

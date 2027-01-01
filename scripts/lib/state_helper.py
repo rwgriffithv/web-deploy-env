@@ -161,16 +161,22 @@ def write_restore_report(args: list[str]) -> None:
 
 
 def write_target(args: list[str]) -> None:
-    if len(args) not in (4, 5):
-        die("write-target requires 4 or 5 arguments", 2)
+    if len(args) not in (4, 5, 7):
+        die("write-target requires 4, 5, or 7 arguments", 2)
     path, backup_id, target, started_at = args[:4]
-    target_time = args[4] if len(args) == 5 else ""
+    target_time = args[4] if len(args) >= 5 else ""
     payload = {
         "backupId": backup_id,
         "target": target,
         "targetTime": target_time or None,
         "startedAt": started_at,
     }
+    if len(args) == 7:
+        accept_drift, age_identity_secret = args[5], args[6]
+        if accept_drift not in ("true", "false"):
+            die("write-target accept-drift must be true or false", 2)
+        payload["acceptDrift"] = accept_drift == "true"
+        payload["ageIdentitySecret"] = age_identity_secret
     atomic_write_json(path, payload)
 
 

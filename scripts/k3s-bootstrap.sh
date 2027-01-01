@@ -31,9 +31,15 @@ source "${SCRIPT_DIR}/lib/k3s-config.sh"
 # shellcheck source=lib/k3s-runtime.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+# shellcheck source=lib/k3s-idempotency.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/k3s-idempotency.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-ops.sh"
+# shellcheck source=lib/k3s-readiness.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/k3s-readiness.sh"
 # shellcheck source=lib/backup-config.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/backup-config.sh"
@@ -125,30 +131,10 @@ done
 [[ -n "$REGISTRY_DATA_DIR" && "$REGISTRY_DATA_DIR" == /* ]] || fail "hostPaths.registryData must be absolute."
 [[ -n "$HOST_AUTH_KEY_DIR" && "$HOST_AUTH_KEY_DIR" == /* ]] || fail "hostPaths.authKeys must be absolute."
 
-# Write generated fleet role metadata (non-secret).
-k3s_ops_write_role_metadata
-success "Role metadata written: $(k3s_ops_role_metadata_path)"
-
-# Nodes must be Ready before any storage/registry probe runs.
-node_names="$("$KUBECTL_BIN" get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' 2>/dev/null || true)"
-[[ -n "$node_names" ]] || fail "No Kubernetes nodes found. Complete k3s-setup-host.sh and k3s cluster join before bootstrap."
-declare -A NODE_READY=()
-while read -r node status; do
-    [[ -n "${node:-}" ]] || continue
-    NODE_READY["$node"]="$status"
-done <<<"$node_names"
-declared_hosts="$(awk '
-    /^hostRoles:/ { in_sec=1; next }
-    in_sec && /^[^[:space:]]/ { in_sec=0 }
-    in_sec && /^  [A-Za-z0-9._-]+:/ { h=$0; sub(/^  /, "", h); sub(/:.*/, "", h); print h }
-' "$VALUES_FILE")"
-while IFS= read -r host; do
-    [[ -n "$host" ]] || continue
-    [[ -n "${NODE_READY[$host]:-}" ]] ||
-        fail "Declared host '${host}' is not a registered Kubernetes node. Register/join it with k3s-setup-host.sh first."
-    [[ "${NODE_READY[$host]}" == "True" ]] ||
-        fail "Declared host '${host}' is NotReady. Repair the node before bootstrap."
-done <<<"$declared_hosts"
+# Nodes must be registered and Ready before any storage/registry probe runs.
+k3s_readiness_check_declared_nodes "$VALUES_FILE" "$KUBECTL_BIN" ||
+    fail "K3s node readiness barrier failed; register/repair all declared nodes before bootstrap."
+declared_hosts="$(k3s_hosts "$VALUES_FILE")" || fail "Invalid hostRoles in ${VALUES_FILE}."
 
 # Check local key-host directory permissions when running on the key host.
 if [[ "$LOCAL_HOSTNAME" == "$AUTH_KEY_HOST" ]]; then
@@ -173,14 +159,102 @@ dsn_for() { printf 'postgres://%s:%s@%s:5432/%s?sslmode=verify-full&sslrootcert=
 
 k3s_apply_secret_from_values() {
     local name="$1" file="$2"
-    "${KUBECTL[@]}" create secret generic "$name" \
-        --from-env-file="$file" --dry-run=client -o yaml |
-        "${KUBECTL[@]}" apply -f - >/dev/null
+    k3s_ops_apply_secret_if_changed "$name" "$file" ||
+        fail "Could not apply Secret ${name}."
 }
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/k3s-bootstrap.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
 umask 077
+run_probe_pods=()
+media_markers_pending=false
+probe_image=""
+
+cleanup_media_run_markers() {
+    [[ "$media_markers_pending" == true ]] || return 0
+    [[ -n "${probe_image:-}" && -n "${MEDIA_HOST:-}" && -n "${MEDIA_EXPORT_DIR:-}" ]] || return 0
+    command -v "$KUBECTL_BIN" >/dev/null 2>&1 || return 0
+    local pod yaml deadline phase media_uid media_gid
+    media_uid="${MEDIA_UID:-1000}"
+    media_gid="${MEDIA_GID:-1000}"
+    pod="k3s-probe-cleanup-$(printf '%s' "${probe_run_id}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | cut -c1-40)"
+    yaml="${work}/${pod}.yaml"
+    cat >"$yaml" <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod}
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/name: k3s-probe
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  tolerations:
+    - operator: Exists
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: ${media_uid}
+    runAsGroup: ${media_gid}
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: cleanup
+      image: "${probe_image}"
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          find /probe/data -maxdepth 1 -type f -name '.media-bootstrap-probe-*' -delete 2>/dev/null || true
+          sync /probe/data || true
+          echo MEDIA_RUN_CLEANED=1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: probe
+          mountPath: /probe/data
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: probe
+      nfs:
+        server: ${MEDIA_HOST}
+        path: ${MEDIA_EXPORT_DIR}/data
+    - name: tmp
+      emptyDir:
+        medium: Memory
+YAML
+    "${KUBECTL[@]}" -n "$NAMESPACE" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    "${KUBECTL[@]}" -n "$NAMESPACE" apply -f "$yaml" >/dev/null 2>&1 || return 0
+    deadline=$(( $(date +%s) + 30 ))
+    while (( $(date +%s) < deadline )); do
+        phase="$("${KUBECTL[@]}" -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        case "$phase" in
+            Succeeded|Failed) break ;;
+        esac
+        sleep 1
+    done
+    "${KUBECTL[@]}" -n "$NAMESPACE" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+
+cleanup_bootstrap() {
+    local status=$?
+    trap - EXIT INT TERM
+    set +e
+    cleanup_media_run_markers || warn "Could not clean current-run media probe markers; stale cleanup runs on the next bootstrap."
+    local pod
+    for pod in "${run_probe_pods[@]}"; do
+        "${KUBECTL[@]}" -n "$NAMESPACE" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 ||
+            warn "Could not delete probe pod ${pod}; inspect namespace ${NAMESPACE}."
+    done
+    rm -rf "$work"
+    exit "$status"
+}
+trap cleanup_bootstrap EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 {
     printf 'POSTGRES_USER=%s\n' "${POSTGRES_USER:-postgres}"
@@ -238,9 +312,9 @@ else
 fi
 
 # initdb ConfigMap is owned by docker/initdb/01-provision.sh.
-"${KUBECTL[@]}" -n "$NAMESPACE" create configmap initdb-owner \
-    --from-file=01-provision.sh="${SUBMODULE_DIR}/docker/initdb/01-provision.sh" \
-    --dry-run=client -o yaml | "${KUBECTL[@]}" apply -f - >/dev/null
+k3s_ops_apply_configmap_from_file initdb-owner 01-provision.sh \
+    "${SUBMODULE_DIR}/docker/initdb/01-provision.sh" ||
+    fail "Could not apply initdb-owner ConfigMap."
 
 # Static NFS StorageClasses and pinned backup repository PV on the distinct
 # backup export host. PGO creates/binds its own repo PVC using pinned names.
@@ -269,6 +343,7 @@ probe_node() {
     local node="$1" role="$2"
     local pod
     pod="k3s-probe-$(printf '%s' "$node-$role" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | cut -c1-50)"
+    run_probe_pods+=("$pod")
     local uid_gid="1000:1000" probe_uid="1000" probe_gid="1000" mount_yaml="" mount_paths_yaml="            - name: probe
               mountPath: /probe
               readOnly: false
@@ -314,10 +389,12 @@ echo \"NODE_EPOCH=\$(date +%s)\""
             probe_gid="${uid_gid##*:}"
             local own_file=".media-bootstrap-probe-${probe_run_id}-${node}"
             check_script="set -eu
-test -f '/probe/data/${own_file}' || { echo 'missing own media probe file'; exit 1; }
-rm -f '/probe/data/${own_file}'
+if [ -f '/probe/data/${own_file}' ]; then
+  rm -f '/probe/data/${own_file}'
+fi
+find /probe/data -maxdepth 1 -type f -name '.media-bootstrap-probe-*' ! -name '.media-bootstrap-probe-${probe_run_id}-*' -delete 2>/dev/null || true
 sync /probe/data
-echo 'cleaned ${own_file}'"
+echo 'cleaned ${own_file} (and stale probe markers)'"
             mount_paths_yaml="            - name: probe
               mountPath: /probe/data
               readOnly: false
@@ -439,6 +516,7 @@ YAML
 # owner node before backup/registry/key probes complete bootstrap.
 media_probe_failed=0
 media_probe_pids=()
+media_markers_pending=true
 for host in "${media_probe_hosts[@]}"; do
     probe_node "$host" media >"${work}/media-probe-${host}.log" 2>&1 &
     media_probe_pids+=("$!")
@@ -451,10 +529,18 @@ for index in "${!media_probe_pids[@]}"; do
         cat "${work}/media-probe-${host}.log" >&2 || true
     fi
 done
-(( media_probe_failed == 0 )) || fail "Multi-node media probe failed; repair the shared export/visibility prerequisite and rerun k3s-bootstrap.sh."
+if (( media_probe_failed != 0 )); then
+    for host in "${media_probe_hosts[@]}"; do
+        probe_node "$host" media-cleanup >/dev/null 2>&1 ||
+            warn "Could not clean media probe markers on ${host}; stale cleanup runs on the next bootstrap."
+    done
+    media_markers_pending=false
+    fail "Multi-node media probe failed; repair the shared export/visibility prerequisite and rerun k3s-bootstrap.sh."
+fi
 for host in "${media_probe_hosts[@]}"; do
     probe_node "$host" media-cleanup
 done
+media_markers_pending=false
 while IFS= read -r host; do
     [[ -n "$host" ]] || continue
     probe_node "$host" backup
@@ -479,6 +565,11 @@ if [[ "$LOCAL_HOSTNAME" == "$BACKUP_TIMER_HOST" ]]; then
 else
     info "Host backup timer is installed/verified when k3s-deploy.sh runs on ${BACKUP_TIMER_HOST} (current host ${LOCAL_HOSTNAME})."
 fi
+
+# Write generated fleet role metadata (non-secret) only after node/key/probe,
+# PGO, and timer checks have passed so failed checks leave no metadata mutation.
+k3s_ops_write_role_metadata || fail "Could not write fleet role metadata."
+success "Role metadata converged: $(k3s_ops_role_metadata_path)"
 
 success "K3s bootstrap checks passed; namespace ${NAMESPACE} and fleet assets are ready."
 info "Next: build/push images and run k3s-deploy.sh on ${BACKUP_TIMER_HOST}; provision keys on ${AUTH_KEY_HOST} via k3s-auth-keys-provision.sh before auth starts."

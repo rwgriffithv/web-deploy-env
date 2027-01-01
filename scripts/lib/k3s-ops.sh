@@ -17,12 +17,13 @@ k3s_ops_image_digest_file() {
 }
 
 k3s_ops_write_role_metadata() {
-    local path roles_json
+    local path roles_json rendered
     path="$(k3s_ops_role_metadata_path)"
-    roles_json="$(k3s_hosts_json "$VALUES_FILE")"
+    roles_json="$(k3s_hosts_json "$VALUES_FILE")" || return 1
     mkdir -p "$STATE_DIR"
     chmod 700 "$STATE_DIR"
-    cat >"${path}.tmp" <<JSON
+    rendered="$(mktemp "${path}.XXXXXX")" || return 1
+    cat >"$rendered" <<JSON
 {
   "namespace": "${NAMESPACE}",
   "valuesFile": "${VALUES_FILE}",
@@ -36,8 +37,130 @@ k3s_ops_write_role_metadata() {
   }
 }
 JSON
-    chmod 600 "${path}.tmp"
-    mv -f "${path}.tmp" "$path"
+    chmod 600 "$rendered"
+    if ! idempotency_write_if_changed "$path" "$rendered" 600; then
+        rm -f "$rendered"
+        return 1
+    fi
+    rm -f "$rendered"
+    return 0
+}
+
+# Extract sorted key=base64 lines from the data map of a Secret YAML document.
+k3s_ops_secret_data_lines() {
+    awk '
+        /^data:[[:space:]]*(\{\})?[[:space:]]*$/ { in_data = ($0 !~ /\{\}/); next }
+        in_data && /^[^[:space:]]/ { in_data = 0 }
+        in_data && /^  [A-Za-z0-9._-]+:/ {
+            line = $0
+            sub(/^  /, "", line)
+            key = line
+            sub(/:.*/, "", key)
+            val = line
+            sub(/^[^:]*:[[:space:]]?/, "", val)
+            gsub(/^"|"$/, "", val)
+            print key "=" val
+        }
+    ' | LC_ALL=C sort
+}
+
+# k3s_ops_secret_yaml_matches_current <name> <desired-yaml-file>
+# Success when the current Secret .data map exactly matches desired YAML data.
+k3s_ops_secret_yaml_matches_current() {
+    local name="$1" desired_yaml_file="$2"
+    local desired_lines current_yaml current_lines
+    [[ -f "$desired_yaml_file" ]] || return 1
+    desired_lines="$(k3s_ops_secret_data_lines <"$desired_yaml_file")"
+    current_yaml="$("${KUBECTL_BIN}" -n "$NAMESPACE" get secret "$name" -o yaml 2>/dev/null)" || return 1
+    current_lines="$(printf '%s\n' "$current_yaml" | k3s_ops_secret_data_lines)"
+    [[ "$desired_lines" == "$current_lines" ]]
+}
+
+# k3s_ops_apply_secret_yaml_if_changed <name> <desired-yaml-file>
+# Applies a mode-600 desired Secret YAML only when the data map differs; ignores
+# annotations and all non-data metadata.
+k3s_ops_apply_secret_yaml_if_changed() {
+    local name="$1" desired_yaml_file="$2"
+    if k3s_ops_secret_yaml_matches_current "$name" "$desired_yaml_file"; then
+        K3S_OPS_CHANGED=false
+        return 0
+    fi
+    "${KUBECTL_BIN}" -n "$NAMESPACE" apply -f "$desired_yaml_file" >/dev/null || {
+        printf 'Could not apply Secret %s.\n' "$name" >&2
+        return 1
+    }
+    # shellcheck disable=SC2034 # read by callers to report convergence
+    K3S_OPS_CHANGED=true
+    return 0
+}
+
+# k3s_ops_apply_secret_if_changed <name> <env-file>
+# Compare desired env-file key/value set against the current Secret .data map
+# (base64 values), ignoring annotations/extra metadata. Any key/value or exact
+# key-set difference (including extra keys) applies the desired manifest once.
+k3s_ops_apply_secret_if_changed() {
+    local name="$1" file="$2" desired_yaml desired_file
+    [[ -f "$file" ]] || {
+        printf 'Secret %s source env file is missing: %s\n' "$name" "$file" >&2
+        return 1
+    }
+    desired_yaml="$("${KUBECTL_BIN}" -n "$NAMESPACE" create secret generic "$name" \
+        --from-env-file="$file" --dry-run=client -o yaml)" || {
+        printf 'Could not render desired Secret %s.\n' "$name" >&2
+        return 1
+    }
+    desired_file="$(mktemp "${TMPDIR:-/tmp}/k3s-secret.XXXXXX")" || return 1
+    chmod 600 "$desired_file"
+    printf '%s\n' "$desired_yaml" >"$desired_file"
+    if ! k3s_ops_apply_secret_yaml_if_changed "$name" "$desired_file"; then
+        rm -f "$desired_file"
+        return 1
+    fi
+    rm -f "$desired_file"
+    return 0
+}
+
+# k3s_ops_apply_configmap_from_file <name> <key> <path>
+# Apply a single-key ConfigMap only when its key set or content differs.
+k3s_ops_apply_configmap_from_file() {
+    local name="$1" key="$2" path="$3"
+    local desired_yaml current_keys current_tmp
+    [[ "$key" =~ ^[A-Za-z0-9._-]+$ ]] || {
+        printf 'ConfigMap key is invalid: %s\n' "$key" >&2
+        return 1
+    }
+    [[ -f "$path" ]] || {
+        printf 'ConfigMap %s source file is missing: %s\n' "$name" "$path" >&2
+        return 1
+    }
+    desired_yaml="$("${KUBECTL_BIN}" -n "$NAMESPACE" create configmap "$name" \
+        --from-file="${key}=${path}" --dry-run=client -o yaml)" || {
+        printf 'Could not render desired ConfigMap %s.\n' "$name" >&2
+        return 1
+    }
+    # shellcheck disable=SC2016 # Go template literal; no shell expansion intended
+    if current_keys="$("${KUBECTL_BIN}" -n "$NAMESPACE" get configmap "$name" \
+        -o go-template='{{range $k,$v := .data}}{{$k}}{{"\n"}}{{end}}' 2>/dev/null | LC_ALL=C sort)"; then
+        # shellcheck disable=SC2016 # intentional ignored-notice; no shell expansion in Go template
+        if [[ "$current_keys" == "$key" ]]; then
+            current_tmp="$(mktemp "${TMPDIR:-/tmp}/k3s-configmap.XXXXXX")" || return 1
+            if "${KUBECTL_BIN}" -n "$NAMESPACE" get configmap "$name" \
+                -o go-template="{{index .data \"${key}\"}}" >"$current_tmp" 2>/dev/null &&
+                cmp -s -- "$path" "$current_tmp"; then
+                rm -f "$current_tmp"
+                K3S_OPS_CHANGED=false
+                return 0
+            fi
+            rm -f "$current_tmp"
+        fi
+    fi
+    printf '%s\n' "$desired_yaml" | "${KUBECTL_BIN}" -n "$NAMESPACE" apply -f - >/dev/null || {
+        printf 'Could not apply ConfigMap %s.\n' "$name" >&2
+        return 1
+    }
+    # shellcheck disable=SC2034 # read by callers to report convergence
+    K3S_OPS_CHANGED=true
+    return 0
 }
 
 k3s_ops_require_values() {

@@ -49,7 +49,7 @@ lifecycle_lock_acquire() {
     fi
     chmod 600 "$lock" 2>/dev/null || true
     if ! flock -n 9; then
-        exec 9>&- 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
         return 1
     fi
     LIFECYCLE_LOCK_HELD=true
@@ -64,7 +64,7 @@ lifecycle_lock_release() {
     if [[ "${LIFECYCLE_LOCK_HELD:-false}" == "true" &&
         "${LIFECYCLE_LOCK_OWNER_PID:-}" == "$$" ]]; then
         flock -u 9 2>/dev/null || true
-        exec 9>&- 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
     fi
     if [[ "${LIFECYCLE_LOCK_OWNER_PID:-}" == "$$" ]]; then
         unset LIFECYCLE_LOCK_HELD LIFECYCLE_LOCK_KEY LIFECYCLE_LOCK_PATH LIFECYCLE_LOCK_OWNER_PID

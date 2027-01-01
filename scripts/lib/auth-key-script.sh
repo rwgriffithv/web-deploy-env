@@ -156,6 +156,7 @@ auth_key_find_resume_operation() {
 auth_key_run_operation() {
     local kind="$1" cli_command="$2" stop_auth="$3" start_auth="$4"
     key_ops_fail_closed_state || fail "Key operation state is inconsistent; refusing to proceed."
+    key_ops_lock || fail "Could not acquire the shared key-operation lock."
 
     local operation_id status=0
     operation_id="$(auth_key_find_resume_operation "$kind")" || status=$?
@@ -165,9 +166,15 @@ auth_key_run_operation() {
     if (( status == 1 )); then
         [[ ! -e "$(key_ops_marker_path)" ]] ||
             fail "pending-operation.json exists without a matching script run state; named recovery action: restore the run state or contact the operator before retrying."
-        if [[ "$kind" == "provision" && -f "${HOST_AUTH_KEY_DIR}/keys.json" ]]; then
-            log "Initial auth signing keys are already provisioned; skipping provision."
-            return 0
+        if [[ "$kind" == "provision" ]]; then
+            local provision_status
+            provision_status="$(key_ops_provision_noop_status "$HOST_AUTH_KEY_DIR")" ||
+                fail "Auth key provision state is invalid; refusing to start a new operation."
+            if [[ "$provision_status" == "noop" ]]; then
+                log "Initial auth signing keys are already provisioned; skipping provision."
+                key_ops_unlock
+                return 0
+            fi
         fi
         operation_id="$(key_ops_new_operation_id "$kind")"
         key_ops_write_run_state "$operation_id" "$kind" "started" false
@@ -175,7 +182,6 @@ auth_key_run_operation() {
         log "Resuming key operation ${operation_id} (${kind})."
     fi
 
-    key_ops_lock || fail "Could not acquire the shared key-operation lock."
     if [[ "$stop_auth" == "true" ]]; then
         auth_key_stop_auth
     fi
