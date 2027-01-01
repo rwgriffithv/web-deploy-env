@@ -24,9 +24,8 @@ The service is **encryption-agnostic**: it holds no content key, never parses
 or renders the inner payload, and stores only a canonical bounded envelope and
 route metadata. E2EE, app-managed (app key), and plaintext protection are
 chosen explicitly by the caller on every send; the service only enforces the
-outer shape, the protection enum, and route derivation/matching. The parent app
-owns the user/admin UI and the canonical browser/server codec
-([`docs/features/messages.md`](../../docs/features/messages.md)). The service
+outer shape, the protection enum, and route derivation/matching. The consuming application
+owns the user/admin UI and the canonical browser/server codec. The service
 owns normalization, block-list validation/matching, block enforcement, and
 messaging-scoped bans; the parent BFF extracts bounded transient
 `moderationText` for app-readable capability sends and never sends it for
