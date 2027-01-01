@@ -161,8 +161,8 @@ def write_restore_report(args: list[str]) -> None:
 
 
 def write_target(args: list[str]) -> None:
-    if len(args) not in (4, 5, 7):
-        die("write-target requires 4, 5, or 7 arguments", 2)
+    if len(args) not in (4, 5, 6):
+        die("write-target requires 4, 5, or 6 arguments", 2)
     path, backup_id, target, started_at = args[:4]
     target_time = args[4] if len(args) >= 5 else ""
     payload = {
@@ -171,12 +171,11 @@ def write_target(args: list[str]) -> None:
         "targetTime": target_time or None,
         "startedAt": started_at,
     }
-    if len(args) == 7:
-        accept_drift, age_identity_secret = args[5], args[6]
+    if len(args) == 6:
+        accept_drift = args[5]
         if accept_drift not in ("true", "false"):
             die("write-target accept-drift must be true or false", 2)
         payload["acceptDrift"] = accept_drift == "true"
-        payload["ageIdentitySecret"] = age_identity_secret
     atomic_write_json(path, payload)
 
 
@@ -355,7 +354,7 @@ def validate_manifest(args: list[str]) -> None:
         if "media" in services:
             expected.add("media/data.tar.gz")
         if "auth" in services:
-            expected.add(f"keys/key_archive_{backup_id}.tar.gz.age")
+            expected.add(f"keys/key_archive_{backup_id}.tar.gz")
     missing = sorted(expected - paths)
     extra = sorted(paths - expected)
     if missing:

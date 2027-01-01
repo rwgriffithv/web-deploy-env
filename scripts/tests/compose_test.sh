@@ -214,9 +214,8 @@ for pattern in '# MESSAGE_PORT=8084' '# MESSAGE_API_TOKEN=' '\.env\.message' 'PU
 done
 # Required values are active empty; generated secrets are commented with the
 # standard generation marker so copy-on-create never ships a plausible value.
-assert_grep '^AUTH_KEY_ARCHIVE_RECIPIENT=$' "$env_example" "deploy/compose/.env.example (AUTH_KEY_ARCHIVE_RECIPIENT active required empty)"
-if grep -Eq '^#[[:space:]]*AUTH_KEY_ARCHIVE_RECIPIENT=.*age1' "$env_example"; then
-    fail_test "deploy/compose/.env.example must not leave AUTH_KEY_ARCHIVE_RECIPIENT commented with a placeholder recipient"
+if grep -Eq 'AUTH_KEY_ARCHIVE_RECIPIENT|AGE_IDENTITY|AGE_RECIPIENT' "$env_example"; then
+    fail_test "deploy/compose/.env.example must not document removed age recipient/identity configuration"
 fi
 for key in POSTGRES_PASSWORD AUTH_DB_PASSWORD MEDIA_DB_PASSWORD MESSAGE_DB_PASSWORD SPEECH_DB_PASSWORD APP_DB_PASSWORD MEDIA_API_TOKEN AUTH_API_TOKEN SPEECH_API_TOKEN MESSAGE_API_TOKEN MESSAGE_CONTENT_KEY; do
     assert_grep "^# ${key}=<openssl rand -hex 32>$" "$env_example" "deploy/compose/.env.example (${key} generated marker)"
@@ -302,9 +301,12 @@ env_init="${ROOT}/scripts/lib/env-init.sh"
 for pattern in 'HOST_POSTGRES_DATA_DIR' 'HOST_MEDIA_DATA_DIR' 'HOST_AUTH_KEY_DIR' 'init_deployment_env_files'; do
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done
-for pattern in '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN' 'ensure_env_secret.*MESSAGE_CURSOR_KEY' 'AUTH_KEY_ARCHIVE_RECIPIENT'; do
+for pattern in '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN' 'ensure_env_secret.*MESSAGE_CURSOR_KEY'; do
     assert_grep "$pattern" "$env_init" "scripts/lib/env-init.sh"
 done
+if grep -Eq 'AUTH_KEY_ARCHIVE_RECIPIENT|AGE_IDENTITY|AGE_RECIPIENT' "$env_init"; then
+    fail_test "scripts/lib/env-init.sh must not require removed age recipient/identity configuration"
+fi
 assert_grep "for script in deploy backup restore down" "$bootstrap" "scripts/bootstrap.sh utility links"
 if grep -Fq 'for script in deploy backup restore down setup-host' "$bootstrap"; then
     fail_test "scripts/bootstrap.sh must not link setup-host.sh into the project root"

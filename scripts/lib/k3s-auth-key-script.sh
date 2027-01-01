@@ -49,8 +49,6 @@ k3s_auth_key_script_init() {
         DEPLOYMENT_NAME="$(basename "$PROJECT_DIR")"
     fi
     export DEPLOYMENT_NAME BACKUP_DIR
-    [[ -n "${AGE_RECIPIENT:-${AUTH_KEY_ARCHIVE_RECIPIENT:-}}" ]] ||
-        fail "AUTH_KEY_ARCHIVE_RECIPIENT (age public recipient) is required for the key archive catalog entry."
 }
 
 k3s_auth_key_sentinel_path() {
@@ -332,21 +330,18 @@ k3s_auth_key_capture_archive_once() {
     key_ops_write_run_state "$operation_id" "$kind" "archiving" false
     local backup_rel_root="${K3S_BACKUP_REL_ROOT:-backups}"
     local remote_root="/backup/${backup_rel_root}"
-    local archive_rel="artifacts/keys/key_archive_${operation_id}.tar.gz.age"
-    local recipient fingerprint capture_time job manifest command log_file archive_sha archive_size active_kids kids_json helper_node
+    local archive_rel="artifacts/keys/key_archive_${operation_id}.tar.gz"
+    local capture_time job manifest command log_file archive_sha archive_size active_kids kids_json helper_node
     helper_node="${K3S_HELPER_NODE:-$BACKUP_TIMER_HOST}"
     [[ -n "$helper_node" ]] || helper_node="$(k3s_host_with_role "$VALUES_FILE" k3s-control-plane | head -n1 || true)"
     [[ -n "$helper_node" ]] || fail "Could not resolve a cluster node for key catalog helper Job."
-    recipient="$(key_ops_resolve_recipient)" || fail "Auth key archive recipient is missing."
-    fingerprint="$(key_ops_recipient_fingerprint "$recipient")"
     capture_time="$(k3s_auth_key_db_now)"
     job="$(k3s_ops_job_name "key-op-archive")"
     # shellcheck disable=SC2153
     manifest="${STATE_DIR}/k3s/jobs/${job}.yaml"
     mkdir -p "${STATE_DIR}/k3s/jobs"
-    command="set -eu; umask 077; exec 9</keys/.key-ops.lock; flock -x 9; test -f /keys/keys.json; test ! -e /keys/pending-operation.json; test ! -L /keys/keys.json; before=\$(sha256sum /keys/keys.json | cut -d' ' -f1); kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | sed -E 's/.*\"([^\"]+)\"\$/\\1/' | sort -u); test -n \"\$kids\"; rm -rf /work/keys; mkdir -p /work/keys '${remote_root}/artifacts/keys'; cp -p /keys/keys.json /work/keys/keys.json; for kid in \$kids; do test -f \"/keys/\$kid.pem\"; test ! -L \"/keys/\$kid.pem\"; cp -p \"/keys/\$kid.pem\" \"/work/keys/\$kid.pem\"; done; after=\$(sha256sum /keys/keys.json | cut -d' ' -f1); test \"\$before\" = \"\$after\"; test ! -e /keys/pending-operation.json; out='${remote_root}/${archive_rel}'; tmp=\"\$out.tmp.\$\$\"; tar -C /work/keys -czf - . | age -r \"\$AGE_RECIPIENT\" -o \"\$tmp\"; mv -f \"\$tmp\" \"\$out\"; sha=\$(sha256sum \"\$out\" | cut -d' ' -f1); size=\$(stat -c '%s' \"\$out\"); echo ARTIFACT_SHA=\$sha; echo ARTIFACT_SIZE=\$size; active_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"|\"status\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | awk -F'\"' '/^\"kid\"/{k=\$4} /\"status\"/{if (\$4==\"active\" || \$4==\"retiring\") print k}' | sort -u | paste -sd, -); echo KEY_KIDS=\$active_kids"
+    command="set -eu; umask 077; exec 9</keys/.key-ops.lock; flock -x 9; test -f /keys/keys.json; test ! -e /keys/pending-operation.json; test ! -L /keys/keys.json; before=\$(sha256sum /keys/keys.json | cut -d' ' -f1); kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | sed -E 's/.*\"([^\"]+)\"\$/\\1/' | sort -u); test -n \"\$kids\"; rm -rf /work/keys; mkdir -p /work/keys '${remote_root}/artifacts/keys'; cp -p /keys/keys.json /work/keys/keys.json; for kid in \$kids; do test -f \"/keys/\$kid.pem\"; test ! -L \"/keys/\$kid.pem\"; cp -p \"/keys/\$kid.pem\" \"/work/keys/\$kid.pem\"; done; after=\$(sha256sum /keys/keys.json | cut -d' ' -f1); test \"\$before\" = \"\$after\"; test ! -e /keys/pending-operation.json; out='${remote_root}/${archive_rel}'; tmp=\"\$out.tmp.\$\$\"; tar -C /work/keys -czf \"\$tmp\" .; mv -f \"\$tmp\" \"\$out\"; sha=\$(sha256sum \"\$out\" | cut -d' ' -f1); size=\$(stat -c '%s' \"\$out\"); echo ARTIFACT_SHA=\$sha; echo ARTIFACT_SIZE=\$size; active_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"|\"status\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | awk -F'\"' '/^\"kid\"/{k=\$4} /\"status\"/{if (\$4==\"active\" || \$4==\"retiring\") print k}' | sort -u | paste -sd, -); echo KEY_KIDS=\$active_kids"
     k3s_ops_render_helper_common "key-backup-job.yaml.tmpl" "$manifest" "$job" "$AUTH_KEY_HOST" "$command" \
-        "AGE_RECIPIENT=${recipient}" \
         "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
         "KEY_DIR_TYPE=Directory" >/dev/null ||
         fail "Could not render auth key operation archive helper Job."
@@ -373,8 +368,8 @@ k3s_auth_key_capture_archive_once() {
     fi
     local entry_file cfgmap meta_job meta_manifest meta_command
     entry_file="$(mktemp "${TMPDIR:-/tmp}/key-entry.XXXXXX")"
-    printf '{"entryType":"key-operation","keyArchiveId":"%s","operationId":"%s","kind":"%s","captureTime":"%s","kids":[%s],"ageRecipientFingerprint":"%s","backupWindowId":"%s","artifact":{"path":"%s","sha256":"%s","size":%s}}\n' \
-        "$operation_id" "$operation_id" "$kind" "$capture_time" "$kids_json" "$fingerprint" "${BACKUP_WINDOW_ID:-}" \
+    printf '{"entryType":"key-operation","keyArchiveId":"%s","operationId":"%s","kind":"%s","captureTime":"%s","kids":[%s],"backupWindowId":"%s","artifact":{"path":"%s","sha256":"%s","size":%s}}\n' \
+        "$operation_id" "$operation_id" "$kind" "$capture_time" "$kids_json" "${BACKUP_WINDOW_ID:-}" \
         "$archive_rel" "$archive_sha" "$archive_size" >"$entry_file"
     chmod 600 "$entry_file"
     cfgmap="key-op-catalog-$(printf '%s' "$operation_id" | tr '[:upper:]_' '[:lower:]-' | cut -c1-40)-$$"

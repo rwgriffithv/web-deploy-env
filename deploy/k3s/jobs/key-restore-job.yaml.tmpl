@@ -45,9 +45,6 @@ spec:
             - name: backup-nfs
               mountPath: /backup
               readOnly: true
-            - name: age-identity
-              mountPath: /age-identity
-              readOnly: true
             - name: work
               mountPath: /work
       volumes:
@@ -58,9 +55,5 @@ spec:
         - name: backup-nfs
           persistentVolumeClaim:
             claimName: __BACKUP_PVC__
-        - name: age-identity
-          secret:
-            secretName: "__AGE_IDENTITY_SECRET__"
-            defaultMode: 0440
         - name: work
           emptyDir: {}

@@ -7,8 +7,8 @@
 # destructive-cleanup hold -> run an online pgBackRest base backup and record
 # its recovery label/DB time -> copy durable media data/ with a pinned helper
 # Job (tmp/ excluded) -> put the pinned registry into read-only maintenance
-# mode and archive its hostPath data directory -> capture the age-encrypted
-# auth key archive from the key host -> verify artifact checksums -> write the
+# mode and archive its hostPath data directory -> capture the plaintext auth
+# key archive from the key host -> verify artifact checksums -> write the
 # per-entry catalog records and manifest atomically last via a helper Job ->
 # release the hold -> apply configurable retention/space policy.
 #
@@ -72,8 +72,8 @@ Usage: k3s-backup.sh [--values FILE] [--dry-run]
 
 Online no-outage backup of the K3s deployment described by the values file.
 Backup period/retention/max-bytes come from the values file backup block
-(validated by scripts/lib/backup-config.sh); BACKUP_DRY_RUN and
-AUTH_KEY_ARCHIVE_RECIPIENT come from .env (see docs/backup-restore.md). Runs
+(validated by scripts/lib/backup-config.sh); BACKUP_DRY_RUN comes from .env
+(see docs/backup-restore.md). Runs
 under a host flock; scheduled runs use BACKUP_SCHEDULED=true and skip when
 another run already holds the lock.
 EOF
@@ -150,7 +150,6 @@ fi
 [[ -n "$REGISTRY_DATA_DIR" ]] || fail "hostPaths.registryData is missing in ${VALUES_FILE}."
 [[ -n "$HOST_AUTH_KEY_DIR" ]] || fail "hostPaths.authKeys is missing in ${VALUES_FILE}."
 
-RECIPIENT="${AUTH_KEY_ARCHIVE_RECIPIENT:-${AGE_RECIPIENT:-}}"
 HELPER_NODE="${K3S_HELPER_NODE:-$BACKUP_TIMER_HOST}"
 [[ -n "$HELPER_NODE" ]] || HELPER_NODE="$(k3s_host_with_role "$VALUES_FILE" k3s-control-plane | head -n1)"
 [[ -n "$HELPER_NODE" ]] || fail "Could not resolve a cluster node for helper Jobs."
@@ -165,7 +164,7 @@ IN_PROGRESS_FILE="${RUN_DIR}/in-progress.json"
 
 if [[ "$DRY_RUN" == "true" ]]; then
     log "[DRY-RUN] Would back up namespace ${NAMESPACE} as ${BACKUP_ID}"
-    log "[DRY-RUN] pgBackRest online base -> ${BACKUP_REMOTE_ROOT}; media data/ only; registry read-only archive; age key archive"
+    log "[DRY-RUN] pgBackRest online base -> ${BACKUP_REMOTE_ROOT}; media data/ only; registry read-only archive; auth key archive"
     log "[DRY-RUN] Retention: ${BACKUP_RETENTION_DAYS} days, max ${BACKUP_MAX_BYTES} bytes, period ${BACKUP_PERIOD}"
     exit 0
 fi
@@ -426,9 +425,10 @@ k3s_registry_readonly_leave || fail "Could not leave registry read-only maintena
 REGISTRY_READONLY=false
 check_renewal
 
-# 5. Capture the age-encrypted auth key archive on the key host under the
-# shared key-operation lock only when auth is selected (never while a key
-# mutation marker is pending).
+# 5. Capture the plaintext auth key archive on the key host under the shared
+# key-operation lock only when auth is selected (never while a key mutation
+# marker is pending). The archive is sensitive backup data protected by
+# restrictive host/NFS permissions and encrypted off-site copies.
 KEY_ARCHIVE_SHA=""
 KEY_ARCHIVE_SIZE=""
 KEY_KIDS=""
@@ -437,15 +437,12 @@ key_entry_file=""
 key_artifact_rel=""
 KEY_ENTRY_BASENAME=""
 if [[ -n "${SERVICE_SELECTED[auth]:-}" ]]; then
-    [[ -n "$RECIPIENT" ]] ||
-        fail "AUTH_KEY_ARCHIVE_RECIPIENT (age public recipient) is required to encrypt the auth key archive."
-    log "Capturing age-encrypted auth key archive from ${AUTH_KEY_HOST}..."
+    log "Capturing auth key archive from ${AUTH_KEY_HOST}..."
     key_job="$(k3s_ops_job_name "backup-keys")"
     key_manifest="${STATE_DIR}/k3s/jobs/${key_job}.yaml"
-    key_artifact_rel="keys/key_archive_${BACKUP_ID}.tar.gz.age"
-    key_command="set -eu; exec 9</keys/.key-ops.lock; flock -x 9; test -f /keys/keys.json; test ! -e /keys/pending-operation.json; test ! -L /keys/keys.json; umask 077; before=\$(sha256sum /keys/keys.json | cut -d' ' -f1); all_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | sed -E 's/.*\"([^\"]+)\"\$/\\1/' | sort -u); test -n \"\$all_kids\"; rm -rf /work/keys; mkdir -p /work/keys '${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/keys'; cp -p /keys/keys.json /work/keys/keys.json; n=0; for kid in \$all_kids; do test -f \"/keys/\$kid.pem\"; test ! -L \"/keys/\$kid.pem\"; cp -p \"/keys/\$kid.pem\" \"/work/keys/\$kid.pem\"; n=\$((n+1)); done; test \"\$n\" -ge 1; after=\$(sha256sum /keys/keys.json | cut -d' ' -f1); test \"\$before\" = \"\$after\"; test ! -e /keys/pending-operation.json; tar -C /work/keys -czf /work/keys.tar.gz keys.json \$(printf '%s\\n' \$all_kids | sed 's/\$/.pem/'); out='${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/${key_artifact_rel}'; age -r \"\$AGE_RECIPIENT\" -o \"\$out\" /work/keys.tar.gz; sha=\$(sha256sum \"\$out\" | cut -d' ' -f1); size=\$(stat -c '%s' \"\$out\"); echo ARTIFACT_SHA=\$sha; echo ARTIFACT_SIZE=\$size; active_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"|\"status\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | awk -F'\"' '/^\"kid\"/{k=\$4} /^\"status\"/{if (\$4==\"active\" || \$4==\"retiring\") print k}' | sort -u | paste -sd, -); echo KEY_KIDS=\$active_kids"
+    key_artifact_rel="keys/key_archive_${BACKUP_ID}.tar.gz"
+    key_command="set -eu; exec 9</keys/.key-ops.lock; flock -x 9; test -f /keys/keys.json; test ! -e /keys/pending-operation.json; test ! -L /keys/keys.json; umask 077; before=\$(sha256sum /keys/keys.json | cut -d' ' -f1); all_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | sed -E 's/.*\"([^\"]+)\"\$/\\1/' | sort -u); test -n \"\$all_kids\"; rm -rf /work/keys; mkdir -p /work/keys '${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/keys'; cp -p /keys/keys.json /work/keys/keys.json; n=0; for kid in \$all_kids; do test -f \"/keys/\$kid.pem\"; test ! -L \"/keys/\$kid.pem\"; cp -p \"/keys/\$kid.pem\" \"/work/keys/\$kid.pem\"; n=\$((n+1)); done; test \"\$n\" -ge 1; after=\$(sha256sum /keys/keys.json | cut -d' ' -f1); test \"\$before\" = \"\$after\"; test ! -e /keys/pending-operation.json; out='${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/${key_artifact_rel}'; tmp=\"\$out.tmp.\$\$\"; tar -C /work/keys -czf \"\$tmp\" keys.json \$(printf '%s\\n' \$all_kids | sed 's/\$/.pem/'); mv -f \"\$tmp\" \"\$out\"; sha=\$(sha256sum \"\$out\" | cut -d' ' -f1); size=\$(stat -c '%s' \"\$out\"); echo ARTIFACT_SHA=\$sha; echo ARTIFACT_SIZE=\$size; active_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"|\"status\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | awk -F'\"' '/^\"kid\"/{k=\$4} /^\"status\"/{if (\$4==\"active\" || \$4==\"retiring\") print k}' | sort -u | paste -sd, -); echo KEY_KIDS=\$active_kids"
     k3s_ops_render_helper_common "key-backup-job.yaml.tmpl" "$key_manifest" "$key_job" "$AUTH_KEY_HOST" "$key_command" \
-        "AGE_RECIPIENT=${RECIPIENT}" \
         "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
         "KEY_DIR_TYPE=Directory" >/dev/null ||
         fail "Could not render the auth key backup helper Job."
@@ -475,7 +472,6 @@ backup_check_post_capture "$BACKUP_DIR" "$PREFLIGHT_FREE_BYTES" ||
 # metadata atomically to the backup export through a final helper Job.
 DB_NOW_EPOCH="$(postgres_psql "$PRIMARY_POD" "SELECT floor(extract(epoch from clock_timestamp()))::bigint")"
 DB_NOW="$(date -u -d "@${DB_NOW_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
-RECIPIENT_FINGERPRINT="$(printf '%s' "$RECIPIENT" | sha256sum | cut -d' ' -f1)"
 META_DIR="${RUN_DIR}/metadata"
 mkdir -p "$META_DIR"
 chmod 700 "$META_DIR"
@@ -492,8 +488,8 @@ fi
 
 if [[ -n "${SERVICE_SELECTED[auth]:-}" ]]; then
     key_entry_file="${META_DIR}/key-entry.json"
-    printf '{"entryType":"key-archive","keyArchiveId":"backup-%s","operationId":"","kind":"backup","captureTime":"%s","kids":[%s],"ageRecipientFingerprint":"%s","backupWindowId":"%s","artifact":{"path":"artifacts/%s/%s","sha256":"%s","size":%s}}\n' \
-        "$BACKUP_ID" "$KEY_CAPTURE_TIME" "$kids_json" "$RECIPIENT_FINGERPRINT" "$WINDOW_ID" \
+    printf '{"entryType":"key-archive","keyArchiveId":"backup-%s","operationId":"","kind":"backup","captureTime":"%s","kids":[%s],"backupWindowId":"%s","artifact":{"path":"artifacts/%s/%s","sha256":"%s","size":%s}}\n' \
+        "$BACKUP_ID" "$KEY_CAPTURE_TIME" "$kids_json" "$WINDOW_ID" \
         "$BACKUP_ID" "$key_artifact_rel" "$KEY_ARCHIVE_SHA" "$KEY_ARCHIVE_SIZE" >"$key_entry_file"
 fi
 printf '{"entryType":"full-backup","backupId":"%s","windowId":"%s","manifest":"manifests/%s.json","captureTime":"%s","completedAt":"%s"}\n' \

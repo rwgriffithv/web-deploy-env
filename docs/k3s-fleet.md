@@ -55,7 +55,7 @@ changing the declared roles/topology in the values file.
 | `schema-reset` | admin | `k3s-deploy.sh --reset-schemas LIST`; requires `--reset-schemas LIST` and shell-inherited `RESET_SCHEMAS_CONFIRM` for `--execute` (see below). |
 | `backup` | admin | Online backup; supports wrapper `--backup-dry-run` (forwards stage `--dry-run`, still requires `--execute`). |
 | `down` | admin | Stops workload releases, retains data; no `.env` prerequisite. |
-| `restore` | admin | `k3s-restore.sh`; requires explicit `--restore-backup TARGET` and `--yes` for `--execute`; supports `--restore-target-time TIME` (ISO-8601 UTC), `--restore-accept-drift`, and `--restore-age-identity-secret NAME`. There is no implicit newest target and no `--drill`; the drill remains a host-local procedure. |
+| `restore` | admin | `k3s-restore.sh`; requires explicit `--restore-backup TARGET` and `--yes` for `--execute`; supports `--restore-target-time TIME` (ISO-8601 UTC) and `--restore-accept-drift`. There is no implicit newest target and no `--drill`; the drill remains a host-local procedure. |
 
 `k3s-fleet.sh --help` is the CLI option reference. Action classes are
 convergent (`setup-host`, `bootstrap`, `auth-keys-provision`, `deploy
@@ -128,8 +128,8 @@ without SSH, token fetch, stage execution, run-state mutation, or execute lock.
   exact-phrase validation, stopped-workload guard, pre-reset backup, and reset
   record.
 - Restore requires explicit `--restore-backup TARGET` and `--yes` before SSH
-  for `--execute`; the wrapper validates target/time/age-secret shapes and
-  passes flags verbatim. The target namespace and marker path are stage
+  for `--execute`; the wrapper validates target/time shapes and passes flags
+  verbatim. The target namespace and marker path are stage
   `.env`/state-owned (not read by the wrapper); the stage owns manifest,
   artifact, digest, key-archive, deployment-down, and marker flag-drift guards.
   A changed restore resume flag fails closed; completed restore rerun is a new
@@ -142,7 +142,7 @@ without SSH, token fetch, stage execution, run-state mutation, or execute lock.
   may continue or be partially applied. Cross-checkout or multi-machine
   concurrency is one-operator; the local lock serializes only the same checkout.
 - Tool prerequisites (`docker`, `kubectl`, `helm`, `yq`, `python3`, `curl`,
-  `age`, etc.) are stage-owned; a missing tool can fail after an earlier phase
+  etc.) are stage-owned; a missing tool can fail after an earlier phase
   or host has changed. Remote script revision skew beyond the values hash is an
   operator responsibility: keep identical checkout commits on all targets.
 - `k3s-bootstrap.sh` and the commander do not run the parent project's
@@ -151,8 +151,8 @@ without SSH, token fetch, stage execution, run-state mutation, or execute lock.
   `./setup.sh --k3s --stage bootstrap` step on the admin target where
   appropriate; copy all seven `.env*` files mode `600` to hosts that run
   lifecycle commands. `k3s-bootstrap.sh` copies the toolkit templates on first
-  run and generates commented generated secrets/DSNs; `AUTH_KEY_ARCHIVE_RECIPIENT`
-  remains required and empty until the operator sets it.
+  run and generates commented generated secrets/DSNs; required values (`DOMAIN`,
+  `TUNNEL_TOKEN`) remain active and empty until the operator sets them.
 
 The parent `./setup.sh --k3s --fleet ...` path scans raw arguments before
 parent parsing, removes all exact `--k3s`/`--fleet` tokens, rejects parent-only
@@ -287,21 +287,25 @@ command runs from the systemd timer or manually. Ordering: acquire media
 destructive-cleanup hold (renew every 60 s) -> online pgBackRest base backup
 and DB-time capture point -> copy durable media `data/` through a pinned helper
 Job (no SA token) -> put registry read-only and archive its hostPath data dir
--> serialize and `age`-encrypt the auth key archive -> verify artifact
-checksums -> atomically write catalog entries and manifest last -> release hold
+-> serialize and capture the plaintext sensitive auth key archive (mode `0600`)
+-> verify artifact checksums -> atomically write catalog entries and manifest
+last -> release hold
 -> apply retention/space policy. A crash leaves an in-progress state file; the
 next run discards partial artifacts without a manifest.
 
 Fleet backup configuration comes from the values file `backup` block
 (`period`, `retentionDays`, `maxBytes`) and is validated by
 `scripts/lib/backup-config.sh`; `period` accepts only positive `Nh`/`Nd` or
-`off`, while `BACKUP_DRY_RUN` and `AUTH_KEY_ARCHIVE_RECIPIENT` stay in `.env`. `BACKUP_RETENTION_COUNT` does not exist. Retention deletes oldest
-complete sets first using tombstone/order and refuses to prune the newest
-complete set; pgBackRest is expired only when repository base labels exactly
-match retained manifests (mismatch retains safely). Off-cluster copies of the
-database/media/registry/key exports are operator-managed and must be encrypted
-outside these paths (no extra `age` layer for DB/media/registry archives; key
-archives remain `age`-encrypted). Host timer units own `systemctl` lifecycle
+`off`, while `BACKUP_DRY_RUN` stays in `.env`. `BACKUP_RETENTION_COUNT` does not
+exist. Retention deletes oldest complete sets first using tombstone/order and
+refuses to prune the newest complete set; pgBackRest is expired only when
+repository base labels exactly match retained manifests (mismatch retains
+safely). Off-cluster copies of the database/media/registry/key exports are
+operator-managed and must be encrypted outside these paths. All archives,
+including the plaintext auth-key archive, are protected at rest by restrictive
+host/NFS permissions; backup repository access equals signing-key access
+(accepted risk). Old `.tar.gz.age` key archives are unsupported by this
+release. Host timer units own `systemctl` lifecycle
 and stale last-success checks; installation happens on `k3s-deploy.sh` on the
 timer host.
 
@@ -403,13 +407,15 @@ closed through run-state/sentinel/Job adoption.
 
 ### Restore marker shape
 
-`k3s-restore.sh` records the requested target time, drift acceptance, and age
-identity secret in the target marker alongside the target identity. Resume with
-changed values fails closed with a named marker error instead of mixing
-options; resume with identical flags continues and preserves preflight before
-mutation. Completed restore rerun is a fresh explicit restore. Old-shape
-markers lacking these fields are not migrated or compatibility-read; resolve
-the interrupted target under the old shape before upgrading.
+`k3s-restore.sh` records the requested target time and drift acceptance in the
+target marker alongside the target identity (`backupId`, `target`,
+`targetTime`, `startedAt`, `acceptDrift`). Resume with changed values fails
+closed with a named marker error instead of mixing options; resume with
+identical flags continues and preserves preflight before mutation. Completed
+restore rerun is a fresh explicit restore. Old-shape markers (including ones
+with a removed `ageIdentitySecret` field) and old `.tar.gz.age` key archives are
+not migrated or compatibility-read; resolve the interrupted target under the
+old shape before upgrading.
 
 ## Outage and security model
 

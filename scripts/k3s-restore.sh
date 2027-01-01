@@ -5,7 +5,7 @@
 # Strict offline data-only restore for the K3s fleet (approved A13a). The
 # target deployment must already be down and an explicitly selected existing
 # backup manifest is required. Restore verifies manifest/inventory/artifacts,
-# key-era/KID decryptability, and release/digest pairing before touching
+# key-era/KID archive integrity, and release/digest pairing before touching
 # targets, then replaces only the selected databases, durable media data/, and
 # auth keys under the shared lifecycle lock and target marker. It never
 # starts/stops/scales/redeploys application workloads, never calls deploy or
@@ -70,8 +70,6 @@ Options:
   --namespace NAME         Target namespace (default K3S_NAMESPACE or web-deploy)
   --target-time TIME       pgBackRest PITR target (ISO-8601 UTC); default is
                            the manifest coherent joint captureTime
-  --age-identity-secret S  Namespace Secret holding age identity.txt (default
-                           AGE_IDENTITY_SECRET or age-restore-identity)
   --yes                    Non-interactive confirmation of target overwrite
   --accept-drift           Record operator acknowledgement for PITR target >
                            manifest capture; reconcile itself is report-only
@@ -89,7 +87,6 @@ USAGE
 VALUES_ARG=""
 NAMESPACE_ARG=""
 TARGET_TIME_ARG=""
-AGE_IDENTITY_SECRET="${AGE_IDENTITY_SECRET:-age-restore-identity}"
 ASSUME_YES=false
 ACCEPT_DRIFT=false
 DRILL=false
@@ -109,11 +106,6 @@ while [[ $# -gt 0 ]]; do
         --target-time)
             [[ $# -ge 2 ]] || fail "--target-time requires an ISO-8601 timestamp."
             TARGET_TIME_ARG="$2"
-            shift
-            ;;
-        --age-identity-secret)
-            [[ $# -ge 2 ]] || fail "--age-identity-secret requires a Secret name."
-            AGE_IDENTITY_SECRET="$2"
             shift
             ;;
         --yes|-y) ASSUME_YES=true ;;
@@ -231,9 +223,6 @@ if [[ "$DRILL" == true ]]; then
         fail "--drill requires a separate drill registry selector K3S_REGISTRY_POD_SELECTOR (not the live registry pod)."
     [[ -n "${K3S_REGISTRY_PORT:-}" && "${K3S_REGISTRY_PORT}" != "5000" ]] ||
         fail "--drill requires a separate drill registry port K3S_REGISTRY_PORT (not live port 5000)."
-    if [[ "$AGE_IDENTITY_SECRET" == "age-restore-identity" && -z "${K3S_DRILL_AGE_IDENTITY_SECRET:-}" ]]; then
-        warn "Drill uses age identity Secret '${AGE_IDENTITY_SECRET}' in the drill namespace."
-    fi
     warn "Drill mode: target namespace ${NAMESPACE}, values ${VALUES_FILE}; live namespace/data/registry are refused."
 fi
 
@@ -414,10 +403,6 @@ verify_helpers_available() {
     fi
     if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
         k3s_ops_image_ref auth >/dev/null || restore_fail "Resolve/build the auth image digest before restoring (k3s-deploy.sh)."
-        "$KUBECTL_BIN" -n "$NAMESPACE" get secret "$AGE_IDENTITY_SECRET" >/dev/null 2>&1 ||
-            restore_fail "age identity Secret '${AGE_IDENTITY_SECRET}' is missing in namespace ${NAMESPACE}. Create it out of band from the offline age identity before restoring keys."
-        "$KUBECTL_BIN" -n "$NAMESPACE" get secret "$AGE_IDENTITY_SECRET" -o jsonpath='{.data.identity\.txt}' 2>/dev/null | grep -q . ||
-            restore_fail "age identity Secret '${AGE_IDENTITY_SECRET}' must contain key 'identity.txt'."
     fi
 }
 verify_helpers_available
@@ -449,7 +434,7 @@ grep -Fq 'ARTIFACTS_VERIFIED=1' "${STATE_DIR}/k3s/jobs/${pre_job}.log" ||
     restore_fail "Artifact verification helper did not report success."
 log "All manifest and key archive artifacts verified."
 
-# Key archive decryptability/KID preflight before touching targets.
+# Key archive integrity/KID preflight before touching targets.
 if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
     expected_kids_csv="${EXPECTED_KIDS[*]}"
     key_verify_job="$(k3s_ops_job_name "restore-key-verify")"
@@ -462,7 +447,7 @@ mkdir -p /work/keys
 archive='@@BACKUP_ROOT@@'
 test -f "$archive"
 test ! -L "$archive"
-age -d -i /age-identity/identity.txt "$archive" | tar -C /work/keys -xzf -
+tar -C /work/keys -xzf "$archive"
 test -f /work/keys/keys.json
 test ! -L /work/keys/keys.json
 test ! -e /work/keys/pending-operation.json
@@ -489,17 +474,16 @@ KEYVERIFY
     key_verify_command="${key_verify_command//@@EXPECTED_KIDS@@/${expected_kids_csv}}"
     k3s_ops_render_helper_common "key-restore-job.yaml.tmpl" "$key_verify_manifest" "$key_verify_job" "$AUTH_KEY_HOST" "$key_verify_command" \
         "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
-        "KEY_DIR_TYPE=Directory" \
-        "AGE_IDENTITY_SECRET=${AGE_IDENTITY_SECRET}" >/dev/null ||
+        "KEY_DIR_TYPE=Directory" >/dev/null ||
         restore_fail "Could not render the key archive verification helper Job."
     k3s_ops_verify_helper_job_manifest "$key_verify_manifest" "$AUTH_KEY_HOST" \
         "path: \"${HOST_AUTH_KEY_DIR}\"" >/dev/null ||
         restore_fail "Key archive verification helper Job failed path verification."
     k3s_ops_run_job_manifest "$key_verify_job" "$key_verify_manifest" 900 ||
-        restore_fail "Auth key archive is not decryptable or its KID era does not satisfy the capture; restore aborted before touching targets."
+        restore_fail "Auth key archive is invalid or its KID era does not satisfy the capture; restore aborted before touching targets."
     grep -Fq 'KEY_ARCHIVE_VERIFIED=1' "${STATE_DIR}/k3s/jobs/${key_verify_job}.log" ||
         restore_fail "Key archive verification helper did not report success."
-    log "Auth key archive decrypted and KID era verified before target writes."
+    log "Auth key archive extracted and KID era verified before target writes."
 fi
 
 if [[ "$ASSUME_YES" != true ]]; then
@@ -525,19 +509,19 @@ if [[ -f "$MARKER" ]]; then
     marker_target="$(state_json_get "$MARKER" target 2>/dev/null || true)"
     marker_time="$(state_json_get "$MARKER" targetTime 2>/dev/null || true)"
     marker_drift="$(state_json_get "$MARKER" acceptDrift 2>/dev/null || true)"
-    marker_age="$(state_json_get "$MARKER" ageIdentitySecret 2>/dev/null || true)"
+    marker_removed_age="$(state_json_get "$MARKER" ageIdentitySecret 2>/dev/null || true)"
+    [[ -z "$marker_removed_age" ]] ||
+        restore_fail "Restore marker contains the removed ageIdentitySecret field; resolve the interrupted old-shape restore under the previous release before upgrading."
     [[ "$marker_id" == "$BACKUP_ID" && "$marker_target" == "$NAMESPACE" ]] ||
         restore_fail "A restore marker for ${marker_id:-unknown} in ${marker_target:-?} exists; finish that restore before restoring ${BACKUP_ID} in ${NAMESPACE}."
     [[ "$marker_time" == "$TARGET_TIME" ]] ||
         restore_fail "Restore marker targetTime (${marker_time:-unset}) differs from requested ${TARGET_TIME}; rerun with the same --target-time or complete the interrupted restore."
     [[ "$marker_drift" == "$ACCEPT_DRIFT" ]] ||
         restore_fail "Restore marker accept-drift (${marker_drift:-unset}) differs from requested ${ACCEPT_DRIFT}; rerun with the same drift option or complete the interrupted restore."
-    [[ "$marker_age" == "$AGE_IDENTITY_SECRET" ]] ||
-        restore_fail "Restore marker age-identity-secret (${marker_age:-unset}) differs from requested ${AGE_IDENTITY_SECRET}; rerun with the same --age-identity-secret or complete the interrupted restore."
     log "Resuming interrupted restore of ${BACKUP_ID} in ${NAMESPACE} from target marker."
 else
     state_write_restore_target "$MARKER" "$BACKUP_ID" "$NAMESPACE" "$STARTED_AT" "$TARGET_TIME" \
-        "$ACCEPT_DRIFT" "$AGE_IDENTITY_SECRET" ||
+        "$ACCEPT_DRIFT" ||
         restore_fail "Could not write restore target marker."
 fi
 
@@ -636,7 +620,7 @@ fi
 # 3. Auth key archive restore on the key host only when auth is selected.
 # ---------------------------------------------------------------------------
 if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
-    log "Restoring auth signing keys from age-encrypted archive on ${AUTH_KEY_HOST}..."
+    log "Restoring auth signing keys from key archive on ${AUTH_KEY_HOST}..."
     key_job="$(k3s_ops_job_name "restore-keys")"
     key_manifest="${STATE_DIR}/k3s/jobs/${key_job}.yaml"
     expected_kids_csv="${EXPECTED_KIDS[*]}"
@@ -650,7 +634,7 @@ mkdir -p /work/keys
 archive='@@BACKUP_ROOT@@'
 test -f "$archive"
 test ! -L "$archive"
-age -d -i /age-identity/identity.txt "$archive" | tar -C /work/keys -xzf -
+tar -C /work/keys -xzf "$archive"
 test -f /work/keys/keys.json
 test ! -L /work/keys/keys.json
 test "$(stat -c '%a' /work/keys/keys.json)" = "600"
@@ -718,8 +702,7 @@ KEYCMD
     key_command="${key_command//@@EXPECTED_KIDS@@/${expected_kids_csv}}"
     k3s_ops_render_helper_common "key-restore-job.yaml.tmpl" "$key_manifest" "$key_job" "$AUTH_KEY_HOST" "$key_command" \
         "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
-        "KEY_DIR_TYPE=Directory" \
-        "AGE_IDENTITY_SECRET=${AGE_IDENTITY_SECRET}" >/dev/null ||
+        "KEY_DIR_TYPE=Directory" >/dev/null ||
         restore_fail "Could not render the auth key restore helper Job."
     k3s_ops_verify_helper_job_manifest "$key_manifest" "$AUTH_KEY_HOST" \
         "path: \"${HOST_AUTH_KEY_DIR}\"" >/dev/null ||

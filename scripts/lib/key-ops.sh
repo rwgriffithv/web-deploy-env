@@ -255,20 +255,6 @@ key_ops_fail_closed_state() {
     return 0
 }
 
-key_ops_resolve_recipient() {
-    local recipient="${AUTH_KEY_ARCHIVE_RECIPIENT:-${AGE_RECIPIENT:-}}"
-    [[ -n "$recipient" ]] || {
-        printf 'AUTH_KEY_ARCHIVE_RECIPIENT (age public recipient) is required to capture the encrypted auth key archive.\n' >&2
-        return 1
-    }
-    printf '%s' "$recipient"
-}
-
-key_ops_recipient_fingerprint() {
-    local recipient="$1"
-    printf '%s' "$recipient" | sha256sum | cut -d' ' -f1
-}
-
 key_ops_capture_archive() {
     local operation_id="$1" kind="$2" backup_window="${3:-}"
     if [[ "${KEY_OPS_LOCK_HELD:-false}" == "true" ]]; then
@@ -284,9 +270,7 @@ key_ops_capture_archive() {
 
 key_ops_capture_archive_locked() {
     local operation_id="$1" kind="$2" backup_window="${3:-}"
-    local recipient fingerprint key_dir staging archive entry_id entry_file now
-    recipient="$(key_ops_resolve_recipient)" || return 1
-    fingerprint="$(key_ops_recipient_fingerprint "$recipient")"
+    local key_dir staging archive entry_id entry_file now
     key_dir="$HOST_AUTH_KEY_DIR"
     [[ -f "${key_dir}/keys.json" ]] || {
         printf 'Missing %s/keys.json; cannot capture key archive.\n' "$key_dir" >&2
@@ -294,10 +278,6 @@ key_ops_capture_archive_locked() {
     }
     [[ ! -e "${key_dir}/pending-operation.json" ]] || {
         printf 'Refusing to archive while pending-operation.json exists in %s.\n' "$key_dir" >&2
-        return 1
-    }
-    command -v age >/dev/null 2>&1 || {
-        printf 'age is required to encrypt the auth key archive.\n' >&2
         return 1
     }
     mkdir -p "${BACKUP_DIR}/artifacts/keys" "${BACKUP_DIR}/catalog/entries"
@@ -339,15 +319,15 @@ key_ops_capture_archive_locked() {
         rm -rf "$staging"
         return 1
     }
-    archive="${BACKUP_DIR}/artifacts/keys/key_archive_${operation_id}.tar.gz.age"
-    tar -C "$staging" -czf - . 2>/dev/null | age -r "$recipient" -o "$archive.tmp" || {
+    archive="${BACKUP_DIR}/artifacts/keys/key_archive_${operation_id}.tar.gz"
+    tar -C "$staging" -czf "$archive.tmp" . || {
         rm -rf "$staging"
         rm -f "$archive.tmp"
         return 1
     }
     rm -rf "$staging"
+    chmod 600 "$archive.tmp"
     mv -f "$archive.tmp" "$archive"
-    chmod 600 "$archive"
     local archive_sha archive_size
     archive_sha="$(sha256sum "$archive" | cut -d' ' -f1)"
     archive_size="$(stat -c '%s' "$archive")"
@@ -360,8 +340,8 @@ key_ops_capture_archive_locked() {
     local kids
     kids="$(grep -oE '"kid"[[:space:]]*:[[:space:]]*"[^"]+"' "${key_dir}/keys.json" | sed -E 's/.*"([^"]+)"$/"\1"/' | paste -sd, -)"
     [[ -n "$kids" ]] || kids=""
-    printf '{"entryType":"key-operation","keyArchiveId":"%s","operationId":"%s","kind":"%s","captureTime":"%s","kids":[%s],"ageRecipientFingerprint":"%s","backupWindowId":"%s","artifact":{"path":"artifacts/keys/%s","sha256":"%s","size":%s}}\n' \
-        "$entry_id" "$operation_id" "$kind" "$now" "$kids" "$fingerprint" "$backup_window" "$(basename "$archive")" "$archive_sha" "$archive_size" >"$tmp_entry"
+    printf '{"entryType":"key-operation","keyArchiveId":"%s","operationId":"%s","kind":"%s","captureTime":"%s","kids":[%s],"backupWindowId":"%s","artifact":{"path":"artifacts/keys/%s","sha256":"%s","size":%s}}\n' \
+        "$entry_id" "$operation_id" "$kind" "$now" "$kids" "$backup_window" "$(basename "$archive")" "$archive_sha" "$archive_size" >"$tmp_entry"
     chmod 600 "$tmp_entry"
     mv -f "$tmp_entry" "$entry_file"
     printf '%s\n' "$entry_file"

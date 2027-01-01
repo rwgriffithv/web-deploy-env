@@ -5,8 +5,9 @@
 # Online, no-outage Compose backup. Never stops or quiesces application
 # services. Sequence: acquire media destructive-cleanup hold -> record DB
 # recovery point T -> online pg_dump for each present logical database ->
-# online durable media data/ copy (tmp/ excluded) -> age-encrypted auth key
-# archive/catalog entry -> checksums -> manifest/catalog written last ->
+# online durable media data/ copy (tmp/ excluded) -> plaintext sensitive auth
+# key archive/catalog entry (protected by restrictive permissions and encrypted
+# off-site copies) -> checksums -> manifest/catalog written last ->
 # release media hold -> apply configurable retention.
 #
 set -euo pipefail
@@ -208,7 +209,7 @@ if [[ -f "$IN_PROGRESS_FILE" ]]; then
         rm -rf "${BACKUP_DIR}/artifacts/${prior_id}"
         rm -f "${BACKUP_DIR}/catalog/entries/full-${prior_id}.json"
         rm -f "${BACKUP_DIR}/catalog/entries/${prior_id}-keys.json"
-        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${prior_id}-keys.tar.gz.age"
+        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${prior_id}-keys.tar.gz"
     fi
     rm -f "$IN_PROGRESS_FILE"
 fi
@@ -334,12 +335,13 @@ if service_in_list media "$compose_services_output"; then
     record_artifact "$media_rel"
 fi
 
-# Auth key archive/catalog entry: encrypted with age to the operator recipient.
+# Auth key archive/catalog entry: plaintext sensitive backup data protected by
+# restrictive host/NFS permissions and encrypted off-site copies.
 key_entry_file=""
 if service_in_list auth "$compose_services_output"; then
-    log "Capturing encrypted auth key archive..."
+    log "Capturing auth key archive..."
     key_entry_file="$(key_ops_capture_archive "${BACKUP_ID}-keys" "backup" "$WINDOW_ID")" ||
-        fail "Failed to capture encrypted auth key archive."
+        fail "Failed to capture auth key archive."
 fi
 
 if [[ -f "${STATE_DIR}/backup-renew-failed.$$" ]]; then
@@ -464,7 +466,7 @@ reap_interrupted_prune() {
         bid="$(basename "$tombstone" .json.pruned)"
         [[ "$bid" =~ ^full_[A-Za-z0-9_]+$ ]] || continue
         rm -rf "${BACKUP_DIR}/artifacts/${bid}"
-        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz.age"
+        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz"
         rm -f "${BACKUP_DIR}/catalog/entries/full-${bid}.json" \
             "${BACKUP_DIR}/catalog/entries/${bid}-keys.json"
         rm -f "$tombstone"
@@ -490,7 +492,7 @@ reap_interrupted_prune() {
         [[ "$bid" =~ ^full_[A-Za-z0-9_]+$ ]] || continue
         if [[ ! -f "${BACKUP_DIR}/manifests/${bid}.json" ]]; then
             rm -rf "$dir"
-            rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz.age"
+            rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz"
             rm -f "${BACKUP_DIR}/catalog/entries/full-${bid}.json" \
                 "${BACKUP_DIR}/catalog/entries/${bid}-keys.json"
             log "Reaped orphaned backup artifacts ${bid} (no manifest)."
@@ -529,7 +531,7 @@ prune_backups() {
         # then catalog entries (including the co-captured key entry/archive).
         mv -f "$m" "${m}.pruned"
         rm -rf "$bdir"
-        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz.age"
+        rm -f "${BACKUP_DIR}/artifacts/keys/key_archive_${bid}-keys.tar.gz"
         rm -f "${BACKUP_DIR}/catalog/entries/full-${bid}.json"
         rm -f "${BACKUP_DIR}/catalog/entries/${bid}-keys.json"
         rm -f "${m}.pruned"

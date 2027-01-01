@@ -281,7 +281,7 @@ init_deployment_env_files() {
     ensure_env_secret "$env_file" MESSAGE_CONTENT_KEY
     ensure_env_secret "$message_env_file" MESSAGE_CURSOR_KEY
 
-    for var in DOMAIN TUNNEL_TOKEN AUTH_KEY_ARCHIVE_RECIPIENT; do
+    for var in DOMAIN TUNNEL_TOKEN; do
         # Use the same parser as the services: `VAR= # comment` is unset.
         if ! env_value "$env_file" "$var" >/dev/null 2>&1; then
             warn "${var} is not set in .env (required before deploying/backing up)."

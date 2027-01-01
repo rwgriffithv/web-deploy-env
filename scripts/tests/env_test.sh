@@ -205,8 +205,9 @@ for key in POSTGRES_PASSWORD AUTH_DB_PASSWORD MEDIA_DB_PASSWORD MESSAGE_DB_PASSW
     grep -qx "# ${key}=<openssl rand -hex 32>" "${templates_dir}/.env.example" ||
         fail_test "deploy/compose/.env.example must document ${key} as a commented generated secret"
 done
-grep -qx 'AUTH_KEY_ARCHIVE_RECIPIENT=' "${templates_dir}/.env.example" ||
-    fail_test "deploy/compose/.env.example must keep required AUTH_KEY_ARCHIVE_RECIPIENT active and empty"
+if grep -Eq 'AUTH_KEY_ARCHIVE_RECIPIENT|AGE_IDENTITY|AGE_RECIPIENT' "${templates_dir}/.env.example"; then
+    fail_test "deploy/compose/.env.example must not document removed age recipient/identity configuration"
+fi
 grep -qx '# MESSAGE_CURSOR_KEY=<openssl rand -hex 32>' "${templates_dir}/.env.message.example" ||
     fail_test "deploy/compose/.env.message.example must document MESSAGE_CURSOR_KEY as a commented generated secret"
 

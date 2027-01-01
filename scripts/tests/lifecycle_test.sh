@@ -4,12 +4,12 @@
 # - deploy requires only present data directories (media root + auth keys),
 #   starts PostgreSQL before provisioning/seeding, and starts present backends;
 # - backup is online/no-outage, runs pg_dump for present DB services, copies
-#   durable media data/ excluding tmp/, and captures an encrypted key archive;
+#   durable media data/ excluding tmp/, and captures a plaintext sensitive key archive;
 # - restore verifies manifest/checksums/release pairing, restores PostgreSQL,
 #   durable media, and keys offline, leaves the deployment down, and never
 #   starts application services or runs deploy/seed.
 #
-# Docker, systemctl, and age are stubbed; no daemon or network is required.
+# Docker and systemctl are stubbed; no daemon or network is required.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,7 +70,6 @@ services: {}
 YAML
     cat >"$dir/.env" <<'ENV'
 DOMAIN=example.test
-AUTH_KEY_ARCHIVE_RECIPIENT=age1testrecipient
 ENV
     cat >"$dir/bin/docker" <<'STUB'
 #!/usr/bin/env bash
@@ -154,28 +153,6 @@ fi
 exit 0
 STUB
     chmod +x "$dir/bin/docker"
-    cat >"$dir/bin/age" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-out=""
-input=""
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -o) out="$2"; shift 2 ;;
-        -r|-i) shift 2 ;;
-        -d) shift ;;
-        *) input="$1"; shift ;;
-    esac
-done
-if [[ -n "$out" ]]; then
-    cat >"$out"
-elif [[ -n "$input" && -f "$input" ]]; then
-    cat "$input"
-else
-    cat
-fi
-STUB
-    chmod +x "$dir/bin/age"
 }
 
 run_in_project() {
@@ -249,7 +226,7 @@ assert_file_contains "$missing/out" "service 'media'" "missing data dir"
 assert_not_contains "$missing/docker.log" "up -d" "missing data dir"
 
 # backup: online/no-outage capture of PostgreSQL dumps, durable media data/
-# (excluding tmp/), and age-encrypted key archive with manifest/content.
+# (excluding tmp/), and plaintext sensitive key archive with manifest/content.
 backup_proj="$tmp_dir/backup-full"
 setup_project "$backup_proj"
 mkdir -p "$backup_proj/data/media/data/originals" "$backup_proj/data/media/tmp/uploads" "$backup_proj/data/auth-keys" "$backup_proj/data/postgres"
@@ -278,8 +255,17 @@ assert_file_contains "$manifest" "$FIXED_DIGEST" "manifest image digest"
 [[ -f "$backup_proj/backups/artifacts/$backup_id/db/auth.dump" ]] || fail_test "missing auth dump"
 [[ -f "$backup_proj/backups/catalog/entries/full-$backup_id.json" ]] || fail_test "missing full catalog entry"
 [[ -f "$backup_proj/backups/catalog/entries/$backup_id-keys.json" ]] || fail_test "missing key catalog entry"
-key_archive="$backup_proj/backups/artifacts/keys/key_archive_${backup_id}-keys.tar.gz.age"
+key_archive="$backup_proj/backups/artifacts/keys/key_archive_${backup_id}-keys.tar.gz"
 [[ -f "$key_archive" ]] || fail_test "missing key archive"
+[[ "$(stat -c '%a' "$key_archive")" == "600" ]] || fail_test "key archive mode must be 600"
+key_catalog="$backup_proj/backups/catalog/entries/$backup_id-keys.json"
+assert_file_contains "$key_catalog" '"entryType":"key-operation"' "key catalog entry type"
+if grep -Fq 'ageRecipientFingerprint' "$key_catalog"; then
+    fail_test "key catalog must not record a removed age recipient fingerprint"
+fi
+if grep -Fq 'ageRecipientFingerprint' "$manifest"; then
+    fail_test "manifest must not record a removed age recipient fingerprint"
+fi
 key_entries="$(tar -tzf "$backup_proj/backups/artifacts/$backup_id/media/data.tar.gz")"
 grep -Fq 'data/originals/original.txt' <<<"$key_entries" || fail_test "backup missing durable media"
 if grep -Fq 'tmp/' <<<"$key_entries"; then fail_test "backup must exclude media tmp/"; fi
@@ -314,7 +300,7 @@ write_keys "$reap_proj/data/auth-keys"
 printf 'tombstone\n' >"$reap_proj/backups/manifests/full_PRUNED.json.pruned"
 printf 'partial\n' >"$reap_proj/backups/artifacts/full_PRUNED/db.dump"
 printf 'partial\n' >"$reap_proj/backups/artifacts/full_ORPHAN/db.dump"
-printf 'key\n' >"$reap_proj/backups/artifacts/keys/key_archive_full_PRUNED-keys.tar.gz.age"
+printf 'key\n' >"$reap_proj/backups/artifacts/keys/key_archive_full_PRUNED-keys.tar.gz"
 printf 'entry\n' >"$reap_proj/backups/catalog/entries/full-full_PRUNED.json"
 printf 'entry\n' >"$reap_proj/backups/catalog/entries/full_PRUNED-keys.json"
 printf 'entry\n' >"$reap_proj/backups/catalog/entries/full-full_ORPHAN.json"
@@ -325,7 +311,7 @@ run_in_project "$reap_proj" "$backup_services" \
 [[ ! -e "$reap_proj/backups/manifests/full_PRUNED.json.pruned" ]] || fail_test "tombstone not reaped"
 [[ ! -e "$reap_proj/backups/artifacts/full_PRUNED" ]] || fail_test "tombstoned artifacts not reaped"
 [[ ! -e "$reap_proj/backups/artifacts/full_ORPHAN" ]] || fail_test "orphan artifacts not reaped"
-[[ ! -e "$reap_proj/backups/artifacts/keys/key_archive_full_PRUNED-keys.tar.gz.age" ]] ||
+[[ ! -e "$reap_proj/backups/artifacts/keys/key_archive_full_PRUNED-keys.tar.gz" ]] ||
     fail_test "tombstoned key archive not reaped"
 [[ ! -e "$reap_proj/backups/catalog/entries/full-full_ORPHAN.json" ]] ||
     fail_test "orphan catalog entry not reaped"
@@ -352,13 +338,11 @@ assert_file_contains "$badmarker_proj/out" "Invalid prior backup id" "invalid pr
 # never starts application services or runs deploy/seed, and leaves the stack down.
 restore_proj="$tmp_dir/restore-full"
 setup_project "$restore_proj"
-mkdir -p "$restore_proj/data/media/data/originals" "$restore_proj/data/media/tmp/uploads" "$restore_proj/data/auth-keys" "$restore_proj/data/postgres" "$restore_proj/identity"
+mkdir -p "$restore_proj/data/media/data/originals" "$restore_proj/data/media/tmp/uploads" "$restore_proj/data/auth-keys" "$restore_proj/data/postgres"
 printf 'old media\n' >"$restore_proj/data/media/data/originals/old.txt"
 printf 'old scratch\n' >"$restore_proj/data/media/tmp/uploads/stale.part"
 printf 'old key\n' >"$restore_proj/data/auth-keys/kid-active.pem"
 cp -a "$backup_proj/backups" "$restore_proj/backups"
-printf 'AGE-SECRET-KEY-TEST\n' >"$restore_proj/identity/identity.txt"
-printf '\nAGE_IDENTITY_FILE=%s\n' "$restore_proj/identity/identity.txt" >>"$restore_proj/.env"
 run_in_project "$restore_proj" "$restore_services" \
     bash "$restore_proj/web-deploy-env/scripts/restore.sh" "$backup_id" --yes >"$restore_proj/out" 2>&1 \
     || fail_test "full restore failed: $(cat "$restore_proj/out")"
@@ -388,10 +372,8 @@ assert_file_contains "$restore_proj/out" "Deployment remains down" "restore leav
 # restore: refuse when the target deployment is already running.
 running_proj="$tmp_dir/restore-running"
 setup_project "$running_proj"
-mkdir -p "$running_proj/data/media/data" "$running_proj/data/auth-keys" "$running_proj/identity"
+mkdir -p "$running_proj/data/media/data" "$running_proj/data/auth-keys"
 cp -a "$backup_proj/backups" "$running_proj/backups"
-printf 'AGE-SECRET-KEY-TEST\n' >"$running_proj/identity/identity.txt"
-printf '\nAGE_IDENTITY_FILE=%s\n' "$running_proj/identity/identity.txt" >>"$running_proj/.env"
 if env -u WEB_DEPLOY_SYSTEMD_DIR -u SYSTEMCTL_BIN -u REMOTE_CONTAINERS -u CODESPACES \
     PATH="$running_proj/bin:$PATH" HOME="$running_proj/home" \
     LIFECYCLE_TEST_SERVICES="$restore_services" \
@@ -415,11 +397,10 @@ assert_file_contains "$noarg_proj/out" "explicitly selected backup" "explicit se
 # restore: tampered artifact checksum fails before touching targets.
 tamper_proj="$tmp_dir/restore-tamper"
 setup_project "$tamper_proj"
-mkdir -p "$tamper_proj/data/media/data" "$tamper_proj/data/auth-keys" "$tamper_proj/identity"
+mkdir -p "$tamper_proj/data/media/data" "$tamper_proj/data/auth-keys"
 printf 'existing\n' >"$tamper_proj/data/media/data/keep.txt"
 cp -a "$backup_proj/backups" "$tamper_proj/backups"
 printf 'corrupt' >>"$tamper_proj/backups/artifacts/$backup_id/media/data.tar.gz"
-printf '\nAGE_IDENTITY_FILE=%s\n' "$tamper_proj/identity/identity.txt" >>"$tamper_proj/.env"
 if run_in_project "$tamper_proj" "$restore_services" \
     bash "$tamper_proj/web-deploy-env/scripts/restore.sh" "$backup_id" --yes >"$tamper_proj/out" 2>&1; then
     fail_test "restore should fail on artifact checksum mismatch"
@@ -430,9 +411,8 @@ assert_file_contains "$tamper_proj/out" "Artifact size mismatch" "tamper rejecti
 # restore: release pairing mismatch fails before touching targets.
 pair_proj="$tmp_dir/restore-pair"
 setup_project "$pair_proj"
-mkdir -p "$pair_proj/data/media/data" "$pair_proj/data/auth-keys" "$pair_proj/identity"
+mkdir -p "$pair_proj/data/media/data" "$pair_proj/data/auth-keys"
 cp -a "$backup_proj/backups" "$pair_proj/backups"
-printf '\nAGE_IDENTITY_FILE=%s\n' "$pair_proj/identity/identity.txt" >>"$pair_proj/.env"
 if env -u WEB_DEPLOY_SYSTEMD_DIR -u SYSTEMCTL_BIN \
     PATH="$pair_proj/bin:$PATH" HOME="$pair_proj/home" \
     LIFECYCLE_TEST_SERVICES="$restore_services" \

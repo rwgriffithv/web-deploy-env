@@ -319,7 +319,7 @@ Configuration is split across seven files, all created by `bootstrap.sh` (mode 6
 
 | File | Loaded by | Ownership |
 |---|---|---|
-| `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values (`DOMAIN`, `TUNNEL_TOKEN`, `AUTH_KEY_ARCHIVE_RECIPIENT`), generated database passwords/DSNs and shared service tokens, host paths, and the app-only `MESSAGE_CONTENT_KEY` (exact 64 lowercase hex for managed content; Compose forwards it only to the app) |
+| `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values (`DOMAIN`, `TUNNEL_TOKEN`), generated database passwords/DSNs and shared service tokens, host paths, and the app-only `MESSAGE_CONTENT_KEY` (exact 64 lowercase hex for managed content; Compose forwards it only to the app) |
 | `.env.app` | `app` only | App runtime and application configuration |
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
 | `.env.media` | `media` only | Media runtime and tuning |
@@ -340,13 +340,13 @@ Required deployment values (empty until set in `.env`):
 ```text
 DOMAIN=
 TUNNEL_TOKEN=
-AUTH_KEY_ARCHIVE_RECIPIENT=
 ```
 
-`AUTH_KEY_ARCHIVE_RECIPIENT` is the offline age public recipient for auth
-signing-key archives; bootstrap never generates it because the private identity
-must stay offline (`age-keygen -o ~/web-starter-age-identity.txt`,
-`chmod 600`, then `age-keygen -y` to print the recipient).
+There is no auth-key archive encryption recipient or restore identity
+configuration. The auth signing-key archive is plaintext sensitive backup data
+protected like the other archives by restrictive host/NFS permissions and
+encrypted off-site copies; backup repository access is accepted as equivalent
+to signing-key access. Old `.tar.gz.age` archives are unsupported.
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
@@ -377,7 +377,7 @@ Run these two scripts in order **on the host machine** (not inside a devcontaine
 ```
 
 Host prerequisites: Docker Engine with the Compose v2 plugin; `python3` for the
-shared state/catalog helpers; and `flock` plus `age` for backup/restore. Setup
+shared state/catalog helpers; and `flock` for backup/restore. Setup
 runs directly from the toolkit path because bootstrap has not created the
 project-root utility links yet.
 
@@ -644,7 +644,7 @@ The toolkit exposes standard commands to the project root:
 
 * **Deploy:** `./deploy.sh` (Builds the app, runs the one-shot seed job when present, and starts the containers)
 * **Down:** `./down.sh` (Stops the containers)
-* **Backup:** `./backup.sh` (Online/no-outage backup of selected logical DBs, durable media `data/` only, and `age`-encrypted auth keys under a media hold; enforces the shared pre/post-capture free-space formula and configurable `BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`; see [docs/backup-restore.md](docs/backup-restore.md))
+* **Backup:** `./backup.sh` (Online/no-outage backup of selected logical DBs, durable media `data/` only, and a plaintext sensitive auth-key archive under a media hold; enforces the shared pre/post-capture free-space formula and configurable `BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`; see [docs/backup-restore.md](docs/backup-restore.md))
 * **Restore:** `./restore.sh <manifest-or-backup-id>` (Strict offline data-only replacement requiring an already stopped deployment and explicit existing backup; verifies manifest/unique inventory/checksums/key era/release pairing, replaces only selected PostgreSQL/media/keys under lock+marker, records report-only reconciliation, never starts/stops/scales services or runs seed, and leaves the deployment down; see [docs/backup-restore.md](docs/backup-restore.md))
 
 ---

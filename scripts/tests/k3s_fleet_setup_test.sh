@@ -235,12 +235,6 @@ for bad_time in "2027-01-01 00:00:00" "2027-01-01T00:00:00+00:00" "2027-13-40T99
         fail_test "invalid restore time '${bad_time}' accepted"
     fi
 done
-k3s_fleet_validate_restore_age_secret "custom-age" || fail_test "valid age secret rejected"
-for bad_age in "Bad_Name" "-bad" "a..b"; do
-    if k3s_fleet_validate_restore_age_secret "$bad_age" >/dev/null 2>&1; then
-        fail_test "invalid age secret '${bad_age}' accepted"
-    fi
-done
 for good_address in local 192.0.2.10 node-a.example.invalid; do
     k3s_fleet_validate_address "$good_address" test || fail_test "valid address ${good_address} rejected"
 done
@@ -479,7 +473,6 @@ FAKESTAGE
     done
     cat >"${dir}/.env" <<'ENV'
 DOMAIN=example.test
-AUTH_KEY_ARCHIVE_RECIPIENT=age1testrecipient0000000000000000000000000000000000000000000000000000
 ENV
     chmod 600 "${dir}/.env"
     : >"${dir}/kubeconfig"
@@ -706,15 +699,13 @@ expect_fail_literal "duplicate accept-drift" "may be specified only once" \
 expect_fail_literal "duplicate target-time" "may be specified only once" \
     "$fleet_cmd" --config profiles/custom.env --stage restore --restore-backup full_1 \
     --restore-target-time 2027-01-01T00:00:00Z --restore-target-time 2027-01-02T00:00:00Z --yes
-expect_fail_literal "duplicate age secret" "may be specified only once" \
+expect_fail_literal "removed age secret option rejected" "unknown option: --restore-age-identity-secret" \
     "$fleet_cmd" --config profiles/custom.env --stage restore --restore-backup full_1 \
-    --restore-age-identity-secret a --restore-age-identity-secret b --yes
+    --restore-age-identity-secret custom-age --yes
 expect_fail_literal "duplicate backup-dry-run" "may be specified only once" \
     "$fleet_cmd" --config profiles/custom.env --stage backup --backup-dry-run --backup-dry-run
 expect_fail_literal "invalid restore time shape" "ISO-8601 UTC timestamp" \
     "$fleet_cmd" --config profiles/custom.env --stage restore --restore-backup full_1 --restore-target-time "2027-01-01 00:00:00"
-expect_fail_literal "invalid restore age secret" "lowercase DNS name" \
-    "$fleet_cmd" --config profiles/custom.env --stage restore --restore-backup full_1 --restore-age-identity-secret Bad_Name
 expect_fail_literal "missing explicit config" "profile file not found" \
     "$fleet_cmd" --config missing-profile.env --stage down
 expect_fail_literal "remote dir must be absolute" "--remote-dir must be an absolute path" \
@@ -731,11 +722,11 @@ expect_ok "schema-reset dry-run missing confirmation" env -u RESET_SCHEMAS_CONFI
 assert_contains "$LAST_OUT" "confirmation=absent" "schema-reset missing confirmation presence"
 assert_contains "$LAST_OUT" "RESET_SCHEMAS_CONFIRM environment value for --execute" "schema-reset missing confirmation warning"
 expect_ok "restore dry-run missing yes" "$fleet_cmd" --config profiles/custom.env --stage restore --restore-backup full_1 \
-    --restore-target-time 2027-01-01T00:00:00Z --restore-accept-drift --restore-age-identity-secret custom-age
+    --restore-target-time 2027-01-01T00:00:00Z --restore-accept-drift
 assert_contains "$LAST_OUT" "restore-target=full_1" "restore target plan"
 assert_contains "$LAST_OUT" "target-time=2027-01-01T00:00:00Z" "restore target-time plan"
 assert_contains "$LAST_OUT" "accept-drift=true" "restore drift plan"
-assert_contains "$LAST_OUT" "age-identity-secret=custom-age" "restore age secret plan"
+assert_not_contains "$LAST_OUT" "age-identity-secret" "restore plan omits removed age secret"
 assert_contains "$LAST_OUT" "yes=absent" "restore missing yes plan"
 assert_contains "$LAST_OUT" "namespace=stage .env-owned (not read by wrapper)" "restore namespace note"
 assert_contains "$LAST_OUT" "restore requires --yes for --execute" "restore missing yes warning"
@@ -864,17 +855,15 @@ expect_fail_literal "restore missing yes execute" "--yes before any SSH/prefligh
 reset_records
 expect_fail_literal "restore invalid time" "ISO-8601 UTC timestamp" \
     "$fleet" --stage restore --restore-backup backup-1 --restore-target-time bad --yes --execute
-expect_fail_literal "restore invalid age secret" "lowercase DNS name" \
-    "$fleet" --stage restore --restore-backup backup-1 --restore-age-identity-secret Bad_Name --yes --execute
 [[ ! -s "$FAKE_STAGE_LOG" ]] || fail_test "restore stage must not run on validation failure"
 assert_eq "$(record_types | wc -l)" "0" "restore validation failure must not contact targets"
 reset_records
 expect_ok "restore execute" "$fleet" --stage restore --execute \
     --restore-backup backup-1 --restore-target-time 2027-01-01T00:00:00Z \
-    --restore-accept-drift --restore-age-identity-secret custom-age --yes
+    --restore-accept-drift --yes
 assert_eq "$(record_types)" $'preflight node-b\nstage:k3s-restore.sh node-b' "restore record order"
 assert_stage_args k3s-restore.sh node-b \
-    "--values|${values_forward}|backup-1|--target-time|2027-01-01T00:00:00Z|--accept-drift|--age-identity-secret|custom-age|--yes" \
+    "--values|${values_forward}|backup-1|--target-time|2027-01-01T00:00:00Z|--accept-drift|--yes" \
     "restore args"
 assert_no_stage_env_line k3s-restore.sh node-b "K3S_TOKEN=" "restore receives no token"
 

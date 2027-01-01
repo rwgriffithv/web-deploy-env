@@ -236,7 +236,7 @@ without restating that contract.
   logic/safety/identity and Compose uses `:?` only for script-owned invariants.
 - [x] Backup is online (no writer quiesce/scale-to-zero), uses the media
   destructive-cleanup hold, excludes media `tmp/`, captures PostgreSQL online
-  plus an age-encrypted key archive, enforces the shared pre/post-capture
+  plus a plaintext sensitive key archive, enforces the shared pre/post-capture
   free-space formula from `lib/backup-state.sh`, and validates
   period/retention/quota from `lib/backup-config.sh`.
 - [x] Restore is strictly offline data-only replacement requiring a stopped

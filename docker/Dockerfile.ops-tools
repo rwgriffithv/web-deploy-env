@@ -1,13 +1,12 @@
 # Local one-shot backup/restore file-plane helper image.
 # Inherits the toolkit Debian runtime base (single owner: Dockerfile.go-base)
-# and adds only tar/rsync/sha256/age and working directories; it deliberately
+# and adds only tar/rsync/sha256 and working directories; it deliberately
 # has no Kubernetes client, database client, or credentials.
 ARG IMAGE_REGISTRY=local
 FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        age \
         ca-certificates \
         coreutils \
         findutils \

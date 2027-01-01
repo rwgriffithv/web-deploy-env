@@ -650,14 +650,14 @@ expect_status_failure "${tmp_dir}/keys-does-not-exist" "key directory is missing
 # ---------------------------------------------------------------------------
 marker_path="${tmp_dir}/restore-target-test-ns.json"
 state_write_restore_target "$marker_path" "full_20270101T000000Z_1" "test-ns" \
-    "2027-01-01T00:00:01Z" "2027-01-01T00:05:00Z" "true" "custom-age-secret" ||
-    fail_test "restore target 7-arg write failed"
+    "2027-01-01T00:00:01Z" "2027-01-01T00:05:00Z" "true" ||
+    fail_test "restore target 6-arg write failed"
 assert_eq "$(stat -c '%a' "$marker_path")" "600" "restore marker mode"
 assert_eq "$(state_json_get "$marker_path" backupId)" "full_20270101T000000Z_1" "restore marker backupId"
 assert_eq "$(state_json_get "$marker_path" target)" "test-ns" "restore marker target"
 assert_eq "$(state_json_get "$marker_path" targetTime)" "2027-01-01T00:05:00Z" "restore marker targetTime"
 assert_eq "$(state_json_get "$marker_path" acceptDrift)" "true" "restore marker acceptDrift"
-assert_eq "$(state_json_get "$marker_path" ageIdentitySecret)" "custom-age-secret" "restore marker age secret"
+assert_file_not_contains "$marker_path" "ageIdentitySecret" "restore marker removed age secret"
 
 legacy_marker="${tmp_dir}/restore-target-legacy.json"
 state_write_restore_target "$legacy_marker" "full_20270101T000000Z_2" "legacy" \
@@ -672,8 +672,9 @@ assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'marker_time="$(state_json
 assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'marker_drift="$(state_json_get "$MARKER" acceptDrift' \
     "restore marker acceptDrift comparison"
 # shellcheck disable=SC2016 # literal shell source patterns
-assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'marker_age="$(state_json_get "$MARKER" ageIdentitySecret' \
-    "restore marker age secret comparison"
+assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'marker_removed_age="$(state_json_get "$MARKER" ageIdentitySecret' \
+    "restore marker rejects removed age field"
+assert_file_not_contains "${ROOT}/scripts/k3s-restore.sh" "--age-identity-secret" "restore removed age flag"
 # shellcheck disable=SC2016 # literal shell source patterns
 assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'state_write_restore_target "$MARKER" "$BACKUP_ID" "$NAMESPACE" "$STARTED_AT" "$TARGET_TIME"' \
     "restore marker writes current shape"

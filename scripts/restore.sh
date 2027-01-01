@@ -69,7 +69,7 @@ RESTORE_REPORT_FINALIZED=false
 RESTORE_ERROR=""
 REPORT_PATH=""
 POSTGRES_STARTED=false
-key_decrypt_dir=""
+key_extract_dir=""
 MARKER=""
 BACKUP_ID=""
 MANIFEST_DB_SERVICES=()
@@ -108,8 +108,8 @@ restore_fail() {
 }
 
 cleanup_restore() {
-    if [[ -n "${key_decrypt_dir:-}" && -d "$key_decrypt_dir" ]]; then
-        rm -rf "$key_decrypt_dir"
+    if [[ -n "${key_extract_dir:-}" && -d "$key_extract_dir" ]]; then
+        rm -rf "$key_extract_dir"
     fi
     if [[ "$POSTGRES_STARTED" == "true" ]]; then
         "${compose_cmd[@]}" stop postgres >/dev/null 2>&1 || true
@@ -290,7 +290,7 @@ for line in "${RELEASE_DIGEST_LINES[@]}"; do
 done
 log "Verified release pairing: ${WRITING_RELEASE}; services: ${MANIFEST_DB_SERVICES[*]}."
 
-# Key archive entry/era/KID verification and decryptability before touching data.
+# Key archive entry/era/KID verification and archive integrity before touching data.
 key_entry_path=""
 if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
     key_entry_rel="$(state_json_get "$BACKUP_FILE" keyArchiveEntry)"
@@ -314,40 +314,37 @@ if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
         restore_fail "Key archive size mismatch: expected ${expected_key_size}, got ${actual_key_size}."
     actual_key_sha="$(sha256sum "$key_archive" | cut -d' ' -f1)"
     [[ "$expected_key_sha" == "$actual_key_sha" ]] || restore_fail "Key archive checksum mismatch."
-    [[ -n "${AGE_IDENTITY_FILE:-}" && -f "$AGE_IDENTITY_FILE" ]] ||
-        restore_fail "AGE_IDENTITY_FILE pointing to the offline age identity is required to restore auth keys."
-    command -v age >/dev/null 2>&1 || restore_fail "age is required to decrypt the auth key archive."
-    key_decrypt_dir="$(mktemp -d "${TMPDIR:-/tmp}/restore-keys.XXXXXX")"
-    if ! age -d -i "$AGE_IDENTITY_FILE" "$key_archive" | tar -C "$key_decrypt_dir" -xzf -; then
-        restore_fail "Could not decrypt auth key archive (wrong recipient identity or corrupt archive)."
+    key_extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/restore-keys.XXXXXX")"
+    if ! tar -C "$key_extract_dir" -xzf "$key_archive"; then
+        restore_fail "Could not extract auth key archive (corrupt archive)."
     fi
-    [[ -f "${key_decrypt_dir}/keys.json" && ! -L "${key_decrypt_dir}/keys.json" ]] ||
-        restore_fail "Decrypted key archive has no regular keys.json."
-    [[ ! -e "${key_decrypt_dir}/pending-operation.json" ]] ||
+    [[ -f "${key_extract_dir}/keys.json" && ! -L "${key_extract_dir}/keys.json" ]] ||
+        restore_fail "Extracted key archive has no regular keys.json."
+    [[ ! -e "${key_extract_dir}/pending-operation.json" ]] ||
         restore_fail "Key archive illegally contains pending-operation.json."
     while IFS= read -r key_file; do
         [[ -n "$key_file" ]] || continue
         key_base="$(basename "$key_file")"
         case "$key_base" in
-            keys.json|*.pem) [[ -f "$key_file" && ! -L "$key_file" ]] || restore_fail "Decrypted key archive contains an invalid entry: ${key_base}" ;;
+            keys.json|*.pem) [[ -f "$key_file" && ! -L "$key_file" ]] || restore_fail "Extracted key archive contains an invalid entry: ${key_base}" ;;
             *) restore_fail "Key archive illegally contains unexpected file ${key_base}." ;;
         esac
-    done < <(find "$key_decrypt_dir" -mindepth 1 -maxdepth 1 -print)
+    done < <(find "$key_extract_dir" -mindepth 1 -maxdepth 1 -print)
     mapfile -t EXPECTED_KEY_KIDS < <(state_json_get "$key_entry_path" kids)
     (( ${#EXPECTED_KEY_KIDS[@]} > 0 )) || restore_fail "Key archive catalog entry lists no KIDs."
-    mapfile -t DECRYPTED_KEY_KIDS < <(state_helper keys-kids "${key_decrypt_dir}/keys.json")
-    (( ${#DECRYPTED_KEY_KIDS[@]} > 0 )) || restore_fail "Decrypted keys.json has no KIDs."
-    active_kid="$(state_helper keys-active-kid "${key_decrypt_dir}/keys.json")"
-    [[ -n "$active_kid" ]] || restore_fail "Decrypted keys.json has no activeKid."
-    grep -Fxq -- "$active_kid" <<<"$(printf '%s\n' "${DECRYPTED_KEY_KIDS[@]}")" ||
-        restore_fail "Decrypted keys.json activeKid '${active_kid}' is not present in its keys."
+    mapfile -t EXTRACTED_KEY_KIDS < <(state_helper keys-kids "${key_extract_dir}/keys.json")
+    (( ${#EXTRACTED_KEY_KIDS[@]} > 0 )) || restore_fail "Extracted keys.json has no KIDs."
+    active_kid="$(state_helper keys-active-kid "${key_extract_dir}/keys.json")"
+    [[ -n "$active_kid" ]] || restore_fail "Extracted keys.json has no activeKid."
+    grep -Fxq -- "$active_kid" <<<"$(printf '%s\n' "${EXTRACTED_KEY_KIDS[@]}")" ||
+        restore_fail "Extracted keys.json activeKid '${active_kid}' is not present in its keys."
     for expected_kid in "${EXPECTED_KEY_KIDS[@]}"; do
-        grep -Fxq -- "$expected_kid" <<<"$(printf '%s\n' "${DECRYPTED_KEY_KIDS[@]}")" ||
-            restore_fail "Decrypted key archive is missing captured KID '${expected_kid}'."
-        [[ -f "${key_decrypt_dir}/${expected_kid}.pem" && ! -L "${key_decrypt_dir}/${expected_kid}.pem" ]] ||
-            restore_fail "Decrypted key archive is missing private key file for KID '${expected_kid}'."
+        grep -Fxq -- "$expected_kid" <<<"$(printf '%s\n' "${EXTRACTED_KEY_KIDS[@]}")" ||
+            restore_fail "Extracted key archive is missing captured KID '${expected_kid}'."
+        [[ -f "${key_extract_dir}/${expected_kid}.pem" && ! -L "${key_extract_dir}/${expected_kid}.pem" ]] ||
+            restore_fail "Extracted key archive is missing private key file for KID '${expected_kid}'."
     done
-    log "Key archive decrypted and KID era verified."
+    log "Key archive extracted and KID era verified."
 else
     key_entry_rel=""
 fi
@@ -446,7 +443,7 @@ if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
     HOST_AUTH_KEY_DIR="$HOST_AUTH_RESOLVED"
     rm -rf "$HOST_AUTH_KEY_DIR"
     mkdir -p "$HOST_AUTH_KEY_DIR"
-    cp -a "${key_decrypt_dir}/." "${HOST_AUTH_KEY_DIR}/"
+    cp -a "${key_extract_dir}/." "${HOST_AUTH_KEY_DIR}/"
     chmod 700 "$HOST_AUTH_KEY_DIR"
     find "$HOST_AUTH_KEY_DIR" -type f -exec chmod 600 {} +
     chown -R 1000:1000 "$HOST_AUTH_KEY_DIR" 2>/dev/null || warn "Could not chown auth key directory to 1000:1000."

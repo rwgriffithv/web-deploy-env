@@ -27,10 +27,10 @@ The current design is session-rooted and asymmetric:
    generates `AUTH_API_TOKEN` and the PostgreSQL role/DSN values in `.env` if
    missing, and creates the empty mode-`0700` `HOST_AUTH_KEY_DIR`. Signing keys
    are provisioned by the deployment lifecycle (`deploy.sh` runs
-   `auth-keys-provision.sh`) before auth starts. `AUTH_KEY_ARCHIVE_RECIPIENT`
-   ships as an active required empty assignment in `.env.example`; generate the
-   offline identity with `age-keygen` and set its public recipient in `.env`
-   before auth-key archive/backup operations:
+   `auth-keys-provision.sh`) before auth starts. No archive encryption
+   recipient or identity configuration is required; key archives are plaintext
+   sensitive backup data protected by backup-repository permissions and
+   encrypted off-site copies.
 
    ```bash
    ./web-deploy-env/scripts/bootstrap.sh
@@ -159,7 +159,6 @@ Only a few values are deployment environment:
 | `HOST_AUTH_KEY_DIR` | `.env` (host only) | Compose bind-mount source for the key directory (default `./data/auth-keys`); never passed to services. |
 | `DATABASE_URL` | `.env` -> Compose/K3s Secret | PostgreSQL DSN for role `auth_app` database `auth`. |
 | `DATABASE_MAX_OPEN_CONNS` / `DATABASE_MAX_IDLE_CONNS` / `DATABASE_LOCK_MAX_CONNS` | `.env.auth` (service template) / K3s chart values | Generic PostgreSQL pool/lock-reserve bounds (defaults 8/2/8); read from the service's own env file, not forwarded from `.env`. |
-| `AUTH_KEY_ARCHIVE_RECIPIENT` / `AGE_IDENTITY_FILE` | `.env` (active required empty) / script env | Offline `age` recipient for key archive capture; generate the offline identity with `age-keygen` and set its public recipient (bootstrap never generates it); offline identity path for restore only. Never service config. |
 | `AUTH_PORT` | `.env` | Internal listen port (default documented in [`deploy/compose/.env.example`](../deploy/compose/.env.example)). |
 | `LOG_LEVEL` | `.env.auth` (optional) | Generic service log level; see [Service Logging](service-logging.md). |
 
@@ -740,7 +739,7 @@ recovery action.
 
 Initial provision requires an empty/absent key directory and creates one
 active key, records the operation, finalizes/removes the marker, and captures
-an `age`-encrypted key archive/catalog entry. `deploy.sh`/`k3s-deploy.sh` run
+a plaintext sensitive key archive/catalog entry. `deploy.sh`/`k3s-deploy.sh` run
 provision before auth starts; if valid keys already exist and no operation is
 pending, provision is a logged no-op.
 
@@ -775,21 +774,24 @@ the public endpoint before declaring success; if the operator host lacks
 
 ### Key archive and restore pairing
 
-Every key operation and full backup captures an archive of `keys.json` plus
-all referenced private `.pem` files, encrypted with `age` to the operator-held
-offline `AUTH_KEY_ARCHIVE_RECIPIENT`; capture is serialized by the shared
-key-operation lock, re-validates metadata hash/marker absence before sealing,
-records KIDs, operation id/kind, capture time from DB time, recipient public
-key fingerprint, and backup window linkage in an immutable catalog entry. The
-archive is stored outside the auth DB. Restore requires the matching key
-archive and DB pair and the offline `AGE_IDENTITY_FILE`; a wrong recipient
-identity or missing KID fails before workloads start. Restoring to time `T`
-reverts rotations/revocations after `T`; re-run emergency rotation when policy
-requires it. Backups taken before an emergency rotation retain prior private
-keys until archive rotation/destruction; treat them per the compromise policy.
-Restoring a pre-emergency backup is not a rollback path; after emergency
-rotation fallback is restore of the same-shape pair or the destructive reset
-procedure.
+Every key operation and full backup captures a plaintext archive of `keys.json`
+plus all referenced private `.pem` files (`key_archive_<id>.tar.gz`, mode
+`0600`); capture is serialized by the shared key-operation lock, re-validates
+metadata hash/marker absence before sealing, records KIDs, operation id/kind,
+capture time from DB time, artifact path/checksum/size, and backup window
+linkage in an immutable catalog entry. The archive is stored outside the auth
+DB as sensitive backup data: restrictive host/NFS permissions and operator-
+managed encrypted off-site copies are the protection boundary, and backup
+repository access is accepted as equivalent to signing-key access. There is no
+`age` wrapper, recipient, or restore identity; old `.tar.gz.age` archives are
+unsupported by this release. Restore requires the matching current-shape key
+archive and DB pair; a corrupt archive, unexpected file, or missing KID fails
+before workloads start. Restoring to time `T` reverts rotations/revocations
+after `T`; re-run emergency rotation when policy requires it. Backups taken
+before an emergency rotation retain prior private keys until archive
+rotation/destruction; treat them per the compromise policy. Restoring a
+pre-emergency backup is not a rollback path; after emergency rotation fallback
+is restore of the same-shape pair or the destructive reset procedure.
 
 ### Key-host permissions and rebuild
 
@@ -797,12 +799,13 @@ On K3s the key host owns the durable hostPath directory; only the reviewed
 one-shot Job pinned to that host receives a read-write mount. Serving auth
 replicas receive a read-only Secret-backed emptyDir copy (an init container
 copies from the projected Secret; keys code never sees symlinked Secret
-files). If the key host is lost, rebuild from a retained encrypted key archive:
-decrypt with the offline identity on a new declared key host, restore the
-canonical file matrix/modes, rerun bootstrap/key-host checks, package/verify
-the read-only Secret once, and restart auth. If no key archive exists, key
-recovery is impossible; use the destructive reset procedure. Never regenerate
-keys over an existing suspect directory.
+files). If the key host is lost, rebuild from a retained key archive on a new
+declared key host: extract the plaintext archive, restore the canonical file
+matrix/modes, rerun bootstrap/key-host checks, package/verify the read-only
+Secret once, and restart auth. Treat the key archive as plaintext sensitive
+backup data. If no key archive exists, key recovery is impossible; use the
+destructive reset procedure. Never regenerate keys over an existing suspect
+directory.
 
 ## Destructive reset
 
@@ -812,7 +815,8 @@ rows keyed by the old `sub` values are lost. There is no in-app migration,
 no compatibility read, and no dual schema.
 
 1. Back up the deployment (`./backup.sh`), including the auth DB and
-   encrypted key archive, if anything must be preserved outside this app.
+   plaintext sensitive key archive, if anything must be preserved outside this
+   app.
 2. Stop the deployment (`./down.sh` or `k3s-down.sh`).
 3. Reset only the auth logical database with the guarded reset owner
    (`./deploy.sh --reset-schemas auth` or

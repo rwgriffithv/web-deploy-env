@@ -98,8 +98,6 @@ Options:
                       restore only; ISO-8601 UTC timestamp YYYY-MM-DDTHH:MM:SSZ
   --restore-accept-drift
                       restore only; forward --accept-drift
-  --restore-age-identity-secret NAME
-                      restore only; forward --age-identity-secret NAME
   --yes               restore only; required non-interactive overwrite confirmation
   --backup-dry-run    backup only; forward stage --dry-run (still requires --execute)
   -h, --help          Show this help and exit 0
@@ -160,8 +158,6 @@ RESTORE_TARGET_TIME=""
 RESTORE_TARGET_TIME_SET=false
 RESTORE_ACCEPT_DRIFT=false
 RESTORE_ACCEPT_DRIFT_SET=false
-RESTORE_AGE_SECRET=""
-RESTORE_AGE_SECRET_SET=false
 RESTORE_YES=false
 RESTORE_YES_SET=false
 BACKUP_DRY_RUN=false
@@ -267,14 +263,6 @@ while [[ $# -gt 0 ]]; do
             RESTORE_TARGET_TIME="$2"
             shift
             ;;
-        --restore-age-identity-secret)
-            require_option_value "$1" "${2:-}"
-            [[ "$RESTORE_AGE_SECRET_SET" == false ]] ||
-                fail "k3s-fleet: --restore-age-identity-secret may be specified only once."
-            RESTORE_AGE_SECRET_SET=true
-            RESTORE_AGE_SECRET="$2"
-            shift
-            ;;
         --restore-accept-drift)
             [[ "$RESTORE_ACCEPT_DRIFT_SET" == false ]] ||
                 fail "k3s-fleet: --restore-accept-drift may be specified only once."
@@ -353,8 +341,7 @@ fi
 
 if [[ "$STAGE" != "restore" ]]; then
     if [[ "$RESTORE_BACKUP_SET" == true || "$RESTORE_TARGET_TIME_SET" == true ||
-        "$RESTORE_ACCEPT_DRIFT_SET" == true || "$RESTORE_AGE_SECRET_SET" == true ||
-        "$RESTORE_YES_SET" == true ]]; then
+        "$RESTORE_ACCEPT_DRIFT_SET" == true || "$RESTORE_YES_SET" == true ]]; then
         fail "k3s-fleet: restore flags are valid only with --stage restore."
     fi
 fi
@@ -365,9 +352,6 @@ if [[ "$STAGE" == "restore" ]]; then
     k3s_fleet_validate_restore_target "$RESTORE_BACKUP" || exit 1
     if [[ "$RESTORE_TARGET_TIME_SET" == true ]]; then
         k3s_fleet_validate_restore_time "$RESTORE_TARGET_TIME" || exit 1
-    fi
-    if [[ "$RESTORE_AGE_SECRET_SET" == true ]]; then
-        k3s_fleet_validate_restore_age_secret "$RESTORE_AGE_SECRET" || exit 1
     fi
     if [[ "$MODE" == "execute" && "$RESTORE_YES" != true ]]; then
         fail "k3s-fleet: --stage restore --execute requires --yes before any SSH/preflight or restore mutation."
@@ -704,7 +688,6 @@ build_plan() {
             local restore_args=(--values "$VALUES_FORWARD" "$RESTORE_BACKUP")
             [[ "$RESTORE_TARGET_TIME_SET" != true ]] || restore_args+=(--target-time "$RESTORE_TARGET_TIME")
             [[ "$RESTORE_ACCEPT_DRIFT" != true ]] || restore_args+=(--accept-drift)
-            [[ "$RESTORE_AGE_SECRET_SET" != true ]] || restore_args+=(--age-identity-secret "$RESTORE_AGE_SECRET")
             [[ "$RESTORE_YES" != true ]] || restore_args+=(--yes)
             add_step "restore" "$ADMIN_TARGET" "restore" "stage" "none" "none" "${restore_args[@]}"
             idx=$(( ${#STEP_ACTION[@]} - 1 ))
@@ -876,11 +859,10 @@ step_guards_summary() {
             printf 'convergent; uninstalls releases; data retained'
             ;;
         restore)
-            local target_time="stage-default" age_secret="stage-default"
+            local target_time="stage-default"
             [[ "$RESTORE_TARGET_TIME_SET" != true ]] || target_time="$RESTORE_TARGET_TIME"
-            [[ "$RESTORE_AGE_SECRET_SET" != true ]] || age_secret="$RESTORE_AGE_SECRET"
-            printf 'destructive-guarded; restore-target=%s; target-time=%s; accept-drift=%s; age-identity-secret=%s; yes=%s (required for --execute); no drill; namespace=stage .env-owned (not read by wrapper); marker=stage state; changed-flag resume rejected by stage; manifest/artifact/key guards stage-owned' \
-                "$RESTORE_BACKUP" "$target_time" "$RESTORE_ACCEPT_DRIFT" "$age_secret" "$(yes_presence)"
+            printf 'destructive-guarded; restore-target=%s; target-time=%s; accept-drift=%s; yes=%s (required for --execute); no drill; namespace=stage .env-owned (not read by wrapper); marker=stage state; changed-flag resume rejected by stage; manifest/artifact/key guards stage-owned' \
+                "$RESTORE_BACKUP" "$target_time" "$RESTORE_ACCEPT_DRIFT" "$(yes_presence)"
             ;;
     esac
 }
