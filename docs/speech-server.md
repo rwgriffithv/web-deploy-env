@@ -560,7 +560,9 @@ Runtime configuration is environment-only and split by ownership:
   health requests have no access log; recognition and synthesis emit only
   metadata-only session and outcome events.
 - Compose supplies the shared `PUBLIC_ORIGIN`, backend auth URL, and
-  `DATABASE_URL`/pool bounds for the `speech` logical database.
+  `DATABASE_URL` for the `speech` logical database. Generic PostgreSQL
+  pool/timing bounds and env seeds live in `.env.speech` and are read from that
+  file (Compose does not forward them from `.env`).
 
 The PostgreSQL logical database `speech` (role `speech_app`) stores settings,
 phrase profiles, current-shape schema/seed-gate state, and durable protection

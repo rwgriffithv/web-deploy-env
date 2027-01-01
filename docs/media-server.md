@@ -213,7 +213,7 @@ Only `ready` derivative rows own files; `pending`, `running`, and `failed` rows 
 
 The authoritative variable names, defaults, and comments are [`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example) for service-only values and [`deploy/compose/.env.example`](../deploy/compose/.env.example) for shared values (the service token, port, and edge upload cap). Container-internal paths are fixed in [`deploy/compose/docker-compose.yml`](../deploy/compose/docker-compose.yml). This document describes behavior, not a second copy of that list.
 
-The service reads only `.env.media` plus the shared values Compose forwards explicitly (`DATABASE_URL`, pool bounds, auth URL, token, `PUBLIC_ORIGIN`). Runtime limits are stored in PostgreSQL and can be changed by an admin at any time (Admin → Media in the web app, or `PATCH /media/api/v1/settings`); replicas receive `LISTEN/NOTIFY` invalidation and reload from a fresh repeatable-read snapshot, with reconnect/full-reload and 60 s jittered fallback resync. Environment values seed the defaults on first boot; after that the database is authoritative, except deployment-enforced caps such as `MEDIA_MAX_UPLOAD_MB`, which continue to bound stored values. Changing concurrency settings applies to subsequent claims; lowering a value does not interrupt in-flight jobs. Queue caps apply to subsequent admissions.
+The service reads `.env.media` (including generic PostgreSQL pool/timing bounds and `MEDIA_UPLOAD_*` protocol bounds; Compose does not forward these from `.env`) plus the shared values Compose forwards explicitly (`DATABASE_URL`, auth URL, token, `PUBLIC_ORIGIN`). Runtime limits are stored in PostgreSQL and can be changed by an admin at any time (Admin → Media in the web app, or `PATCH /media/api/v1/settings`); replicas receive `LISTEN/NOTIFY` invalidation and reload from a fresh repeatable-read snapshot, with reconnect/full-reload and 60 s jittered fallback resync. Environment values seed the defaults on first boot; after that the database is authoritative, except deployment-enforced caps such as `MEDIA_MAX_UPLOAD_MB`, which continue to bound stored values. Changing concurrency settings applies to subsequent claims; lowering a value does not interrupt in-flight jobs. Queue caps apply to subsequent admissions.
 
 Runtime image/video/audio configuration:
 
@@ -231,9 +231,9 @@ definitions cover transform/transcode concurrency and queue admission, video
 and audio ingest caps, active upload-session caps, stream/finish concurrency,
 and byte-pacing buckets for the capability and internal service profiles.
 Upload protocol deadlines, session TTL, lease TTL, and terminal retention are
-environment-owned `MEDIA_UPLOAD_*` bounds documented in
-[`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example) and
-[`deploy/compose/.env.example`](../deploy/compose/.env.example).
+environment-owned `MEDIA_UPLOAD_*` bounds documented in and read from
+[`deploy/compose/.env.media.example`](../deploy/compose/.env.media.example)
+(Compose does not forward them from `.env`; K3s charts keep their values/chart defaults).
 
 The settings API reports each setting's effective default/range and unit. Upload limits use two fixed, code-owned profiles: capability subjects (keyed by the verified `grant.Subject`) and the fixed internal principal `service:management`. There is no configurable principal-pattern matching or per-principal override; service-profile values never alter capability limits, and buckets are independent.
 

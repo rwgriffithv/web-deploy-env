@@ -39,7 +39,7 @@ Docker images are single-parent, so the development base cannot inherit both run
 We use Docker `ARG` defaults for build-time configuration and runtime environment variables for configuration:
 
 * **Build-time** — the Dockerfile templates declare registry-relative `ARG` defaults, so a build works without any `.env` values. `IMAGE_REGISTRY` is the single prefix for every base and final image; the per-image names and their defaults live in the Dockerfile templates and `deploy/compose/.env.example`.
-* **Runtime** — each long-running service loads only its own `.env.<service>` file. The one-shot seed job loads `.env.app` plus `.env.seed`; the app service never loads `.env.seed`. The shared `.env` is Compose interpolation input and is never injected wholesale; Compose forwards the few shared values a service needs (such as a service token) explicitly under `environment:`. A service therefore never receives another service's secrets or the tunnel token.
+* **Runtime** — each long-running service loads only its own `.env.<service>` file. The one-shot seed job loads `.env.app` plus `.env.seed`; the app service never loads `.env.seed`. The shared `.env` is Compose interpolation input and is never injected wholesale; Compose forwards the few shared values a service needs (such as a service token) explicitly under `environment:`. Service-only runtime values, including generic PostgreSQL pool/timing bounds and media `MEDIA_UPLOAD_*` bounds, stay in the owning service env template and are read from that file, not forwarded from `.env`. A service therefore never receives another service's secrets or the tunnel token.
 * **Container internals** — container-internal paths and service ports are fixed in `docker-compose.yml`; host paths and optional overrides are interpolated from `.env`.
 * **Caddy** — reads the small set of runtime values it needs through its native `{$VAR:default}` syntax.
 
@@ -130,7 +130,7 @@ The `web-deploy-env` submodule acts as a toolkit for your project:
 * **`scripts/backup.sh`**: Symlinked to the project root. Online/no-outage same-shape backup of present PostgreSQL logical databases (`pg_dump`), durable media `data/`, and the age-encrypted auth key archive under a media destructive-cleanup hold, with manifest/catalog, retention, and checksum verification (see [Backup & Restore](backup-restore.md)).
 * **`scripts/restore.sh`**: Symlinked to the project root. Strict offline data-only replacement: verifies manifest/checksums/release pairing and restores PostgreSQL/media/keys to clean targets while the deployment is stopped; it never starts/stops/scales workloads, never invokes deploy/seed, and leaves the deployment down with report-only reconciliation (see [Backup & Restore](backup-restore.md)).
 * **Auth key operation scripts**: `scripts/auth-keys-{provision,rotate,emergency-rotate,prune}.sh` run the auth image's deployment-agnostic `keys` CLI in a one-shot Compose maintenance-window operation with shared script-level locking, run-state rerun handling, and key-archive capture. K3s wrappers use the same CLI through a pinned one-shot Job.
-* **Opt-in fleet scripts**: `scripts/k3s-{setup-host,bootstrap,deploy,down,backup,restore}.sh` mirror the standard verbs for `N >= 3` K3s hosts; see [K3s Fleet](k3s-fleet.md). `scripts/check-deploy-parity.sh` is the single Compose/Helm/Caddy/init-SQL/config parity check.
+* **Opt-in fleet scripts**: `scripts/k3s-{setup-host,bootstrap,deploy,down,backup,restore}.sh` plus `k3s-auth-keys-*.sh` mirror the standard verbs for `N >= 3` K3s hosts; the optional full-lifecycle commander `scripts/k3s-fleet.sh` delegates to them over strict SSH or explicit local transport (dry-run/local-validation by default, `--execute` required). See [K3s Fleet](k3s-fleet.md), the single published commander and bounded idempotency contract owner. `scripts/check-deploy-parity.sh` is the single Compose/Helm/Caddy/init-SQL/config parity check.
 
 ## 6. Deployment layout and ownership
 
@@ -187,8 +187,13 @@ advisory lock.
 PostgreSQL connection/pool keys are generic service config:
 `DATABASE_URL`, `DATABASE_MAX_OPEN_CONNS` (default 8),
 `DATABASE_MAX_IDLE_CONNS` (default 2), `DATABASE_LOCK_MAX_CONNS` (default 8).
-Services have no deployment-mode branches; Compose and K3s differ only in
-deployment-owned values, mounts, Secrets, and charts.
+For Compose they live in each consuming service's `.env.<service>` template and
+are read from that file (not forwarded from `.env`); for K3s the charts inject
+their values/chart defaults. Media, message, and speech also read the optional
+connection timing keys (`DATABASE_CONN_MAX_LIFETIME`,
+`DATABASE_CONN_MAX_IDLE_TIME`, `DATABASE_HEALTH_CHECK_PERIOD`) from their service
+env files. Services have no deployment-mode branches; Compose and K3s differ
+only in deployment-owned values, mounts, Secrets, and charts.
 
 Breaking schema changes use the guarded operator reset owner:
 `scripts/deploy.sh --reset-schemas <auth,media,message,speech,app>` or

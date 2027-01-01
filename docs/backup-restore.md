@@ -45,7 +45,7 @@ period/retention/max-bytes keys come from the values file `backup` block
 | `BACKUP_MAX_BYTES` | `107374182400` (100 GiB) | Positive integer dedicated backup-space quota. Pre-capture and post-capture free-space checks are enforced by `scripts/lib/backup-state.sh` (formula below). The newest complete restorable set is never pruned; if the quota would require deleting it, backup fails loudly. |
 | `BACKUP_DIR` | `./backups` | Compose host backup root. K3s uses the backup NFS export paths from values. |
 | `BACKUP_DRY_RUN` | `false` | Compose dry run; writes nothing. |
-| `AUTH_KEY_ARCHIVE_RECIPIENT` | unset | Offline `age` public recipient used to encrypt the auth signing-key archive. Required for auth key operations/backup. |
+| `AUTH_KEY_ARCHIVE_RECIPIENT` | active required empty in `.env.example` (unset until operator sets it) | Offline `age` public recipient used to encrypt the auth signing-key archive. Generate the offline identity with `age-keygen` and set its public recipient; bootstrap never generates it. Required for auth key operations/backup. |
 | `AGE_IDENTITY_FILE` | unset | Path to the operator-held offline `age` identity used by restore to decrypt the key archive. |
 
 `BACKUP_RETENTION_COUNT` does not exist; days plus maximum bytes are the only

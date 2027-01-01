@@ -27,8 +27,10 @@ The current design is session-rooted and asymmetric:
    generates `AUTH_API_TOKEN` and the PostgreSQL role/DSN values in `.env` if
    missing, and creates the empty mode-`0700` `HOST_AUTH_KEY_DIR`. Signing keys
    are provisioned by the deployment lifecycle (`deploy.sh` runs
-   `auth-keys-provision.sh`) before auth starts; set the offline
-   `AUTH_KEY_ARCHIVE_RECIPIENT` in `.env`:
+   `auth-keys-provision.sh`) before auth starts. `AUTH_KEY_ARCHIVE_RECIPIENT`
+   ships as an active required empty assignment in `.env.example`; generate the
+   offline identity with `age-keygen` and set its public recipient in `.env`
+   before auth-key archive/backup operations:
 
    ```bash
    ./web-deploy-env/scripts/bootstrap.sh
@@ -156,8 +158,8 @@ Only a few values are deployment environment:
 | `AUTH_KEY_DIR` | `.env.auth` / container env | Required key directory; no derived default. Compose fixes `/app/data/auth/keys`; K3s uses the provisioned Secret/emptyDir copy. |
 | `HOST_AUTH_KEY_DIR` | `.env` (host only) | Compose bind-mount source for the key directory (default `./data/auth-keys`); never passed to services. |
 | `DATABASE_URL` | `.env` -> Compose/K3s Secret | PostgreSQL DSN for role `auth_app` database `auth`. |
-| `DATABASE_MAX_OPEN_CONNS` / `DATABASE_MAX_IDLE_CONNS` / `DATABASE_LOCK_MAX_CONNS` | `.env`/chart values | Generic PostgreSQL pool/lock-reserve bounds (defaults 8/2/8). |
-| `AUTH_KEY_ARCHIVE_RECIPIENT` / `AGE_IDENTITY_FILE` | `.env` / script env | Offline `age` recipient for key archive capture; offline identity path for restore only. Never service config. |
+| `DATABASE_MAX_OPEN_CONNS` / `DATABASE_MAX_IDLE_CONNS` / `DATABASE_LOCK_MAX_CONNS` | `.env.auth` (service template) / K3s chart values | Generic PostgreSQL pool/lock-reserve bounds (defaults 8/2/8); read from the service's own env file, not forwarded from `.env`. |
+| `AUTH_KEY_ARCHIVE_RECIPIENT` / `AGE_IDENTITY_FILE` | `.env` (active required empty) / script env | Offline `age` recipient for key archive capture; generate the offline identity with `age-keygen` and set its public recipient (bootstrap never generates it); offline identity path for restore only. Never service config. |
 | `AUTH_PORT` | `.env` | Internal listen port (default documented in [`deploy/compose/.env.example`](../deploy/compose/.env.example)). |
 | `LOG_LEVEL` | `.env.auth` (optional) | Generic service log level; see [Service Logging](service-logging.md). |
 
@@ -985,7 +987,8 @@ The healthcheck subcommand is used by Compose:
 ```
 
 The service reads `AUTH_HOST`/`AUTH_PORT`, `DATABASE_URL`, generic
-`DATABASE_MAX_OPEN_CONNS`/`DATABASE_MAX_IDLE_CONNS`/`DATABASE_LOCK_MAX_CONNS`,
+`DATABASE_MAX_OPEN_CONNS`/`DATABASE_MAX_IDLE_CONNS`/`DATABASE_LOCK_MAX_CONNS`
+(document these in `.env.auth`; Compose does not forward them from `.env`),
 `AUTH_KEY_DIR`, `AUTH_ISSUER` (required, canonical public origin), `AUTH_API_TOKEN`, and `LOG_LEVEL`. All other
 policy is DB-backed. Local tests use `TEST_DATABASE_URL`; lifecycle tests skip
 when it is unset. Provision local keys with `./server keys provision ...`

@@ -319,7 +319,7 @@ Configuration is split across seven files, all created by `bootstrap.sh` (mode 6
 
 | File | Loaded by | Ownership |
 |---|---|---|
-| `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values, host paths, shared service tokens, and the app-only `MESSAGE_CONTENT_KEY` (exact 64 lowercase hex for managed content; Compose forwards it only to the app) |
+| `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values (`DOMAIN`, `TUNNEL_TOKEN`, `AUTH_KEY_ARCHIVE_RECIPIENT`), generated database passwords/DSNs and shared service tokens, host paths, and the app-only `MESSAGE_CONTENT_KEY` (exact 64 lowercase hex for managed content; Compose forwards it only to the app) |
 | `.env.app` | `app` only | App runtime and application configuration |
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
 | `.env.media` | `media` only | Media runtime and tuning |
@@ -333,18 +333,24 @@ The shared configuration model and format-selection rules are in [`agent-dev-env
 
 `MEDIA_MAX_UPLOAD_MB` is intentionally present in two files with two scopes: `.env` is the Caddy edge cap, and `.env.media` is the media service cap. They are independent; the lower effective limit applies.
 
-**Convention:** required values are uncommented and empty; optional values are commented out with their default noted; generated secrets are created by `bootstrap.sh` when missing. The same convention applies to the parent project's `.env.example`.
+**Convention:** required values are uncommented and empty; optional values are commented out with their default noted; bootstrap-generated secrets, database passwords, and DSNs are commented with explicit generation markers (for example `# KEY=<openssl rand -hex 32>`) and created by `bootstrap.sh` when missing; optional operator-supplied secrets carry a commented generation command and are not auto-generated. The same convention applies to the parent project's `.env.example`/`.env.seed.example`.
 
 Required deployment values (empty until set in `.env`):
 
 ```text
 DOMAIN=
 TUNNEL_TOKEN=
+AUTH_KEY_ARCHIVE_RECIPIENT=
 ```
+
+`AUTH_KEY_ARCHIVE_RECIPIENT` is the offline age public recipient for auth
+signing-key archives; bootstrap never generates it because the private identity
+must stay offline (`age-keygen -o ~/web-starter-age-identity.txt`,
+`chmod 600`, then `age-keygen -y` to print the recipient).
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
-`bootstrap.sh` generates any missing shared token and writes it to the file that owns it (the media, auth, speech, and message management tokens). There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the key CLI provisions an Ed25519 key set under `HOST_AUTH_KEY_DIR` before auth starts, and serving replicas load it read-only (`AUTH_KEY_DIR`). The deployment seed registers the media, speech, and message contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
+`bootstrap.sh` generates any missing shared token, database password, or database DSN and writes it to the file that owns it (the media, auth, speech, and message management tokens; PostgreSQL role passwords and DSNs in `.env`; `MESSAGE_CONTENT_KEY` in `.env`; `MESSAGE_CURSOR_KEY` in `.env.message`). Service-only runtime values (generic PostgreSQL pool/timing bounds and media upload protocol bounds) live in the owning `.env.<service>` template and are read from that file; Compose does not forward them from `.env`. There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the key CLI provisions an Ed25519 key set under `HOST_AUTH_KEY_DIR` before auth starts, and serving replicas load it read-only (`AUTH_KEY_DIR`). The deployment seed registers the media, speech, and message contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
 
 Application variables can be added to the owning service file and reach the container through `env_file` without touching `docker-compose.yml`.
 
@@ -449,9 +455,17 @@ with declared host roles, PostgreSQL PGO/pgBackRest, host NFSv4.1 exports, a
 pinned local registry, and the host systemd backup timer. `k3s-setup-host.sh` and
 `k3s-bootstrap.sh` are deploy-only equivalents that do not require
 `agent-dev-env`; a parent orchestrator can run them with
-`./setup.sh --k3s --values FILE --stage setup-host|bootstrap|all`. See
-[docs/k3s-fleet.md](docs/k3s-fleet.md). `scripts/check-deploy-parity.sh` is the
-single Compose/Helm/Caddy/init-SQL/config parity check owner.
+`./setup.sh --k3s --values FILE --stage setup-host|bootstrap|all`.
+The optional full-lifecycle commander `web-deploy-env/scripts/k3s-fleet.sh`
+(or `./setup.sh --k3s --fleet ...`) runs `all`, `setup-host`, `bootstrap`,
+`auth-keys-*`, `deploy`, `schema-reset`, `backup`, `down`, and `restore` from
+one commander host over strict SSH or explicit `ADDRESS=local`, defaulting to a
+local-validation-only dry-run. Its gitignored project-root profile is
+`.env.k3s-fleet`, with the authoritative tracked template
+[`deploy/k3s/.env.k3s-fleet.example`](deploy/k3s/.env.k3s-fleet.example).
+See [docs/k3s-fleet.md](docs/k3s-fleet.md) for commander usage, safety guards,
+and the single published bounded idempotency contract. `scripts/check-deploy-parity.sh`
+is the single Compose/Helm/Caddy/init-SQL/config parity check owner.
 
 ## Deployment Checklist
 

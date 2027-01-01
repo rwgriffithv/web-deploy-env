@@ -66,8 +66,9 @@ Run the service only through the deployment described in the repository
 
 Message state lives in the dedicated PostgreSQL logical database `message`
 owned by role `message_app`; the service connects with generic
-`DATABASE_URL`/pool/lock env keys and has no persistent filesystem directory or
-`MESSAGE_DATA_DIR`/`MESSAGE_DB_PATH` path.
+`DATABASE_URL`/pool/lock env keys read from `.env.message` (generic pool/timing
+bounds live in that service template, not forwarded from `.env`) and has no
+persistent filesystem directory or `MESSAGE_DATA_DIR`/`MESSAGE_DB_PATH` path.
 
 The message service initializes its current schema itself at startup (current
 schema DDL with `IF NOT EXISTS`). There is no migration or legacy-shape

@@ -1,6 +1,6 @@
 # Deploy Script Walkthrough
 
-The `deploy.sh` script orchestrates the multi-stage Docker build, one-shot account initialization, and service startup. It is symlinked to the project root by `bootstrap.sh`, which also creates `.env` from `deploy/compose/.env.example` when absent. `DOMAIN` and `TUNNEL_TOKEN` start empty; `deploy.sh` needs a non-empty `DOMAIN` to derive the deployment identity, while `TUNNEL_TOKEN` and other application/service values are validated by their consuming process.
+The `deploy.sh` script orchestrates the multi-stage Docker build, one-shot account initialization, and service startup. It is symlinked to the project root by `bootstrap.sh`, which also creates `.env` from `deploy/compose/.env.example` when absent. Required values (`DOMAIN`, `TUNNEL_TOKEN`, `AUTH_KEY_ARCHIVE_RECIPIENT`) ship active and empty; `deploy.sh` needs a non-empty `DOMAIN` to derive the deployment identity, while `TUNNEL_TOKEN`, `AUTH_KEY_ARCHIVE_RECIPIENT`, and other application/service values are validated by their consuming process or the auth-key/backup lifecycle.
 
 Every Compose call uses one pinned array: `-p "$DEPLOYMENT_NAME"`, absolute `-f`, `--project-directory`, and `--env-file`. `-p` is the single project identity; `COMPOSE_PROJECT_NAME` is not exported.
 

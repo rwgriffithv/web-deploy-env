@@ -28,7 +28,7 @@ The script shapes are:
 | Stage script | One lifecycle stage; convergent | `setup-host.sh`, `bootstrap.sh`, `deploy.sh`, `down.sh`, `k3s-setup-host.sh`, `k3s-bootstrap.sh`, `k3s-deploy.sh`, `k3s-down.sh` |
 | Operational tool | Repeatable but not convergent; own safety guards | `backup.sh`, `restore.sh`, `k3s-backup.sh`, `k3s-restore.sh`, `auth-keys-*.sh`, `k3s-auth-keys-*.sh`, `check-deploy-parity.sh` |
 | Stack facade | Optional multi-command stack | `agent-dev-env/scripts/remote-dev.sh` |
-| Orchestrator | Ordered delegation only | parent `setup.sh` |
+| Orchestrator | Ordered delegation only | parent `setup.sh`, `k3s-fleet.sh` (thin fleet commander; delegates to host-local stages with transport/preflight) |
 
 Backup and restore derive their data paths from the data-owning services
 present in the current Compose model; prefixed cron loggers are unchanged.
@@ -52,7 +52,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `docker.sh` | Docker, Compose, and image helpers (`image_exists`, `build_image_if_needed`); `compose_literal_images`; `dockerfile_arg_default` |
 | `base-images.sh` | Shared toolkit base-image build order (`build_toolkit_base_images`): `web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, `web-deploy-dev-base`; honors caller `FORCE_OVERWRITE` |
 | `host-guard.sh` | Host-only guard |
-| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example`, `append_missing_env_keys`, and the shared `init_deployment_env_files` deployment env-file initializer used by Compose and K3s bootstrap |
+| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `ensure_deployment_env_db_dsn`, `init_env_file_from_example`, `append_missing_env_keys`, and the shared `init_deployment_env_files` deployment env-file initializer used by Compose and K3s bootstrap |
 | `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`) |
 | `deployment-name.sh` | Deterministic Compose/deployment identity |
 | `health.sh` | Compose health wait (`ps --all`) |
@@ -64,9 +64,11 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `lifecycle-lock.sh` | Shared per-deployment lock (`lifecycle-<key>.lock`, mode 600) serializing deploy, schema reset, backup, and restore; reentrant only for the same process tree (reset pre-backup) |
 | `state.sh` / `state_helper.py` | Unified mode-600 atomic JSON reset records, restore reports/target markers, and catalog/manifest queries via narrow stdlib-only Python helper (`python3` host prerequisite shared with `catalog.sh`) |
 | `schema-reset.sh` | Shared guarded schema-reset contract: catalog target validation, unified confirmation, shared lock/state record, pre-reset backup abort, form hook orchestration (`reset_assert_stopped`, `reset_prepare_primary`, `reset_primary_ready`, `reset_run_pre_backup`, `reset_drop_db`, `reset_run_initdb`, `reset_record_path`) |
-| `key-ops.sh` / `auth-key-script.sh` / `k3s-auth-key-script.sh` | Shared key-operation lock/run-state/archive capture and deployment-specific one-shot vehicles |
-| `k3s-config.sh` / `k3s-runtime.sh` / `k3s-ops.sh` / `k3s-registry.sh` | K3s values/role/replica/backup parsing, required-image and connection-budget derivation, runtime/state setup, pinned helper-Job execution, and registry read-only/archive helpers |
-| `host-timer.sh` | Host systemd backup oneshot/timer rendering, enable/disable, and exactly-one-active-timer verification |
+| `key-ops.sh` / `auth-key-script.sh` / `k3s-auth-key-script.sh` | Shared key-operation lock/run-state/archive capture, provision validation/no-op and Secret-heal helpers, and deployment-specific one-shot vehicles |
+| `k3s-config.sh` / `k3s-runtime.sh` / `k3s-ops.sh` / `k3s-registry.sh` | K3s values/role/replica/backup parsing (with `k3s_hosts` as single owner of ordered declared hosts, bare-key grammar, and duplicate rejection), required-image and connection-budget derivation, runtime/state setup, pinned helper-Job execution, registry read-only/archive helpers, and compare/apply-if-changed Secret/ConfigMap plus role-metadata convergence |
+| `k3s-readiness.sh` / `k3s-idempotency.sh` | Single owner for declared-node registered/Ready=True immediate checks and bounded waits; generic file content/mode/owner compare and atomic replacement helpers |
+| `host-timer.sh` | Host systemd backup oneshot/timer rendering, compare-before-write, enable/disable/remove convergence, changed-only reload/restart, and exactly-one-active-timer verification |
+| `k3s-fleet.sh` | Fleet commander schema/profile/validation/target/preflight-matrix/SSH/local transport helpers; published usage and idempotency contract are in [`k3s-fleet.md`](k3s-fleet.md) |
 
 `agent-dev-env/scripts/lib/paths.sh` is the single cross-submodule resolver. It
 checks the requested libraries, so version skew names the missing file instead
@@ -86,9 +88,19 @@ with an exported `REMOTE_DEV_PROJECT_NAME`.
 `bootstrap.sh`, `k3s-bootstrap.sh` (through the shared
 `init_deployment_env_files` helper), and `remote-dev.sh init` create a real env
 file from its example only when absent. The example is copied verbatim (atomically, mode `600`);
-required active assignments ship empty in the template. Generated secrets
-fill an empty/commented assignment in place and never overwrite a non-empty
-value. Existing files are
+required active assignments ship empty in the template and are set by the
+operator; optional values and bootstrap-generated secrets/DSNs ship commented
+with explicit generation comments (for example
+`# KEY=<openssl rand -hex 32>` or a generated DSN comment). Generated secrets
+and database passwords/DSNs fill their commented or empty assignment in place
+and never overwrite a non-empty value. Optional operator-supplied secrets
+(such as `AUTH_VERIFIER_CLIENT_SECRET`, when a feature opts in) stay commented
+with an explicit generation command and are not auto-generated. Service-only
+runtime values (including generic `DATABASE_MAX_*`/
+`DATABASE_CONN_MAX_LIFETIME`/`DATABASE_HEALTH_CHECK_PERIOD` bounds and media
+`MEDIA_UPLOAD_*` protocol bounds) belong in the owning `.env.<service>`
+template; Compose does not forward them from `.env` (K3s charts keep their
+values/chart defaults). Existing files are
 never overwritten, modified, merged, migrated, or repaired; `--force` never
 touches them.
 `.env.app` and `.env.seed` are
@@ -181,18 +193,28 @@ that every selected toolkit has executable `scripts/setup-host.sh` and
 stage instead of skipping it. `--deploy-only` skips `agent-dev-env`
 initialization and setup; `--k3s [--values FILE] [--stage
 setup-host|bootstrap|all]` runs the deploy-only K3s stages and never requires or
-touches `agent-dev-env`. Each submodule's CI asserts the same paths; `web-deploy-env` CI
-also runs the shared library tests.
+touches `agent-dev-env`. `./setup.sh --k3s --fleet ...` raw-argv pre-scans and
+execs the WDE commander with remaining arguments unchanged after rejecting
+`--check`/`--deploy-only` and requiring an already-present executable WDE
+checkout (no submodule init/network, no parent env append). Each submodule's CI
+asserts the same paths; `web-deploy-env` CI also runs the shared library tests.
+
+K3s convergence/idempotency boundaries are published in
+[`k3s-fleet.md`](k3s-fleet.md); the commander usage/profile/transport/guard
+contract is also owned there. This document indexes the scripts and libraries
+without restating that contract.
 
 ## Blueprint
 
 - `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down}.sh`
+- `web-deploy-env/scripts/k3s-fleet.sh` and `web-deploy-env/scripts/k3s-*.sh`
 - `web-deploy-env/scripts/lib/*.sh` (see the library table above)
-- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test,template_test,parity_test,image_lineage_test,k3s_config_test,k3s_runtime_test,chart_subset_test}.sh`
+- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test,template_test,parity_test,image_lineage_test,k3s_config_test,k3s_runtime_test,k3s_idempotency_test,k3s_fleet_setup_test,chart_subset_test}.sh`
 - `web-deploy-env/scripts/check-deploy-parity.sh`
+- `web-deploy-env/deploy/k3s/.env.k3s-fleet.example`
 - `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
 - `agent-dev-env/scripts/lib/paths.sh`
-- `setup.sh` (`--check`, stage contract)
+- `setup.sh` (`--check`, stage contract, `--k3s --fleet` delegation)
 - `web-deploy-env/deploy/compose/.env*.example`,
   `agent-dev-env/remote-dev/.env.remote-dev.example`
 
@@ -230,3 +252,12 @@ also runs the shared library tests.
 - [x] K3s lifecycle mirrors the same standard verbs (`k3s-*`), keeps services
   deployment-agnostic, and uses pinned one-shot helper Jobs (no SA token) and
   the single `scripts/check-deploy-parity.sh` parity owner.
+- [x] `k3s-fleet.sh` is thin ordered delegation with strict SSH/local transport,
+  dry-run local validation by default, explicit `--execute`, and no duplicated
+  stage logic; its published commander and bounded idempotency contracts live in
+  [`k3s-fleet.md`](k3s-fleet.md) with drift/regression tests in
+  `k3s_fleet_setup_test.sh`/`k3s_idempotency_test.sh`.
+- [x] Env examples keep required active assignments empty, optional/generated
+  values commented with generation markers, and service-only runtime values in
+  the owning `.env.<service>` template; bootstrap generates commented secrets
+  and DB passwords/DSNs in place without overwriting existing values.
