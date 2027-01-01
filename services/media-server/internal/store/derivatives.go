@@ -256,6 +256,10 @@ func enqueueFileDeletionIfAbsentTx(ctx context.Context, tx *sql.Tx, path, blobID
 func (s *Store) AdmitIngest(ctx context.Context, request IngestRequest) (*MediaRow, error) {
 	var row *MediaRow
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`SELECT pg_advisory_xact_lock($1)`, ContentLockKey(request.Blob.ID)); err != nil {
+			return err
+		}
 		var finishSession *UploadSession
 		if request.Finish != nil {
 			session, err := verifyFinishLeaseTx(ctx, tx, request.Finish.UploadID, request.Finish.ClaimToken)
@@ -370,24 +374,12 @@ func (s *Store) AdmitIngest(ctx context.Context, request IngestRequest) (*MediaR
 				return err
 			}
 		} else if request.RepairOriginal {
-			result, err := tx.ExecContext(ctx,
+			if _, err := tx.ExecContext(ctx,
 				`UPDATE blobs SET original_path = $2
 				 WHERE id = $1 AND original_path = $3`,
 				request.Blob.ID, request.Blob.OriginalPath, request.ExpectedOriginalPath,
-			)
-			if err != nil {
+			); err != nil {
 				return err
-			}
-			if changed, _ := result.RowsAffected(); changed == 0 {
-				// A concurrent repair won. Drop our intent and leave our own
-				// token file unreferenced; ingest still may attach an asset to
-				// the winner's blob.
-				_, _ = tx.ExecContext(ctx,
-					`DELETE FROM pending_publications
-					 WHERE path = $1 AND owner_lease_token = $2 AND operation = $3`,
-					request.Blob.OriginalPath, request.PublicationToken,
-					request.PublicationOperation,
-				)
 			}
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -522,6 +514,39 @@ func (s *Store) AdmitIngest(ctx context.Context, request IngestRequest) (*MediaR
 			}
 			if changed != 1 {
 				return ErrUploadLeaseLost
+			}
+		}
+
+		// A concurrent ingest or repair may have won the blob metadata race.
+		// Any token file published by this request that the committed blob or
+		// derivative rows do not reference must be durably queued for deletion.
+		finalBlob, err := getBlobTx(ctx, tx, request.Blob.ID)
+		if err != nil {
+			return err
+		}
+		finalDerivatives, err := listDerivativesTx(ctx, tx, request.Blob.ID)
+		if err != nil {
+			return err
+		}
+		referenced := map[string]bool{}
+		if finalBlob != nil && finalBlob.OriginalPath != "" {
+			referenced[finalBlob.OriginalPath] = true
+		}
+		for _, item := range finalDerivatives {
+			if item.PublishedPath != nil && *item.PublishedPath != "" {
+				referenced[*item.PublishedPath] = true
+			}
+		}
+		for _, path := range request.PendingPaths {
+			if path == "" || referenced[path] {
+				continue
+			}
+			kind := "derivative"
+			if path == request.Blob.OriginalPath {
+				kind = "original"
+			}
+			if err := enqueueFileDeletionIfAbsentTx(ctx, tx, path, request.Blob.ID, kind); err != nil {
+				return err
 			}
 		}
 

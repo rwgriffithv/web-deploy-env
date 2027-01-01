@@ -846,9 +846,9 @@ func (s *Service) Ingest(ctx context.Context, sourcePath string, options Options
 		}
 		return nil, fmt.Errorf("record asset: %w", err)
 	}
-	// If a concurrent repair or poster update won, its metadata does not
-	// reference our token-unique file; remove only our own path.
-	if publishOriginal && repairOriginal && row != nil {
+	// If a concurrent repair or ingest won, its metadata does not reference
+	// our token-unique files; remove only our own paths.
+	if publishOriginal && row != nil {
 		if currentBlob, lookupErr := s.db.GetBlob(ctx, blobID); lookupErr == nil &&
 			currentBlob != nil && currentBlob.OriginalPath != blob.OriginalPath {
 			if abs, pathErr := s.storage.AbsDataPath(blob.OriginalPath); pathErr == nil {

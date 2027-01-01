@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -194,6 +196,93 @@ func TestAdmitIngestQueueAdmissionAndAtomicity(t *testing.T) {
 		if row.Status != "pending" || row.Attempts != 0 || row.FailedAt != nil || row.ClaimToken != nil {
 			t.Fatalf("reset row = %+v", row)
 		}
+	}
+}
+
+func TestAdmitIngestConcurrentIdenticalBlobQueuesSupersededOriginals(t *testing.T) {
+	db := openTestStore(t)
+	ctx := context.Background()
+	hash := strings.Repeat("7", 64)
+	const workers = 12
+	start := make(chan struct{})
+	origPaths := make([]string, workers)
+	tokens := make([]string, workers)
+	for index := 0; index < workers; index++ {
+		origPaths[index] = fmt.Sprintf("originals/%s/token-%02d.png", hash, index)
+		tokens[index] = fmt.Sprintf("ingesttoken%02d", index)
+		if err := db.CreatePendingPublication(
+			ctx, origPaths[index], tokens[index], "ingest", time.Minute,
+		); err != nil {
+			t.Fatalf("pending publication %d: %v", index, err)
+		}
+	}
+	errs := make(chan error, workers)
+	var wait sync.WaitGroup
+	for index := 0; index < workers; index++ {
+		index := index
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			<-start
+			_, err := db.AdmitIngest(ctx, IngestRequest{
+				Blob: NewBlob{
+					ID: hash, Mime: "image/png", Ext: "png", Size: 64, Kind: KindImage,
+					OriginalPath: origPaths[index],
+				},
+				Asset: NewAsset{
+					ID: fmt.Sprintf("%064x", index+1), BlobID: hash,
+					OriginalName: fmt.Sprintf("dup-%d.png", index), Visibility: VisibilityPublic,
+				},
+				PendingPaths:         []string{origPaths[index]},
+				PublicationToken:     tokens[index],
+				PublicationOperation: "ingest",
+			})
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	close(start)
+	wait.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent admission failed: %v", err)
+	}
+
+	blob, err := db.GetBlob(ctx, hash)
+	if err != nil || blob == nil {
+		t.Fatalf("blob = %+v, %v", blob, err)
+	}
+	var assetCount int
+	if err := db.DB().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM assets WHERE blob_id = $1`, hash,
+	).Scan(&assetCount); err != nil {
+		t.Fatal(err)
+	}
+	if assetCount != workers {
+		t.Fatalf("asset count = %d, want %d", assetCount, workers)
+	}
+	deletions, err := db.ListFileDeletionPaths(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deletions) != workers-1 {
+		t.Fatalf("queued deletions = %d, want %d: %v", len(deletions), workers-1, deletions)
+	}
+	if deletions[blob.OriginalPath] {
+		t.Fatalf("committed original %q must not be queued for deletion", blob.OriginalPath)
+	}
+	for _, path := range origPaths {
+		if path == blob.OriginalPath {
+			continue
+		}
+		if !deletions[path] {
+			t.Fatalf("superseded original %q was not queued for deletion", path)
+		}
+	}
+	pending, err := db.ListPendingPublications(ctx)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("pending publications = %+v, %v", pending, err)
 	}
 }
 

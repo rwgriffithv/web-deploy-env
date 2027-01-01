@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -369,6 +371,71 @@ func TestDeduplicatesBlobButKeepsVisibilityPerAsset(t *testing.T) {
 	}
 	if first.Visibility != store.VisibilityPrivate || second.Visibility != store.VisibilityPublic || third.Visibility != store.VisibilityPrivate {
 		t.Fatalf("visibility must stay per asset: %s / %s / %s", first.Visibility, second.Visibility, third.Visibility)
+	}
+}
+
+func TestConcurrentIdenticalIngestSharesBlobAndRemovesSupersededOriginals(t *testing.T) {
+	f := newFixture(t)
+	const workers = 8
+	content := "concurrent identical bytes"
+	errs := make(chan error, workers)
+	rows := make(chan *store.MediaRow, workers)
+	var wait sync.WaitGroup
+	start := make(chan struct{})
+	for index := 0; index < workers; index++ {
+		index := index
+		source := f.write(t, fmt.Sprintf("dup-%d.txt", index), content)
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			<-start
+			row, err := f.service.Ingest(context.Background(), source, Options{
+				OriginalName: fmt.Sprintf("dup-%d.txt", index),
+				Visibility:   store.VisibilityPublic,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			rows <- row
+		}()
+	}
+	close(start)
+	wait.Wait()
+	close(errs)
+	close(rows)
+	for err := range errs {
+		t.Fatalf("concurrent ingest failed: %v", err)
+	}
+	seenAssets := map[string]bool{}
+	var blobID string
+	for row := range rows {
+		if row == nil || seenAssets[row.ID] {
+			t.Fatalf("duplicate or nil asset row: %+v", row)
+		}
+		seenAssets[row.ID] = true
+		if blobID == "" {
+			blobID = row.BlobID
+		} else if row.BlobID != blobID {
+			t.Fatalf("blob id mismatch: %s != %s", row.BlobID, blobID)
+		}
+	}
+	if len(seenAssets) != workers {
+		t.Fatalf("asset count = %d, want %d", len(seenAssets), workers)
+	}
+	if stored := countStoredFiles(t, f.storage); stored != 1 {
+		t.Fatalf("stored files = %d, want only the committed original", stored)
+	}
+	blob, err := f.db.GetBlob(context.Background(), blobID)
+	if err != nil || blob == nil {
+		t.Fatalf("blob = %+v, %v", blob, err)
+	}
+	original, err := f.storage.AbsDataPath(blob.OriginalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(original); err != nil {
+		t.Fatalf("committed original file: %v", err)
 	}
 }
 
