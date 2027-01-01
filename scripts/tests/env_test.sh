@@ -172,6 +172,45 @@ assert_eq "$before" "$after" "existing target bytes"
 grep -qx 'CUSTOM=keep' "$target" ||
     fail_test "init should not overwrite an existing file"
 
+# Co-owned files combine examples verbatim in order, separated by a blank line,
+# preserving comments, commented optional values, and active empty keys.
+multi_primary="${tmp_dir}/multi-primary.env"
+cat >"$multi_primary" <<'ENV'
+# Toolkit template
+# OPTIONAL_TOOLKIT=default
+TOOLKIT_REQUIRED=
+ENV
+multi_supplement="${tmp_dir}/multi-supplement.env"
+cat >"$multi_supplement" <<'ENV'
+# Parent guidance
+# OPTIONAL_PARENT=default
+PARENT_REQUIRED=
+ENV
+multi_target="${tmp_dir}/multi-target.env"
+init_env_file_from_examples "$multi_target" "$multi_primary" "$multi_supplement"
+multi_expected="${tmp_dir}/multi-expected.env"
+{ cat "$multi_primary"; printf '\n'; cat "$multi_supplement"; } >"$multi_expected"
+cmp -s "$multi_expected" "$multi_target" ||
+    fail_test "combined init should preserve both examples verbatim with a blank line"
+grep -qx 'TOOLKIT_REQUIRED=' "$multi_target" ||
+    fail_test "combined init should preserve primary active empty key"
+grep -qx '# OPTIONAL_TOOLKIT=default' "$multi_target" ||
+    fail_test "combined init should preserve primary commented optional value"
+grep -qx 'PARENT_REQUIRED=' "$multi_target" ||
+    fail_test "combined init should preserve supplement active empty key"
+grep -qx '# OPTIONAL_PARENT=default' "$multi_target" ||
+    fail_test "combined init should preserve supplement commented optional value"
+grep -qx '# Parent guidance' "$multi_target" ||
+    fail_test "combined init should preserve supplement comments"
+grep -qx '^$' "$multi_target" ||
+    fail_test "combined init should separate examples with a blank line"
+assert_mode_600 "$multi_target"
+
+multi_custom_before="$(sha256sum "$multi_target" | cut -d' ' -f1)"
+init_env_file_from_examples "$multi_target" "$multi_primary" "$multi_supplement"
+multi_custom_after="$(sha256sum "$multi_target" | cut -d' ' -f1)"
+assert_eq "$multi_custom_before" "$multi_custom_after" "combined init existing bytes"
+
 # `--force` never reaches the env helpers: rerunning the same create/secret
 # steps must leave an existing file byte-identical.
 force_file="${tmp_dir}/force.env"
@@ -274,6 +313,13 @@ fi
 if (init_env_file_from_example "${tmp_dir}/missing.env" "${tmp_dir}/never.env") 2>/dev/null; then
     fail_test "init should fail when the example is missing"
 fi
+
+# A missing example in a multi-example init is a failure and leaves no target.
+if (init_env_file_from_examples "${tmp_dir}/never-multi.env" "$multi_primary" "${tmp_dir}/missing.env") 2>/dev/null; then
+    fail_test "combined init should fail when an example is missing"
+fi
+[[ ! -e "${tmp_dir}/never-multi.env" ]] ||
+    fail_test "failed combined init should not leave a target file"
 
 # Duplicate assignments resolve last-wins, including a later empty assignment;
 # the value the file loaded earlier is replaced, but a real shell value wins.

@@ -52,7 +52,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `docker.sh` | Docker, Compose, and image helpers (`image_exists`, `build_image_if_needed`); `compose_literal_images`; `dockerfile_arg_default` |
 | `base-images.sh` | Shared toolkit base-image build order (`build_toolkit_base_images`): `web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, `web-deploy-dev-base`; honors caller `FORCE_OVERWRITE` |
 | `host-guard.sh` | Host-only guard |
-| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `ensure_deployment_env_db_dsn`, `init_env_file_from_example`, `append_missing_env_keys`, and the shared `init_deployment_env_files` deployment env-file initializer used by Compose and K3s bootstrap |
+| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `ensure_deployment_env_db_dsn`, `init_env_file_from_example`, `init_env_file_from_examples`, `append_missing_env_keys`, and the shared `init_deployment_env_files` deployment env-file initializer used by Compose and K3s bootstrap |
 | `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`) |
 | `deployment-name.sh` | Deterministic Compose/deployment identity |
 | `health.sh` | Compose health wait (`ps --all`) |
@@ -87,10 +87,10 @@ with an exported `REMOTE_DEV_PROJECT_NAME`.
 
 `bootstrap.sh`, `k3s-bootstrap.sh` (through the shared
 `init_deployment_env_files` helper), and `remote-dev.sh init` create a real env
-file from its example only when absent. The example is copied verbatim (atomically, mode `600`);
-required active assignments ship empty in the template and are set by the
-operator; optional values and bootstrap-generated secrets/DSNs ship commented
-with explicit generation comments (for example
+file from its example only when absent. The example is copied verbatim
+(atomically, mode `600`); required active assignments ship empty in the
+template and are set by the operator; optional values and bootstrap-generated
+secrets/DSNs ship commented with explicit generation comments (for example
 `# KEY=<openssl rand -hex 32>` or a generated DSN comment). Generated secrets
 and database passwords/DSNs fill their commented or empty assignment in place
 and never overwrite a non-empty value. Optional operator-supplied secrets
@@ -100,16 +100,16 @@ runtime values (including generic `DATABASE_MAX_*`/
 `DATABASE_CONN_MAX_LIFETIME`/`DATABASE_HEALTH_CHECK_PERIOD` bounds and media
 `MEDIA_UPLOAD_*` protocol bounds) belong in the owning `.env.<service>`
 template; Compose does not forward them from `.env` (K3s charts keep their
-values/chart defaults). Existing files are
-never overwritten, modified, merged, migrated, or repaired; `--force` never
-touches them.
-`.env.app` and `.env.seed` are
-intentionally co-owned: the toolkit seeds the generic templates, and the
-operator or the parent project's bootstrap step appends the parent's keys from
-its matching examples (`.env.example` and `.env.seed.example`). The parent
-bootstrap may add missing keys only; it never overwrites an existing value or
-removes a key. The app service loads only `.env.app`; the seed job loads
-`.env.app` then `.env.seed`.
+values/chart defaults). Existing files are never overwritten, modified, merged,
+migrated, or repaired; `--force` never touches them.
+`.env.app` and `.env.seed` are intentionally co-owned. A new `.env.app` combines
+the toolkit template followed by the parent `.env.example` guidance verbatim; a
+new `.env.seed` uses the parent `.env.seed.example` verbatim when present,
+falling back to the toolkit template. On an existing file, the operator or the
+parent project's bootstrap step may append missing active keys from its
+matching example only; it never overwrites an existing value or removes a key.
+The app service loads only `.env.app`; the seed job loads `.env.app` then
+`.env.seed`.
 
 Consumer-owned configuration is validated by the process that uses it, not by
 lifecycle scripts or Compose. `deploy.sh` checks only that `DOMAIN` is present

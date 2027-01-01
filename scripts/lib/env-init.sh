@@ -11,6 +11,7 @@
 #   persist_env_value <file> <key> <value>
 #   ensure_env_secret <file> <key>
 #   init_env_file_from_example <example> <target>
+#   init_env_file_from_examples <target> <example>...
 #   append_missing_env_keys <example> <target>
 #   init_deployment_env_files <submodule-dir> <project-dir>
 #       Initialize the complete deployment env-file set from the authoritative
@@ -22,6 +23,8 @@
 #
 # Example files own their values: required active assignments ship empty, and
 # `init_env_file_from_example` copies the example bytes verbatim.
+# `init_env_file_from_examples` combines co-owned template sources verbatim
+# (for example a toolkit template followed by the parent example).
 
 random_hex() {
     local value
@@ -131,16 +134,20 @@ ensure_env_secret() {
     info "Generated ${key} in $(basename -- "$file")."
 }
 
-# Create the real env file from its example when the target is absent. The
-# example is copied verbatim; required active assignments ship empty in the
-# example. An existing target is only re-moded to 600; its bytes are never
-# changed.
-init_env_file_from_example() {
-    local example="${1:?init_env_file_from_example: example required}"
-    local target="${2:?init_env_file_from_example: target required}"
-    local tmp
+# Create the real env file from one or more examples when the target is absent.
+# Each example is copied verbatim in order, with a blank line between non-empty
+# sources; required active assignments ship empty in the examples. An existing
+# target is only re-moded to 600; its bytes are never changed.
+init_env_file_from_examples() {
+    local target="${1:?init_env_file_from_examples: target required}"
+    shift
+    local primary example tmp has_content=false
 
-    [[ -f "$example" ]] || fail "Missing env example: ${example}."
+    (( $# > 0 )) || fail "init_env_file_from_examples: at least one example required."
+    primary="$1"
+    for example in "$@"; do
+        [[ -f "$example" ]] || fail "Missing env example: ${example}."
+    done
 
     if [[ -e "$target" ]]; then
         [[ -f "$target" ]] || fail "${target} exists but is not a regular file."
@@ -150,19 +157,45 @@ init_env_file_from_example() {
     fi
 
     tmp="$(mktemp "${target}.XXXXXX")" || fail "Could not create a temporary file for ${target}."
-    if ! cp -- "$example" "$tmp"; then
-        rm -f "$tmp"
-        fail "Could not read ${example}."
-    fi
+    for example in "$@"; do
+        [[ -s "$example" ]] || continue
+        if [[ "$has_content" == true ]]; then
+            if [[ -n "$(tail -c 1 "$tmp")" ]]; then
+                printf '\n' >>"$tmp" || {
+                    rm -f "$tmp"
+                    fail "Could not write a temporary file for ${target}."
+                }
+            fi
+            printf '\n' >>"$tmp" || {
+                rm -f "$tmp"
+                fail "Could not write a temporary file for ${target}."
+            }
+        fi
+        if ! cat -- "$example" >>"$tmp"; then
+            rm -f "$tmp"
+            fail "Could not read ${example}."
+        fi
+        has_content=true
+    done
     chmod 600 "$tmp" || {
         rm -f "$tmp"
         fail "Could not set mode 600 on a temporary file for ${target}."
     }
     mv -f "$tmp" "$target" || {
         rm -f "$tmp"
-        fail "Could not create ${target} from ${example}."
+        fail "Could not create ${target} from ${primary}."
     }
-    info "Created ${target} from $(basename -- "$example")."
+    info "Created ${target} from $(basename -- "$primary")."
+}
+
+# Create the real env file from its single example when the target is absent.
+# The example is copied verbatim; required active assignments ship empty in the
+# example. An existing target is only re-moded to 600; its bytes are never
+# changed.
+init_env_file_from_example() {
+    local example="${1:?init_env_file_from_example: example required}"
+    local target="${2:?init_env_file_from_example: target required}"
+    init_env_file_from_examples "$target" "$example"
 }
 
 # Add active keys from an example that the target does not define. Existing
@@ -247,6 +280,8 @@ init_deployment_env_files() {
     local env_file="${project_dir}/.env"
     local app_env_file="${project_dir}/.env.app"
     local seed_env_file="${project_dir}/.env.seed"
+    local parent_app_example="${project_dir}/.env.example"
+    local parent_seed_example="${project_dir}/.env.seed.example"
     local media_env_file="${project_dir}/.env.media"
     local auth_env_file="${project_dir}/.env.auth"
     local speech_env_file="${project_dir}/.env.speech"
@@ -254,8 +289,16 @@ init_deployment_env_files() {
     local var
 
     init_env_file_from_example "${examples}/.env.example" "$env_file"
-    init_env_file_from_example "${examples}/.env.app.example" "$app_env_file"
-    init_env_file_from_example "${examples}/.env.seed.example" "$seed_env_file"
+    if [[ -f "$parent_app_example" ]]; then
+        init_env_file_from_examples "$app_env_file" "${examples}/.env.app.example" "$parent_app_example"
+    else
+        init_env_file_from_example "${examples}/.env.app.example" "$app_env_file"
+    fi
+    if [[ -f "$parent_seed_example" ]]; then
+        init_env_file_from_example "$parent_seed_example" "$seed_env_file"
+    else
+        init_env_file_from_example "${examples}/.env.seed.example" "$seed_env_file"
+    fi
     init_env_file_from_example "${examples}/.env.media.example" "$media_env_file"
     init_env_file_from_example "${examples}/.env.auth.example" "$auth_env_file"
     init_env_file_from_example "${examples}/.env.speech.example" "$speech_env_file"

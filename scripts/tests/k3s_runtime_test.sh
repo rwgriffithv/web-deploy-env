@@ -44,6 +44,17 @@ submodule="${tmp_dir}/web-deploy-env"
 project="${tmp_dir}/project"
 mkdir -p "${submodule}/deploy" "$project"
 cp -R "${ROOT}/deploy/compose" "${submodule}/deploy/compose"
+cat >"${project}/.env.example" <<'ENV'
+# Parent app guidance
+PARENT_APP_REQUIRED=
+# OPTIONAL_PARENT_APP=default
+ENV
+cat >"${project}/.env.seed.example" <<'ENV'
+# Parent seed guidance
+ADMIN_USERNAME=
+ADMIN_PASSWORD=
+# OPTIONAL_PARENT_SEED=default
+ENV
 
 init_deployment_env_files "${submodule}" "${project}" >/dev/null 2>&1 ||
     fail_test "init_deployment_env_files failed on a fresh project"
@@ -53,6 +64,24 @@ for name in .env .env.app .env.seed .env.media .env.auth .env.speech .env.messag
     [[ -f "$file" ]] || fail_test "missing initialized env file: $name"
     assert_eq "$(stat -c '%a' "$file")" "600" "mode of $name"
 done
+
+grep -Fq '# Parent app guidance' "${project}/.env.app" ||
+    fail_test ".env.app should include the parent app example guidance"
+grep -Fq '# OPTIONAL_PARENT_APP=default' "${project}/.env.app" ||
+    fail_test ".env.app should preserve commented parent optional values"
+grep -Fq 'PARENT_APP_REQUIRED=' "${project}/.env.app" ||
+    fail_test ".env.app should preserve parent active empty keys"
+grep -Fq '# .env.app - loaded' "${project}/.env.app" ||
+    fail_test ".env.app should preserve the toolkit template guidance"
+grep -Fq '# Parent seed guidance' "${project}/.env.seed" ||
+    fail_test ".env.seed should include the parent seed example guidance"
+grep -Fq '# OPTIONAL_PARENT_SEED=default' "${project}/.env.seed" ||
+    fail_test ".env.seed should preserve commented parent optional values"
+grep -Fq 'ADMIN_USERNAME=' "${project}/.env.seed" ||
+    fail_test ".env.seed should preserve parent active empty keys"
+if grep -Fq 'generic fallback template' "${project}/.env.seed"; then
+    fail_test ".env.seed should use the parent example rather than the toolkit fallback"
+fi
 
 for key in POSTGRES_PASSWORD AUTH_DB_PASSWORD MEDIA_DB_PASSWORD MESSAGE_DB_PASSWORD SPEECH_DB_PASSWORD APP_DB_PASSWORD MEDIA_API_TOKEN AUTH_API_TOKEN SPEECH_API_TOKEN MESSAGE_API_TOKEN MESSAGE_CONTENT_KEY; do
     value="$(env_value "${project}/.env" "$key" || true)"
@@ -67,10 +96,16 @@ auth_dsn="$(env_value "${project}/.env" AUTH_DATABASE_URL)"
     fail_test "AUTH_DATABASE_URL does not match generated password: ${auth_dsn}"
 
 cp "${project}/.env" "${tmp_dir}/env.before"
+cp "${project}/.env.app" "${tmp_dir}/env.app.before"
+cp "${project}/.env.seed" "${tmp_dir}/env.seed.before"
 init_deployment_env_files "${submodule}" "${project}" >/dev/null 2>&1 ||
     fail_test "second init_deployment_env_files run failed"
 cmp -s "${tmp_dir}/env.before" "${project}/.env" ||
     fail_test "init_deployment_env_files rewrote an existing .env"
+cmp -s "${tmp_dir}/env.app.before" "${project}/.env.app" ||
+    fail_test "init_deployment_env_files rewrote an existing .env.app"
+cmp -s "${tmp_dir}/env.seed.before" "${project}/.env.seed" ||
+    fail_test "init_deployment_env_files rewrote an existing .env.seed"
 
 # Template rendering is literal and fails closed on unresolved placeholders.
 template="${tmp_dir}/template.yaml"

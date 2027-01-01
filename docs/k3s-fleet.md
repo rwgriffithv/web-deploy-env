@@ -150,9 +150,11 @@ without SSH, token fetch, stage execution, run-state mutation, or execute lock.
   parent-owned keys, ensure those keys are present or run the parent local
   `./setup.sh --k3s --stage bootstrap` step on the admin target where
   appropriate; copy all seven `.env*` files mode `600` to hosts that run
-  lifecycle commands. `k3s-bootstrap.sh` copies the toolkit templates on first
-  run and generates commented generated secrets/DSNs; required values (`DOMAIN`,
-  `TUNNEL_TOKEN`) remain active and empty until the operator sets them.
+  lifecycle commands. `k3s-bootstrap.sh` creates missing env files on first run
+  from the toolkit templates plus parent example guidance for `.env.app`/
+  `.env.seed` when present and generates commented generated secrets/DSNs;
+  required values (`DOMAIN`, `TUNNEL_TOKEN`) remain active and empty until the
+  operator sets them. Existing env files are never overwritten.
 
 The parent `./setup.sh --k3s --fleet ...` path scans raw arguments before
 parent parsing, removes all exact `--k3s`/`--fleet` tokens, rejects parent-only
@@ -195,10 +197,12 @@ Then on any admin host with kubectl/helm and the declared key host:
 `k3s-bootstrap.sh` initializes the same `.env`, `.env.app`, `.env.seed`,
 `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` files from the
 `deploy/compose/.env*.example` templates as Compose bootstrap (mode 600,
-copy-on-create, generated secrets/DSNs) and requires `TUNNEL_TOKEN` in `.env`
-before applying Secrets. Provision identical env values on hosts that run
-lifecycle commands; the parent `setup.sh` post-bootstrap env-key step appends
-parent-owned `.env.app`/`.env.seed` keys. `k3s-bootstrap.sh` and
+copy-on-create, generated secrets/DSNs), including parent `.env.example`/
+`.env.seed.example` guidance for new `.env.app`/`.env.seed` files, and requires
+`TUNNEL_TOKEN` in `.env` before applying Secrets. Provision identical env values
+on hosts that run lifecycle commands; the parent `setup.sh` post-bootstrap
+env-key step only appends missing parent-owned active keys to existing
+`.env.app`/`.env.seed` files. `k3s-bootstrap.sh` and
 `k3s-deploy.sh` build the toolkit bases in the local Docker daemon, so run them
 on hosts with Docker, kubectl, helm, python3, and the declared role paths.
 
