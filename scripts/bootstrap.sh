@@ -176,12 +176,17 @@ umask 077
 chmod 600 "${HOST_AUTH_KEY_DIR}/.key-ops.lock"
 umask 022
 find "${HOST_AUTH_KEY_DIR}" -maxdepth 1 -type f -exec chmod 600 {} +
-# PostgreSQL's official image runs its entrypoint as root and manages the
-# bind-mount ownership (UID/GID 999 on Debian) on first boot. The host user
-# cannot chown to that UID, and after the first boot the directory is no
-# longer host-owned; keep it private only while the host user owns it.
-if [[ -O "${HOST_POSTGRES_DATA_DIR}" ]]; then
+# Compose runs PostgreSQL as the stack's 1000:1000 host UID/GID (supported by
+# the official image's arbitrary --user mode), so the bind-mounted data
+# directory stays owned by the host account and remains removable without sudo.
+if chown 1000:1000 "${HOST_POSTGRES_DATA_DIR}" 2>/dev/null; then
     chmod 700 "${HOST_POSTGRES_DATA_DIR}"
+elif [[ -O "${HOST_POSTGRES_DATA_DIR}" ]]; then
+    chmod 700 "${HOST_POSTGRES_DATA_DIR}"
+    warn "Could not chown ${HOST_POSTGRES_DATA_DIR} to 1000:1000."
+    warn "Run: sudo chown 1000:1000 ${HOST_POSTGRES_DATA_DIR}"
+else
+    fail "PostgreSQL data directory '${HOST_POSTGRES_DATA_DIR}' exists but is not owned by the current host user or 1000:1000. This release runs PostgreSQL as 1000:1000 so the data directory stays host-user-owned; remove the old incompatible directory and rerun bootstrap."
 fi
 
 # Validate deployment backup configuration early (single owner: backup-config).
@@ -196,21 +201,25 @@ fi
 # Real env files are provisioned from the authoritative examples on first run.
 # Existing files are never overwritten, modified, merged, or migrated.
 ENV_FILE="${PROJECT_DIR}/.env"
+env_file_existed=false
+[[ -f "$ENV_FILE" ]] && env_file_existed=true
 init_deployment_env_files "${SUBMODULE_DIR}" "${PROJECT_DIR}"
 
 # Install/remove the host backup timer when systemd unit access is available.
 # setup-host.sh installs it on hosts it prepares; bootstrap/deploy re-assert
-# the rendered timer after configuration exists.
+# the rendered timer after configuration exists. When .env already existed,
+# setup-host.sh already emitted the host-preparation warning; only warn here
+# for a fresh bootstrap that just created the env.
 if [[ -w "$(host_timer_unit_dir)" || -n "${WEB_DEPLOY_SYSTEMD_DIR:-}" || -n "${SYSTEMCTL_BIN:-}" ]]; then
     if timer_domain="$(env_value "$ENV_FILE" DOMAIN)"; then
         timer_deployment="$(deployment_name "$(basename "$PROJECT_DIR")" "$timer_domain")"
         if ! install_host_backup_timer "web-deploy-backup-${timer_deployment}" "${SUBMODULE_DIR}/scripts/backup.sh"; then
             fail "Could not render/install the host backup timer."
         fi
-    else
+    elif [[ "$env_file_existed" == false ]]; then
         warn "DOMAIN is not set; host backup timer installation deferred until deploy.sh."
     fi
-else
+elif [[ "$env_file_existed" == false && "${BACKUP_PERIOD:-}" != "off" ]]; then
     warn "Host backup timer install skipped (run setup-host.sh as root or set WEB_DEPLOY_SYSTEMD_DIR)."
 fi
 

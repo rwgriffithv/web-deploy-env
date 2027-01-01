@@ -183,7 +183,7 @@ if [[ -f "${PROJECT_DIR}/.env" ]]; then
             export DEPLOYMENT_NAME
             install_host_backup_timer "web-deploy-backup-${DEPLOYMENT_NAME}" "${SUBMODULE_DIR}/scripts/backup.sh"
         ) || warn "Host backup timer could not be installed; deploy.sh will retry on the host."
-    else
+    elif [[ "${BACKUP_PERIOD:-}" != "off" ]]; then
         warn "Host backup timer install skipped (run setup-host.sh as root or set WEB_DEPLOY_SYSTEMD_DIR)."
     fi
 fi

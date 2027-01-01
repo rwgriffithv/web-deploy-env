@@ -307,6 +307,9 @@ if service_in_list postgres "$compose_services_output"; then
     info "Starting PostgreSQL and waiting for it to become healthy..."
     "${compose_cmd[@]}" up -d --wait --wait-timeout 300 postgres ||
         fail "PostgreSQL did not become healthy."
+    info "Applying PostgreSQL role/database provisioning..."
+    "${compose_cmd[@]}" exec -T postgres bash /docker-entrypoint-initdb.d/01-provision.sh ||
+        fail "PostgreSQL role/database provisioning failed."
 fi
 
 # Auth signing keys are provisioned before any auth replica starts. Serving
@@ -370,7 +373,7 @@ if [[ "$HEALTHY" == true ]]; then
     if [[ -w "$(host_timer_unit_dir)" || -n "${WEB_DEPLOY_SYSTEMD_DIR:-}" || -n "${SYSTEMCTL_BIN:-}" ]]; then
         install_host_backup_timer "web-deploy-backup-${DEPLOYMENT_NAME}" "${SUBMODULE_DIR}/scripts/backup.sh" ||
             fail "Could not render/install the host backup timer."
-    else
+    elif [[ "${BACKUP_PERIOD:-}" != "off" ]]; then
         warn "Host backup timer not installed here (requires root or WEB_DEPLOY_SYSTEMD_DIR); run deploy.sh on the host with systemd access."
     fi
     success "Deployment complete."

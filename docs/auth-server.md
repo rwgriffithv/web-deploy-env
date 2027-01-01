@@ -154,7 +154,7 @@ Only a few values are deployment environment:
 | Variable | Owner | Meaning |
 |---|---|---|
 | `AUTH_API_TOKEN` | `.env` | Management/seed credential. Rotate deliberately. |
-| `AUTH_ISSUER` | `.env.auth` / Compose / K3s (required) | `iss` value, set to the canonical public origin (Compose derives `https://${DOMAIN}`; K3s uses `publicOrigin`). Must be an `http`/`https` origin with no path, query, fragment, or userinfo; canonicalization lowercases scheme/host and omits default ports. Missing, empty, or malformed values fail startup; there is no internal fallback. Everything now uses one issuer, so changing it is a stop-all cutover that requires one-time re-login. |
+| `AUTH_ISSUER` | `.env.auth` / Compose / K3s (required) | `iss` value, set to the canonical public origin (Compose derives `https://${DOMAIN}` for both the auth service and the auth-keys CLI; K3s uses `publicOrigin`). Must be an `http`/`https` origin with no path, query, fragment, or userinfo; canonicalization lowercases scheme/host and omits default ports. Missing, empty, or malformed values fail startup; there is no internal fallback. Everything now uses one issuer, so changing it is a stop-all cutover that requires one-time re-login. |
 | `AUTH_KEY_DIR` | `.env.auth` / container env | Required key directory; no derived default. Compose fixes `/app/data/auth/keys`; K3s uses the provisioned Secret/emptyDir copy. |
 | `HOST_AUTH_KEY_DIR` | `.env` (host only) | Compose bind-mount source for the key directory (default `./data/auth-keys`); never passed to services. |
 | `DATABASE_URL` | `.env` -> Compose/K3s Secret | PostgreSQL DSN for role `auth_app` database `auth`. |

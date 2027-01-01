@@ -32,6 +32,7 @@ services:
       - .env.auth
     environment:
       - AUTH_KEY_DIR=/app/data/auth/keys
+      - AUTH_ISSUER=https://${DOMAIN}
       - DATABASE_URL=${AUTH_DATABASE_URL:-}
     networks:
       - backend

@@ -9,11 +9,15 @@
 #   AUTH_DB_PASSWORD, MEDIA_DB_PASSWORD, MESSAGE_DB_PASSWORD,
 #   SPEECH_DB_PASSWORD, APP_DB_PASSWORD
 # Optional connection env (standard libpq): PGHOST, PGPORT, PGUSER,
-#   PGPASSWORD, PGDATABASE.
+#   PGPASSWORD, PGDATABASE. The login role resolves from PGUSER, then
+#   POSTGRES_USER (the Compose postgres container), then postgres. Passing the
+#   username explicitly keeps init scripts working when the image runs under
+#   an arbitrary --user UID that has no passwd entry.
 set -euo pipefail
 
 psql_cmd() {
-    psql -v ON_ERROR_STOP=1 --no-psqlrc "$@"
+    psql -q -v ON_ERROR_STOP=1 --no-psqlrc --no-password \
+        --username "${PGUSER:-${POSTGRES_USER:-postgres}}" "$@"
 }
 
 require_password() {

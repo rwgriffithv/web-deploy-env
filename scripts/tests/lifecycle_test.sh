@@ -178,6 +178,7 @@ run_in_project "$full" "$full_services" \
     bash "$full/web-deploy-env/scripts/deploy.sh" --skip-build >"$full/out" 2>&1 \
     || fail_test "full deploy failed: $(cat "$full/out")"
 assert_file_contains "$full/docker.log" "up -d --wait --wait-timeout 300 postgres" "full deploy"
+assert_file_contains "$full/docker.log" "exec -T postgres bash /docker-entrypoint-initdb.d/01-provision.sh" "full deploy"
 assert_file_contains "$full/out" "Initial auth signing keys are already provisioned" "full deploy"
 assert_file_contains "$full/docker.log" "up -d --wait --wait-timeout 300 auth media speech message" "full deploy"
 assert_file_contains "$full/docker.log" "--profile seed run --rm seed" "full deploy"

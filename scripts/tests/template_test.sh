@@ -142,8 +142,15 @@ setup_bootstrap_project() {
 set -euo pipefail
 printf '%s\n' "$*" >>"${BOOTSTRAP_DOCKER_LOG:?}"
 case "${1:-}" in
-    info|image|build)
+    info|image|build|pull)
         exit 0
+        ;;
+    compose)
+        if [[ " $* " == *" version "* ]]; then
+            exit 0
+        fi
+        printf 'unexpected docker compose call: %s\n' "$*" >&2
+        exit 2
         ;;
     *)
         printf 'unexpected docker call: %s\n' "$*" >&2
@@ -197,6 +204,50 @@ printf 'FROM scratch\n' >"$custom/Dockerfile"
 run_bootstrap "$custom" --force || fail_test "custom Dockerfile bootstrap failed: $(cat "$custom/out")"
 [[ ! -L "$custom/Dockerfile" && "$(cat "$custom/Dockerfile")" == "FROM scratch" ]] ||
     fail_test "bootstrap must preserve a parent-owned regular Dockerfile"
+
+# --- Timer warning appears once across setup-host + bootstrap --------------
+if [[ ! -w /etc/systemd/system && -z "${WEB_DEPLOY_SYSTEMD_DIR:-}" && -z "${SYSTEMCTL_BIN:-}" ]]; then
+    timer_project="$tmp_dir/timer"
+    setup_bootstrap_project "$timer_project"
+    cat >"$timer_project/.env" <<'ENV'
+DOMAIN=example.test
+TUNNEL_TOKEN=test-token
+ENV
+    chmod 600 "$timer_project/.env"
+    env PATH="$timer_project/bin:$PATH" \
+        BOOTSTRAP_DOCKER_LOG="$timer_project/docker.log" \
+        REMOTE_CONTAINERS= \
+        CODESPACES= \
+        bash "$timer_project/web-deploy-env/scripts/setup-host.sh" >"$timer_project/setup-host.out" 2>&1 ||
+        fail_test "stub setup-host.sh failed: $(cat "$timer_project/setup-host.out")"
+    run_bootstrap "$timer_project" || fail_test "stub bootstrap.sh failed: $(cat "$timer_project/out")"
+    timer_warnings="$(grep -h 'Host backup timer install skipped' \
+        "$timer_project/setup-host.out" "$timer_project/out" 2>/dev/null | awk 'END { print NR }')"
+    [[ "$timer_warnings" == "1" ]] ||
+        fail_test "expected one host backup timer skip warning across setup-host + bootstrap, got ${timer_warnings}"
+
+    off_project="$tmp_dir/timer-off"
+    setup_bootstrap_project "$off_project"
+    cat >"$off_project/.env" <<'ENV'
+DOMAIN=example.test
+TUNNEL_TOKEN=test-token
+BACKUP_PERIOD=off
+ENV
+    chmod 600 "$off_project/.env"
+    env PATH="$off_project/bin:$PATH" \
+        BOOTSTRAP_DOCKER_LOG="$off_project/docker.log" \
+        REMOTE_CONTAINERS= \
+        CODESPACES= \
+        bash "$off_project/web-deploy-env/scripts/setup-host.sh" >"$off_project/setup-host.out" 2>&1 ||
+        fail_test "stub setup-host.sh with backups off failed: $(cat "$off_project/setup-host.out")"
+    run_bootstrap "$off_project" || fail_test "stub bootstrap.sh with backups off failed: $(cat "$off_project/out")"
+    off_warnings="$({ grep -h 'Host backup timer install skipped' \
+        "$off_project/setup-host.out" "$off_project/out" 2>/dev/null || true; } | awk 'END { print NR }')"
+    [[ "$off_warnings" == "0" ]] ||
+        fail_test "expected no host backup timer skip warning with BACKUP_PERIOD=off, got ${off_warnings}"
+else
+    printf 'SKIP: systemd unit directory writable; timer warning dedupe not exercised locally.\n'
+fi
 
 # --- Caddy validation with a fixture parent Caddyfile.app -------------------
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then

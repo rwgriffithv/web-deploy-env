@@ -301,6 +301,14 @@ env_init="${ROOT}/scripts/lib/env-init.sh"
 for pattern in 'HOST_POSTGRES_DATA_DIR' 'HOST_MEDIA_DATA_DIR' 'HOST_AUTH_KEY_DIR' 'init_deployment_env_files'; do
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done
+assert_grep 'chown 1000:1000 "\$\{HOST_POSTGRES_DATA_DIR\}"' "$bootstrap" \
+    "scripts/bootstrap.sh PostgreSQL host ownership"
+assert_grep 'chmod 700 "\$\{HOST_POSTGRES_DATA_DIR\}"' "$bootstrap" \
+    "scripts/bootstrap.sh PostgreSQL directory mode"
+# shellcheck disable=SC2016 # literal shell source pattern
+if grep -Eq '^if \[\[ -O "\$\{HOST_POSTGRES_DATA_DIR\}" \]\]' "$bootstrap"; then
+    fail_test "scripts/bootstrap.sh must not leave the PostgreSQL data directory owned by the container UID"
+fi
 for pattern in '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN' 'ensure_env_secret.*MESSAGE_CURSOR_KEY'; do
     assert_grep "$pattern" "$env_init" "scripts/lib/env-init.sh"
 done
@@ -350,15 +358,54 @@ if grep -Eq 'HOST_(APP|MESSAGE|SPEECH|AUTH)_DATA_DIR|_DB_PATH=' "$compose" "$env
 fi
 # PostgreSQL and auth-keys are first-class Compose services.
 postgres_block="$(service_block postgres)"
-for pattern in 'image: postgres:17\.6-trixie' 'HOST_POSTGRES_DATA_DIR' 'docker/initdb' '/var/lib/postgresql/data' '^      - backend$' 'pg_isready' 'AUTH_DB_PASSWORD=' 'APP_DB_PASSWORD='; do
+for pattern in 'image: postgres:17\.6-trixie' 'user: "1000:1000"' 'HOST_POSTGRES_DATA_DIR' 'docker/initdb' '/var/lib/postgresql/data' '^      - backend$' 'pg_isready' 'AUTH_DB_PASSWORD=' 'APP_DB_PASSWORD='; do
     grep -Eq -- "$pattern" <<<"$postgres_block" || fail_test "postgres service block missing '${pattern}'"
 done
 auth_keys_block="$(service_block auth-keys)"
-for pattern in 'profiles: \["auth-keys"\]' 'HOST_AUTH_KEY_DIR' ':/app/data/auth/keys$' 'AUTH_KEY_DIR=/app/data/auth/keys' 'AUTH_DATABASE_URL' 'condition: service_healthy'; do
+for pattern in 'profiles: \["auth-keys"\]' 'HOST_AUTH_KEY_DIR' ':/app/data/auth/keys$' 'AUTH_KEY_DIR=/app/data/auth/keys' 'AUTH_ISSUER=https://\$\{DOMAIN\}' 'AUTH_DATABASE_URL' 'condition: service_healthy'; do
     grep -Eq -- "$pattern" <<<"$auth_keys_block" || fail_test "auth-keys service block missing '${pattern}'"
 done
 auth_block="$(service_block auth)"
 grep -Eq -- ':\/app\/data\/auth\/keys:ro' <<<"$auth_block" || fail_test "auth serving replicas must mount keys read-only"
+
+# The initdb owner must select its login role explicitly. PostgreSQL init
+# scripts run under the Compose container's arbitrary UID 1000 (no passwd
+# entry), where psql's OS-user default fails; K3s supplies PGUSER, while the
+# Compose container supplies POSTGRES_USER.
+provision_script="${ROOT}/docker/initdb/01-provision.sh"
+provision_bin="${tmp_dir}/provision-bin"
+mkdir -p "$provision_bin"
+cat >"${provision_bin}/psql" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+cat >/dev/null
+printf '%s\n' "$*" >>"${PROVISION_PSQL_LOG:?}"
+STUB
+chmod +x "${provision_bin}/psql"
+run_provision_identity_case() {
+    local label="$1" expected="$2" log
+    log="${tmp_dir}/provision-${label}.log"
+    shift 2
+    : >"$log"
+    env -u PGUSER -u PGHOST -u PGPORT -u PGPASSWORD -u PGDATABASE \
+        PATH="${provision_bin}:$PATH" PROVISION_PSQL_LOG="$log" \
+        POSTGRES_USER=container_admin \
+        AUTH_DB_PASSWORD=a MEDIA_DB_PASSWORD=m MESSAGE_DB_PASSWORD=x \
+        SPEECH_DB_PASSWORD=s APP_DB_PASSWORD=p "$@" \
+        bash "$provision_script" >/dev/null
+    [[ "$(wc -l <"$log")" -eq 10 ]] ||
+        fail_test "initdb ${label}: expected 10 psql invocations, got $(wc -l <"$log")"
+    while IFS= read -r call; do
+        [[ "$call" == "-q "* || "$call" == *" --quiet "* ]] ||
+            fail_test "initdb ${label}: psql invocation must suppress command tags: ${call}"
+        [[ "$call" == *"--no-password"* ]] ||
+            fail_test "initdb ${label}: psql invocation must not prompt: ${call}"
+        [[ "$call" == *"--username ${expected} "* ]] ||
+            fail_test "initdb ${label}: expected --username ${expected}, got: ${call}"
+    done <"$log"
+}
+run_provision_identity_case "container-fallback" "container_admin"
+run_provision_identity_case "pguser-override" "k3s_admin" env PGUSER=k3s_admin
 # Service-owned PostgreSQL pool/timing and media upload protocol values live in
 # each owning .env.<service> template and reach the container through env_file;
 # Compose must not re-introduce them as shared interpolation variables.

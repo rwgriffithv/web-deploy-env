@@ -37,6 +37,9 @@ services:
   # logical databases.
   postgres:
     image: postgres:17.6-trixie
+    # The official image supports arbitrary --user values. Use the stack's
+    # host UID/GID so the bind-mounted PGDATA stays host-user-owned/removable.
+    user: "1000:1000"
     restart: unless-stopped
     command: ["postgres", "-c", "max_connections=${POSTGRES_MAX_CONNECTIONS:-200}"]
     mem_limit: "${POSTGRES_MEM_LIMIT:-1g}"
