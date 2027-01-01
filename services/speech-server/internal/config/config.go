@@ -16,8 +16,8 @@ import (
 )
 
 // Env is an environment lookup. The boolean reports whether the variable is
-// present, so an explicitly empty value can differ from an unset one where the
-// plan gives that meaning (the phrase-profile seed).
+// present, so an explicitly empty value can differ from an unset one where
+// needed.
 type Env func(string) (string, bool)
 
 // Config is the process-level configuration. These values belong to the
@@ -293,9 +293,11 @@ func Load(env Env) (Config, error) {
 		return Config{}, err
 	}
 
-	// The documented default profile is used only when the variable is
-	// absent. An explicitly empty value ships no profile.
-	profilePhrases := "stop,cancel"
+	// No phrase profile is seeded unless SPEECH_INTERRUPT_SEED_PHRASES is
+	// explicitly non-empty; unset or empty ships no profile. A deployment may
+	// still opt in to a one-time first-boot seed; otherwise profiles are
+	// created through the management API.
+	profilePhrases := ""
 	if raw, ok := env("SPEECH_INTERRUPT_SEED_PHRASES"); ok {
 		profilePhrases = strings.TrimSpace(raw)
 	}

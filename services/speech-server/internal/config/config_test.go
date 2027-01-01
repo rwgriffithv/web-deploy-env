@@ -41,6 +41,38 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
+func TestPhraseProfileSeedIsOptIn(t *testing.T) {
+	cfg, err := Load(env(baseSpeechEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ProfileSeed.Phrases != "" {
+		t.Fatalf("default phrase seed = %q, want empty", cfg.ProfileSeed.Phrases)
+	}
+
+	envs := baseSpeechEnv()
+	envs["SPEECH_INTERRUPT_SEED_PHRASES"] = " stop, cancel "
+	envs["SPEECH_INTERRUPT_SEED_PROFILE_ID"] = "custom"
+	envs["SPEECH_INTERRUPT_SEED_PROFILE_LABEL"] = "Custom"
+	cfg, err = Load(env(envs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ProfileSeed.Phrases != "stop, cancel" ||
+		cfg.ProfileSeed.ID != "custom" || cfg.ProfileSeed.Label != "Custom" {
+		t.Fatalf("explicit phrase seed = %+v", cfg.ProfileSeed)
+	}
+
+	envs["SPEECH_INTERRUPT_SEED_PHRASES"] = "   "
+	cfg, err = Load(env(envs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ProfileSeed.Phrases != "" {
+		t.Fatalf("blank phrase seed = %q, want empty", cfg.ProfileSeed.Phrases)
+	}
+}
+
 func TestDatabaseURLRequired(t *testing.T) {
 	envs := baseSpeechEnv()
 	delete(envs, "DATABASE_URL")

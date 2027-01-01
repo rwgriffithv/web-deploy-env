@@ -81,6 +81,19 @@ func TestSeedsEveryDefinition(t *testing.T) {
 	}
 }
 
+func TestSeedWithoutPhrasesCreatesNoProfile(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t)
+	newSettings(t, db, nil)
+	profiles, err := db.ListPhraseProfiles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 0 {
+		t.Fatalf("profiles = %+v, want none without an explicit seed", profiles)
+	}
+}
+
 func TestSeedsFromEnv(t *testing.T) {
 	policy := newSettings(t, openDB(t), map[string]string{
 		"SPEECH_INTERRUPT_CONFIRM_WINDOW_MS":         "1200",

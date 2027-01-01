@@ -88,8 +88,8 @@ capabilities through the shared [`services/go-authkit/verifier`](go-authkit.md)
 pipeline. Speech owns only its purpose allowlists, grant extraction, and route
 error mappings. The contract is code-owned
 ([`services/speech-server/internal/authcontract`](../services/speech-server/internal/authcontract/contract.go)),
-versioned `1` with audience `speech`, and registered in auth by the parent
-app's one-shot seed. Startup computes one exposed contract value after TTS
+versioned `1` with audience `speech`, and registered in auth by the consuming
+application's one-shot seed. Startup computes one exposed contract value after TTS
 engine loading and passes that same value to the verifier and HTTP server; the
 verifier audience is the explicit `SPEECH_AUTH_AUDIENCE` setting.
 
@@ -406,10 +406,13 @@ active interrupt profile selection and sends a request-scoped phrases profile
 through its capability BFF; the speech service itself has no app-wide active
 profile selection.
 
-The first boot seeds one profile from `.env.speech`. An unset
-`SPEECH_INTERRUPT_SEED_PHRASES` uses the `stop,cancel` default; set it explicitly
-empty to ship no profile. After the one-time seed gate, the management API is
-authoritative; editing `.env.speech` does not resurrect a deleted profile.
+Profile creation follows the
+[standardized first-boot seeding contract](#standardized-first-boot-seeding):
+only an explicit non-empty speech-service seed creates an initial profile, and
+the management API is authoritative after the one-time seed gate. A consuming
+application normally creates profiles through its own admin/management surface;
+a stack may instead opt in to a default profile by setting the speech-service
+seed variables explicitly.
 
 ### Interrupt confirmation
 
@@ -544,25 +547,69 @@ line, because `bootstrap.sh` never rewrites an existing env file.
 
 ## Configuration and data
 
-Runtime configuration is environment-only and split by ownership:
+Speech uses a three-layer configuration and seeding model. Each value has one
+owner and one layer:
 
-- `.env` supplies `SPEECH_PORT` and `SPEECH_API_TOKEN`. The app owns the
-  active interrupt profile selection: `/admin/speech` stores it in the app
-  database, and an optional first-boot value comes from
-  `SPEECH_INTERRUPT_PROFILE` in the app's `.env.seed`. That selection applies to
-  interrupt only; phrase-detection profiles are requested per feature via the
-  app's capability BFF and have no app-wide default or seed. The speech service
-  owns profile definitions and grammar, not the app's active selection.
-- `.env.speech` is loaded only by the speech container and supplies model
-  paths, auth/JWKS, first-boot settings seeds, and the optional phrase-profile
-  seed. Optional logging uses the shared `LOG_LEVEL` convention (see
-  [Service Logging](service-logging.md)). Management, asset, and
-  health requests have no access log; recognition and synthesis emit only
-  metadata-only session and outcome events.
-- Compose supplies the shared `PUBLIC_ORIGIN`, backend auth URL, and
-  `DATABASE_URL` for the `speech` logical database. Generic PostgreSQL
-  pool/timing bounds and env seeds live in `.env.speech` and are read from that
-  file (Compose does not forward them from `.env`).
+| Layer | Owner and mechanism | Speech service | Consuming application |
+| --- | --- | --- | --- |
+| Process/deployment config | Service env files and deployment wiring; validated by each consuming process | `.env` supplies `SPEECH_PORT` and `SPEECH_API_TOKEN`; Compose supplies shared `PUBLIC_ORIGIN`, backend auth URL, and `DATABASE_URL`; `.env.speech` supplies model paths, auth/JWKS, pool/timing bounds, logging, and runtime-only tuning | Own deployment config supplies `SPEECH_SERVICE_URL` and server-only `SPEECH_API_TOKEN` |
+| First-boot seeds | Explicit env values read once on a fresh database; no implicit defaults | `.env.speech` holds optional first-boot settings seeds (`SPEECH_*` keys documented in [`deploy/compose/.env.speech.example`](../deploy/compose/.env.speech.example)) and the optional phrase-profile seed (`SPEECH_INTERRUPT_SEED_PROFILE_ID`, `SPEECH_INTERRUPT_SEED_PROFILE_LABEL`, `SPEECH_INTERRUPT_SEED_PHRASES`) | May define its own optional first-boot seeds for app-owned state, including an absent-only initial active interrupt profile selection and app-owned profile creation/verification through the management API; the speech service never reads app-owned selection |
+| Live/admin config | Service database and management APIs; no runtime env fallback | `/speech/api/v1/settings` and `/speech/api/v1/phrase-profiles` own live settings and profile definitions | Own admin/configuration surface owns its active interrupt selection; phrase-detection profiles are requested per capability and have no app-wide selection |
+
+`.env.speech` is loaded only by the speech container; Compose does not forward
+its pool/timing bounds or seed values from `.env`. Optional logging uses the
+shared `LOG_LEVEL` convention (see [Service Logging](service-logging.md)).
+Management, asset, and health requests have no access log; recognition and
+synthesis emit only metadata-only session and outcome events.
+
+### Standardized first-boot seeding
+
+Every speech seed follows this contract:
+
+1. **Explicit opt-in only.** Unset or empty seed values skip that seed; the
+   service never invents a default profile or setting from an absent variable.
+   `SPEECH_INTERRUPT_SEED_PHRASES` must be explicitly non-empty to seed a
+   profile. Settings without a seed use the current definitions' defaults
+   (written by the fresh seed; deleted rows fall back to definition defaults in
+   memory).
+2. **Validate before commit.** The owning service validates seed values through
+   its normal config/grammar path. An explicitly invalid seed fails startup
+   closed and writes nothing; seed validation never falls back to a known value.
+   Enabled stored profiles are validated on every startup.
+3. **One-time seed gate.** A fresh database writes settings, the optional
+   phrase profile, and `schema_meta.seeded_at` in one transaction under the
+   startup advisory lock. Once `seeded_at` is set, env seeds are ignored: rows
+   edited or deleted through the management API stay that way and are never
+   overwritten or resurrected by a restart or env edit.
+4. **Dependencies seed first.** The speech service self-seeds its settings and
+   optional profile during startup before `/speech/healthz` is ready. A
+   consuming application's one-shot seed should run after speech is healthy and
+   owns any app-side profile creation or validation through the management API
+   before writing its own state; the speech service never writes app-owned
+   selection. Consumers fail closed on invalid, missing, or disabled references
+   according to their own contract.
+5. **Database authoritative thereafter.** Live changed settings, profile
+   definitions, and any consuming application's active interrupt selection go
+   through their owning management/admin APIs. Changing `.env*.` files after
+   first boot does not rewrite stored rows; applying a new seed shape requires
+   an explicit reset, not runtime migration or compatibility logic.
+6. **Empty is valid.** A fresh deployment with no profile seed is healthy:
+   dictation and TTS work, phrase detection is disabled until a profile is
+   selected, and interrupt is omitted until a profile exists and the consumer
+   selects or configures it.
+
+### Parallel deployment patterns
+
+The same layers apply whether profiles are managed by the service directly or
+through a consuming application; only the seed values and owning admin surface
+differ:
+
+| Aspect | Service-managed profiles | Application-managed profiles |
+| --- | --- | --- |
+| Phrase-profile seed | The deployment may explicitly set `SPEECH_INTERRUPT_SEED_PROFILE_ID`, `SPEECH_INTERRUPT_SEED_PROFILE_LABEL`, and a non-empty `SPEECH_INTERRUPT_SEED_PHRASES` to create one initial profile on first boot. Leaving them unset ships no profile. | Leave the speech-service profile seed variables unset/commented; the consuming application creates profiles through its own admin/management surface. A stack that needs a default profile may still opt in explicitly with the same `SPEECH_INTERRUPT_SEED_*` variables for its own use. |
+| Settings seeds | Optional explicit first-boot `SPEECH_*` values in `.env.speech`; live changes go through the token-guarded management API. | Same speech-service settings contract; the consuming application exposes whatever admin controls it chooses on top. |
+| Active interrupt selection | The service itself has no app-wide active-profile selection; a direct consumer mints the profile claim per capability/session. | Owned by the consuming application's own config/admin layer, including any absent-only first-boot default/selection behavior and app-owned profile creation or verification through the management API. The speech service never reads that selection. |
+| Phrase-detection profiles | Request-scoped `phrasesProfile` capability per feature; no app-wide selection or seed. | Request-scoped `phrasesProfile` capability per feature; no app-wide selection or seed. |
 
 The PostgreSQL logical database `speech` (role `speech_app`) stores settings,
 phrase profiles, current-shape schema/seed-gate state, and durable protection
@@ -681,6 +728,13 @@ docker run --rm \
   -profile "${SPEECH_INTERRUPT_PROFILE:-interrupt}" \
   -sessions 1
 ```
+
+The `-profile` value must name an existing enabled profile. Fresh
+speech-service deployments seed no profile by default, so create the profile
+through the management API, a consuming application's seed/admin surface, or an
+explicit speech-service first-boot opt-in before running this command; the
+placeholder `interrupt` profile is not created implicitly by the speech
+service.
 
 A pass prints one `session` line and `PASS`. Add `-json` for a machine-readable
 summary. The same command with `-sessions 4` is the four-session load check.
