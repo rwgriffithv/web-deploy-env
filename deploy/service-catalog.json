@@ -239,9 +239,6 @@
           "APP_SERVER_PORT",
           "AUTH_API_TOKEN",
           "AUTH_SERVICE_URL",
-          "DATABASE_LOCK_MAX_CONNS",
-          "DATABASE_MAX_IDLE_CONNS",
-          "DATABASE_MAX_OPEN_CONNS",
           "DATABASE_URL",
           "MEDIA_API_TOKEN",
           "MEDIA_SERVICE_URL",
@@ -314,9 +311,6 @@
         "composeKeys": [
           "AUTH_API_TOKEN",
           "AUTH_SERVICE_URL",
-          "DATABASE_LOCK_MAX_CONNS",
-          "DATABASE_MAX_IDLE_CONNS",
-          "DATABASE_MAX_OPEN_CONNS",
           "DATABASE_URL",
           "MEDIA_API_TOKEN",
           "MEDIA_SERVICE_URL",
@@ -377,9 +371,6 @@
         ],
         "composeKeys": [
           "AUTH_KEY_DIR",
-          "DATABASE_LOCK_MAX_CONNS",
-          "DATABASE_MAX_IDLE_CONNS",
-          "DATABASE_MAX_OPEN_CONNS",
           "DATABASE_URL"
         ],
         "helmKeys": null
@@ -435,9 +426,6 @@
           "AUTH_ISSUER",
           "AUTH_KEY_DIR",
           "AUTH_PORT",
-          "DATABASE_LOCK_MAX_CONNS",
-          "DATABASE_MAX_IDLE_CONNS",
-          "DATABASE_MAX_OPEN_CONNS",
           "DATABASE_URL"
         ],
         "helmKeys": [
@@ -521,21 +509,11 @@
         ],
         "composeKeys": [
           "AUTH_SERVICE_URL",
-          "DATABASE_LOCK_MAX_CONNS",
-          "DATABASE_MAX_IDLE_CONNS",
-          "DATABASE_MAX_OPEN_CONNS",
           "DATABASE_URL",
           "MEDIA_API_TOKEN",
           "MEDIA_DATA_DIR",
           "MEDIA_PORT",
-          "MEDIA_TMP_DIR",
-          "MEDIA_UPLOAD_CHUNK_BYTES",
-          "MEDIA_UPLOAD_FINISH_MAX_DURATION",
-          "MEDIA_UPLOAD_LEASE_TTL",
-          "MEDIA_UPLOAD_REQUEST_MAX_DURATION",
-          "MEDIA_UPLOAD_SESSION_TTL",
-          "MEDIA_UPLOAD_STALL_TIMEOUT",
-          "MEDIA_UPLOAD_TERMINAL_RETENTION"
+          "MEDIA_TMP_DIR"
         ],
         "helmKeys": [
           "AUTH_SERVICE_URL",
@@ -673,9 +651,6 @@
         ],
         "composeKeys": [
           "AUTH_SERVICE_URL",
-          "DATABASE_LOCK_MAX_CONNS",
-          "DATABASE_MAX_IDLE_CONNS",
-          "DATABASE_MAX_OPEN_CONNS",
           "DATABASE_URL",
           "MESSAGE_API_TOKEN",
           "MESSAGE_PORT",
@@ -756,9 +731,6 @@
           ".env.speech"
         ],
         "composeKeys": [
-          "DATABASE_LOCK_MAX_CONNS",
-          "DATABASE_MAX_IDLE_CONNS",
-          "DATABASE_MAX_OPEN_CONNS",
           "DATABASE_URL",
           "PUBLIC_ORIGIN",
           "SPEECH_API_TOKEN",

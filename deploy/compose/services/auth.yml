@@ -33,9 +33,6 @@ services:
       - AUTH_ISSUER=https://${DOMAIN}
       - AUTH_KEY_DIR=/app/data/auth/keys
       - DATABASE_URL=${AUTH_DATABASE_URL:-}
-      - DATABASE_MAX_OPEN_CONNS=${DATABASE_MAX_OPEN_CONNS:-8}
-      - DATABASE_MAX_IDLE_CONNS=${DATABASE_MAX_IDLE_CONNS:-2}
-      - DATABASE_LOCK_MAX_CONNS=${DATABASE_LOCK_MAX_CONNS:-8}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
     networks:
       - backend

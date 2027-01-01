@@ -212,6 +212,18 @@ env_example="${ROOT}/deploy/compose/.env.example"
 for pattern in '# MESSAGE_PORT=8084' '# MESSAGE_API_TOKEN=' '\.env\.message' 'PUBLIC_ORIGIN' 'POSTGRES_PASSWORD=' 'BACKUP_PERIOD=24h' 'BACKUP_RETENTION_DAYS=7' 'BACKUP_MAX_BYTES=107374182400'; do
     assert_grep "$pattern" "$env_example" "deploy/compose/.env.example"
 done
+# Required values are active empty; generated secrets are commented with the
+# standard generation marker so copy-on-create never ships a plausible value.
+assert_grep '^AUTH_KEY_ARCHIVE_RECIPIENT=$' "$env_example" "deploy/compose/.env.example (AUTH_KEY_ARCHIVE_RECIPIENT active required empty)"
+if grep -Eq '^#[[:space:]]*AUTH_KEY_ARCHIVE_RECIPIENT=.*age1' "$env_example"; then
+    fail_test "deploy/compose/.env.example must not leave AUTH_KEY_ARCHIVE_RECIPIENT commented with a placeholder recipient"
+fi
+for key in POSTGRES_PASSWORD AUTH_DB_PASSWORD MEDIA_DB_PASSWORD MESSAGE_DB_PASSWORD SPEECH_DB_PASSWORD APP_DB_PASSWORD MEDIA_API_TOKEN AUTH_API_TOKEN SPEECH_API_TOKEN MESSAGE_API_TOKEN MESSAGE_CONTENT_KEY; do
+    assert_grep "^# ${key}=<openssl rand -hex 32>$" "$env_example" "deploy/compose/.env.example (${key} generated marker)"
+done
+for key in AUTH_DATABASE_URL MEDIA_DATABASE_URL MESSAGE_DATABASE_URL SPEECH_DATABASE_URL APP_DATABASE_URL; do
+    assert_grep "^# ${key}=postgres://" "$env_example" "deploy/compose/.env.example (${key} generated marker)"
+done
 for example in .env.app.example .env.message.example .env.speech.example; do
     if grep -Eq '^[[:space:]]*(#[[:space:]]*)?(export[[:space:]]+)?PUBLIC_ORIGIN=' "${ROOT}/deploy/compose/${example}"; then
         fail_test "deploy/compose/${example} must not define PUBLIC_ORIGIN; Compose supplies it from DOMAIN"
@@ -345,11 +357,34 @@ for pattern in 'profiles: \["auth-keys"\]' 'HOST_AUTH_KEY_DIR' ':/app/data/auth/
 done
 auth_block="$(service_block auth)"
 grep -Eq -- ':\/app\/data\/auth\/keys:ro' <<<"$auth_block" || fail_test "auth serving replicas must mount keys read-only"
-for service in app auth media message speech; do
+# Service-owned PostgreSQL pool/timing and media upload protocol values live in
+# each owning .env.<service> template and reach the container through env_file;
+# Compose must not re-introduce them as shared interpolation variables.
+for service in app auth media message speech seed auth-keys; do
     block="$(service_block "$service")"
-    grep -Fq -- 'DATABASE_MAX_OPEN_CONNS' <<<"$block" || fail_test "${service} must receive DATABASE_MAX_OPEN_CONNS"
-    grep -Fq -- 'DATABASE_LOCK_MAX_CONNS' <<<"$block" || fail_test "${service} must receive DATABASE_LOCK_MAX_CONNS"
+    if grep -Eq 'DATABASE_(MAX_OPEN_CONNS|MAX_IDLE_CONNS|LOCK_MAX_CONNS|CONN_MAX_LIFETIME|CONN_MAX_IDLE_TIME|HEALTH_CHECK_PERIOD)' <<<"$block"; then
+        fail_test "${service} must not receive service-owned DATABASE_* bounds through Compose environment forwarding"
+    fi
 done
+for key in DATABASE_MAX_OPEN_CONNS DATABASE_MAX_IDLE_CONNS DATABASE_LOCK_MAX_CONNS; do
+    for example in .env.app.example .env.auth.example .env.media.example .env.message.example .env.speech.example; do
+        assert_grep "^# ${key}=" "${ROOT}/deploy/compose/${example}" "deploy/compose/${example} (${key})"
+    done
+done
+for key in DATABASE_CONN_MAX_LIFETIME DATABASE_CONN_MAX_IDLE_TIME DATABASE_HEALTH_CHECK_PERIOD; do
+    for example in .env.media.example .env.message.example .env.speech.example; do
+        assert_grep "^# ${key}=" "${ROOT}/deploy/compose/${example}" "deploy/compose/${example} (${key})"
+    done
+done
+for key in MEDIA_UPLOAD_CHUNK_BYTES MEDIA_UPLOAD_STALL_TIMEOUT MEDIA_UPLOAD_REQUEST_MAX_DURATION MEDIA_UPLOAD_FINISH_MAX_DURATION MEDIA_UPLOAD_LEASE_TTL MEDIA_UPLOAD_SESSION_TTL MEDIA_UPLOAD_TERMINAL_RETENTION; do
+    assert_grep "^# ${key}=" "${ROOT}/deploy/compose/.env.media.example" "deploy/compose/.env.media.example (${key})"
+    if grep -Eq "(^|[[:space:]])${key}=" "$compose" "$env_example"; then
+        fail_test "${key} must be documented only in .env.media.example, not shared .env/Compose"
+    fi
+done
+if grep -Eq 'DATABASE_(MAX_OPEN_CONNS|MAX_IDLE_CONNS|LOCK_MAX_CONNS|CONN_MAX_LIFETIME|CONN_MAX_IDLE_TIME|HEALTH_CHECK_PERIOD)=' "$env_example"; then
+    fail_test "deploy/compose/.env.example must not document service-owned DATABASE_* runtime bounds"
+fi
 
 # --- Stack-neutral app-service contract ------------------------------------
 # App/seed/caddy invoke the image contract only; no stack-specific commands.

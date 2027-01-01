@@ -33,9 +33,6 @@ services:
     environment:
       - MESSAGE_PORT=${MESSAGE_PORT:-8084}
       - DATABASE_URL=${MESSAGE_DATABASE_URL:-}
-      - DATABASE_MAX_OPEN_CONNS=${DATABASE_MAX_OPEN_CONNS:-8}
-      - DATABASE_MAX_IDLE_CONNS=${DATABASE_MAX_IDLE_CONNS:-2}
-      - DATABASE_LOCK_MAX_CONNS=${DATABASE_LOCK_MAX_CONNS:-8}
       - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
       # Backend-only auth base URL used for issuer discovery and JWKS.
       # Compose owns this value.

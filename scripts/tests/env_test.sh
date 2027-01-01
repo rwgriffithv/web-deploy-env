@@ -195,6 +195,21 @@ while IFS= read -r example_file; do
     done <"$example_file"
 done < <(find "$templates_dir" -maxdepth 1 -name '.env*.example' -print)
 
+# Generated secrets and database DSNs are commented with an explicit generation
+# marker so copy-on-create leaves bootstrap to fill them in place.
+for key in MEDIA_API_TOKEN AUTH_API_TOKEN SPEECH_API_TOKEN MESSAGE_API_TOKEN MESSAGE_CONTENT_KEY; do
+    grep -qx "# ${key}=<openssl rand -hex 32>" "${templates_dir}/.env.example" ||
+        fail_test "deploy/compose/.env.example must document ${key} as a commented generated secret"
+done
+for key in POSTGRES_PASSWORD AUTH_DB_PASSWORD MEDIA_DB_PASSWORD MESSAGE_DB_PASSWORD SPEECH_DB_PASSWORD APP_DB_PASSWORD; do
+    grep -qx "# ${key}=<openssl rand -hex 32>" "${templates_dir}/.env.example" ||
+        fail_test "deploy/compose/.env.example must document ${key} as a commented generated secret"
+done
+grep -qx 'AUTH_KEY_ARCHIVE_RECIPIENT=' "${templates_dir}/.env.example" ||
+    fail_test "deploy/compose/.env.example must keep required AUTH_KEY_ARCHIVE_RECIPIENT active and empty"
+grep -qx '# MESSAGE_CURSOR_KEY=<openssl rand -hex 32>' "${templates_dir}/.env.message.example" ||
+    fail_test "deploy/compose/.env.message.example must document MESSAGE_CURSOR_KEY as a commented generated secret"
+
 # append_missing_env_keys adds only absent active keys, preserves existing
 # values/comments/order, uses the shared parser, and stays idempotent.
 append_example="${tmp_dir}/append-example.env"
