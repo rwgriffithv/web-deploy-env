@@ -9,8 +9,8 @@ and served same-origin at `/speech/client/v1/`:
 
 Consumers load those versioned routes through the reverse proxy. They do not
 vendor, fork, or re-bundle a copy (see
-[`go.md`](../../../agent-dev-env/rules/go.md#6-static-frontend-assets)
-and [Browser Client Assets](../../docs/client-assets.md)).
+[`go.md`](../../../../agent-dev-env/rules/go.md#6-static-frontend-assets)
+and [Browser Client Assets](../../../docs/client-assets.md)).
 
 ## Caching
 

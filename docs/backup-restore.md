@@ -32,8 +32,11 @@ K3s (`scripts/k3s-backup.sh`/`k3s-restore.sh`) implement the same contract.
 ## Schedule and retention configuration
 
 These are deployment-layer settings read by lifecycle scripts and the host
-timer, never by service configuration. Authoritative template comments live in
-[`deploy/compose/.env.example`](../deploy/compose/.env.example).
+timer, never by service configuration. On Compose the keys below live in
+`.env` with authoritative template comments in
+[`deploy/compose/.env.example`](../deploy/compose/.env.example); on K3s the
+period/retention/max-bytes keys come from the values file `backup` block
+(`period`, `retentionDays`, `maxBytes`).
 
 | Variable | Default | Contract |
 | --- | --- | --- |
@@ -418,12 +421,17 @@ the latest successful base and within the media capture point.
 - `BACKUP_PERIOD=off` removes the host timer and (fleet) disables PGO WAL
   archiving through the guarded deploy path; existing artifacts/WAL stay until
   manually pruned.
-- On Compose, install `age` and `flock` on the host. `setup-host.sh`/`bootstrap.sh`/`deploy.sh`
+- Install `python3` on hosts that run lifecycle scripts (`catalog.sh`/`state.sh`
+  helpers); install `age` and `flock` for backup/restore. On Compose,
+  `setup-host.sh`/`bootstrap.sh`/`deploy.sh`
   install/render the host timer when systemd unit access is available (root, a writable
   `WEB_DEPLOY_SYSTEMD_DIR`, or `SYSTEMCTL_BIN`). Non-root `./setup.sh` runs skip timer
   installation with a warning; scheduled backups stay disabled until the timer is installed
   from a root/systemd-capable invocation or the unit directory override is provided.
-- On K3s, the host timer is installed only on the declared `backup-timer-host`.
-  If that host is down, no automatic run occurs until it returns or the
-  operator runs `k3s-backup.sh` manually from another admin host; stale
-  last-success checks alert on this.
+- On K3s, backup period/retention/max-bytes come from the values file `backup`
+  block (`period`, `retentionDays`, `maxBytes`) and are validated by
+  `scripts/lib/backup-config.sh`; `BACKUP_DRY_RUN` and
+  `AUTH_KEY_ARCHIVE_RECIPIENT` remain in `.env`. The host timer is installed
+  only on the declared `backup-timer-host`. If that host is down, no automatic
+  run occurs until it returns or the operator runs `k3s-backup.sh` manually
+  from another admin host; stale last-success checks alert on this.

@@ -18,9 +18,15 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Verify script executable contract
         run: |
-          for script in scripts/*.sh; do
+          for script in scripts/*.sh scripts/tests/*.sh docker/initdb/01-provision.sh services/speech-server/scripts/fetch-models.sh; do
             if [[ ! -x "$script" ]]; then
-              echo "script is not executable in checkout: $script" >&2
+              echo "entry script is not executable in checkout: $script" >&2
+              exit 1
+            fi
+          done
+          for lib in scripts/lib/*.sh; do
+            if [[ -x "$lib" ]]; then
+              echo "sourced library must not be executable: $lib" >&2
               exit 1
             fi
           done
@@ -43,6 +49,10 @@ jobs:
         run: bash scripts/tests/compose_test.sh
       - name: Test lifecycle service-set contracts
         run: bash scripts/tests/lifecycle_test.sh
+      - name: Test K3s config and runtime contracts
+        run: |
+          bash scripts/tests/k3s_config_test.sh
+          bash scripts/tests/k3s_runtime_test.sh
       - name: Test app-service contract and templates
         run: bash scripts/tests/template_test.sh
 
@@ -355,6 +365,8 @@ jobs:
 
   deploy-parity:
     runs-on: ubuntu-latest
+    env:
+      PARITY_REQUIRE_TOOLS: "1"
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install parity tools
@@ -416,3 +428,5 @@ jobs:
             bash scripts/check-deploy-parity.sh
       - name: Test parity mutation self-tests
         run: bash scripts/tests/parity_test.sh
+      - name: Test K3s chart subset fixture renders
+        run: bash scripts/tests/chart_subset_test.sh

@@ -22,6 +22,9 @@ source "${SCRIPT_DIR}/lib/project-root.sh"
 # shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/env.sh"
+# shellcheck source=lib/env-init.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/env-init.sh"
 # shellcheck source=lib/k3s-config.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/k3s-config.sh"
@@ -81,6 +84,12 @@ k3s_ops_require_cluster_tools
 require_host "K3s bootstrap"
 require_docker
 
+# Provision the same deployment env-file contract as Compose bootstrap. The
+# operator must provision identical .env* values on hosts that run lifecycle
+# commands; bootstrap creates missing files/secrets on the operator host.
+init_deployment_env_files "${SUBMODULE_DIR}" "${PROJECT_DIR}"
+load_env "${PROJECT_DIR}/.env"
+
 K3S_IMAGE_REGISTRY="$(k3s_image_registry "$VALUES_FILE")"
 [[ -n "$K3S_IMAGE_REGISTRY" ]] || K3S_IMAGE_REGISTRY="${REGISTRY_HOST}:5000/web-deploy"
 K3S_IMAGE_REGISTRY="${K3S_IMAGE_REGISTRY%/}"
@@ -90,7 +99,7 @@ build_toolkit_base_images "${SUBMODULE_DIR}" "${K3S_IMAGE_REGISTRY}"
 KUBECTL=("$KUBECTL_BIN")
 "${KUBECTL[@]}" version --client >/dev/null 2>&1 || fail "kubectl is not usable (${KUBECTL_BIN})."
 
-backup_config_init || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
+k3s_backup_config_init "$VALUES_FILE" || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
 if [[ -n "$MEDIA_HOST" && -n "$BACKUP_HOST" && "$MEDIA_HOST" == "$BACKUP_HOST" ]]; then
     fail "nfs-media-export and nfs-backup-export must resolve to distinct hosts (both resolved to '${MEDIA_HOST}')."
 fi
@@ -159,7 +168,6 @@ fi
 # Apply namespace and non-key runtime secrets.
 "${KUBECTL[@]}" get namespace "$NAMESPACE" >/dev/null 2>&1 ||
     "${KUBECTL[@]}" create namespace "$NAMESPACE" >/dev/null
-k3s_ensure_secret_env
 postgres_service="postgres-primary.${NAMESPACE}.svc.cluster.local"
 dsn_for() { printf 'postgres://%s:%s@%s:5432/%s?sslmode=verify-full&sslrootcert=/etc/pgo-ca/ca.crt' "$1" "$2" "$postgres_service" "$3"; }
 
@@ -194,24 +202,30 @@ k3s_apply_secret_from_values app-db-credentials "${work}/db-secret.env"
 cp "${work}/db-secret.env" "${work}/postgres-app-secrets.env"
 k3s_apply_secret_from_values postgres-app-secrets "${work}/postgres-app-secrets.env"
 
+if [[ -n "${MESSAGE_CURSOR_KEY:-}" ]]; then
+    message_cursor_key="$MESSAGE_CURSOR_KEY"
+else
+    message_cursor_key="$(env_value "${PROJECT_DIR}/.env.message" MESSAGE_CURSOR_KEY)" ||
+        fail "MESSAGE_CURSOR_KEY is required in ${PROJECT_DIR}/.env.message."
+fi
 {
-    printf 'AUTH_API_TOKEN=%s\n' "$(k3s_secret_env_value AUTH_API_TOKEN)"
-    printf 'MEDIA_API_TOKEN=%s\n' "$(k3s_secret_env_value MEDIA_API_TOKEN)"
-    printf 'MESSAGE_API_TOKEN=%s\n' "$(k3s_secret_env_value MESSAGE_API_TOKEN)"
-    printf 'SPEECH_API_TOKEN=%s\n' "$(k3s_secret_env_value SPEECH_API_TOKEN)"
-    printf 'MESSAGE_CURSOR_KEY=%s\n' "$(k3s_secret_env_value MESSAGE_CURSOR_KEY)"
+    printf 'AUTH_API_TOKEN=%s\n' "${AUTH_API_TOKEN:?AUTH_API_TOKEN missing in .env}"
+    printf 'MEDIA_API_TOKEN=%s\n' "${MEDIA_API_TOKEN:?MEDIA_API_TOKEN missing in .env}"
+    printf 'MESSAGE_API_TOKEN=%s\n' "${MESSAGE_API_TOKEN:?MESSAGE_API_TOKEN missing in .env}"
+    printf 'SPEECH_API_TOKEN=%s\n' "${SPEECH_API_TOKEN:?SPEECH_API_TOKEN missing in .env}"
+    printf 'MESSAGE_CURSOR_KEY=%s\n' "$message_cursor_key"
 } >"${work}/tokens.env"
 k3s_apply_secret_from_values platform-service-tokens "${work}/tokens.env"
 
 {
-    printf 'MESSAGE_CONTENT_KEY=%s\n' "$(k3s_secret_env_value MESSAGE_CONTENT_KEY)"
+    printf 'MESSAGE_CONTENT_KEY=%s\n' "${MESSAGE_CONTENT_KEY:?MESSAGE_CONTENT_KEY missing in .env}"
 } >"${work}/runtime.env"
 k3s_apply_secret_from_values app-runtime-secrets "${work}/runtime.env"
 
 [[ -n "${TUNNEL_TOKEN:-}" ]] || fail "TUNNEL_TOKEN is required in .env for the tunnel release."
 {
     printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN"
-    printf 'MESSAGE_CURSOR_KEY=%s\n' "$(k3s_secret_env_value MESSAGE_CURSOR_KEY)"
+    printf 'MESSAGE_CURSOR_KEY=%s\n' "$message_cursor_key"
 } >"${work}/tunnel.env"
 k3s_apply_secret_from_values tunnel-secrets "${work}/tunnel.env"
 

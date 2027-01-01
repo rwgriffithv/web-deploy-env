@@ -68,10 +68,11 @@ usage() {
 Usage: k3s-backup.sh [--values FILE] [--dry-run]
 
 Online no-outage backup of the K3s deployment described by the values file.
-Configure BACKUP_PERIOD (Nh/Nd or off), BACKUP_RETENTION_DAYS, BACKUP_MAX_BYTES,
-BACKUP_DRY_RUN, and AUTH_KEY_ARCHIVE_RECIPIENT in .env (see
-docs/backup-restore.md). Runs under a host flock; scheduled runs use
-BACKUP_SCHEDULED=true and skip when another run already holds the lock.
+Backup period/retention/max-bytes come from the values file backup block
+(validated by scripts/lib/backup-config.sh); BACKUP_DRY_RUN and
+AUTH_KEY_ARCHIVE_RECIPIENT come from .env (see docs/backup-restore.md). Runs
+under a host flock; scheduled runs use BACKUP_SCHEDULED=true and skip when
+another run already holds the lock.
 EOF
 }
 
@@ -95,7 +96,7 @@ done
 
 k3s_runtime_init "$VALUES_ARG"
 k3s_ops_require_values
-backup_config_init || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
+k3s_backup_config_init "$VALUES_FILE" || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
 if [[ "$BACKUP_PERIOD" == "off" && "$BACKUP_PRERESET" != "true" ]]; then
     log "BACKUP_PERIOD=off; fleet backups and WAL archiving are disabled."
     exit 0

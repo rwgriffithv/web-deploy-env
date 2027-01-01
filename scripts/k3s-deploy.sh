@@ -111,7 +111,7 @@ k3s_ops_require_values
 k3s_ops_require_cluster_tools
 require_host "K3s deploy"
 
-backup_config_init || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
+k3s_backup_config_init "$VALUES_FILE" || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
 deployment_name="$DEPLOYMENT_NAME"
 if [[ -z "${deployment_name:-}" ]]; then
     if [[ -f "${PROJECT_DIR}/.env" ]]; then
@@ -141,6 +141,7 @@ for svc in "${SELECTED_SERVICES[@]}"; do
         *) fail "Unsupported composition service '${svc}' in ${VALUES_FILE}." ;;
     esac
 done
+mapfile -t REQUIRED_IMAGES < <(k3s_required_images "$VALUES_FILE")
 
 # Serialize deploy/reset/backup/restore for this namespace/deployment.
 if ! lifecycle_lock_acquire "$STATE_DIR" "$NAMESPACE"; then
@@ -265,14 +266,6 @@ fi
 ########################################
 # Image build, push, digest resolution
 ########################################
-k3s_require_image_digest() {
-    local svc="$1" digest=""
-    digest="$(sed -nE "s/^[[:space:]]*${svc}_DIGEST=([^[:space:]]+).*/\\1/p" "$(k3s_ops_image_digest_file)" 2>/dev/null | tail -n1 || true)"
-    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-    [[ "$digest" != sha256:0000000000000000000000000000000000000000000000000000000000000000 ]] || return 1
-    printf '%s' "$digest"
-}
-
 resolve_registry_digest() {
     local name="$1" headers repo_prefix registry_host digest
     if [[ "$IMAGE_REGISTRY_PREFIX" == */* ]]; then
@@ -314,7 +307,7 @@ build_push_image() {
 
 if [[ "$SKIP_BUILD" == true ]]; then
     info "Skipping image build/push (--skip-build)."
-    for svc in app caddy tunnel auth media message speech opsTools postgresInitdb; do
+    for svc in "${REQUIRED_IMAGES[@]}"; do
         k3s_ops_image_digest "$svc" >/dev/null || fail "Recorded image digest for ${svc} is missing; run k3s-deploy.sh without --skip-build."
     done
 else
@@ -331,24 +324,32 @@ else
     FORCE_OVERWRITE=true
     build_toolkit_base_images "${SUBMODULE_DIR}" "${IMAGE_REGISTRY_PREFIX}"
     declare -A IMAGE_DIGEST_OVERRIDES=()
-    build_push_image auth auth \
-        -f "${SUBMODULE_DIR}/docker/Dockerfile.go-service" \
-        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
-        --build-arg SERVICE_DIR=services/auth-server \
-        "${SUBMODULE_DIR}"
-    build_push_image media media \
-        -f "${SUBMODULE_DIR}/services/media-server/Dockerfile" \
-        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
-        "${SUBMODULE_DIR}"
-    build_push_image message message \
-        -f "${SUBMODULE_DIR}/docker/Dockerfile.go-service" \
-        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
-        --build-arg SERVICE_DIR=services/message-server \
-        "${SUBMODULE_DIR}"
-    build_push_image speech speech \
-        -f "${SUBMODULE_DIR}/services/speech-server/Dockerfile" \
-        --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
-        "${SUBMODULE_DIR}"
+    if [[ -n "${SERVICE_SELECTED[auth]:-}" ]]; then
+        build_push_image auth auth \
+            -f "${SUBMODULE_DIR}/docker/Dockerfile.go-service" \
+            --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
+            --build-arg SERVICE_DIR=services/auth-server \
+            "${SUBMODULE_DIR}"
+    fi
+    if [[ -n "${SERVICE_SELECTED[media]:-}" ]]; then
+        build_push_image media media \
+            -f "${SUBMODULE_DIR}/services/media-server/Dockerfile" \
+            --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
+            "${SUBMODULE_DIR}"
+    fi
+    if [[ -n "${SERVICE_SELECTED[message]:-}" ]]; then
+        build_push_image message message \
+            -f "${SUBMODULE_DIR}/docker/Dockerfile.go-service" \
+            --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
+            --build-arg SERVICE_DIR=services/message-server \
+            "${SUBMODULE_DIR}"
+    fi
+    if [[ -n "${SERVICE_SELECTED[speech]:-}" ]]; then
+        build_push_image speech speech \
+            -f "${SUBMODULE_DIR}/services/speech-server/Dockerfile" \
+            --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
+            "${SUBMODULE_DIR}"
+    fi
     build_push_image opsTools opsTools \
         -f "${SUBMODULE_DIR}/docker/Dockerfile.ops-tools" \
         --build-arg "IMAGE_REGISTRY=${IMAGE_REGISTRY_PREFIX}" \
@@ -383,7 +384,7 @@ else
 
     digest_file_tmp="$(mktemp "$(k3s_ops_image_digest_file).XXXXXX")"
     {
-        for svc in app caddy tunnel auth media message speech opsTools postgresInitdb; do
+        for svc in "${REQUIRED_IMAGES[@]}"; do
             printf '%s_DIGEST=%s\n' "$svc" "${IMAGE_DIGEST_OVERRIDES[$svc]}"
         done
     } >"$digest_file_tmp"
@@ -392,7 +393,7 @@ else
 fi
 
 declare -A DIGESTS=()
-for svc in app caddy tunnel auth media message speech opsTools postgresInitdb; do
+for svc in "${REQUIRED_IMAGES[@]}"; do
     DIGESTS["$svc"]="$(k3s_ops_image_digest "$svc")"
 done
 
@@ -401,7 +402,6 @@ done
 ########################################
 "${KUBECTL_BIN}" -n "$NAMESPACE" get namespace "$NAMESPACE" >/dev/null 2>&1 ||
     fail "Namespace ${NAMESPACE} is missing. Run k3s-bootstrap.sh first."
-k3s_require_image_digest auth >/dev/null
 if [[ -n "${SERVICE_SELECTED[auth]:-}" ]]; then
     if ! "${KUBECTL_BIN}" -n "$NAMESPACE" get secret auth-signing-keys >/dev/null 2>&1; then
         fail "auth-signing-keys Secret is missing. On ${AUTH_KEY_HOST} run ./web-deploy-env/scripts/k3s-auth-keys-provision.sh before deploying auth."
@@ -437,15 +437,10 @@ lock_conns="${DATABASE_LOCK_MAX_CONNS:-8}"
 (( idle_conns <= open_conns )) ||
     fail "DATABASE_MAX_IDLE_CONNS (${idle_conns}) must not exceed DATABASE_MAX_OPEN_CONNS (${open_conns})."
 [[ "$max_connections" =~ ^[1-9][0-9]*$ ]] || fail "K3S_PG_MAX_CONNECTIONS must be a positive integer."
-platform_replicas=2
-app_replicas=2
-budget=$(( 32 + app_replicas * (open_conns + lock_conns + 1) ))
-for svc in "${SELECTED_SERVICES[@]}"; do
-    listeners=1
-    budget=$(( budget + platform_replicas * (open_conns + lock_conns + 1 + listeners) ))
-done
+budget="$(k3s_postgres_connection_budget "$VALUES_FILE" "$open_conns" "$lock_conns" "${SELECTED_SERVICES[@]}")" ||
+    fail "Unable to compute the PostgreSQL connection budget from ${VALUES_FILE}."
 (( max_connections > budget )) ||
-    fail "PostgreSQL max_connections (${max_connections}) is not above the worst-case connection budget (${budget}) for ${#SELECTED_SERVICES[@]} selected services at replicas=${platform_replicas}/${app_replicas}; raise K3S_PG_MAX_CONNECTIONS or lower pools/replicas."
+    fail "PostgreSQL max_connections (${max_connections}) is not above the worst-case connection budget (${budget}) for ${#SELECTED_SERVICES[@]} selected services; raise K3S_PG_MAX_CONNECTIONS or lower pools/replicas."
 info "PostgreSQL connection budget: ${budget}; max_connections=${max_connections}."
 k3s_render_template "${SUBMODULE_DIR}/deploy/k3s/postgres/postgrescluster.yaml.tmpl" \
     "${WORK_DIR}/postgrescluster.yaml" \
@@ -467,16 +462,18 @@ k3s_run_initdb_job
 # Render Helm value overrides
 ########################################
 services_yaml="[$(IFS=,; printf '%s' "${SELECTED_SERVICES[*]}" | sed 's/,/, /g')]"
-cat >"${WORK_DIR}/platform-values.yaml" <<YAML
+{
+    cat <<YAML
 composition:
   services: ${services_yaml}
 publicOrigin: "${PUBLIC_ORIGIN}"
 imageRegistry: "${IMAGE_REGISTRY_PREFIX}"
 imageDigests:
-  auth: "${DIGESTS[auth]}"
-  media: "${DIGESTS[media]}"
-  message: "${DIGESTS[message]}"
-  speech: "${DIGESTS[speech]}"
+YAML
+    for svc in "${SELECTED_SERVICES[@]}"; do
+        printf '  %s: "%s"\n' "$svc" "${DIGESTS[$svc]}"
+    done
+    cat <<YAML
 database:
   maxOpenConns: ${DATABASE_MAX_OPEN_CONNS:-8}
   maxIdleConns: ${DATABASE_MAX_IDLE_CONNS:-2}
@@ -496,6 +493,7 @@ secrets:
   serviceTokens: platform-service-tokens
   authSigningKeys: auth-signing-keys
 YAML
+} >"${WORK_DIR}/platform-values.yaml"
 
 cat >"${WORK_DIR}/app-values.yaml" <<YAML
 composition:

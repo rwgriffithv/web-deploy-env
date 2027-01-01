@@ -6,6 +6,7 @@
 # Source this file; defines functions only. It parses the framework values map
 # (hostRoles, exportHosts, hostPaths, composition.services, imageDigests, backup)
 # with yq when available and a small indentation-aware awk fallback.
+# k3s_backup_config_init requires backup-config.sh (backup_config_init).
 
 k3s_role_valid() {
     local role="$1"
@@ -32,7 +33,7 @@ k3s_values_awk() {
             if (key == "") {
                 if (mode == "list") {
                     t = trim(line)
-                    if (t ~ /^\[/) { gsub(/^\[|\]$/, "", t); split(t, parts, ","); for (i in parts) print unquote(parts[i]) }
+                    if (t ~ /^\[/) { gsub(/^\[|\]$/, "", t); split(t, parts, ","); for (i = 1; i <= length(parts); i++) print unquote(parts[i]) }
                     else if (t ~ /^- /) { sub(/^- /, "", t); print unquote(t) }
                 }
                 next
@@ -164,6 +165,63 @@ k3s_backup_value() {
     else
         k3s_values_awk "$file" backup "$key" scalar
     fi
+}
+
+k3s_replicas() {
+    local file="$1" key="$2"
+    if command -v yq >/dev/null 2>&1; then
+        yq -r ".replicas.${key} // \"\"" "$file" 2>/dev/null
+    else
+        k3s_values_awk "$file" replicas "$key" scalar
+    fi
+}
+
+# Images owned by a K3s rollout: app release images, the selected platform
+# services, and the helper/initdb images used by lifecycle Jobs.
+k3s_required_images() {
+    local file="$1" svc
+    printf '%s\n' app caddy tunnel
+    while IFS= read -r svc; do
+        [[ -n "$svc" ]] && printf '%s\n' "$svc"
+    done < <(k3s_composition_services "$file")
+    printf '%s\n' opsTools postgresInitdb
+}
+
+# Worst-case PostgreSQL connection budget for the declared service selection
+# and rendered values replicas (default chart replicas are 2).
+k3s_postgres_connection_budget() {
+    local file="$1" open_conns="$2" lock_conns="$3"
+    shift 3
+    local budget=32 replicas svc
+    replicas="$(k3s_replicas "$file" app)"
+    [[ -n "$replicas" ]] || replicas=2
+    [[ "$replicas" =~ ^[1-9][0-9]*$ ]] ||
+        { printf 'replicas.app must be a positive integer (got %q).\n' "$replicas" >&2; return 1; }
+    budget=$(( budget + replicas * (open_conns + lock_conns + 1) ))
+    for svc in "$@"; do
+        replicas="$(k3s_replicas "$file" "$svc")"
+        [[ -n "$replicas" ]] || replicas=2
+        [[ "$replicas" =~ ^[1-9][0-9]*$ ]] ||
+            { printf 'replicas.%s must be a positive integer (got %q).\n' "$svc" "$replicas" >&2; return 1; }
+        budget=$(( budget + replicas * (open_conns + lock_conns + 1 + 1) ))
+    done
+    printf '%s' "$budget"
+}
+
+# Load fleet backup configuration from the K3s values file into the shared
+# backup-config contract. The values file is the fleet owner; missing keys fall
+# back to env/default values through backup_config_init.
+k3s_backup_config_init() {
+    local file="${1:?k3s_backup_config_init: values file required}"
+    local period retention max_bytes
+    period="$(k3s_backup_value "$file" period)"
+    retention="$(k3s_backup_value "$file" retentionDays)"
+    max_bytes="$(k3s_backup_value "$file" maxBytes)"
+    [[ -z "$period" ]] || BACKUP_PERIOD="$period"
+    [[ -z "$retention" ]] || BACKUP_RETENTION_DAYS="$retention"
+    [[ -z "$max_bytes" ]] || BACKUP_MAX_BYTES="$max_bytes"
+    export BACKUP_PERIOD BACKUP_RETENTION_DAYS BACKUP_MAX_BYTES
+    backup_config_init
 }
 
 k3s_hosts_json() {

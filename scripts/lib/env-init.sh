@@ -12,6 +12,9 @@
 #   ensure_env_secret <file> <key>
 #   init_env_file_from_example <example> <target>
 #   append_missing_env_keys <example> <target>
+#   init_deployment_env_files <submodule-dir> <project-dir>
+#       Initialize the complete deployment env-file set from the authoritative
+#       deploy/compose examples and ensure generated deployment secrets/DSNs.
 #
 # Values are single-line. Callers pass machine-generated values (hex secrets,
 # slugs) or values already valid for `.env` syntax. Values needing spaces, `#`,
@@ -221,4 +224,67 @@ append_missing_env_keys() {
         chmod 600 "$target" || fail "Could not set mode 600 on ${target}."
         info "No missing keys in $(basename -- "$target")."
     fi
+}
+
+# Generate a per-service PostgreSQL DSN when the target key is missing/empty.
+ensure_deployment_env_db_dsn() {
+    local file="$1" key="$2" role="$3" db="$4" password_key="$5" password current
+    current="$(env_value "$file" "$key" || true)"
+    [[ -n "$current" ]] && return 0
+    password="$(env_value "$file" "$password_key" || true)"
+    [[ -n "$password" ]] || fail "${password_key} is required to build ${key}."
+    persist_env_value "$file" "$key" "postgres://${role}:${password}@postgres:5432/${db}?sslmode=disable"
+    info "Generated ${key} in $(basename -- "$file")."
+}
+
+# Create the full deployment env-file set from the authoritative examples and
+# ensure generated secrets/DSNs in the owning file. Shared by Compose and K3s
+# bootstrap so both deployment paths provision the same env contract.
+init_deployment_env_files() {
+    local submodule_dir="${1:?init_deployment_env_files: submodule dir required}"
+    local project_dir="${2:?init_deployment_env_files: project dir required}"
+    local examples="${submodule_dir}/deploy/compose"
+    local env_file="${project_dir}/.env"
+    local app_env_file="${project_dir}/.env.app"
+    local seed_env_file="${project_dir}/.env.seed"
+    local media_env_file="${project_dir}/.env.media"
+    local auth_env_file="${project_dir}/.env.auth"
+    local speech_env_file="${project_dir}/.env.speech"
+    local message_env_file="${project_dir}/.env.message"
+    local var
+
+    init_env_file_from_example "${examples}/.env.example" "$env_file"
+    init_env_file_from_example "${examples}/.env.app.example" "$app_env_file"
+    init_env_file_from_example "${examples}/.env.seed.example" "$seed_env_file"
+    init_env_file_from_example "${examples}/.env.media.example" "$media_env_file"
+    init_env_file_from_example "${examples}/.env.auth.example" "$auth_env_file"
+    init_env_file_from_example "${examples}/.env.speech.example" "$speech_env_file"
+    init_env_file_from_example "${examples}/.env.message.example" "$message_env_file"
+
+    ensure_env_secret "$env_file" POSTGRES_PASSWORD
+    ensure_env_secret "$env_file" AUTH_DB_PASSWORD
+    ensure_env_secret "$env_file" MEDIA_DB_PASSWORD
+    ensure_env_secret "$env_file" MESSAGE_DB_PASSWORD
+    ensure_env_secret "$env_file" SPEECH_DB_PASSWORD
+    ensure_env_secret "$env_file" APP_DB_PASSWORD
+
+    ensure_deployment_env_db_dsn "$env_file" AUTH_DATABASE_URL auth_app auth AUTH_DB_PASSWORD
+    ensure_deployment_env_db_dsn "$env_file" MEDIA_DATABASE_URL media_app media MEDIA_DB_PASSWORD
+    ensure_deployment_env_db_dsn "$env_file" MESSAGE_DATABASE_URL message_app message MESSAGE_DB_PASSWORD
+    ensure_deployment_env_db_dsn "$env_file" SPEECH_DATABASE_URL speech_app speech SPEECH_DB_PASSWORD
+    ensure_deployment_env_db_dsn "$env_file" APP_DATABASE_URL app_app app APP_DB_PASSWORD
+
+    ensure_env_secret "$env_file" MEDIA_API_TOKEN
+    ensure_env_secret "$env_file" AUTH_API_TOKEN
+    ensure_env_secret "$env_file" SPEECH_API_TOKEN
+    ensure_env_secret "$env_file" MESSAGE_API_TOKEN
+    ensure_env_secret "$env_file" MESSAGE_CONTENT_KEY
+    ensure_env_secret "$message_env_file" MESSAGE_CURSOR_KEY
+
+    for var in DOMAIN TUNNEL_TOKEN AUTH_KEY_ARCHIVE_RECIPIENT; do
+        # Use the same parser as the services: `VAR= # comment` is unset.
+        if ! env_value "$env_file" "$var" >/dev/null 2>&1; then
+            warn "${var} is not set in .env (required before deploying/backing up)."
+        fi
+    done
 }

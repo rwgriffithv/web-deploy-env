@@ -695,8 +695,8 @@ func verifyNFSOptions(path, fsType string, options map[string]bool) error {
 			return fmt.Errorf("nfs mount for %s is missing required option %s", path, option)
 		}
 	}
-	versionOK := options["nfsvers=4.1"] || options["minorversion=1"] ||
-		(options["vers=4.1"] && options["nfsvers=4.1"])
+	versionOK := options["nfsvers=4.1"] || options["vers=4.1"] ||
+		options["minorversion=1"]
 	if !versionOK {
 		return fmt.Errorf("nfs mount for %s must use nfsvers=4.1", path)
 	}

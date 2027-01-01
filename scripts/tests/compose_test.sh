@@ -283,11 +283,20 @@ if grep -Eq 'MESSAGE_CURSOR_KEY' "$compose"; then
     fail_test "Compose must not forward MESSAGE_CURSOR_KEY; .env.message owns it"
 fi
 
-# Lifecycle scripts provision and preserve message data and secrets.
+# Lifecycle scripts provision and preserve message data and secrets through
+# the shared deployment env initializer used by Compose and K3s bootstrap.
 bootstrap="${ROOT}/scripts/bootstrap.sh"
-for pattern in 'HOST_POSTGRES_DATA_DIR' 'HOST_MEDIA_DATA_DIR' 'HOST_AUTH_KEY_DIR' '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN' 'ensure_env_secret.*MESSAGE_ENV_FILE.*MESSAGE_CURSOR_KEY' 'AUTH_KEY_ARCHIVE_RECIPIENT'; do
+env_init="${ROOT}/scripts/lib/env-init.sh"
+for pattern in 'HOST_POSTGRES_DATA_DIR' 'HOST_MEDIA_DATA_DIR' 'HOST_AUTH_KEY_DIR' 'init_deployment_env_files'; do
     assert_grep "$pattern" "$bootstrap" "scripts/bootstrap.sh"
 done
+for pattern in '\.env\.message' 'ensure_env_secret.*MESSAGE_API_TOKEN' 'ensure_env_secret.*MESSAGE_CURSOR_KEY' 'AUTH_KEY_ARCHIVE_RECIPIENT'; do
+    assert_grep "$pattern" "$env_init" "scripts/lib/env-init.sh"
+done
+assert_grep "for script in deploy backup restore down" "$bootstrap" "scripts/bootstrap.sh utility links"
+if grep -Fq 'for script in deploy backup restore down setup-host' "$bootstrap"; then
+    fail_test "scripts/bootstrap.sh must not link setup-host.sh into the project root"
+fi
 deploy="${ROOT}/scripts/deploy.sh"
 for pattern in 'lib/services\.sh' 'compose_services ' 'present_data_services ' 'service_in_list seed ' 'DOMAIN is required to derive DEPLOYMENT_NAME'; do
     assert_grep "$pattern" "$deploy" "scripts/deploy.sh"

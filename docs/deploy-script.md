@@ -71,7 +71,7 @@ The shared helper is [`scripts/lib/health.sh`](../scripts/lib/health.sh); `deplo
 
 ## Restore
 
-`restore.sh` restores a same-shape online backup created by `backup.sh` (newest by default, or an explicit manifest ID/path). It verifies manifest/checksums and the recorded release, requires the deployment stopped, restores the five PostgreSQL databases via the Compose PostgreSQL service/media `data/`/age-encrypted auth keys to clean targets, then starts the deployment through `deploy.sh --skip-build` and runs report-only media/cross-service reconciliation with operator sign-off on drift. Target marker/rerun semantics and the full procedure are in [Backup & Restore](backup-restore.md).
+`restore.sh` is strict offline data-only replacement for a same-shape backup created by `backup.sh`. The operator must stop the deployment and explicitly select an existing backup manifest/ID; implicit newest selection is not supported. It verifies manifest/checksums and the recorded release, then restores PostgreSQL/media/keys to clean targets and leaves the deployment down without starting workloads, invoking deploy, or running seed. Report-only media/cross-service reconciliation and target marker/rerun semantics are in [Backup & Restore](backup-restore.md).
 
 ## Exit Codes
 

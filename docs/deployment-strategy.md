@@ -125,10 +125,10 @@ and routing here; exposure decisions there.
 
 The `web-deploy-env` submodule acts as a toolkit for your project:
 
-* **`scripts/bootstrap.sh`**: The master orchestrator. It initializes env files and data directories, builds base images, symlinks (default) or copies (`--copy`) the shared toolkit templates and utility scripts, preserves an existing parent-selected `Dockerfile`, and never manages `Caddyfile.app`.
+* **`scripts/bootstrap.sh`**: The master orchestrator. It initializes env files and data directories, builds base images, symlinks (default) or copies (`--copy`) declarative shared artifacts, always symlinks utility scripts, preserves an existing parent-selected `Dockerfile`, and never manages `Caddyfile.app`.
 * **`scripts/deploy.sh`**: Symlinked to the project root. Handles the standardized multi-stage build and container orchestration.
 * **`scripts/backup.sh`**: Symlinked to the project root. Online/no-outage same-shape backup of present PostgreSQL logical databases (`pg_dump`), durable media `data/`, and the age-encrypted auth key archive under a media destructive-cleanup hold, with manifest/catalog, retention, and checksum verification (see [Backup & Restore](backup-restore.md)).
-* **`scripts/restore.sh`**: Symlinked to the project root. Verifies manifest/checksums/release pairing, restores PostgreSQL/media/keys to clean targets while the deployment is stopped, then starts the deployment through `deploy.sh --skip-build` and runs report-only reconciliation.
+* **`scripts/restore.sh`**: Symlinked to the project root. Strict offline data-only replacement: verifies manifest/checksums/release pairing and restores PostgreSQL/media/keys to clean targets while the deployment is stopped; it never starts/stops/scales workloads, never invokes deploy/seed, and leaves the deployment down with report-only reconciliation (see [Backup & Restore](backup-restore.md)).
 * **Auth key operation scripts**: `scripts/auth-keys-{provision,rotate,emergency-rotate,prune}.sh` run the auth image's deployment-agnostic `keys` CLI in a one-shot Compose maintenance-window operation with shared script-level locking, run-state rerun handling, and key-archive capture. K3s wrappers use the same CLI through a pinned one-shot Job.
 * **Opt-in fleet scripts**: `scripts/k3s-{setup-host,bootstrap,deploy,down,backup,restore}.sh` mirror the standard verbs for `N >= 3` K3s hosts; see [K3s Fleet](k3s-fleet.md). `scripts/check-deploy-parity.sh` is the single Compose/Helm/Caddy/init-SQL/config parity check.
 

@@ -370,6 +370,11 @@ Run these two scripts in order **on the host machine** (not inside a devcontaine
 ./web-deploy-env/scripts/bootstrap.sh
 ```
 
+Host prerequisites: Docker Engine with the Compose v2 plugin; `python3` for the
+shared state/catalog helpers; and `flock` plus `age` for backup/restore. Setup
+runs directly from the toolkit path because bootstrap has not created the
+project-root utility links yet.
+
 Both scripts are idempotent — running them multiple times is safe. On first run
 `bootstrap.sh` creates `.env`, `.env.app`, `.env.seed`, `.env.media`,
 `.env.auth`, `.env.speech`, and `.env.message` from the matching
@@ -390,8 +395,12 @@ project-owned: a later `--copy` or `--symlink` run does not overwrite it without
 to a toolkit template or a custom file): `bootstrap.sh` preserves an existing
 `Dockerfile` even with `--force` and only creates a default symlink to
 `templates/Dockerfile.ts` when none exists. `Caddyfile.app` is parent-owned and
-is never created or modified by bootstrap. Lifecycle scripts and shared skills
-are always symlinked; never copy them. See
+is never created or modified by bootstrap. The utility scripts bootstrap links
+into the project root (`deploy.sh`, `down.sh`, `backup.sh`, `restore.sh`), the
+optional `remote-dev.sh`, and shared skills are always symlinked; never copy
+them. `setup-host.sh` runs before bootstrap exists and is invoked directly from
+the toolkit path (`./web-deploy-env/scripts/setup-host.sh`); it is not linked
+into the project root. See
 [App Service Contract](docs/app-service-contract.md) for the template catalog
 and selection steps.
 
@@ -415,7 +424,7 @@ and selection steps.
 | 4 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.seed`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent (required active values ship empty), sets mode 600, and never rewrites an existing file |
 | 5 | **Generate secrets/DSNs** — Creates any missing shared/service secret, PostgreSQL password, and per-service `DATABASE_URL` in the file that owns it (idempotent) |
 | 6 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates a default template only when missing |
-| 7 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, `restore.sh`, and `setup-host.sh` to project root |
+| 7 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to the project root |
 
 > **Important:** These scripts run on the **host machine**, not inside a devcontainer.
 > They verify Docker/Compose, pull and build images, and symlink infrastructure
@@ -437,7 +446,10 @@ and selection steps.
 Optional fleet path (`N >= 3` home Linux servers): the K3s + Helm lifecycle uses
 `web-deploy-env/scripts/k3s-{setup-host,bootstrap,deploy,down,backup,restore}.sh`
 with declared host roles, PostgreSQL PGO/pgBackRest, host NFSv4.1 exports, a
-pinned local registry, and the host systemd backup timer. See
+pinned local registry, and the host systemd backup timer. `k3s-setup-host.sh` and
+`k3s-bootstrap.sh` are deploy-only equivalents that do not require
+`agent-dev-env`; a parent orchestrator can run them with
+`./setup.sh --k3s --values FILE --stage setup-host|bootstrap|all`. See
 [docs/k3s-fleet.md](docs/k3s-fleet.md). `scripts/check-deploy-parity.sh` is the
 single Compose/Helm/Caddy/init-SQL/config parity check owner.
 

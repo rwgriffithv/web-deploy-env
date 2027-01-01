@@ -30,10 +30,21 @@ to the same host and writes resolved role metadata to
 
 ## Lifecycle (standard verbs only)
 
-Run host setup on each declared host (from the project root checkout):
+The K3s path is deploy-only and never requires `agent-dev-env` or a
+devcontainer. Run host setup on each declared host (from the project root
+checkout):
 
 ```bash
 ./web-deploy-env/scripts/k3s-setup-host.sh --values web-deploy-env/deploy/k3s/values/starter-values.yaml
+```
+
+A parent repository orchestrator can run the same deploy-only equivalents
+without initializing `agent-dev-env`:
+
+```bash
+./setup.sh --k3s --values web-deploy-env/deploy/k3s/values/starter-values.yaml --stage setup-host
+# after all declared hosts have joined the cluster:
+./setup.sh --k3s --values web-deploy-env/deploy/k3s/values/starter-values.yaml --stage bootstrap
 ```
 
 Then on any admin host with kubectl/helm and the declared key host:
@@ -46,6 +57,16 @@ Then on any admin host with kubectl/helm and the declared key host:
 ./web-deploy-env/scripts/k3s-backup.sh --values ...       # online; same command as timer
 ./web-deploy-env/scripts/k3s-restore.sh --values ... [manifest-id] [--target-time T]
 ```
+
+`k3s-bootstrap.sh` initializes the same `.env`, `.env.app`, `.env.seed`,
+`.env.media`, `.env.auth`, `.env.speech`, and `.env.message` files from the
+`deploy/compose/.env*.example` templates as Compose bootstrap (mode 600,
+copy-on-create, generated secrets/DSNs) and requires `TUNNEL_TOKEN` in `.env`
+before applying Secrets. Provision identical env values on hosts that run
+lifecycle commands; the parent `setup.sh` post-bootstrap env-key step appends
+parent-owned `.env.app`/`.env.seed` keys. `k3s-bootstrap.sh` and
+`k3s-deploy.sh` build the toolkit bases in the local Docker daemon, so run them
+on hosts with Docker, kubectl, helm, python3, and the declared role paths.
 
 `k3s-setup-host.sh` configures the local host roles only: K3s install/join,
 NFS exports (marked `/etc/exports` block, NFSv4.1, `root_squash`, configured
@@ -74,9 +95,10 @@ no separate preflight or restore-drill script; lifecycle and helper libraries
 own all checks.
 
 `k3s-deploy.sh` must run on the declared `backup-timer-host`. It builds the
-toolkit bases in dependency order under the fleet `imageRegistry` (then service,
-ops-tools, app, and caddy images consume those registry-relative bases and push
-their digests), resolves digest-pinned image references from the local registry,
+toolkit bases in dependency order under the fleet `imageRegistry` (then only
+the selected platform service images plus ops-tools, app, and caddy images
+consume those registry-relative bases and push their digests), resolves
+digest-pinned image references from the local registry,
 applies the PGO
 `PostgresCluster` + pgBackRest NFS repository (script is the single schedule
 and retention owner; PGO auto-schedule/expire is disabled), runs the
@@ -136,10 +158,10 @@ checksums -> atomically write catalog entries and manifest last -> release hold
 -> apply retention/space policy. A crash leaves an in-progress state file; the
 next run discards partial artifacts without a manifest.
 
-Backup configuration defaults (`BACKUP_PERIOD=24h`, `BACKUP_RETENTION_DAYS=7`,
-`BACKUP_MAX_BYTES=107374182400`) are validated by
-`scripts/lib/backup-config.sh`; `BACKUP_PERIOD` accepts only positive `Nh`/`Nd`
-or `off`. `BACKUP_RETENTION_COUNT` does not exist. Retention deletes oldest
+Fleet backup configuration comes from the values file `backup` block
+(`period`, `retentionDays`, `maxBytes`) and is validated by
+`scripts/lib/backup-config.sh`; `period` accepts only positive `Nh`/`Nd` or
+`off`, while `BACKUP_DRY_RUN` and `AUTH_KEY_ARCHIVE_RECIPIENT` stay in `.env`. `BACKUP_RETENTION_COUNT` does not exist. Retention deletes oldest
 complete sets first using tombstone/order and refuses to prune the newest
 complete set; pgBackRest is expired only when repository base labels exactly
 match retained manifests (mismatch retains safely). Off-cluster copies of the

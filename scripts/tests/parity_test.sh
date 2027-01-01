@@ -11,24 +11,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
-for tool in docker helm yq python3; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        printf 'SKIP: %s unavailable; real-render parity mutations not run locally.\n' "$tool"
-        exit 0
-    fi
-done
-if ! docker info >/dev/null 2>&1; then
-    printf 'SKIP: Docker daemon unavailable; real-render parity mutations not run locally.\n'
-    exit 0
-fi
-
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-
+strict_tools="${PARITY_REQUIRE_TOOLS:-0}"
 fail_test() {
     printf 'FAIL: %s\n' "$*" >&2
     exit 1
 }
+skip_or_fail() {
+    if [[ "$strict_tools" == "1" ]]; then
+        fail_test "required parity tooling unavailable: $*"
+    fi
+    printf 'SKIP: %s; real-render parity mutations not run locally.\n' "$*"
+    exit 0
+}
+for tool in docker helm yq python3; do
+    command -v "$tool" >/dev/null 2>&1 || skip_or_fail "$tool unavailable"
+done
+docker info >/dev/null 2>&1 || skip_or_fail "Docker daemon unavailable"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
 
 make_project_tree() {
     local dest="$1"

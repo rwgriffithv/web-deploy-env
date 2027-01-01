@@ -87,7 +87,7 @@ k3s_render_template() {
         printf 'Template not found: %s\n' "$template" >&2
         return 1
     }
-    local content tmp key value pair
+    local content tmp key value pair marker out rest
     content="$(cat "$template")" || return 1
     while [[ $# -gt 0 ]]; do
         pair="$1"
@@ -97,8 +97,17 @@ k3s_render_template() {
             printf 'Invalid template placeholder key: %s\n' "$key" >&2
             return 1
         fi
-        # Literal bash replacement: values may contain &, quotes, or newlines.
-        content="${content//__${key}__/$value}"
+        # Literal replacement: values may contain &, quotes, shell
+        # metacharacters, or newlines, and are never rescanned for placeholders.
+        marker="__${key}__"
+        out=""
+        rest="$content"
+        while [[ "$rest" == *"$marker"* ]]; do
+            out+="${rest%%"$marker"*}"
+            out+="$value"
+            rest="${rest#*"$marker"}"
+        done
+        content="${out}${rest}"
         shift
     done
     if printf '%s' "$content" | grep -Eq '__[A-Z][A-Z0-9_]*__'; then
@@ -110,40 +119,6 @@ k3s_render_template() {
     printf '%s\n' "$content" >"$tmp" || { rm -f "$tmp"; return 1; }
     chmod 600 "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$output" || { rm -f "$tmp"; return 1; }
-}
-
-k3s_secret_env_path() {
-    printf '%s/k3s-secrets.env' "$STATE_DIR"
-}
-
-k3s_ensure_secret_env() {
-    local secret_env
-    secret_env="$(k3s_secret_env_path)"
-    if [[ ! -f "$secret_env" ]]; then
-        umask 077
-        {
-            printf 'POSTGRES_USER=%s\n' "${POSTGRES_USER:-postgres}"
-            printf 'POSTGRES_PASSWORD=%s\n' "${POSTGRES_PASSWORD:-$(random_hex)}"
-            printf 'AUTH_DB_PASSWORD=%s\n' "${AUTH_DB_PASSWORD:-$(random_hex)}"
-            printf 'MEDIA_DB_PASSWORD=%s\n' "${MEDIA_DB_PASSWORD:-$(random_hex)}"
-            printf 'MESSAGE_DB_PASSWORD=%s\n' "${MESSAGE_DB_PASSWORD:-$(random_hex)}"
-            printf 'SPEECH_DB_PASSWORD=%s\n' "${SPEECH_DB_PASSWORD:-$(random_hex)}"
-            printf 'APP_DB_PASSWORD=%s\n' "${APP_DB_PASSWORD:-$(random_hex)}"
-            printf 'AUTH_API_TOKEN=%s\n' "${AUTH_API_TOKEN:-$(random_hex)}"
-            printf 'MEDIA_API_TOKEN=%s\n' "${MEDIA_API_TOKEN:-$(random_hex)}"
-            printf 'MESSAGE_API_TOKEN=%s\n' "${MESSAGE_API_TOKEN:-$(random_hex)}"
-            printf 'SPEECH_API_TOKEN=%s\n' "${SPEECH_API_TOKEN:-$(random_hex)}"
-            printf 'MESSAGE_CURSOR_KEY=%s\n' "${MESSAGE_CURSOR_KEY:-$(random_hex)}"
-            printf 'MESSAGE_CONTENT_KEY=%s\n' "${MESSAGE_CONTENT_KEY:-$(random_hex)}"
-            printf 'TUNNEL_TOKEN=%s\n' "${TUNNEL_TOKEN:-$(random_hex)}"
-        } >"$secret_env"
-        chmod 600 "$secret_env"
-    fi
-    load_env "$secret_env"
-}
-
-k3s_secret_env_value() {
-    env_value "$(k3s_secret_env_path)" "$1"
 }
 
 k3s_kubectl() {

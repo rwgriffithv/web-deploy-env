@@ -193,61 +193,10 @@ fi
 # Ensure secrets
 ########################################
 
-ENV_FILE="${PROJECT_DIR}/.env"
-APP_ENV_FILE="${PROJECT_DIR}/.env.app"
-SEED_ENV_FILE="${PROJECT_DIR}/.env.seed"
-MEDIA_ENV_FILE="${PROJECT_DIR}/.env.media"
-AUTH_ENV_FILE="${PROJECT_DIR}/.env.auth"
-SPEECH_ENV_FILE="${PROJECT_DIR}/.env.speech"
-MESSAGE_ENV_FILE="${PROJECT_DIR}/.env.message"
-
 # Real env files are provisioned from the authoritative examples on first run.
 # Existing files are never overwritten, modified, merged, or migrated.
-init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.example" "$ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.app.example" "$APP_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.seed.example" "$SEED_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.media.example" "$MEDIA_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.auth.example" "$AUTH_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.speech.example" "$SPEECH_ENV_FILE"
-init_env_file_from_example "${SUBMODULE_DIR}/deploy/compose/.env.message.example" "$MESSAGE_ENV_FILE"
-
-ensure_env_secret "$ENV_FILE" POSTGRES_PASSWORD
-ensure_env_secret "$ENV_FILE" AUTH_DB_PASSWORD
-ensure_env_secret "$ENV_FILE" MEDIA_DB_PASSWORD
-ensure_env_secret "$ENV_FILE" MESSAGE_DB_PASSWORD
-ensure_env_secret "$ENV_FILE" SPEECH_DB_PASSWORD
-ensure_env_secret "$ENV_FILE" APP_DB_PASSWORD
-
-# Generate per-service PostgreSQL DSNs when missing. Existing non-empty DSNs
-# (potentially operator-tuned TLS parameters) are never overwritten.
-ensure_db_dsn() {
-    local key="$1" role="$2" db="$3" password_key="$4" password current
-    current="$(env_value "$ENV_FILE" "$key" || true)"
-    [[ -n "$current" ]] && return 0
-    password="$(env_value "$ENV_FILE" "$password_key" || true)"
-    [[ -n "$password" ]] || fail "${password_key} is required to build ${key}."
-    persist_env_value "$ENV_FILE" "$key" "postgres://${role}:${password}@postgres:5432/${db}?sslmode=disable"
-    info "Generated ${key} in .env."
-}
-ensure_db_dsn AUTH_DATABASE_URL auth_app auth AUTH_DB_PASSWORD
-ensure_db_dsn MEDIA_DATABASE_URL media_app media MEDIA_DB_PASSWORD
-ensure_db_dsn MESSAGE_DATABASE_URL message_app message MESSAGE_DB_PASSWORD
-ensure_db_dsn SPEECH_DATABASE_URL speech_app speech SPEECH_DB_PASSWORD
-ensure_db_dsn APP_DATABASE_URL app_app app APP_DB_PASSWORD
-
-ensure_env_secret "$ENV_FILE" MEDIA_API_TOKEN
-ensure_env_secret "$ENV_FILE" AUTH_API_TOKEN
-ensure_env_secret "$ENV_FILE" SPEECH_API_TOKEN
-ensure_env_secret "$ENV_FILE" MESSAGE_API_TOKEN
-ensure_env_secret "$ENV_FILE" MESSAGE_CONTENT_KEY
-ensure_env_secret "$MESSAGE_ENV_FILE" MESSAGE_CURSOR_KEY
-
-for var in DOMAIN TUNNEL_TOKEN AUTH_KEY_ARCHIVE_RECIPIENT; do
-    # Use the same parser as the services: `VAR= # comment` is unset.
-    if ! env_value "$ENV_FILE" "$var" >/dev/null 2>&1; then
-        warn "${var} is not set in .env (required before deploying/backing up)."
-    fi
-done
+ENV_FILE="${PROJECT_DIR}/.env"
+init_deployment_env_files "${SUBMODULE_DIR}" "${PROJECT_DIR}"
 
 # Install/remove the host backup timer when systemd unit access is available.
 # setup-host.sh installs it on hosts it prepares; bootstrap/deploy re-assert
@@ -328,7 +277,7 @@ success "Templates synchronized."
 ########################################
 
 info "Linking utility scripts..."
-for script in deploy backup restore down setup-host; do
+for script in deploy backup restore down; do
     target_path="${PROJECT_DIR}/${script}.sh"
     # The names are reserved, but never silently replace a project-owned file.
     # A symlink (including one from a previous run) is toolkit-owned.
@@ -341,7 +290,6 @@ for script in deploy backup restore down setup-host; do
         fi
     fi
     ln -sfn "${SUBMODULE_REL}/scripts/${script}.sh" "$target_path"
-    chmod +x "${SUBMODULE_DIR}/scripts/${script}.sh"
 done
 success "Utility scripts linked."
 

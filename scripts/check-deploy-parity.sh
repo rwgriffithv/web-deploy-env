@@ -830,20 +830,28 @@ if services:
 
 # k3s-deploy/budget formula derived literals must match the catalog owner.
 deploy_script = read(root / "scripts/k3s-deploy.sh")
+k3s_config = read(root / "scripts/lib/k3s-config.sh")
+if "k3s_postgres_connection_budget" not in deploy_script:
+    fail("scripts/k3s-deploy.sh must derive the connection budget via k3s_postgres_connection_budget")
+if "k3s_required_images" not in deploy_script:
+    fail("scripts/k3s-deploy.sh must derive rollout images via k3s_required_images")
 if isinstance(budget, dict):
     reserve = budget.get("reserveConnections")
     health = budget.get("healthConnectionPerReplica")
     listener = budget.get("listenerConnectionPerReplica")
     max_conn = (budget.get("maxConnections") or {}).get("k3sDefault")
     if isinstance(reserve, int) and isinstance(health, int) and isinstance(listener, int):
-        expected_app_line = f"budget=$(( {reserve} + app_replicas * (open_conns + lock_conns + {health}) ))"
-        if expected_app_line not in deploy_script:
-            fail(f"scripts/k3s-deploy.sh connection-budget base formula differs from catalog: expected {expected_app_line!r}")
-        expected_platform_line = f"budget=$(( budget + platform_replicas * (open_conns + lock_conns + {health} + listeners) ))"
-        if expected_platform_line not in deploy_script:
-            fail(f"scripts/k3s-deploy.sh connection-budget listener formula differs from catalog: expected {expected_platform_line!r}")
-        if f"listeners={listener}" not in deploy_script:
-            fail(f"scripts/k3s-deploy.sh listener connection count differs from catalog listenerConnectionPerReplica={listener}")
+        expected_reserve_line = f"local budget={reserve} replicas svc"
+        if expected_reserve_line not in k3s_config:
+            fail(f"scripts/lib/k3s-config.sh connection-budget reserve differs from catalog: expected {expected_reserve_line!r}")
+        expected_app_line = f"budget=$(( budget + replicas * (open_conns + lock_conns + {health}) ))"
+        if expected_app_line not in k3s_config:
+            fail(f"scripts/lib/k3s-config.sh connection-budget base formula differs from catalog: expected {expected_app_line!r}")
+        expected_platform_line = f"budget=$(( budget + replicas * (open_conns + lock_conns + {health} + {listener}) ))"
+        if expected_platform_line not in k3s_config:
+            fail(f"scripts/lib/k3s-config.sh connection-budget listener formula differs from catalog: expected {expected_platform_line!r}")
+        if f"listeners={listener}" in deploy_script or "platform_replicas=2" in deploy_script:
+            fail("scripts/k3s-deploy.sh must not keep hardcoded replica/budget literals")
     if isinstance(max_conn, int):
         if f'K3S_PG_MAX_CONNECTIONS:-{max_conn}' not in deploy_script:
             fail(f"scripts/k3s-deploy.sh K3S_PG_MAX_CONNECTIONS default differs from catalog k3sDefault={max_conn}")

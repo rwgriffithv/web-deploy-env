@@ -52,7 +52,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `docker.sh` | Docker, Compose, and image helpers (`image_exists`, `build_image_if_needed`); `compose_literal_images`; `dockerfile_arg_default` |
 | `base-images.sh` | Shared toolkit base-image build order (`build_toolkit_base_images`): `web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, `web-deploy-dev-base`; honors caller `FORCE_OVERWRITE` |
 | `host-guard.sh` | Host-only guard |
-| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example`, `append_missing_env_keys` |
+| `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `init_env_file_from_example`, `append_missing_env_keys`, and the shared `init_deployment_env_files` deployment env-file initializer used by Compose and K3s bootstrap |
 | `env.sh` | Read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`) |
 | `deployment-name.sh` | Deterministic Compose/deployment identity |
 | `health.sh` | Compose health wait (`ps --all`) |
@@ -65,7 +65,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `state.sh` / `state_helper.py` | Unified mode-600 atomic JSON reset records, restore reports/target markers, and catalog/manifest queries via narrow stdlib-only Python helper (`python3` host prerequisite shared with `catalog.sh`) |
 | `schema-reset.sh` | Shared guarded schema-reset contract: catalog target validation, unified confirmation, shared lock/state record, pre-reset backup abort, form hook orchestration (`reset_assert_stopped`, `reset_prepare_primary`, `reset_primary_ready`, `reset_run_pre_backup`, `reset_drop_db`, `reset_run_initdb`, `reset_record_path`) |
 | `key-ops.sh` / `auth-key-script.sh` / `k3s-auth-key-script.sh` | Shared key-operation lock/run-state/archive capture and deployment-specific one-shot vehicles |
-| `k3s-config.sh` / `k3s-runtime.sh` / `k3s-ops.sh` / `k3s-registry.sh` | K3s values/role parsing, runtime/state setup, pinned helper-Job execution, and registry read-only/archive helpers |
+| `k3s-config.sh` / `k3s-runtime.sh` / `k3s-ops.sh` / `k3s-registry.sh` | K3s values/role/replica/backup parsing, required-image and connection-budget derivation, runtime/state setup, pinned helper-Job execution, and registry read-only/archive helpers |
 | `host-timer.sh` | Host systemd backup oneshot/timer rendering, enable/disable, and exactly-one-active-timer verification |
 
 `agent-dev-env/scripts/lib/paths.sh` is the single cross-submodule resolver. It
@@ -83,8 +83,9 @@ with an exported `REMOTE_DEV_PROJECT_NAME`.
 
 ### Env initialization
 
-`bootstrap.sh` and `remote-dev.sh init` create a real env file from its example
-only when absent. The example is copied verbatim (atomically, mode `600`);
+`bootstrap.sh`, `k3s-bootstrap.sh` (through the shared
+`init_deployment_env_files` helper), and `remote-dev.sh init` create a real env
+file from its example only when absent. The example is copied verbatim (atomically, mode `600`);
 required active assignments ship empty in the template. Generated secrets
 fill an empty/commented assignment in place and never overwrite a non-empty
 value. Existing files are
@@ -159,8 +160,11 @@ are owned by [`docs/backup-restore.md`](backup-restore.md).
 
 `--copy` applies only to declarative shared artifacts managed by the toolkit
 (the Compose file, Caddyfile, `.dockerignore`, devcontainer templates).
-Lifecycle scripts and shared skills are always symlinked; copying them would
-fork security-sensitive logic. Env files are created from examples, not copied
+Utility lifecycle scripts linked by bootstrap (`deploy`, `down`, `backup`,
+`restore`) and optional `remote-dev.sh` plus shared skills are always
+symlinked; copying them would fork security-sensitive logic. `setup-host.sh`
+runs before bootstrap exists and is invoked from the toolkit path, so it is not
+linked into the project root. Env files are created from examples, not copied
 as artifacts. The root `Dockerfile` is a parent-owned selection: bootstrap
 symlinks a default template only when no root Dockerfile exists and never
 overwrites an existing symlink or regular file (even with `--force`);
@@ -172,15 +176,19 @@ existing selection is preserved.
 
 The parent registry stays flat (`path|label`). `./setup.sh --check` verifies
 that every selected toolkit has executable `scripts/setup-host.sh` and
-`scripts/bootstrap.sh`; Step 2 fails on a missing/non-executable stage instead
-of skipping it. Each submodule's CI asserts the same paths; `web-deploy-env` CI
+`scripts/bootstrap.sh` (or `scripts/k3s-setup-host.sh` and
+`scripts/k3s-bootstrap.sh` with `--k3s`); Step 2 fails on a missing/non-executable
+stage instead of skipping it. `--deploy-only` skips `agent-dev-env`
+initialization and setup; `--k3s [--values FILE] [--stage
+setup-host|bootstrap|all]` runs the deploy-only K3s stages and never requires or
+touches `agent-dev-env`. Each submodule's CI asserts the same paths; `web-deploy-env` CI
 also runs the shared library tests.
 
 ## Blueprint
 
 - `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down}.sh`
 - `web-deploy-env/scripts/lib/*.sh` (see the library table above)
-- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test,template_test,parity_test}.sh`
+- `web-deploy-env/scripts/tests/{env_test,compose_test,lifecycle_test,docker_test,health_test,template_test,parity_test,image_lineage_test,k3s_config_test,k3s_runtime_test,chart_subset_test}.sh`
 - `web-deploy-env/scripts/check-deploy-parity.sh`
 - `agent-dev-env/scripts/{setup-host,bootstrap,remote-dev}.sh`
 - `agent-dev-env/scripts/lib/paths.sh`

@@ -234,7 +234,7 @@ if [[ "$DRILL" == true ]]; then
     warn "Drill mode: target namespace ${NAMESPACE}, values ${VALUES_FILE}; live namespace/data/registry are refused."
 fi
 
-if ! backup_config_init; then
+if ! k3s_backup_config_init "$VALUES_FILE"; then
     fail "Invalid fleet backup configuration in ${VALUES_FILE}."
 fi
 
