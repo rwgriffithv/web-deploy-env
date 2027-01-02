@@ -1,4 +1,4 @@
-# web-starter-app composition: all optional backend services are selected
+# Starter composition: all optional backend services are selected
 # (media, message, speech); auth is core and implicit.
 composition:
   services: [media, message, speech]

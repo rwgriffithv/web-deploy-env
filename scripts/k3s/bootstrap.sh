@@ -279,10 +279,12 @@ fi
 } >"${work}/tokens.env"
 k3s_apply_secret_from_values platform-service-tokens "${work}/tokens.env"
 
-: >"${work}/runtime.env"
+message_selected=false
 if printf '%s\n' "${SELECTED_OPTIONAL[@]:-}" | grep -Fxq message; then
-    printf 'MESSAGE_CONTENT_KEY=%s\n' "${MESSAGE_CONTENT_KEY:?MESSAGE_CONTENT_KEY missing in .env}" >"${work}/runtime.env"
+    message_selected=true
 fi
+k3s_ops_render_app_runtime_env "${work}/runtime.env" "$message_selected" ||
+    fail "Could not render app-runtime-secrets values."
 k3s_apply_secret_from_values app-runtime-secrets "${work}/runtime.env"
 
 [[ -n "${TUNNEL_TOKEN:-}" ]] || fail "TUNNEL_TOKEN is required in .env for the tunnel release."

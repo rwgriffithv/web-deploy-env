@@ -126,6 +126,17 @@ a new `.env.seed` uses the parent `.env.seed.example` verbatim when present,
 falling back to the toolkit template. The app loads only `.env.app`; the seed
 job loads `.env.app` then `.env.seed`.
 
+`k3s/bootstrap.sh` materializes app-only managed content values from the
+effective `.env`/shell environment into the stable `app-runtime-secrets`
+Secret. When `message` is selected, `MESSAGE_CONTENT_KEY` is required;
+optional `MESSAGE_CONTENT_PREVIOUS_KEYS` and `MESSAGE_CONTENT_MAX_KEYS` are
+projected only when non-empty, while empty/unset optional values are omitted so
+the consuming application applies its own defaults. Exact-map Secret
+convergence prunes stale keys, and the bootstrap-state stamp records the
+projected key set; changing these stable values requires running
+`k3s/bootstrap.sh` then `k3s/deploy.sh`. The consuming application owns managed
+content key validation and rotation policy.
+
 Consumer-owned configuration is validated by the consuming process/Compose
 model, not by lifecycle scripts. Scripts check only non-empty `DOMAIN` for
 identity and script-owned safety/path invariants. Service URL behavior is owned

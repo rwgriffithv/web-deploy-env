@@ -119,8 +119,11 @@ catalog SHA, selected optional IDs, values selection digest, active initdb
 roles hash, and expected key sets for stable Secrets/ConfigMaps
 (`app-db-credentials`, `postgres-app-secrets`, `platform-service-tokens`,
 `app-runtime-secrets`, `tunnel-secrets`, `app-seed-secrets`, `initdb-owner`).
-Any catalog/selection/env drift requires `k3s/bootstrap.sh` then
-`k3s/deploy.sh`; missing/stale/mismatched state fails closed.
+The `app-runtime-secrets` key set includes its selected app-content projection
+keys, including optional rotation keys when non-empty (see
+[Lifecycle Scripts](lifecycle-scripts.md#env-initialization)). Any
+catalog/selection/env drift requires `k3s/bootstrap.sh` then `k3s/deploy.sh`;
+missing/stale/mismatched state fails closed.
 
 ## Compose/K3s selection parity and checks
 

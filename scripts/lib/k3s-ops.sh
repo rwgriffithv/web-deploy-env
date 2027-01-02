@@ -165,6 +165,33 @@ k3s_ops_apply_secret_if_changed() {
     return 0
 }
 
+# Render the desired app-runtime Secret env file from effective app-only content
+# values. The active key is required when message is selected; optional rotation
+# values are emitted only when non-empty (empty is unset).
+k3s_ops_render_app_runtime_env() {
+    local file="${1:?k3s_ops_render_app_runtime_env: file required}"
+    local message_selected="${2:-false}"
+    if [[ "$message_selected" != true && "$message_selected" != false ]]; then
+        printf 'k3s_ops_render_app_runtime_env: message flag must be true or false.\n' >&2
+        return 1
+    fi
+    : >"$file" || return 1
+    [[ "$message_selected" == true ]] || return 0
+    if [[ -z "${MESSAGE_CONTENT_KEY:-}" ]]; then
+        printf 'MESSAGE_CONTENT_KEY is required in .env when message is selected.\n' >&2
+        return 1
+    fi
+    printf 'MESSAGE_CONTENT_KEY=%s\n' "$MESSAGE_CONTENT_KEY" >"$file" || return 1
+    local key value
+    for key in MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS; do
+        value="${!key:-}"
+        if [[ -n "${value//[[:space:]]/}" ]]; then
+            printf '%s=%s\n' "$key" "$value" >>"$file" || return 1
+        fi
+    done
+    return 0
+}
+
 # Prune ConfigMap keys outside the desired key set without deleting the object.
 k3s_ops_prune_configmap_keys() {
     local name="$1" desired_keys="$2" current_keys stale_json
@@ -872,6 +899,7 @@ k3s_ops_expected_bootstrap_state_json() {
 import hashlib
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -946,6 +974,9 @@ if "message" in selected:
 runtime_keys = set()
 if "message" in selected:
     runtime_keys.add("MESSAGE_CONTENT_KEY")
+    for key in ("MESSAGE_CONTENT_PREVIOUS_KEYS", "MESSAGE_CONTENT_MAX_KEYS"):
+        if os.environ.get(key, "").strip():
+            runtime_keys.add(key)
 tunnel_keys = {"TUNNEL_TOKEN"}
 seed_keys = set(env_values(project / ".env.seed").keys())
 initdb_owner_keys = {"01-provision.sh", "initdb.roles"}

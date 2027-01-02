@@ -22,13 +22,13 @@ func TestReferenceAPIStoresGenericPayload(t *testing.T) {
 	second := uploadAsset(t, e, "second.pdf")
 
 	payload := map[string]any{"file": "lg.webp", "kind": "image", "mime": "image/png", "custom": []any{"a", 1}}
-	response, body := e.putReference(t, "web-starter-app", "home_background", first, payload)
+	response, body := e.putReference(t, "example-app", "home_background", first, payload)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("put = %d %s", response.StatusCode, body)
 	}
 	created := decode(t, body)
 	ref := created["ref"].(map[string]any)
-	if ref["namespace"] != "web-starter-app" || ref["key"] != "home_background" || ref["assetId"] != first {
+	if ref["namespace"] != "example-app" || ref["key"] != "home_background" || ref["assetId"] != first {
 		t.Fatalf("ref = %v", ref)
 	}
 	storedPayload, ok := ref["payload"].(map[string]any)
@@ -39,7 +39,7 @@ func TestReferenceAPIStoresGenericPayload(t *testing.T) {
 		t.Fatalf("asset = %v", created["asset"])
 	}
 
-	response, body = e.api(t, http.MethodGet, "/media/api/v1/refs/web-starter-app/home_background", nil)
+	response, body = e.api(t, http.MethodGet, "/media/api/v1/refs/example-app/home_background", nil)
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("get = %d %s", response.StatusCode, body)
 	}
@@ -48,7 +48,7 @@ func TestReferenceAPIStoresGenericPayload(t *testing.T) {
 	}
 
 	// Moving the reference unreferences the previous asset.
-	response, body = e.putReference(t, "web-starter-app", "home_background", second, map[string]any{"file": "x.webp"})
+	response, body = e.putReference(t, "example-app", "home_background", second, map[string]any{"file": "x.webp"})
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("replace = %d %s", response.StatusCode, body)
 	}

@@ -9,12 +9,10 @@ The result is a consistent, secure, and easily maintainable deployment toolkit t
 ## Used in Practice
 
 This is a general-purpose deployment toolkit, not a component of any single
-application. The reference project
-[web-starter-app](https://github.com/rwgriffithv/web-starter-app) is the demo
-use case and the place where the complete parent-project flows (host setup,
-bootstrap, deployment, and teardown) are validated end to end, including its CI
-workflows. Other repositories consume the same submodule independently; use
-`web-starter-app` for a full example, not as the only supported context.
+application. Consuming projects include it as a Git submodule and validate
+their own complete host setup, bootstrap, deployment, and teardown flows
+independently; this repository does not define or reference a specific parent
+project.
 
 ---
 
@@ -327,7 +325,7 @@ Configuration is split across `.env`, `.env.app`, `.env.seed`, and per-service f
 
 | File | Loaded by | Ownership |
 |---|---|---|
-| `.env` | Compose interpolation and host-side scripts (and K3s shared deployment policy); never injected wholesale into a service | Single `DOMAIN` + derived `PUBLIC_ORIGIN`, required `TUNNEL_TOKEN`, derived `DEPLOYMENT_NAME` cache, generated database passwords/DSNs and shared service tokens for active services, shared backup policy (`BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`), host paths, and the app-only `MESSAGE_CONTENT_KEY` (exact 64 lowercase hex for managed content; Compose forwards it only to the app) |
+| `.env` | Compose interpolation and host-side scripts (and K3s shared deployment policy); never injected wholesale into a service | Single `DOMAIN` + derived `PUBLIC_ORIGIN`, required `TUNNEL_TOKEN`, derived `DEPLOYMENT_NAME` cache, generated database passwords/DSNs and shared service tokens for active services, shared backup policy (`BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`), host paths, and the app-only managed content keys (`MESSAGE_CONTENT_KEY` plus optional operator-supplied rotation keys; Compose forwards them only to the app) |
 | `.env.app` | `app` only | App runtime and application configuration |
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
 | `.env.media` | `media` only (created/populated when selected) | Media runtime and tuning |
@@ -358,7 +356,7 @@ to signing-key access. Old `.tar.gz.age` archives are unsupported.
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
-`bootstrap.sh` generates any missing shared token, database password, or database DSN for active services and writes it to the file that owns it (auth and selected optional service management tokens; PostgreSQL role passwords and DSNs in `.env`; `MESSAGE_CONTENT_KEY` in `.env` when message is selected; `MESSAGE_CURSOR_KEY` in `.env.message` when message is selected). Optional service URLs (`MEDIA_SERVICE_URL`, `MESSAGE_SERVICE_URL`, `SPEECH_SERVICE_URL`) empty/unset mean absent/unconfigured with no hardcoded cluster-host defaults; required `AUTH_SERVICE_URL` fails at consumer config. Service-only runtime values (generic PostgreSQL pool/timing bounds and media upload protocol bounds) live in the owning `.env.<service>` template and are read from that file; Compose does not forward them from `.env`. There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the key CLI provisions an Ed25519 key set under `HOST_AUTH_KEY_DIR` before auth starts, and serving replicas load it read-only (`AUTH_KEY_DIR`). The deployment seed registers the active optional media/speech/message contracts in auth and adds the app as a minter; absent optional integrations skip and log. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
+`bootstrap.sh` generates any missing shared token, database password, or database DSN for active services and writes it to the file that owns it (auth and selected optional service management tokens; PostgreSQL role passwords and DSNs in `.env`; `MESSAGE_CONTENT_KEY` in `.env` when message is selected; `MESSAGE_CURSOR_KEY` in `.env.message` when message is selected). Optional `MESSAGE_CONTENT_PREVIOUS_KEYS`/`MESSAGE_CONTENT_MAX_KEYS` values are operator-supplied and never generated; K3s bootstrap projects the active key and any non-empty optional rotation keys into its stable `app-runtime-secrets` Secret (see [Lifecycle Scripts](docs/lifecycle-scripts.md)). Optional service URLs (`MEDIA_SERVICE_URL`, `MESSAGE_SERVICE_URL`, `SPEECH_SERVICE_URL`) empty/unset mean absent/unconfigured with no hardcoded cluster-host defaults; required `AUTH_SERVICE_URL` fails at consumer config. Service-only runtime values (generic PostgreSQL pool/timing bounds and media upload protocol bounds) live in the owning `.env.<service>` template and are read from that file; Compose does not forward them from `.env`. There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the key CLI provisions an Ed25519 key set under `HOST_AUTH_KEY_DIR` before auth starts, and serving replicas load it read-only (`AUTH_KEY_DIR`). The deployment seed registers the active optional media/speech/message contracts in auth and adds the app as a minter; absent optional integrations skip and log. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
 
 Application variables can be added to the owning service file and reach the container through `env_file` without touching `docker-compose.yml`.
 

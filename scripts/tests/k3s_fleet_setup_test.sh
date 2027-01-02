@@ -124,6 +124,11 @@ for key in $K3S_FLEET_EXCLUDED_ENV; do
         fail_test "template must not assign excluded key ${key}"
     fi
 done
+for key in MESSAGE_CONTENT_KEY MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS; do
+    if [[ " ${K3S_FLEET_EXCLUDED_ENV} " != *" ${key} "* ]]; then
+        fail_test "fleet must exclude env-owned ${key} from stage inheritance"
+    fi
+done
 if grep -Fq 'K3S_FLEET_ADMIN_HOST' "$TEMPLATE" || grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/k3s/fleet.sh" ||
     grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/lib/k3s-fleet.sh"; then
     fail_test "fleet must not define an admin-host override key"

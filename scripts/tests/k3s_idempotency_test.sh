@@ -395,6 +395,91 @@ k3s_ops_apply_secret_if_changed "missing" "$secret_env" ||
     fail_test "missing secret apply failed"
 assert_eq "${K3S_OPS_CHANGED}" "true" "missing Secret is drift"
 
+# App runtime Secret projection: active key required when message is selected;
+# optional rotation keys are emitted only when non-empty.
+runtime_env="${tmp_dir}/app-runtime.env"
+(
+    unset MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS
+    MESSAGE_CONTENT_KEY=active-key k3s_ops_render_app_runtime_env "$runtime_env" true
+) || fail_test "app runtime projection failed with active key only"
+assert_eq "$(cat "$runtime_env")" "MESSAGE_CONTENT_KEY=active-key" "active-only runtime env"
+
+(
+    MESSAGE_CONTENT_KEY=active-key MESSAGE_CONTENT_PREVIOUS_KEYS="previous-key" \
+        MESSAGE_CONTENT_MAX_KEYS="6" k3s_ops_render_app_runtime_env "$runtime_env" true
+) || fail_test "app runtime projection failed with rotation keys"
+assert_eq "$(cat "$runtime_env")" \
+    $'MESSAGE_CONTENT_KEY=active-key\nMESSAGE_CONTENT_PREVIOUS_KEYS=previous-key\nMESSAGE_CONTENT_MAX_KEYS=6' \
+    "rotation-key runtime env"
+
+(
+    MESSAGE_CONTENT_KEY=active-key MESSAGE_CONTENT_PREVIOUS_KEYS="   " \
+        MESSAGE_CONTENT_MAX_KEYS="" k3s_ops_render_app_runtime_env "$runtime_env" true
+) || fail_test "app runtime projection failed with empty optional rotation keys"
+assert_eq "$(cat "$runtime_env")" "MESSAGE_CONTENT_KEY=active-key" "empty optional keys must be omitted"
+
+(
+    unset MESSAGE_CONTENT_KEY MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS
+    k3s_ops_render_app_runtime_env "$runtime_env" false
+) || fail_test "app runtime projection should allow core-only selection"
+assert_eq "$(wc -c <"$runtime_env")" "0" "core-only runtime env must be empty"
+
+if (
+    unset MESSAGE_CONTENT_KEY MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS
+    k3s_ops_render_app_runtime_env "$runtime_env" true
+) >/dev/null 2>"${tmp_dir}/runtime-missing.err"; then
+    fail_test "message-selected app runtime projection without active key should fail"
+fi
+assert_file_contains "${tmp_dir}/runtime-missing.err" "MESSAGE_CONTENT_KEY is required" \
+    "missing active content key diagnostic"
+
+if k3s_ops_render_app_runtime_env "$runtime_env" maybe >/dev/null 2>&1; then
+    fail_test "invalid message flag should fail"
+fi
+
+runtime_digest() {
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["expectedObjects"]["secrets"]["app-runtime-secrets"])' <<<"$1"
+}
+expected_keys_digest() {
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(("\n".join(sorted(sys.argv[1:])) + "\n").encode()).hexdigest())' "$@"
+}
+bootstrap_project="${tmp_dir}/bootstrap-state-project"
+mkdir -p "$bootstrap_project"
+bootstrap_state="$(
+    unset MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS
+    MESSAGE_CONTENT_KEY=active-key k3s_ops_expected_bootstrap_state_json \
+        "${ROOT}/deploy/service-catalog.json" "$ROOT" "$bootstrap_project" message
+)" || fail_test "bootstrap state failed with active content key only"
+assert_eq "$(runtime_digest "$bootstrap_state")" \
+    "$(expected_keys_digest MESSAGE_CONTENT_KEY)" \
+    "bootstrap state runtime key set without rotation keys"
+
+bootstrap_state="$(
+    MESSAGE_CONTENT_KEY=active-key MESSAGE_CONTENT_PREVIOUS_KEYS=previous-key \
+        MESSAGE_CONTENT_MAX_KEYS=6 k3s_ops_expected_bootstrap_state_json \
+        "${ROOT}/deploy/service-catalog.json" "$ROOT" "$bootstrap_project" message
+)" || fail_test "bootstrap state failed with rotation keys"
+assert_eq "$(runtime_digest "$bootstrap_state")" \
+    "$(expected_keys_digest MESSAGE_CONTENT_KEY MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS)" \
+    "bootstrap state runtime key set includes rotation keys"
+
+bootstrap_state="$(
+    MESSAGE_CONTENT_KEY=active-key MESSAGE_CONTENT_PREVIOUS_KEYS="   " \
+        MESSAGE_CONTENT_MAX_KEYS="" k3s_ops_expected_bootstrap_state_json \
+        "${ROOT}/deploy/service-catalog.json" "$ROOT" "$bootstrap_project" message
+)" || fail_test "bootstrap state failed with blank rotation keys"
+assert_eq "$(runtime_digest "$bootstrap_state")" \
+    "$(expected_keys_digest MESSAGE_CONTENT_KEY)" \
+    "bootstrap state ignores blank optional rotation keys"
+
+bootstrap_state="$(
+    unset MESSAGE_CONTENT_KEY MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS
+    k3s_ops_expected_bootstrap_state_json \
+        "${ROOT}/deploy/service-catalog.json" "$ROOT" "$bootstrap_project"
+)" || fail_test "bootstrap state failed for core-only selection"
+assert_eq "$(runtime_digest "$bootstrap_state")" "$(expected_keys_digest)" \
+    "core-only bootstrap state has empty runtime key set"
+
 configmap_source="${tmp_dir}/initdb-provision.sh"
 printf '#!/bin/sh\necho initdb\n' >"$configmap_source"
 configmap_dir="${STUB_KUBECTL_STATE}/configmap-initdb-owner"
@@ -729,6 +814,7 @@ fi
 bootstrap_script="${ROOT}/scripts/k3s/bootstrap.sh"
 assert_file_contains "$bootstrap_script" 'k3s_readiness_check_declared_nodes' "bootstrap readiness owner"
 assert_file_contains "$bootstrap_script" 'k3s_ops_apply_secret_if_changed' "bootstrap secret convergence"
+assert_file_contains "$bootstrap_script" 'k3s_ops_render_app_runtime_env' "bootstrap app runtime projection owner"
 assert_file_contains "$bootstrap_script" 'k3s_ops_apply_configmap_files' "bootstrap configmap convergence"
 assert_file_contains "$bootstrap_script" 'cleanup_bootstrap' "bootstrap probe cleanup trap"
 assert_file_not_contains "$bootstrap_script" 'install_host_backup_timer' "bootstrap must not own host backup timer"

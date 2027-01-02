@@ -60,6 +60,10 @@
   valueFrom: {secretKeyRef: {name: {{ $tokens }}, key: MESSAGE_API_TOKEN}}
 - name: MESSAGE_CONTENT_KEY
   valueFrom: {secretKeyRef: {name: {{ $runtime }}, key: MESSAGE_CONTENT_KEY}}
+- name: MESSAGE_CONTENT_PREVIOUS_KEYS
+  valueFrom: {secretKeyRef: {name: {{ $runtime }}, key: MESSAGE_CONTENT_PREVIOUS_KEYS, optional: true}}
+- name: MESSAGE_CONTENT_MAX_KEYS
+  valueFrom: {secretKeyRef: {name: {{ $runtime }}, key: MESSAGE_CONTENT_MAX_KEYS, optional: true}}
 {{- end }}
 {{- if has "speech" .Values.composition.services }}
 - name: SPEECH_SERVICE_URL

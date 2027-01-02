@@ -1,6 +1,6 @@
 # Generic framework composition fixture: a parent may select a subset of
-# shared optional services. web-starter-app never uses this fixture; its starter
-# values select all optional services (auth is core and implicit).
+# shared optional services. The starter values select all optional services
+# (auth is core and implicit).
 composition:
   services: [media]
 

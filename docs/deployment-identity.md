@@ -40,7 +40,7 @@ DEPLOYMENT_NAME = <directory-slug>-<domain-slug>-<hash8>
   basename and raw domain, used by K3s namespace/PV collision markers. NUL
   delimiting prevents concatenation ambiguity for unusual directory names.
 
-Example: `web-starter-app` + `blog.example.com` produces the same
+Example: `example-app` + `blog.example.com` produces the same
 `DEPLOYMENT_NAME` in Compose and K3s.
 
 The only identity input guard is that effective `DOMAIN` is non-empty

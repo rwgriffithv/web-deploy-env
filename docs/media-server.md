@@ -664,7 +664,7 @@ Every tag response uses one wire shape (create, get, rename, and list items):
 ```json
 {
   "id": "<64-lowercase-hex>",
-  "namespace": "web-starter-app",
+  "namespace": "example-app",
   "name": "Hero",
   "referenceCount": 2,
   "createdAt": "2026-12-08T00:00:00.000Z",
@@ -709,7 +709,7 @@ A reference response looks like:
 ```json
 {
   "ref": {
-    "namespace": "web-starter-app",
+    "namespace": "example-app",
     "key": "home_background",
     "assetId": "<64-hex>",
     "payload": {},
