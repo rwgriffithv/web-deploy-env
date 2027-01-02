@@ -102,16 +102,18 @@ chmod 600 "${tmp_dir}/template-profile"
 k3s_fleet_parse_profile "${tmp_dir}/template-profile" ||
     fail_test "template should parse cleanly as an empty optional profile"
 
-for key in $K3S_FLEET_GLOBAL_KEYS; do
+while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
     assert_contains "$TEMPLATE" "# ${key}=" "template global key ${key}"
-done
-for field in $K3S_FLEET_HOST_FIELDS; do
+done < <(k3s_fleet_global_keys)
+while IFS= read -r field; do
+    [[ -n "$field" ]] || continue
     assert_contains "$TEMPLATE" "# K3S_FLEET_HOST_<ID>_${field}=" "template per-host field ${field}"
-done
+done < <(k3s_fleet_host_fields)
 while IFS= read -r key; do
     [[ -n "$key" ]] || continue
     assert_contains "$TEMPLATE" "# ${key}=" "template stage-env key ${key}"
-    if [[ " ${K3S_FLEET_EXCLUDED_ENV} " == *" ${key} "* ]]; then
+    if k3s_fleet_excluded_env_keys | grep -Fxq -- "$key"; then
         fail_test "allowlist key ${key} is also classified excluded"
     fi
     if [[ ! -f "${ROOT}/scripts/${key}" ]] &&
@@ -119,13 +121,14 @@ while IFS= read -r key; do
         fail_test "allowlist key ${key} is not consumed by any delegated script/lib"
     fi
 done < <(k3s_fleet_all_allowlist_keys)
-for key in $K3S_FLEET_EXCLUDED_ENV; do
+while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
     if grep -Eq "^[[:space:]]*#?[[:space:]]*${key}=" "$TEMPLATE"; then
         fail_test "template must not assign excluded key ${key}"
     fi
-done
+done < <(k3s_fleet_excluded_env_keys)
 for key in MESSAGE_CONTENT_KEY MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS; do
-    if [[ " ${K3S_FLEET_EXCLUDED_ENV} " != *" ${key} "* ]]; then
+    if ! k3s_fleet_excluded_env_keys | grep -Fxq -- "$key"; then
         fail_test "fleet must exclude env-owned ${key} from stage inheritance"
     fi
 done

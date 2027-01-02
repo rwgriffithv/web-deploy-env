@@ -12,39 +12,101 @@
 #   CLI_HOST_VALUE (associative host|FIELD -> value),
 #   CLI_REMOTE_DIR, CLI_WAIT_TIMEOUT, LOCAL_PROJECT_DIR, LOCAL_IDENTITY.
 
-K3S_FLEET_STAGE_NAMES="all setup-host bootstrap auth-keys-provision auth-keys-rotate auth-keys-prune auth-keys-emergency-rotate deploy schema-reset backup down restore"
-K3S_FLEET_HOST_FIELDS="ADDRESS USER PORT IDENTITY_FILE PROXY_JUMP PROJECT_DIR KUBECONFIG"
-K3S_FLEET_GLOBAL_KEYS="K3S_FLEET_REMOTE_DIR K3S_FLEET_WAIT_TIMEOUT_SECONDS K3S_FLEET_SSH_USER K3S_FLEET_SSH_PORT K3S_FLEET_SSH_IDENTITY_FILE K3S_FLEET_SSH_PROXY_JUMP K3S_FLEET_KUBECONFIG"
-# Stage-env allowlist groups owned here and mirrored in the tracked template.
-K3S_FLEET_ALLOW_SETUP_HOST="KUBECTL_BIN K3S_NFS_CLIENT_CIDR K3S_REGISTRY_IMAGE K3S_REGISTRY_PORT K3S_PINNED_IMAGES K3S_SERVER_URL K3S_SERVER_ARGS K3S_AGENT_ARGS K3S_KEY_UID_GID K3S_REGISTRY_DATA_DIR K3S_POD_MANIFESTS_DIR K3S_REGISTRY_MANIFEST_NAME K3S_REGISTRY_POD_NAME K3S_REGISTRY_POD_LABELS K3S_REGISTRY_NAMESPACE K3S_HELPER_DEADLINE_SECONDS"
-K3S_FLEET_ALLOW_BOOTSTRAP="KUBECTL_BIN K3S_PROBE_IMAGE K3S_REGISTRY_PORT K3S_HELPER_DEADLINE_SECONDS K3S_IMAGE_DIGEST_FILE_OVERRIDE SYSTEMCTL_BIN WEB_DEPLOY_SYSTEMD_DIR HOST_TIMER_KUBECONFIG"
-K3S_FLEET_ALLOW_AUTH_KEYS="KUBECTL_BIN HELM_BIN K3S_HELPER_DEADLINE_SECONDS K3S_HELPER_NODE K3S_BACKUP_REL_ROOT K3S_IMAGE_DIGEST_FILE_OVERRIDE BACKUP_DIR"
-K3S_FLEET_ALLOW_DEPLOY="KUBECTL_BIN HELM_BIN K3S_PGBACKREST_REPO_PATH K3S_PG_MAX_CONNECTIONS K3S_IMAGE_DIGEST_FILE_OVERRIDE K3S_HELPER_DEADLINE_SECONDS DATABASE_MAX_OPEN_CONNS DATABASE_MAX_IDLE_CONNS DATABASE_LOCK_MAX_CONNS POSTGRES_UPSTREAM_IMAGE TUNNEL_UPSTREAM_IMAGE POSTGRES_IMAGE SYSTEMCTL_BIN WEB_DEPLOY_SYSTEMD_DIR HOST_TIMER_KUBECONFIG"
-K3S_FLEET_ALLOW_BACKUP="KUBECTL_BIN K3S_HELPER_DEADLINE_SECONDS K3S_HELPER_NODE K3S_BACKUP_REL_ROOT K3S_IMAGE_DIGEST_FILE_OVERRIDE BACKUP_DIR"
-K3S_FLEET_ALLOW_DOWN="KUBECTL_BIN HELM_BIN"
-K3S_FLEET_ALLOW_RESTORE="KUBECTL_BIN HELM_BIN K3S_HELPER_DEADLINE_SECONDS K3S_HELPER_NODE K3S_BACKUP_REL_ROOT K3S_IMAGE_DIGEST_FILE_OVERRIDE BACKUP_DIR"
-K3S_FLEET_ALLOW_READINESS="KUBECTL_BIN"
-K3S_FLEET_EXCLUDED_ENV="K3S_TOKEN RESET_SCHEMAS_CONFIRM DEPLOYMENT_NAME DOMAIN PUBLIC_ORIGIN POSTGRES_USER POSTGRES_PASSWORD AUTH_DB_PASSWORD MEDIA_DB_PASSWORD MESSAGE_DB_PASSWORD SPEECH_DB_PASSWORD APP_DB_PASSWORD AUTH_API_TOKEN MEDIA_API_TOKEN MESSAGE_API_TOKEN SPEECH_API_TOKEN MESSAGE_CONTENT_KEY MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS MESSAGE_CURSOR_KEY TUNNEL_TOKEN BACKUP_PERIOD BACKUP_RETENTION_DAYS BACKUP_MAX_BYTES BACKUP_SCHEDULED BACKUP_OFFLINE BACKUP_PRERESET BACKUP_DRY_RUN BACKUP_FREE_BYTES_OVERRIDE K3S_VALUES_FILE K3S_LIVE_PROJECT_DIR K3S_LIVE_VALUES_FILE K3S_HOSTNAME K3S_REGISTRY_POD_SELECTOR KUBECONFIG REGISTRY_HOST MEDIA_HOST BACKUP_HOST AUTH_KEY_HOST BACKUP_TIMER_HOST K3S_IMAGE_REGISTRY FORCE_OVERWRITE SKIP_BUILD"
+k3s_fleet_stage_names() {
+    printf '%s\n' \
+        all setup-host bootstrap auth-keys-provision auth-keys-rotate \
+        auth-keys-prune auth-keys-emergency-rotate deploy schema-reset backup \
+        down restore
+}
+
+k3s_fleet_host_fields() {
+    printf '%s\n' ADDRESS USER PORT IDENTITY_FILE PROXY_JUMP PROJECT_DIR KUBECONFIG
+}
+
+k3s_fleet_global_keys() {
+    printf '%s\n' \
+        K3S_FLEET_REMOTE_DIR K3S_FLEET_WAIT_TIMEOUT_SECONDS \
+        K3S_FLEET_SSH_USER K3S_FLEET_SSH_PORT K3S_FLEET_SSH_IDENTITY_FILE \
+        K3S_FLEET_SSH_PROXY_JUMP K3S_FLEET_KUBECONFIG
+}
+
+k3s_fleet_excluded_env_keys() {
+    printf '%s\n' \
+        K3S_TOKEN RESET_SCHEMAS_CONFIRM DEPLOYMENT_NAME DOMAIN PUBLIC_ORIGIN \
+        POSTGRES_USER POSTGRES_PASSWORD AUTH_DB_PASSWORD MEDIA_DB_PASSWORD \
+        MESSAGE_DB_PASSWORD SPEECH_DB_PASSWORD APP_DB_PASSWORD AUTH_API_TOKEN \
+        MEDIA_API_TOKEN MESSAGE_API_TOKEN SPEECH_API_TOKEN MESSAGE_CONTENT_KEY \
+        MESSAGE_CONTENT_PREVIOUS_KEYS MESSAGE_CONTENT_MAX_KEYS \
+        MESSAGE_CURSOR_KEY TUNNEL_TOKEN BACKUP_PERIOD BACKUP_RETENTION_DAYS \
+        BACKUP_MAX_BYTES BACKUP_SCHEDULED BACKUP_OFFLINE BACKUP_PRERESET \
+        BACKUP_DRY_RUN BACKUP_FREE_BYTES_OVERRIDE K3S_VALUES_FILE \
+        K3S_LIVE_PROJECT_DIR K3S_LIVE_VALUES_FILE K3S_HOSTNAME \
+        K3S_REGISTRY_POD_SELECTOR KUBECONFIG REGISTRY_HOST MEDIA_HOST \
+        BACKUP_HOST AUTH_KEY_HOST BACKUP_TIMER_HOST K3S_IMAGE_REGISTRY \
+        FORCE_OVERWRITE SKIP_BUILD
+}
 
 k3s_fleet_error() {
     printf 'k3s-fleet: %s\n' "$*" >&2
 }
 
 k3s_fleet_stage_valid() {
-    [[ " ${K3S_FLEET_STAGE_NAMES} " == *" $1 "* ]]
+    local stage
+    while IFS= read -r stage; do
+        [[ "$stage" == "$1" ]] && return 0
+    done < <(k3s_fleet_stage_names)
+    return 1
 }
 
+# Stage-env allowlist groups owned here and mirrored in the tracked template.
 k3s_fleet_allowlist_for() {
     case "$1" in
-        setup-host) printf '%s\n' "$K3S_FLEET_ALLOW_SETUP_HOST" | tr ' ' '\n' ;;
-        bootstrap) printf '%s\n' "$K3S_FLEET_ALLOW_BOOTSTRAP" | tr ' ' '\n' ;;
+        setup-host)
+            printf '%s\n' \
+                KUBECTL_BIN K3S_NFS_CLIENT_CIDR K3S_REGISTRY_IMAGE \
+                K3S_REGISTRY_PORT K3S_PINNED_IMAGES K3S_SERVER_URL \
+                K3S_SERVER_ARGS K3S_AGENT_ARGS K3S_KEY_UID_GID \
+                K3S_REGISTRY_DATA_DIR K3S_POD_MANIFESTS_DIR \
+                K3S_REGISTRY_MANIFEST_NAME K3S_REGISTRY_POD_NAME \
+                K3S_REGISTRY_POD_LABELS K3S_REGISTRY_NAMESPACE \
+                K3S_HELPER_DEADLINE_SECONDS
+            ;;
+        bootstrap)
+            printf '%s\n' \
+                KUBECTL_BIN K3S_PROBE_IMAGE K3S_REGISTRY_PORT \
+                K3S_HELPER_DEADLINE_SECONDS K3S_IMAGE_DIGEST_FILE_OVERRIDE \
+                SYSTEMCTL_BIN WEB_DEPLOY_SYSTEMD_DIR HOST_TIMER_KUBECONFIG
+            ;;
         auth-keys|auth-keys-provision|auth-keys-rotate|auth-keys-prune|auth-keys-emergency-rotate)
-            printf '%s\n' "$K3S_FLEET_ALLOW_AUTH_KEYS" | tr ' ' '\n' ;;
-        deploy|schema-reset) printf '%s\n' "$K3S_FLEET_ALLOW_DEPLOY" | tr ' ' '\n' ;;
-        backup) printf '%s\n' "$K3S_FLEET_ALLOW_BACKUP" | tr ' ' '\n' ;;
-        down) printf '%s\n' "$K3S_FLEET_ALLOW_DOWN" | tr ' ' '\n' ;;
-        restore) printf '%s\n' "$K3S_FLEET_ALLOW_RESTORE" | tr ' ' '\n' ;;
-        readiness) printf '%s\n' "$K3S_FLEET_ALLOW_READINESS" | tr ' ' '\n' ;;
+            printf '%s\n' \
+                KUBECTL_BIN HELM_BIN K3S_HELPER_DEADLINE_SECONDS K3S_HELPER_NODE \
+                K3S_BACKUP_REL_ROOT K3S_IMAGE_DIGEST_FILE_OVERRIDE BACKUP_DIR
+            ;;
+        deploy|schema-reset)
+            printf '%s\n' \
+                KUBECTL_BIN HELM_BIN K3S_PGBACKREST_REPO_PATH K3S_PG_MAX_CONNECTIONS \
+                K3S_IMAGE_DIGEST_FILE_OVERRIDE K3S_HELPER_DEADLINE_SECONDS \
+                DATABASE_MAX_OPEN_CONNS DATABASE_MAX_IDLE_CONNS \
+                DATABASE_LOCK_MAX_CONNS POSTGRES_UPSTREAM_IMAGE \
+                TUNNEL_UPSTREAM_IMAGE POSTGRES_IMAGE SYSTEMCTL_BIN \
+                WEB_DEPLOY_SYSTEMD_DIR HOST_TIMER_KUBECONFIG
+            ;;
+        backup)
+            printf '%s\n' \
+                KUBECTL_BIN K3S_HELPER_DEADLINE_SECONDS K3S_HELPER_NODE \
+                K3S_BACKUP_REL_ROOT K3S_IMAGE_DIGEST_FILE_OVERRIDE BACKUP_DIR
+            ;;
+        down)
+            printf '%s\n' KUBECTL_BIN HELM_BIN
+            ;;
+        restore)
+            printf '%s\n' \
+                KUBECTL_BIN HELM_BIN K3S_HELPER_DEADLINE_SECONDS K3S_HELPER_NODE \
+                K3S_BACKUP_REL_ROOT K3S_IMAGE_DIGEST_FILE_OVERRIDE BACKUP_DIR
+            ;;
+        readiness)
+            printf '%s\n' KUBECTL_BIN
+            ;;
         *) return 1 ;;
     esac
 }
@@ -86,13 +148,14 @@ k3s_fleet_build_allowed_profile_map() {
     while IFS= read -r key; do
         [[ -n "$key" ]] || continue
         K3S_FLEET_ALLOWED_PROFILE_KEYS["$key"]=1
-    done < <(printf '%s\n' "$K3S_FLEET_GLOBAL_KEYS" | tr ' ' '\n')
+    done < <(k3s_fleet_global_keys)
     for host in "${DECLARED_HOSTS[@]}"; do
         id="${K3S_FLEET_HOST_IDS[$host]}"
-        for field in $K3S_FLEET_HOST_FIELDS; do
+        while IFS= read -r field; do
+            [[ -n "$field" ]] || continue
             key="K3S_FLEET_HOST_${id}_${field}"
             K3S_FLEET_ALLOWED_PROFILE_KEYS["$key"]=1
-        done
+        done < <(k3s_fleet_host_fields)
     done
     while IFS= read -r key; do
         [[ -n "$key" ]] || continue
@@ -364,7 +427,8 @@ k3s_fleet_validate_stage_env_value() {
 
 k3s_fleet_validate_host_config() {
     local host="$1" field value
-    for field in $K3S_FLEET_HOST_FIELDS; do
+    while IFS= read -r field; do
+        [[ -n "$field" ]] || continue
         value="${CFG_VALUE["${host}|${field}"]:-}"
         [[ -n "$value" ]] || continue
         case "$field" in
@@ -383,7 +447,7 @@ k3s_fleet_validate_host_config() {
             PROXY_JUMP)
                 k3s_fleet_validate_ssh_identity_value "$value" "host ${host} PROXY_JUMP" || return 1 ;;
         esac
-    done
+    done < <(k3s_fleet_host_fields)
     return 0
 }
 
@@ -551,9 +615,10 @@ EOF
 k3s_fleet_excluded_env_unset_line() {
     local key
     printf 'for __k3s_fleet_var in'
-    for key in $K3S_FLEET_EXCLUDED_ENV; do
+    while IFS= read -r key; do
+        [[ -n "$key" ]] || continue
         printf ' %s' "$key"
-    done
+    done < <(k3s_fleet_excluded_env_keys)
     while IFS= read -r key; do
         [[ -n "$key" ]] || continue
         printf ' %s' "$key"

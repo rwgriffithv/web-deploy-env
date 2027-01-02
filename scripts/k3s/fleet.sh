@@ -300,7 +300,7 @@ done
 
 MODE="${MODE:-dry-run}"
 k3s_fleet_stage_valid "$STAGE" ||
-    fail "k3s-fleet: invalid --stage '${STAGE}'. Expected one of: ${K3S_FLEET_STAGE_NAMES}."
+    fail "k3s-fleet: invalid --stage '${STAGE}'. Expected one of: $(k3s_fleet_stage_names | paste -sd' ' -)."
 
 if [[ -n "$VALUES_ARG" ]]; then
     k3s_fleet_validate_single_line "$VALUES_ARG" "--values" || exit 1
@@ -459,9 +459,10 @@ fi
 
 declare -A CFG_VALUE=()
 for host in "${DECLARED_HOSTS[@]}"; do
-    for field in $K3S_FLEET_HOST_FIELDS; do
+    while IFS= read -r field; do
+        [[ -n "$field" ]] || continue
         CFG_VALUE["${host}|${field}"]="$(k3s_fleet_resolved_value "$host" "$field")"
-    done
+    done < <(k3s_fleet_host_fields)
     k3s_fleet_validate_host_config "$host" || exit 1
     if [[ -z "${CFG_VALUE["${host}|PROJECT_DIR"]:-}" ]]; then
         fail "k3s-fleet: host '${host}' has no project directory; set K3S_FLEET_HOST_${K3S_FLEET_HOST_IDS[$host]}_PROJECT_DIR or K3S_FLEET_REMOTE_DIR."
