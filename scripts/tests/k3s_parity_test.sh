@@ -26,7 +26,7 @@ skip_or_fail() {
 for tool in docker helm yq python3; do
     command -v "$tool" >/dev/null 2>&1 || skip_or_fail "$tool unavailable"
 done
-docker info >/dev/null 2>&1 || skip_or_fail "Docker daemon unavailable"
+docker compose version >/dev/null 2>&1 || skip_or_fail "Docker Compose plugin unavailable"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

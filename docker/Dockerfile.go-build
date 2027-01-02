@@ -1,0 +1,54 @@
+# Go production build base: Debian runtime base plus the pinned Go toolchain
+# and shared C/cgo build dependencies. Single owner of GO_VERSION. Consumed by
+# all Go service/template/remote-dev build stages and by Dockerfile.dev-base.
+# Never a runtime base; deployment runs on web-deploy-go-base.
+#
+# Manual build:
+#   docker build -t local/web-deploy-go-build:latest \
+#     --build-arg IMAGE_REGISTRY=local \
+#     -f web-deploy-env/docker/Dockerfile.go-build web-deploy-env
+ARG IMAGE_REGISTRY=local
+ARG GO_VERSION=1.27.5
+
+FROM golang:${GO_VERSION}-trixie AS go-toolchain
+
+FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    bzip2 \
+    curl \
+    libopus-dev \
+    libvips-dev \
+    pkg-config \
+    tar \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+
+ENV GOPATH=/home/developer/go
+ENV PATH=/usr/local/go/bin:/home/developer/go/bin:$PATH
+
+RUN install -d -m 0755 -o developer -g developer "$GOPATH" "$GOPATH/bin" \
+    && printf '%s\n' \
+        '# Restore the Go toolchain after /etc/profile resets PATH.' \
+        'if [ -x /usr/local/go/bin/go ]; then' \
+        '    case ":$PATH:" in' \
+        '        *:/usr/local/go/bin:*) ;;' \
+        '        *) PATH="/usr/local/go/bin:$PATH" ;;' \
+        '    esac' \
+        'fi' \
+        'if [ -d /home/developer/go/bin ]; then' \
+        '    case ":$PATH:" in' \
+        '        *:/home/developer/go/bin:*) ;;' \
+        '        *) PATH="/home/developer/go/bin:$PATH" ;;' \
+        '    esac' \
+        'fi' \
+        'export PATH' \
+        > /etc/profile.d/go.sh \
+    && chmod 0644 /etc/profile.d/go.sh \
+    && bash -lc 'go version && command -v gofmt'
+
+WORKDIR /app
+USER developer

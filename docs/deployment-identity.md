@@ -117,9 +117,9 @@ Compose:
 | Labels | `com.web-deploy-env.{deployment,domain,managed,role}` |
 | Host backup timer | `web-deploy-backup-<deployment>.{service,timer}` (deploy-owned) |
 
-Base images (`web-deploy-ts-base`, `web-deploy-go-toolchain`,
-`web-deploy-go-base`, `web-deploy-dev-base`) are shared under the registry
-prefix and carry no deployment identity.
+Base images (`web-deploy-ts-base`, `web-deploy-go-base`,
+`web-deploy-ts-build`, `web-deploy-go-build`, `web-deploy-dev-base`) are shared
+under the registry prefix and carry no deployment identity.
 
 K3s (`k3s-runtime.sh` projection):
 

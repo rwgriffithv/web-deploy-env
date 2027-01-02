@@ -106,11 +106,11 @@ caddy_base="$(dockerfile_arg_default "$vite_go" CADDY_IMAGE)"
     fail_test "unexpected CADDY_IMAGE default: ${caddy_base}"
 [[ "$(dockerfile_arg_default "$dockerfile_ts" CADDY_IMAGE)" == "$caddy_base" ]] ||
     fail_test "Dockerfile templates must agree on CADDY_IMAGE"
-go_toolchain="$(dockerfile_arg_default "$vite_go" GO_TOOLCHAIN_IMAGE)"
-[[ "$go_toolchain" == "web-deploy-go-toolchain:latest" ]] ||
-    fail_test "unexpected GO_TOOLCHAIN_IMAGE default: ${go_toolchain}"
-[[ "$(dockerfile_arg_default "$vite_go" APP_DEV_BASE_IMAGE)" == "web-deploy-ts-base:latest" ]] ||
-    fail_test "unexpected APP_DEV_BASE_IMAGE default"
+go_toolchain="$(dockerfile_arg_default "$vite_go" GO_BUILD_IMAGE)"
+[[ "$go_toolchain" == "web-deploy-go-build:latest" ]] ||
+    fail_test "unexpected GO_BUILD_IMAGE default: ${go_toolchain}"
+[[ "$(dockerfile_arg_default "$vite_go" TS_BUILD_IMAGE)" == "web-deploy-ts-build:latest" ]] ||
+    fail_test "unexpected TS_BUILD_IMAGE default"
 [[ "$(dockerfile_arg_default "$vite_go" APP_PROD_BASE_IMAGE)" == "web-deploy-go-base:latest" ]] ||
     fail_test "unexpected APP_PROD_BASE_IMAGE default"
 [[ "$(dockerfile_arg_default "$dockerfile_ts" APP_PROD_BASE_IMAGE)" == "web-deploy-ts-base:latest" ]] ||
@@ -118,15 +118,15 @@ go_toolchain="$(dockerfile_arg_default "$vite_go" GO_TOOLCHAIN_IMAGE)"
 
 for pattern in \
     "CADDY_IMAGE=.*CADDY_IMAGE:-${caddy_base}}" \
-    'GO_TOOLCHAIN_IMAGE=.*GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}' \
-    'APP_DEV_BASE_IMAGE=.*APP_DEV_BASE_IMAGE:-web-deploy-ts-base:latest}' \
+    'GO_BUILD_IMAGE=.*GO_BUILD_IMAGE:-web-deploy-go-build:latest}' \
+    'TS_BUILD_IMAGE=.*TS_BUILD_IMAGE:-web-deploy-ts-build:latest}' \
     'APP_PROD_BASE_IMAGE=.*APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest}'; do
     assert_grep "$pattern" "$compose" "deploy/compose/base.yml"
 done
 for line in \
     "# CADDY_IMAGE=${caddy_base}" \
-    "# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest" \
-    "# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest" \
+    "# GO_BUILD_IMAGE=web-deploy-go-build:latest" \
+    "# TS_BUILD_IMAGE=web-deploy-ts-build:latest" \
     "# APP_PROD_BASE_IMAGE=web-deploy-go-base:latest"; do
     grep -Fqx -- "$line" "$env_example" ||
         fail_test "deploy/compose/.env.example must document '${line}'"

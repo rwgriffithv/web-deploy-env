@@ -67,7 +67,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 |---|---|
 | `logging.sh` | `info`, `success`, `warn`, `fail`, `section`; `warn`/`fail` to stderr |
 | `docker.sh` | Docker, Compose, and image helpers; `compose_literal_images`; `dockerfile_arg_default` |
-| `base-images.sh` | Shared toolkit base-image build order (`web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, `web-deploy-dev-base`); honors caller `FORCE_OVERWRITE` |
+| `base-images.sh` | Shared toolkit base-image build order: production `web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-ts-build`, `web-deploy-go-build`, then development-only `web-deploy-dev-base`; K3s production builds use only the production subset; honors caller `FORCE_OVERWRITE` |
 | `host-guard.sh` | Host-only guard |
 | `env.sh` | Shared read-only parser/loader (`parse_env_line`, `load_env`, `env_value`, `env_has_key`); shell precedence and empty-is-unset |
 | `env-init.sh` | `random_hex`, `persist_env_value`, `ensure_env_secret`, `ensure_deployment_env_db_dsn`, copy-on-create helpers, and shared `init_deployment_env_files` selection-aware env initializer used by Compose and K3s bootstrap |
@@ -138,12 +138,14 @@ means absent/unconfigured with no hardcoded cluster-host defaults.
 
 Local base images are `:latest` only: there are no image version tags or a
 release process. `scripts/lib/base-images.sh` owns the dependency order
-(`web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, then
-`web-deploy-dev-base`). Compose `bootstrap.sh`/`setup-host.sh` and K3s
-`deploy.sh` build them in that order when missing and skip existing images
-unless `--force` is passed; `k3s/bootstrap.sh` does not build images. Pulling
-toolkit updates is manual: review changes and run `bootstrap.sh --force` (or
-the matching `--force` lifecycle path).
+(`web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-ts-build`,
+`web-deploy-go-build`, then `web-deploy-dev-base`). Compose
+`bootstrap.sh`/`setup-host.sh` build all five when missing, while K3s
+`deploy.sh` builds/preloads only the production lineage and never requires
+`web-deploy-dev-base`; existing images are skipped unless `--force` is passed.
+`k3s/bootstrap.sh` does not build images. Pulling toolkit updates is manual:
+review changes and run `bootstrap.sh --force` (or the matching `--force`
+lifecycle path).
 
 ### Schema reset and restore lifecycle contract
 
@@ -200,8 +202,9 @@ verification, not repository scripts, package entries, or CI gates.
 - `scripts/checks/compose-deploy.sh`: mandatory Compose baseline; requires
   Docker Compose + python3 only; no Helm/yq/K3s values.
 - `scripts/checks/k3s-parity.sh`: full real-render K3s parity; requires
-  Docker Compose, Helm, mandatory pinned `yq`, python3; only for K3s-declared
-  projects.
+  Docker Compose config support, Helm, `yq`, python3; only for K3s-declared
+  projects. Config-only checks require the Compose plugin (not a daemon); the
+  development base installs the pinned Helm/yq/Docker CLI/Compose tools.
 - `scripts/checks/deploy-contract.sh`: always runs Compose baseline; runs K3s
   parity iff canonical `<project-root>/k3s-values.yaml` exists.
 - `scripts/checks/caddy-policy.sh` and `scripts/checks/image-lineage.sh`:
@@ -209,8 +212,9 @@ verification, not repository scripts, package entries, or CI gates.
   single `ARG YQ_VERSION` owner in `docker/Dockerfile.dev-base` and devcontainer
   inheritance).
 
-The K3s values file uses a strict documented YAML subset and mandatory pinned
-`yq` (owner: `docker/Dockerfile.dev-base`; no awk fallback). A repo-owned
+The K3s values file uses a strict documented YAML subset and mandatory `yq`
+(version owner: `docker/Dockerfile.dev-base`, inherited by the devcontainer;
+no awk fallback). A repo-owned
 python3 lexical pre-scan rejects duplicate keys and anchors/aliases/merge
 keys/tags before `yq`. Removed top-level K3s values-file `publicOrigin` and
 `backup` keys are rejected by `k3s_validate_values_shape` with actionable

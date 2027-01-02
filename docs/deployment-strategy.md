@@ -16,23 +16,22 @@ Deployment and development images are separate lineages. Nothing built for devel
 
 Deployment (runtime only):
 
-1. **`web-deploy-ts-base`**: The TypeScript/Node build/runtime base (Debian 13 trixie, Node, UID 1000 `developer`; `NODE_VERSION` and the base tag are owned by `docker/Dockerfile.ts-base`). Built by bootstrap from `docker/Dockerfile.ts-base`; the local image is `:latest` only and is rebuilt explicitly with `--force`. It serves Node/Next app images and the toolkit's web-build stage.
-2. **`web-deploy-go-toolchain`**: The single owner of the Go toolchain version (`GO_VERSION` in `docker/Dockerfile.go-toolchain`). It builds `${IMAGE_REGISTRY}/web-deploy-go-toolchain:latest`; Go build stages consume it via registry-relative `GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest`, and the development base copies `/usr/local/go` from it. It is never a runtime base and contains no Node toolchain.
-3. **App build stages**: The selected Dockerfile template defines its own build stages — `web-build` in `templates/Dockerfile.vite-go` (Vue/Vite SPA build on `web-deploy-ts-base`) and `server-build` (Go app-server binary on `${IMAGE_REGISTRY}/${GO_TOOLCHAIN_IMAGE}`), or `build` in `templates/Dockerfile.ts` (Node/Next build on `web-deploy-ts-base`). Build stages install project dependencies and compile artifacts; they do **not** include agent/dev tooling and are never shipped as runtime images.
+1. **`web-deploy-ts-base`**: The TypeScript/Node production runtime base (Debian 13 trixie, Node, UID 1000 `developer`; `NODE_VERSION` and the base tag are owned by `docker/Dockerfile.ts-base`). It serves Node/Next app runtime images. **`web-deploy-ts-build`** (`docker/Dockerfile.ts-build`) builds `FROM web-deploy-ts-base` and adds only build-only TypeScript/Node system dependencies; parent web-build stages consume it via `TS_BUILD_IMAGE` and it is never a runtime base.
+2. **`web-deploy-go-base`**: The Go backend and Go app-server runtime: Debian 13 trixie slim (dated tag owned by this Dockerfile) + CA certificates + UID 1000 `developer`, with **no Node.js and no Go toolchain**. `docker/Dockerfile.ops-tools` inherits `web-deploy-go-base` and adds only its helper packages, so there is no second Debian tag literal. **`web-deploy-go-build`** (`docker/Dockerfile.go-build`) builds `FROM web-deploy-go-base`, owns `GO_VERSION` through an internal `golang:${GO_VERSION}-trixie` stage that copies `/usr/local/go`, and adds the shared Go/C/cgo build dependencies (C compiler, `pkg-config`, libvips/Opus headers, speech fetch tools). It is the single builder consumed via `GO_BUILD_IMAGE` by all Go service images, Go app-server stages, and remote-dev; it is never a runtime base and contains no Node.
+3. **App build stages**: The selected Dockerfile template defines its own build stages — `web-build` in `templates/Dockerfile.vite-go` (Vue/Vite SPA build on `${IMAGE_REGISTRY}/${TS_BUILD_IMAGE}`) and `server-build` (Go app-server binary on `${IMAGE_REGISTRY}/${GO_BUILD_IMAGE}`), or `build` in `templates/Dockerfile.ts` (Node/Next build on `${IMAGE_REGISTRY}/${TS_BUILD_IMAGE}`). Build stages install project dependencies and compile artifacts; they do **not** include agent/dev tooling and are never shipped as runtime images.
 4. **`project-repo` (`prod` app target)**: The parent selects a Dockerfile template (or owns a custom Dockerfile) implementing the app-service contract: `/app/start`, `/app/healthcheck`, `/app/seed`, run as UID 1000, listening on `APP_SERVER_PORT`. The Vue/Vite template ships only the static Go `app-server` on `web-deploy-go-base` (no Node); the Node template ships the Next standalone output on `web-deploy-ts-base`. Every project and mode uses the standardized seed stage: the Compose root always includes `services/seed.yml` and K3s always renders the app chart seed Job; `deploy.sh`/`k3s/deploy.sh` always execute `.env.seed` initialization (no seed-omission path). See [App Service Contract](app-service-contract.md).
 5. **`project-repo` (`caddy` target)**: Built from the parent root `Dockerfile` target `caddy` using the pinned `CADDY_IMAGE` base. `deploy/service-catalog.json` owns external/base image references (`postgres`, `cloudflared`, and the Caddy base); Compose, Helm, templates, and remote-dev hold explicit derived literals checked by `scripts/checks/image-lineage.sh`. The Vue/Vite template bakes the built SPA at `/srv/app`; the Node template is a bare proxy-only Caddy image. No app runtime is installed.
-6. **`web-deploy-go-base`**: The Go backend and Go app-server runtime: Debian 13 trixie slim (dated tag owned by this Dockerfile) + CA certificates + UID 1000 `developer`, with **no Node.js and no Go toolchain**. Built by bootstrap from `docker/Dockerfile.go-base`. `docker/Dockerfile.ops-tools` inherits `web-deploy-go-base` and adds only its helper packages, so there is no second Debian tag literal.
-7. **Go service images**: The auth and message services use the registry-relative `${IMAGE_REGISTRY}/${GO_TOOLCHAIN_IMAGE}` builder stage and run on `web-deploy-go-base` (`docker/Dockerfile.go-service`; Compose selects the source directory with `SERVICE_DIR`). The cgo services use the shared development base as their builder: media is built against libvips and carries `libvips42t64` plus `ffmpeg` in its runtime image (`services/media-server/Dockerfile`); speech is built against sherpa-onnx/Opus, bakes the pinned ASR/TTS models, and carries `libopus0`, `libstdc++6`, and `libgomp1` plus the sherpa shared libraries in its runtime image (`services/speech-server/Dockerfile`).
+6. **Go service images**: The auth and message services use the registry-relative `${IMAGE_REGISTRY}/${GO_BUILD_IMAGE}` builder stage and run on `web-deploy-go-base` (`docker/Dockerfile.go-service`; Compose selects the source directory with `SERVICE_DIR`). The cgo services use the shared `web-deploy-go-build` builder and run on `web-deploy-go-base`: media is built against libvips and carries `libvips42t64` plus `ffmpeg` in its runtime image (`services/media-server/Dockerfile`); speech is built against sherpa-onnx/Opus, bakes the pinned ASR/TTS models, and carries `libopus0`, `libstdc++6`, and `libgomp1` plus the sherpa shared libraries in its runtime image (`services/speech-server/Dockerfile`). Production builders never consume the development base.
 
 Development (never deployed):
 
-8. **`web-deploy-dev-base`**: Inherits `web-deploy-ts-base` and copies `/usr/local/go` from `web-deploy-go-toolchain` in a dedicated toolchain stage (no independent `GO_VERSION` or `golang:` base and no Go package reinstall), then adds native build and test dependencies (C compiler, `pkg-config`, libvips and Opus headers, ffmpeg), PostgreSQL client tools (`postgresql-client`: `psql`, `pg_dump`, `pg_restore`), and the mandatory pinned `yq` binary (`ARG YQ_VERSION` is the single yq owner here, inherited by `agent-dev-env`). It contains no PostgreSQL server, Docker, or deployment/cluster tooling. Built by bootstrap from `docker/Dockerfile.dev-base` with a fixed registry-relative name; the local image is `:latest` only and is rebuilt explicitly with `--force`. It installs `/etc/profile.d/go.sh` so login shells keep the Go paths after Debian `/etc/profile` resets `PATH`. The media and speech services use it as their cgo builder, and parent-project development containers build on it; it is never a runtime base.
+7. **`web-deploy-dev-base`**: Builds `FROM web-deploy-go-build` (inheriting the Go toolchain, `/etc/profile.d/go.sh`, and shared C/cgo build dependencies without redeclaring `GO_VERSION` or reinstalling Go packages), copies the Node/npm distribution from `web-deploy-ts-build` (Node version ownership stays solely in `Dockerfile.ts-base`), and adds dev/test-only tooling: PostgreSQL 17 server/client, pinned Helm, `yq`, Docker CLI + Compose plugin, and local media runtime libraries (`ffmpeg`, libheif AV1 plugin, etc.). The tool pins live in `docker/Dockerfile.dev-base`, which is their single owner; it has no Docker daemon or socket. Built by bootstrap from `docker/Dockerfile.dev-base` with a fixed registry-relative name; the local image is `:latest` only and is rebuilt explicitly with `--force`. Parent-project development containers build on it; it is never a runtime base and no production builder consumes it.
 
-Base-image build order is fixed: `web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, then `web-deploy-dev-base` (which consumes the first and second images). Compose `bootstrap.sh`/`setup-host.sh`, K3s `deploy.sh` under the fleet registry, and CI build or preload them in that dependency order; K3s `bootstrap.sh` provisions stable cluster state only. Local toolkit bases are `:latest` only; after pulling or changing an owner Dockerfile, rerun `bootstrap.sh --force` (or the matching `--force` lifecycle/K3s path) so existing images are rebuilt. `scripts/checks/image-lineage.sh` is the single checker for owners, inheritance/copy stages, registry-relative toolkit refs, derived external literals, build order, and CI tool pins (including the yq pin); there is no central `versions.json` or checker-constant mirror.
+Base-image build order is fixed: `web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-ts-build`, `web-deploy-go-build`, then `web-deploy-dev-base` (which consumes `go-build` and copies Node from `ts-build`). Compose `bootstrap.sh`/`setup-host.sh` build all five in that dependency order; K3s `deploy.sh` under the fleet registry builds/preloads only the production lineage (`ts-base`, `go-base`, `ts-build`, `go-build`) and never requires `web-deploy-dev-base`; CI builds in the same order; K3s `bootstrap.sh` provisions stable cluster state only. Local toolkit bases are `:latest` only; after pulling or changing an owner Dockerfile, rerun `bootstrap.sh --force` (or the matching `--force` lifecycle/K3s path) so existing images are rebuilt. `scripts/checks/image-lineage.sh` is the single checker for owners, inheritance/copy stages, registry-relative toolkit refs, derived external literals, build order, production/dev separation, and CI tool pins; there is no central `versions.json` or checker-constant mirror.
 
-Docker images are single-parent, so the development base cannot inherit both runtime bases. It inherits the app base and layers the Go toolchain copied from the toolchain image on top; the Go runtime base stays minimal and toolchain-free. The Go toolchain therefore lives in exactly one build owner - `docker/Dockerfile.go-toolchain` - while both runtime bases remain deployment-only. `docker/Dockerfile.go-service`, the app templates, and remote-dev have a builder stage that consumes that toolchain image; it is discarded and never part of a runtime base.
+Docker images are single-parent, so the development base inherits the Go build base and copies Node from the TypeScript build base instead of inheriting both runtime bases; both runtime bases remain deployment-only. The Go toolchain lives in exactly one owner - `docker/Dockerfile.go-build` - and `docker/Dockerfile.go-service`, the app templates, the media/speech builders, and remote-dev consume that build image; it is discarded and never part of a runtime base.
 
-> **Optional override:** Set `APP_DEV_BASE_IMAGE` in `.env` to use a custom build base for including extra dependencies at build time. Set `APP_PROD_BASE_IMAGE` in `.env` to use a custom production image instead of the image provided by this toolkit.
+> **Optional override:** Set `TS_BUILD_IMAGE` in `.env` to use a custom TypeScript/Node build base, `GO_BUILD_IMAGE` for a custom Go build base, and `APP_PROD_BASE_IMAGE` for a custom production runtime image instead of the images provided by this toolkit.
 
 ## 3. Implementation: Templates & Variable Injection
 
@@ -47,8 +46,8 @@ The authoritative list of variable names, defaults, and comments is the `.env.ex
 
 | Template | Configuration method |
 |---|---|
-| `Dockerfile.vite-go` | Docker `ARG` defaults for `IMAGE_REGISTRY`, `APP_DEV_BASE_IMAGE`, `APP_PROD_BASE_IMAGE`, `GO_TOOLCHAIN_IMAGE`, and `CADDY_IMAGE`; targets `web-build`, `caddy`, `server-build`, `prod` |
-| `Dockerfile.ts` | Docker `ARG` defaults for `IMAGE_REGISTRY`, `APP_DEV_BASE_IMAGE`, `APP_PROD_BASE_IMAGE`, and `CADDY_IMAGE`; targets `build`, `caddy`, `prod`; Node parents override `APP_PROD_BASE_IMAGE` because Compose defaults to the Go prod base |
+| `Dockerfile.vite-go` | Docker `ARG` defaults for `IMAGE_REGISTRY`, `TS_BUILD_IMAGE`, `APP_PROD_BASE_IMAGE`, `GO_BUILD_IMAGE`, and `CADDY_IMAGE`; targets `web-build`, `caddy`, `server-build`, `prod` |
+| `Dockerfile.ts` | Docker `ARG` defaults for `IMAGE_REGISTRY`, `TS_BUILD_IMAGE`, `APP_PROD_BASE_IMAGE`, and `CADDY_IMAGE`; targets `build`, `caddy`, `prod`; Node parents override `APP_PROD_BASE_IMAGE` because Compose defaults to the Go prod base |
 | `Dockerfile.go-service` | Docker `ARG` defaults for the registry prefix, builder image, and main package |
 | `.dockerignore` | Static exclusion list |
 | `docker-compose.yml` | Build args from `.env`, app-service contract commands (`/app/start`, `/app/healthcheck`, `/app/seed`), per-service `env_file`, explicit shared `environment:` values, and volume/port interpolation |
@@ -84,18 +83,18 @@ Passing `--build-arg IMAGE_REGISTRY=...` only changes the Dockerfile `ARG`; it d
 Direct Compose commands require the `DEPLOYMENT_NAME` written by `deploy.sh`; see [Direct Compose commands](deployment-identity.md#direct-compose-commands).
 
 Individual build bases can be overridden independently via `.env`.
-`APP_DEV_BASE_IMAGE`, `APP_PROD_BASE_IMAGE`, and `GO_TOOLCHAIN_IMAGE` are
+`TS_BUILD_IMAGE`, `APP_PROD_BASE_IMAGE`, and `GO_BUILD_IMAGE` are
 **registry-relative names**; `IMAGE_REGISTRY` is always prefixed by the
 Dockerfile. A parent needing a different Go toolchain overrides
-`GO_TOOLCHAIN_IMAGE` with its own registry-relative toolchain image or owns its
-Dockerfile and pins; `GO_IMAGE` was removed with no compatibility alias.
-`CADDY_IMAGE` is a full image reference whose default is owned by
-`deploy/service-catalog.json`. The example file owns the available names and
-their defaults:
+`GO_BUILD_IMAGE` with its own registry-relative build image or owns its
+Dockerfile and pins; the previous Go toolchain image and argument names have
+no compatibility aliases. `CADDY_IMAGE` is a full image reference whose
+default is owned by `deploy/service-catalog.json`.
+The example file owns the available names and their defaults:
 
 ```env
 # .env — use a different build base in the same registry
-APP_DEV_BASE_IMAGE=my-build-base:latest
+TS_BUILD_IMAGE=my-ts-build:latest
 
 # or point at a different registry namespace
 IMAGE_REGISTRY=ghcr.io/myorg
@@ -159,7 +158,7 @@ old-path compatibility aliases exist):
 | Old path | New path |
 | --- | --- |
 | `go-authkit/`, `{auth,media,message,speech}-server/` | `services/go-authkit/`, `services/{auth,media,message,speech}-server/` |
-| `Dockerfile.{dev-base,go-base,ts-base}` | `docker/Dockerfile.{dev-base,go-base,ts-base}` |
+| `Dockerfile.{dev-base,go-base,ts-base}` | `docker/Dockerfile.{dev-base,go-base,ts-base}` (`Dockerfile.ts-build`/`Dockerfile.go-build` are new toolkit build owners) |
 | `templates/Dockerfile.go-service` | `docker/Dockerfile.go-service` |
 | `templates/docker-compose.yml`, `templates/Caddyfile` | `deploy/compose/docker-compose.yml`, `deploy/compose/Caddyfile` |
 | `templates/.env*.example` | `deploy/compose/.env*.example` |
@@ -261,7 +260,7 @@ for the illustrative three-host placement, outage impacts, and host-loss drills.
 
 To keep environments synchronized:
 
-* **New Dependency?** Add it to the project's own manifest and lockfile; the selected Dockerfile template installs it. If the build itself must change, select another toolkit template or own the root `Dockerfile`, and override `APP_DEV_BASE_IMAGE`/`APP_PROD_BASE_IMAGE`/`GO_TOOLCHAIN_IMAGE` (registry-relative) or `CADDY_IMAGE` (full image reference) as needed.
+* **New Dependency?** Add it to the project's own manifest and lockfile; the selected Dockerfile template installs it. If the build itself must change, select another toolkit template or own the root `Dockerfile`, and override `TS_BUILD_IMAGE`/`APP_PROD_BASE_IMAGE`/`GO_BUILD_IMAGE` (registry-relative) or `CADDY_IMAGE` (full image reference) as needed.
 * **Configuration Update?** Edit your local `.env` (and the per-service files) with new credentials or domain settings. `bootstrap.sh` never overwrites or merges env files; rerun it only to refresh templates or generate a missing secret.
 * **Stable selection/env/secret change?** Rerun bootstrap (to update `.state/compose` / K3s stable state), then deploy. Selection edits without bootstrap fail closed in deploy.
 * **Upgrade Infrastructure?** Update the `web-deploy-env` submodule. Rerunning `bootstrap.sh` refreshes symlinked templates and scripts to the latest standard defined in the submodule. Copied templates (`--copy`) are project-owned and are not overwritten without `--force`.

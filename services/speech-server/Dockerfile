@@ -2,21 +2,20 @@
 # piper-phonemize, and DB-backed config.
 #
 # Build context is web-deploy-env/ so the sibling go-authkit replace directive
-# under services/ resolves. The builder is the shared development base (Go
-# toolchain copied from web-deploy-go-toolchain) and the runtime is the common
-# Go service base. Models are fetched and checksum-verified at build time; the
-# running container never downloads them.
+# under services/ resolves. The builder is the production Go build base (Go
+# toolchain plus shared cgo/Opus build dependencies) and the runtime is the
+# common Go service base. Models are fetched and checksum-verified at build
+# time; the running container never downloads them.
 ARG IMAGE_REGISTRY=local
 
-FROM ${IMAGE_REGISTRY}/web-deploy-dev-base:latest AS builder
+FROM ${IMAGE_REGISTRY}/web-deploy-go-build:latest AS builder
 
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libopus-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN mkdir -p /src/out/lib /src/out/models \
-    && chown -R developer:developer /src
+RUN install -d -m 0755 -o developer -g developer \
+    /src \
+    /src/out \
+    /src/out/lib \
+    /src/out/models
 USER developer
 
 WORKDIR /src

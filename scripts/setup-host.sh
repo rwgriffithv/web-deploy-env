@@ -106,8 +106,8 @@ fi
 # Build Toolkit Base Images
 ########################################
 
-# Build in dependency order: ts-base, go-toolchain, go-base, dev-base. Base
-# image names are registry-relative and :latest only; --force rebuilds them.
+# Build in dependency order: ts-base, go-base, ts-build, go-build, dev-base.
+# Base image names are registry-relative and :latest only; --force rebuilds them.
 IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
 info "Building toolkit base images (Force: ${FORCE_OVERWRITE})..."
 build_toolkit_base_images "${SUBMODULE_DIR}" "${IMAGE_REGISTRY}"

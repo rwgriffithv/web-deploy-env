@@ -3,10 +3,12 @@
 # scripts/checks/image-lineage.sh
 #
 # Single lineage/derived-declaration checker for toolkit image owners:
-# - Node owner: docker/Dockerfile.ts-base (NODE_VERSION)
-# - Go toolchain owner: docker/Dockerfile.go-toolchain (GO_VERSION)
+# - Node runtime owner: docker/Dockerfile.ts-base (NODE_VERSION)
+# - TypeScript build owner: docker/Dockerfile.ts-build (inherits ts-base)
 # - Debian runtime owner: docker/Dockerfile.go-base
-# - dev-base inheritance/copy mechanism: docker/Dockerfile.dev-base
+# - Go build owner: docker/Dockerfile.go-build (GO_VERSION, inherits go-base)
+# - development/test tooling owner: docker/Dockerfile.dev-base (inherits
+#   go-build, copies Node from ts-build, owns yq/Helm/Docker CLI/Compose pins)
 # - external image refs owner: deploy/service-catalog.json
 #
 # Verifies owners/consumers, registry-relative toolkit image refs, derived
@@ -208,15 +210,20 @@ if "FROM node:${NODE_VERSION}-trixie-slim" not in (ts_base or ""):
 if "ARG GO_VERSION" in (ts_base or "") or "golang:" in (ts_base or ""):
     fail("docker/Dockerfile.ts-base must not own the Go toolchain")
 
-go_toolchain = read_rel(root, "docker/Dockerfile.go-toolchain")
-go_args = arg_defaults(go_toolchain or "")
-go_version = go_args.get("GO_VERSION")
-if not go_version or not re.fullmatch(r"\d+\.\d+\.\d+", go_version):
-    fail("docker/Dockerfile.go-toolchain must declare ARG GO_VERSION=<X.Y.Z>")
-if "FROM golang:${GO_VERSION}-trixie" not in (go_toolchain or ""):
-    fail("docker/Dockerfile.go-toolchain must build FROM golang:${GO_VERSION}-trixie")
-if "ARG NODE_VERSION" in (go_toolchain or "") or "node:" in (go_toolchain or ""):
-    fail("docker/Dockerfile.go-toolchain must not own Node")
+ts_build = read_rel(root, "docker/Dockerfile.ts-build") or ""
+ts_build_args = arg_defaults(ts_build)
+if ts_build_args.get("IMAGE_REGISTRY") != "local":
+    fail("docker/Dockerfile.ts-build must default ARG IMAGE_REGISTRY=local")
+if not re.search(
+    r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-ts-base:latest(?:\s+AS\s+[A-Za-z0-9_.-]+)?\s*$",
+    ts_build,
+    re.M,
+):
+    fail("docker/Dockerfile.ts-build must inherit ${IMAGE_REGISTRY}/web-deploy-ts-base:latest")
+if "ARG NODE_VERSION" in ts_build or re.search(r"^FROM\s+.*\bnode:\d", ts_build, re.M):
+    fail("docker/Dockerfile.ts-build must not own Node")
+if "ARG GO_VERSION" in ts_build or "golang:" in ts_build:
+    fail("docker/Dockerfile.ts-build must not own the Go toolchain")
 
 go_base = read_rel(root, "docker/Dockerfile.go-base")
 if not re.search(r"^FROM\s+debian:trixie-\d{8}-slim\s*$", go_base or "", re.M):
@@ -224,36 +231,89 @@ if not re.search(r"^FROM\s+debian:trixie-\d{8}-slim\s*$", go_base or "", re.M):
 if re.search(r"^FROM\s+.*(?:golang|node):", go_base or "", re.M) or "ARG GO_VERSION" in (go_base or ""):
     fail("docker/Dockerfile.go-base must stay a toolchain-free runtime base")
 
+go_build = read_rel(root, "docker/Dockerfile.go-build") or ""
+go_build_args = arg_defaults(go_build)
+go_version = go_build_args.get("GO_VERSION")
+if not go_version or not re.fullmatch(r"\d+\.\d+\.\d+", go_version):
+    fail("docker/Dockerfile.go-build must declare ARG GO_VERSION=<X.Y.Z>")
+if "FROM golang:${GO_VERSION}-trixie AS go-toolchain" not in go_build:
+    fail("docker/Dockerfile.go-build must build FROM golang:${GO_VERSION}-trixie as an internal toolchain stage")
+if not re.search(
+    r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-go-base:latest(?:\s+AS\s+[A-Za-z0-9_.-]+)?\s*$",
+    go_build,
+    re.M,
+):
+    fail("docker/Dockerfile.go-build must inherit ${IMAGE_REGISTRY}/web-deploy-go-base:latest")
+if not re.search(r"^COPY\s+--from=go-toolchain\s+/usr/local/go\s+/usr/local/go\s*$", go_build, re.M):
+    fail("docker/Dockerfile.go-build must copy /usr/local/go from its internal go-toolchain stage")
+if "ARG NODE_VERSION" in go_build or re.search(r"^FROM\s+.*\bnode:\d", go_build, re.M):
+    fail("docker/Dockerfile.go-build must not own Node")
+if re.search(r"apt-get[^\n]*\bgolang-go\b", go_build):
+    fail("docker/Dockerfile.go-build must not reinstall Go packages")
+if "web-deploy-dev-base" in go_build:
+    fail("docker/Dockerfile.go-build must not consume the development base")
+
 dev_base = read_rel(root, "docker/Dockerfile.dev-base")
 dev_text = dev_base or ""
 dev_base_args = arg_defaults(dev_text)
-yq_version = dev_base_args.get("YQ_VERSION")
-if not yq_version or not re.fullmatch(r"\d+\.\d+\.\d+", yq_version):
-    fail("docker/Dockerfile.dev-base must declare ARG YQ_VERSION=<X.Y.Z> as the single yq owner")
-if "mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_" not in dev_text or "/usr/local/bin/yq" not in dev_text:
-    fail("docker/Dockerfile.dev-base must install the pinned yq binary into /usr/local/bin/yq")
+pin_specs = {
+    "YQ_VERSION": (
+        "mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_",
+        "/usr/local/bin/yq",
+        "yq",
+    ),
+    "HELM_VERSION": (
+        "get.helm.sh/helm-v${HELM_VERSION}-linux-",
+        "/usr/local/bin/helm",
+        "Helm",
+    ),
+    "DOCKER_CLI_VERSION": (
+        "download.docker.com/linux/static/stable/",
+        "/usr/local/bin/docker",
+        "Docker CLI",
+    ),
+    "DOCKER_COMPOSE_VERSION": (
+        "docker/compose/releases/download/v${DOCKER_COMPOSE_VERSION}/docker-compose-linux-",
+        "/usr/local/lib/docker/cli-plugins/docker-compose",
+        "Docker Compose plugin",
+    ),
+}
+dev_pins = {}
+helm_version = None
+for key, (url_fragment, install_path, label) in pin_specs.items():
+    value = dev_base_args.get(key)
+    if not value or not re.fullmatch(r"\d+\.\d+\.\d+", value):
+        fail(f"docker/Dockerfile.dev-base must declare ARG {key}=<X.Y.Z> as the single {label} owner")
+    dev_pins[key] = value
+    if key == "HELM_VERSION":
+        helm_version = value
+    if url_fragment not in dev_text or install_path not in dev_text:
+        fail(f"docker/Dockerfile.dev-base must install the pinned {label} binary into {install_path}")
+yq_version = dev_pins["YQ_VERSION"]
+if "docker compose version" not in dev_text:
+    fail("docker/Dockerfile.dev-base must verify the Docker Compose plugin")
+if not re.search(r"postgresql-17\b", dev_text) or "postgresql-client" not in dev_text:
+    fail("docker/Dockerfile.dev-base must install PostgreSQL 17 server and client packages")
 if "GO_VERSION" in dev_text or "golang:" in dev_text:
     fail("docker/Dockerfile.dev-base must not declare an independent Go version or golang: base")
 if re.search(r"^FROM\s+.*\bnode:\d", dev_text, re.M) or "NODE_VERSION" in dev_text:
-    fail("docker/Dockerfile.dev-base must consume web-deploy-ts-base, not a Node literal")
+    fail("docker/Dockerfile.dev-base must not consume a Node literal")
 if not re.search(r"^ARG\s+IMAGE_REGISTRY=local\s*$", dev_text, re.M):
     fail("docker/Dockerfile.dev-base must default ARG IMAGE_REGISTRY=local")
-toolchain_stage = re.search(
-    r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-go-toolchain:latest(?:\s+AS\s+([A-Za-z0-9_.-]+))?\s*$",
-    dev_text,
-    re.M,
-)
-if not toolchain_stage:
-    fail("docker/Dockerfile.dev-base must consume ${IMAGE_REGISTRY}/web-deploy-go-toolchain:latest")
-else:
-    stage_name = toolchain_stage.group(1) or "0"
-    copy_pattern = rf"^COPY\s+--from={re.escape(stage_name)}\s+/usr/local/go\s+/usr/local/go\s*$"
-    if not re.search(copy_pattern, dev_text, re.M):
-        fail("docker/Dockerfile.dev-base must copy /usr/local/go from the go-toolchain stage")
-if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-ts-base:latest\s*$", dev_text, re.M):
-    fail("docker/Dockerfile.dev-base must inherit ${IMAGE_REGISTRY}/web-deploy-ts-base:latest")
+if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-ts-build:latest\s+AS\s+ts-build\s*$", dev_text, re.M):
+    fail("docker/Dockerfile.dev-base must copy Node from ${IMAGE_REGISTRY}/web-deploy-ts-build:latest as ts-build")
+if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-go-build:latest\s*$", dev_text, re.M):
+    fail("docker/Dockerfile.dev-base must inherit ${IMAGE_REGISTRY}/web-deploy-go-build:latest")
+for copy_source in (
+    r"^COPY\s+--from=ts-build\s+/usr/local/bin/node\s+/usr/local/bin/node\s*$",
+    r"^COPY\s+--from=ts-build\s+/usr/local/lib/node_modules\s+/usr/local/lib/node_modules\s*$",
+):
+    if not re.search(copy_source, dev_text, re.M):
+        fail("docker/Dockerfile.dev-base must copy the Node/npm distribution from ts-build")
 if re.search(r"apt-get[^\n]*\bgolang-go\b", dev_text):
     fail("docker/Dockerfile.dev-base must not reinstall Go packages")
+if "web-deploy-go-toolchain" in dev_text:
+    fail("docker/Dockerfile.dev-base must not reference the removed web-deploy-go-toolchain image")
 
 ops_tools = read_rel(root, "docker/Dockerfile.ops-tools")
 if not re.search(r"^ARG\s+IMAGE_REGISTRY=local\s*$", ops_tools or "", re.M):
@@ -269,28 +329,30 @@ if "debian:" in (ops_tools or ""):
 
 go_service = read_rel(root, "docker/Dockerfile.go-service")
 go_service_args = arg_defaults(go_service or "")
-if go_service_args.get("GO_TOOLCHAIN_IMAGE") != "web-deploy-go-toolchain:latest":
-    fail("docker/Dockerfile.go-service must default GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest")
+if go_service_args.get("GO_BUILD_IMAGE") != "web-deploy-go-build:latest":
+    fail("docker/Dockerfile.go-service must default GO_BUILD_IMAGE=web-deploy-go-build:latest")
 if not re.search(
-    r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{GO_TOOLCHAIN_IMAGE\}\s+AS\s+build\s*$",
+    r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{GO_BUILD_IMAGE\}\s+AS\s+build\s*$",
     go_service or "",
     re.M,
 ):
-    fail("docker/Dockerfile.go-service build stage must use ${IMAGE_REGISTRY}/${GO_TOOLCHAIN_IMAGE}")
+    fail("docker/Dockerfile.go-service build stage must use ${IMAGE_REGISTRY}/${GO_BUILD_IMAGE}")
 if not re.search(
     r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-go-base:latest\s+AS\s+prod\s*$",
     go_service or "",
     re.M,
 ):
     fail("docker/Dockerfile.go-service runtime stage must use ${IMAGE_REGISTRY}/web-deploy-go-base:latest")
+if "web-deploy-dev-base" in (go_service or ""):
+    fail("docker/Dockerfile.go-service must not consume the development base")
 
 vite_go = read_rel(root, "templates/Dockerfile.vite-go")
 vite_args = arg_defaults(vite_go or "")
 for key, expected in {
     "IMAGE_REGISTRY": "local",
-    "APP_DEV_BASE_IMAGE": "web-deploy-ts-base:latest",
+    "TS_BUILD_IMAGE": "web-deploy-ts-build:latest",
     "APP_PROD_BASE_IMAGE": "web-deploy-go-base:latest",
-    "GO_TOOLCHAIN_IMAGE": "web-deploy-go-toolchain:latest",
+    "GO_BUILD_IMAGE": "web-deploy-go-build:latest",
 }.items():
     if vite_args.get(key) != expected:
         fail(f"templates/Dockerfile.vite-go must default {key}={expected}")
@@ -300,19 +362,21 @@ if external_refs["caddy"] and vite_args.get("CADDY_IMAGE") != external_refs["cad
         f"{vite_args.get('CADDY_IMAGE')!r} must equal catalog {external_refs['caddy']!r}"
     )
 for pattern, message in (
-    (r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{APP_DEV_BASE_IMAGE\}\s+AS\s+web-build\s*$", "web-build"),
+    (r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{TS_BUILD_IMAGE\}\s+AS\s+web-build\s*$", "web-build"),
     (r"^FROM\s+\$\{CADDY_IMAGE\}\s+AS\s+caddy\s*$", "caddy"),
-    (r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{GO_TOOLCHAIN_IMAGE\}\s+AS\s+server-build\s*$", "server-build"),
+    (r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{GO_BUILD_IMAGE\}\s+AS\s+server-build\s*$", "server-build"),
     (r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{APP_PROD_BASE_IMAGE\}\s+AS\s+prod\s*$", "prod"),
 ):
     if not re.search(pattern, vite_go or "", re.M):
         fail(f"templates/Dockerfile.vite-go must define stage {message} from its declared toolkit args")
+if "web-deploy-dev-base" in (vite_go or ""):
+    fail("templates/Dockerfile.vite-go must not consume the development base")
 
 dockerfile_ts = read_rel(root, "templates/Dockerfile.ts")
 ts_template_args = arg_defaults(dockerfile_ts or "")
 for key, expected in {
     "IMAGE_REGISTRY": "local",
-    "APP_DEV_BASE_IMAGE": "web-deploy-ts-base:latest",
+    "TS_BUILD_IMAGE": "web-deploy-ts-build:latest",
     "APP_PROD_BASE_IMAGE": "web-deploy-ts-base:latest",
 }.items():
     if ts_template_args.get(key) != expected:
@@ -323,19 +387,36 @@ if external_refs["caddy"] and ts_template_args.get("CADDY_IMAGE") != external_re
         f"{ts_template_args.get('CADDY_IMAGE')!r} must equal catalog {external_refs['caddy']!r}"
     )
 for pattern, message in (
-    (r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{APP_DEV_BASE_IMAGE\}\s+AS\s+build\s*$", "build"),
+    (r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{TS_BUILD_IMAGE\}\s+AS\s+build\s*$", "build"),
     (r"^FROM\s+\$\{CADDY_IMAGE\}\s+AS\s+caddy\s*$", "caddy"),
     (r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{APP_PROD_BASE_IMAGE\}\s+AS\s+prod\s*$", "prod"),
 ):
     if not re.search(pattern, dockerfile_ts or "", re.M):
         fail(f"templates/Dockerfile.ts must define stage {message} from its declared toolkit args")
+if "web-deploy-dev-base" in (dockerfile_ts or ""):
+    fail("templates/Dockerfile.ts must not consume the development base")
+
+
+def stage_text(text, stage_name):
+    match = re.search(
+        rf"^FROM\s+\S+\s+AS\s+{re.escape(stage_name)}\s*$(.*?)(?=^FROM\s+|\Z)",
+        text or "",
+        re.M | re.S,
+    )
+    return match.group(1) if match else ""
+
 
 for rel in ("services/media-server/Dockerfile", "services/speech-server/Dockerfile"):
     service_text = read_rel(root, rel)
-    if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-dev-base:latest\s+AS\s+\w+", service_text or "", re.M):
-        fail(f"{rel} builder must inherit ${{IMAGE_REGISTRY}}/web-deploy-dev-base:latest")
+    if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-go-build:latest\s+AS\s+\w+", service_text or "", re.M):
+        fail(f"{rel} builder must inherit ${{IMAGE_REGISTRY}}/web-deploy-go-build:latest")
     if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-go-base:latest(?:\s+AS\s+\w+)?\s*$", service_text or "", re.M):
         fail(f"{rel} runtime must inherit ${{IMAGE_REGISTRY}}/web-deploy-go-base:latest")
+    if "web-deploy-dev-base" in (service_text or ""):
+        fail(f"{rel} must not consume the development base")
+    builder_name = "builder" if "AS builder" in (service_text or "") else "build"
+    if "apt-get" in stage_text(service_text or "", builder_name):
+        fail(f"{rel} builder must rely on the shared go-build base instead of apt-get")
 
 # --- Global forbidden literals / registry-relative toolchain refs -----------
 source_roots = [
@@ -366,28 +447,38 @@ for rel in sorted((root / "services").glob("*/Dockerfile")):
 
 for rel, path in source_files:
     text = path.read_text(errors="replace")
-    if rel != "docker/Dockerfile.go-toolchain" and "golang:" in text:
-        fail(f"{rel}: golang: literal is only allowed in docker/Dockerfile.go-toolchain")
+    if rel != "docker/Dockerfile.go-build" and "golang:" in text:
+        fail(f"{rel}: golang: literal is only allowed in docker/Dockerfile.go-build")
     if rel != "docker/Dockerfile.ts-base":
         if re.search(r"^ARG\s+NODE_VERSION=", text, re.M) or re.search(r"\bnode:\d", text):
             fail(f"{rel}: Node version/base literal is only allowed in docker/Dockerfile.ts-base")
     if rel != "docker/Dockerfile.go-base" and "debian:" in text:
         fail(f"{rel}: Debian base literal is only allowed in docker/Dockerfile.go-base")
-    if rel != "docker/Dockerfile.go-toolchain" and re.search(r"^ARG\s+GO_VERSION=", text, re.M):
-        fail(f"{rel}: GO_VERSION is only allowed in docker/Dockerfile.go-toolchain")
+    if rel != "docker/Dockerfile.go-build" and re.search(r"^ARG\s+GO_VERSION=", text, re.M):
+        fail(f"{rel}: GO_VERSION is only allowed in docker/Dockerfile.go-build")
+    for pin_key in ("YQ_VERSION", "HELM_VERSION", "DOCKER_CLI_VERSION", "DOCKER_COMPOSE_VERSION"):
+        if rel != "docker/Dockerfile.dev-base" and re.search(rf"^ARG\s+{pin_key}=", text, re.M):
+            fail(f"{rel}: {pin_key} ownership belongs only to docker/Dockerfile.dev-base")
+    for legacy in ("GO_TOOLCHAIN_IMAGE", "APP_DEV_BASE_IMAGE", "web-deploy-go-toolchain", "Dockerfile.go-toolchain"):
+        if legacy in text:
+            fail(f"{rel}: references removed image/arg {legacy}")
     if rel.endswith("Dockerfile") or "/Dockerfile." in rel:
         for match in re.finditer(r"^FROM\s+([^\s]+)", text, re.M):
             image = match.group(1)
             if image.startswith(("node:", "golang:", "debian:")):
                 owner = {
                     "node": "docker/Dockerfile.ts-base",
-                    "golang": "docker/Dockerfile.go-toolchain",
+                    "golang": "docker/Dockerfile.go-build",
                     "debian": "docker/Dockerfile.go-base",
                 }[image.split(":", 1)[0]]
                 if rel != owner:
                     fail(f"{rel}: FROM {image} must come from owner {owner}")
             if "web-deploy-" in image and not image.startswith("${IMAGE_REGISTRY}/"):
                 fail(f"{rel}: toolkit image ref {image} must be registry-relative via ${{IMAGE_REGISTRY}}/")
+    if rel not in ("docker/Dockerfile.dev-base",) and not rel.startswith(".github/workflows/"):
+        for tool_url in ("mikefarah/yq/releases/download", "get.helm.sh/helm-v", "download.docker.com/linux/static", "docker/compose/releases/download"):
+            if tool_url in text:
+                fail(f"{rel}: downloaded tool URL {tool_url} is only owned by docker/Dockerfile.dev-base or CI workflows")
 
 # --- External image derived literals: Compose / env / Helm / K3s scripts ----
 def catalog_refs_in(text):
@@ -415,14 +506,14 @@ compose_files = sorted(
 )
 compose_text = "\n".join(path.read_text(errors="replace") for path in compose_files)
 if not re.search(
-    r"GO_TOOLCHAIN_IMAGE=\$\{GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest\}",
+    r"GO_BUILD_IMAGE=\$\{GO_BUILD_IMAGE:-web-deploy-go-build:latest\}",
     compose_text,
 ):
-    fail("deploy/compose files must pass GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}")
+    fail("deploy/compose files must pass GO_BUILD_IMAGE=${GO_BUILD_IMAGE:-web-deploy-go-build:latest}")
 if not re.search(
-    r"APP_DEV_BASE_IMAGE=\$\{APP_DEV_BASE_IMAGE:-web-deploy-ts-base:latest\}", compose_text
+    r"TS_BUILD_IMAGE=\$\{TS_BUILD_IMAGE:-web-deploy-ts-build:latest\}", compose_text
 ):
-    fail("deploy/compose files must pass APP_DEV_BASE_IMAGE default web-deploy-ts-base:latest")
+    fail("deploy/compose files must pass TS_BUILD_IMAGE default web-deploy-ts-build:latest")
 if not re.search(
     r"APP_PROD_BASE_IMAGE=\$\{APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest\}", compose_text
 ):
@@ -448,9 +539,9 @@ for path in compose_files:
 
 env_example = read_rel(root, "deploy/compose/.env.example") or ""
 for line in (
-    "# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest",
+    "# TS_BUILD_IMAGE=web-deploy-ts-build:latest",
     "# APP_PROD_BASE_IMAGE=web-deploy-go-base:latest",
-    "# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest",
+    "# GO_BUILD_IMAGE=web-deploy-go-build:latest",
 ):
     if line not in env_example:
         fail(f"deploy/compose/.env.example must document '{line}'")
@@ -483,20 +574,36 @@ for rel in ("scripts/k3s/deploy.sh", ".github/workflows/ci.yml"):
 
 # --- Bootstrap/base-image build order ---------------------------------------
 base_helper = read_rel(root, "scripts/lib/base-images.sh") or ""
-order_tokens = [
-    "web-deploy-ts-base:latest",
-    "web-deploy-go-toolchain:latest",
-    "web-deploy-go-base:latest",
-    "web-deploy-dev-base:latest",
-]
-positions = []
-for token in order_tokens:
-    pos = base_helper.find(token)
-    if pos < 0:
-        fail(f"scripts/lib/base-images.sh must build {token}")
-    positions.append(pos)
-if all(pos >= 0 for pos in positions) and positions != sorted(positions):
-    fail("scripts/lib/base-images.sh must build bases in order: ts-base, go-toolchain, go-base, dev-base")
+prod_fn_match = re.search(
+    r"^build_production_base_images\(\)\s*\{(.*?)^\}", base_helper, re.M | re.S
+)
+if not prod_fn_match:
+    fail("scripts/lib/base-images.sh must define build_production_base_images")
+else:
+    prod_fn = prod_fn_match.group(1)
+    order_tokens = [
+        "web-deploy-ts-base:latest",
+        "web-deploy-go-base:latest",
+        "web-deploy-ts-build:latest",
+        "web-deploy-go-build:latest",
+    ]
+    positions = []
+    for token in order_tokens:
+        pos = prod_fn.find(token)
+        if pos < 0:
+            fail(f"scripts/lib/base-images.sh build_production_base_images must build {token}")
+        positions.append(pos)
+    if all(pos >= 0 for pos in positions) and positions != sorted(positions):
+        fail("scripts/lib/base-images.sh must build production bases in order: ts-base, go-base, ts-build, go-build")
+    if "web-deploy-dev-base" in prod_fn or "Dockerfile.dev-base" in prod_fn or "build_dev_base_image" in prod_fn:
+        fail("scripts/lib/base-images.sh build_production_base_images must not build the development base")
+dev_fn_match = re.search(r"^build_dev_base_image\(\)\s*\{(.*?)^\}", base_helper, re.M | re.S)
+if not dev_fn_match or "web-deploy-dev-base:latest" not in dev_fn_match.group(1):
+    fail("scripts/lib/base-images.sh must define build_dev_base_image for web-deploy-dev-base:latest")
+toolkit_fn_match = re.search(r"^build_toolkit_base_images\(\)\s*\{(.*?)^\}", base_helper, re.M | re.S)
+if not toolkit_fn_match or "build_production_base_images" not in toolkit_fn_match.group(1) or "build_dev_base_image" not in toolkit_fn_match.group(1):
+    fail("scripts/lib/base-images.sh build_toolkit_base_images must compose production + development bases")
+
 for rel in (
     "scripts/bootstrap.sh",
     "scripts/setup-host.sh",
@@ -507,10 +614,12 @@ for rel in (
     if "FORCE_OVERWRITE" not in text or "--force" not in text:
         fail(f"{rel} must support --force base image rebuilds")
 k3s_deploy_text = read_rel(root, "scripts/k3s/deploy.sh") or ""
-if "build_toolkit_base_images" not in k3s_deploy_text:
-    fail("scripts/k3s/deploy.sh must build/preload toolkit base images through build_toolkit_base_images")
+if "build_production_base_images" not in k3s_deploy_text:
+    fail("scripts/k3s/deploy.sh must build/preload production base images through build_production_base_images")
+if "build_toolkit_base_images" in k3s_deploy_text or "web-deploy-dev-base" in k3s_deploy_text or "Dockerfile.dev-base" in k3s_deploy_text:
+    fail("scripts/k3s/deploy.sh must not require/build the development base")
 if "FORCE_OVERWRITE" not in k3s_deploy_text:
-    fail("scripts/k3s/deploy.sh must rebuild toolkit base images with FORCE_OVERWRITE for digest rollout")
+    fail("scripts/k3s/deploy.sh must rebuild production base images with FORCE_OVERWRITE for digest rollout")
 
 # --- CI image build order and tool pins -------------------------------------
 def workflow_job(text, name):
@@ -528,8 +637,9 @@ if not images_job:
 else:
     build_order = [
         "Dockerfile.ts-base",
-        "Dockerfile.go-toolchain",
         "Dockerfile.go-base",
+        "Dockerfile.ts-build",
+        "Dockerfile.go-build",
         "Dockerfile.dev-base",
         "Dockerfile.ops-tools",
     ]
@@ -542,14 +652,27 @@ else:
     if all(pos >= 0 for pos in positions) and positions != sorted(positions):
         fail(
             ".github/workflows/ci.yml images job must build in order: "
-            "ts-base, go-toolchain, go-base, dev-base, ops-tools"
+            "ts-base, go-base, ts-build, go-build, dev-base, ops-tools"
         )
     if "--build-arg IMAGE_REGISTRY=local" not in images_job:
         fail(".github/workflows/ci.yml images job must pass IMAGE_REGISTRY=local to toolkit base builds")
+    for derived_dockerfile in (
+        "Dockerfile.ts-build",
+        "Dockerfile.go-build",
+        "Dockerfile.dev-base",
+        "Dockerfile.ops-tools",
+    ):
+        matching_lines = [line for line in images_job.splitlines() if derived_dockerfile in line]
+        if not any("--build-arg IMAGE_REGISTRY=local" in line for line in matching_lines):
+            fail(
+                f".github/workflows/ci.yml images job must pass --build-arg IMAGE_REGISTRY=local "
+                f"to the {derived_dockerfile} build"
+            )
     for tag in (
         "local/web-deploy-ts-base:latest",
-        "local/web-deploy-go-toolchain:latest",
         "local/web-deploy-go-base:latest",
+        "local/web-deploy-ts-build:latest",
+        "local/web-deploy-go-build:latest",
         "local/web-deploy-dev-base:latest",
         "local/web-deploy-ops-tools:latest",
     ):
@@ -591,6 +714,30 @@ for path in workflow_files:
             fail(
                 f"{rel}: yq download v{match.group(1)} must equal yq owner "
                 f"docker/Dockerfile.dev-base YQ_VERSION {yq_version!r}"
+            )
+    for match in re.finditer(r"^\s*HELM_VERSION:\s*['\"]?([^'\"\s#]+)", text, re.M):
+        if helm_version and match.group(1) != helm_version:
+            fail(
+                f"{rel}: workflow HELM_VERSION {match.group(1)!r} must equal Helm owner "
+                f"docker/Dockerfile.dev-base HELM_VERSION {helm_version!r}"
+            )
+    for match in re.finditer(r"get\.helm\.sh/helm-v([^/\"'\s-]+)-", text):
+        if helm_version and match.group(1) != helm_version:
+            fail(
+                f"{rel}: Helm download v{match.group(1)} must equal Helm owner "
+                f"docker/Dockerfile.dev-base HELM_VERSION {helm_version!r}"
+            )
+    for match in re.finditer(r"download\.docker\.com/linux/static/stable/[^/]+/docker-([^/\"'\s]+)\.tgz", text):
+        if dev_pins["DOCKER_CLI_VERSION"] and match.group(1) != dev_pins["DOCKER_CLI_VERSION"]:
+            fail(
+                f"{rel}: Docker CLI download {match.group(1)!r} must equal owner "
+                f"docker/Dockerfile.dev-base DOCKER_CLI_VERSION {dev_pins['DOCKER_CLI_VERSION']!r}"
+            )
+    for match in re.finditer(r"docker/compose/releases/download/v([^/\"'\s]+)/", text):
+        if dev_pins["DOCKER_COMPOSE_VERSION"] and match.group(1) != dev_pins["DOCKER_COMPOSE_VERSION"]:
+            fail(
+                f"{rel}: Docker Compose download v{match.group(1)} must equal owner "
+                f"docker/Dockerfile.dev-base DOCKER_COMPOSE_VERSION {dev_pins['DOCKER_COMPOSE_VERSION']!r}"
             )
     workflow_go_versions = [
         match.group(1)
@@ -661,15 +808,16 @@ if parent_root is not None:
         parent_ci = parent_workflow_path.read_text()
         parent_build_order = [
             "Dockerfile.ts-base",
-            "Dockerfile.go-toolchain",
             "Dockerfile.go-base",
+            "Dockerfile.ts-build",
+            "Dockerfile.go-build",
             "Dockerfile.dev-base",
         ]
         if any(token in parent_ci for token in parent_build_order):
             positions = [parent_ci.find(token) for token in parent_build_order]
             if any(pos < 0 for pos in positions) or positions != sorted(positions):
                 fail(
-                    "parent: CI base image build order must be ts-base, go-toolchain, go-base, dev-base"
+                    "parent: CI base image build order must be ts-base, go-base, ts-build, go-build, dev-base"
                 )
         for match in re.finditer(r"^\s*node-version:\s*['\"]?([^'\"\s]+)", parent_ci, re.M):
             value = match.group(1)
@@ -703,6 +851,21 @@ if parent_root is not None:
                     f"parent: CI yq download v{match.group(1)} must equal yq owner "
                     f"docker/Dockerfile.dev-base YQ_VERSION {yq_version!r}"
                 )
+        for match in re.finditer(r"^\s*HELM_VERSION:\s*['\"]?([^'\"\s#]+)", parent_ci, re.M):
+            if helm_version and match.group(1) != helm_version:
+                fail(
+                    f"parent: CI HELM_VERSION {match.group(1)!r} must equal Helm owner "
+                    f"docker/Dockerfile.dev-base HELM_VERSION {helm_version!r}"
+                )
+        for match in re.finditer(r"get\.helm\.sh/helm-v([^/\"'\s-]+)-", parent_ci):
+            if helm_version and match.group(1) != helm_version:
+                fail(
+                    f"parent: CI Helm download v{match.group(1)} must equal Helm owner "
+                    f"docker/Dockerfile.dev-base HELM_VERSION {helm_version!r}"
+                )
+        for legacy in ("GO_TOOLCHAIN_IMAGE", "APP_DEV_BASE_IMAGE", "web-deploy-go-toolchain", "Dockerfile.go-toolchain"):
+            if legacy in parent_ci:
+                fail(f"parent: CI references removed image/arg {legacy}")
         check_refs("parent .github/workflows/ci.yml", parent_ci)
     parent_env_example = parent_root / ".env.example"
     if parent_env_example.is_file():
@@ -729,11 +892,23 @@ if agent_root is not None:
             fail("agent-dev-env: .devcontainer/base/Dockerfile must default AGENT_DEV_BASE_IMAGE=web-deploy-dev-base:latest")
         if "FROM ${IMAGE_REGISTRY}/${AGENT_DEV_BASE_IMAGE}" not in dev_agent:
             fail("agent-dev-env: .devcontainer/base/Dockerfile must inherit ${IMAGE_REGISTRY}/${AGENT_DEV_BASE_IMAGE}")
-        for forbidden in ("GO_VERSION", "golang:", "NODE_VERSION", "YQ_VERSION", "mikefarah/yq"):
+        for forbidden in (
+            "GO_VERSION",
+            "golang:",
+            "NODE_VERSION",
+            "YQ_VERSION",
+            "HELM_VERSION",
+            "DOCKER_CLI_VERSION",
+            "DOCKER_COMPOSE_VERSION",
+            "mikefarah/yq",
+            "get.helm.sh",
+            "download.docker.com",
+            "web-deploy-go-toolchain",
+        ):
             if forbidden in dev_agent:
                 fail(
                     f"agent-dev-env: .devcontainer/base/Dockerfile must not declare {forbidden} "
-                    "(inherits toolkit base yq/toolchains)"
+                    "(inherits toolkit base toolchains and pins)"
                 )
         if re.search(r"\bnode:\d", dev_agent):
             fail("agent-dev-env: .devcontainer/base/Dockerfile must not declare a Node literal")
@@ -743,11 +918,11 @@ if agent_root is not None:
     else:
         remote_df = remote_dockerfile_path.read_text()
         remote_args = arg_defaults(remote_df)
-        if remote_args.get("GO_TOOLCHAIN_IMAGE") != "web-deploy-go-toolchain:latest":
-            fail("agent-dev-env: remote-dev/Dockerfile must default GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest")
-        if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{GO_TOOLCHAIN_IMAGE\}\s+AS\s+\w+", remote_df, re.M):
-            fail("agent-dev-env: remote-dev/Dockerfile build stage must use ${IMAGE_REGISTRY}/${GO_TOOLCHAIN_IMAGE}")
-        for forbidden in ("GO_VERSION", "golang:", "NODE_VERSION"):
+        if remote_args.get("GO_BUILD_IMAGE") != "web-deploy-go-build:latest":
+            fail("agent-dev-env: remote-dev/Dockerfile must default GO_BUILD_IMAGE=web-deploy-go-build:latest")
+        if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{GO_BUILD_IMAGE\}\s+AS\s+\w+", remote_df, re.M):
+            fail("agent-dev-env: remote-dev/Dockerfile build stage must use ${IMAGE_REGISTRY}/${GO_BUILD_IMAGE}")
+        for forbidden in ("GO_VERSION", "golang:", "NODE_VERSION", "GO_TOOLCHAIN_IMAGE", "web-deploy-go-toolchain"):
             if forbidden in remote_df:
                 fail(f"agent-dev-env: remote-dev/Dockerfile must not declare {forbidden}")
         if not re.search(r"^FROM\s+\$\{REMOTE_DEV_BASE_IMAGE[^\s]*\}\s+AS\s+runtime", remote_df, re.M):

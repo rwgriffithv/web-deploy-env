@@ -86,11 +86,11 @@ rm -f "$project/k3s-values.yaml"
 printf 'orchestrator dispatch tests passed\n'
 
 # --- Real Compose-only fixture: no canonical K3s values / Helm / yq ---------
-if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
     if [[ "$strict_tools" == "1" ]]; then
-        fail_test "Docker daemon unavailable for real Compose-only contract test"
+        fail_test "Docker Compose plugin unavailable for real Compose-only contract test"
     fi
-    printf 'SKIP: Docker daemon unavailable; real Compose-only fixture check deferred.\n'
+    printf 'SKIP: Docker Compose plugin unavailable; real Compose-only fixture check deferred.\n'
     exit 0
 fi
 

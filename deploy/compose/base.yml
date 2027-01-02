@@ -86,9 +86,9 @@ services:
       # names are registry-relative; CADDY_IMAGE is a full reference owned by
       # deploy/service-catalog.json.
       - IMAGE_REGISTRY=${IMAGE_REGISTRY:-local}
-      - APP_DEV_BASE_IMAGE=${APP_DEV_BASE_IMAGE:-web-deploy-ts-base:latest}
+      - TS_BUILD_IMAGE=${TS_BUILD_IMAGE:-web-deploy-ts-build:latest}
       - APP_PROD_BASE_IMAGE=${APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest}
-      - GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}
+      - GO_BUILD_IMAGE=${GO_BUILD_IMAGE:-web-deploy-go-build:latest}
     image: "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-app:latest"
     # The app image implements the stack-neutral app-service contract:
     # /app/start, /app/healthcheck, /app/seed. The parent Dockerfile owns the

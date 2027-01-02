@@ -527,7 +527,7 @@ for pattern in \
     'APP_SERVER_PORT=.*APP_SERVER_PORT:-3000}' \
     'test: \["CMD", "/app/healthcheck"\]' \
     'APP_PROD_BASE_IMAGE=.*APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest}' \
-    'GO_TOOLCHAIN_IMAGE=.*GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}'; do
+    'GO_BUILD_IMAGE=.*GO_BUILD_IMAGE:-web-deploy-go-build:latest}'; do
     grep -Eq -- "$pattern" <<<"$app_active" ||
         fail_test "app service block missing '${pattern}'"
 done
@@ -604,8 +604,8 @@ fi
 for pattern in \
     '^# APP_SERVER_PORT=3000$' \
     '^# APP_PROD_BASE_IMAGE=web-deploy-go-base:latest$' \
-    '^# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest$' \
-    '^# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest$' \
+    '^# TS_BUILD_IMAGE=web-deploy-ts-build:latest$' \
+    '^# GO_BUILD_IMAGE=web-deploy-go-build:latest$' \
     '^# CADDY_IMAGE=caddy:2\.11\.9-alpine$' \
     'Caddyfile\.app'; do
     assert_grep "$pattern" "$env_example" "deploy/compose/.env.example"

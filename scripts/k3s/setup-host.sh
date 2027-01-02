@@ -72,7 +72,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 k3s_require_yq ||
-    fail "K3s setup-host requires the pinned yq tool (owner: docker/Dockerfile.dev-base)."
+    fail "K3s setup-host requires yq (version owner: docker/Dockerfile.dev-base)."
 k3s_runtime_init "$VALUES_ARG"
 k3s_ops_require_values
 if [[ "$FORCE" == true ]]; then

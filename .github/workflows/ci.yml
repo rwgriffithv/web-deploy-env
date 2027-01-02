@@ -7,11 +7,12 @@ on:
 env:
   # Every Go module is tested standalone; never use a workspace in CI.
   GOWORK: "off"
-  # Single CI owner for the Go version; derived from docker/Dockerfile.go-toolchain
+  # Single CI copy of the Go version; derived from docker/Dockerfile.go-build
   # and verified by scripts/checks/image-lineage.sh.
   GO_VERSION: "1.27.5"
-  # yq is pinned by docker/Dockerfile.dev-base YQ_VERSION; workflow downloads
-  # must match that owner (verified by scripts/checks/image-lineage.sh).
+  # Downloaded tool pins are owned by docker/Dockerfile.dev-base; workflow
+  # copies are verified by scripts/checks/image-lineage.sh.
+  HELM_VERSION: "3.16.2"
 
 jobs:
   shellcheck:
@@ -42,10 +43,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install pinned yq prerequisite
+      - name: Install pinned Helm and yq tools
         run: |
+          mkdir -p /tmp/helm
+          curl -fsSL "https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
+          tar -xzf /tmp/helm.tar.gz -C /tmp/helm
+          sudo install -m 0755 /tmp/helm/linux-amd64/helm /usr/local/bin/helm
           curl -fsSL "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64" -o /tmp/yq
           sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+          helm version
           yq --version
       - name: Test health wait helper
         run: bash scripts/tests/health_test.sh
@@ -83,10 +89,12 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Build Node/TypeScript base
         run: docker build -t local/web-deploy-ts-base:latest -f docker/Dockerfile.ts-base .
-      - name: Build Go toolchain image
-        run: docker build -t local/web-deploy-go-toolchain:latest -f docker/Dockerfile.go-toolchain .
       - name: Build Go service base
         run: docker build -t local/web-deploy-go-base:latest -f docker/Dockerfile.go-base .
+      - name: Build TypeScript build image
+        run: docker build -t local/web-deploy-ts-build:latest --build-arg IMAGE_REGISTRY=local -f docker/Dockerfile.ts-build .
+      - name: Build Go build image
+        run: docker build -t local/web-deploy-go-build:latest --build-arg IMAGE_REGISTRY=local -f docker/Dockerfile.go-build .
       - name: Build development base
         run: docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f docker/Dockerfile.dev-base .
       - name: Build ops-tools helper image
@@ -107,21 +115,42 @@ jobs:
         run: |
           node_version="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' docker/Dockerfile.ts-base)"
           test -n "$node_version"
-          test "$(docker run --rm --entrypoint node local/web-deploy-ts-base:latest --version)" = "v${node_version}"
-          test "$(docker run --rm --entrypoint node local/web-deploy-dev-base:latest --version)" = "v${node_version}"
-      - name: Verify the Go toolchain in the owner and development base
+          for image in local/web-deploy-ts-base:latest local/web-deploy-ts-build:latest local/web-deploy-dev-base:latest; do
+            test "$(docker run --rm --entrypoint node "$image" --version)" = "v${node_version}"
+          done
+      - name: Verify the Go toolchain in the build and development bases
         run: |
-          go_version="$(sed -nE 's/^ARG GO_VERSION=([^[:space:]]+).*$/\1/p' docker/Dockerfile.go-toolchain)"
+          go_version="$(sed -nE 's/^ARG GO_VERSION=([^[:space:]]+).*$/\1/p' docker/Dockerfile.go-build)"
           test -n "$go_version"
-          test "$(docker run --rm --entrypoint go local/web-deploy-go-toolchain:latest version | awk '{print $3}')" = "go${go_version}"
-          test "$(docker run --rm --entrypoint go local/web-deploy-dev-base:latest version | awk '{print $3}')" = "go${go_version}"
+          for image in local/web-deploy-go-build:latest local/web-deploy-dev-base:latest; do
+            test "$(docker run --rm --entrypoint go "$image" version | awk '{print $3}')" = "go${go_version}"
+          done
           if docker run --rm --entrypoint sh local/web-deploy-go-base:latest -c 'command -v go >/dev/null 2>&1'; then
             echo "web-deploy-go-base must stay a toolchain-free runtime base" >&2
             exit 1
           fi
+          if docker run --rm --entrypoint sh local/web-deploy-go-build:latest -c 'command -v node >/dev/null 2>&1'; then
+            echo "web-deploy-go-build must stay Node-free" >&2
+            exit 1
+          fi
+      - name: Verify development base tooling and login-shell PATH
+        run: |
+          docker run --rm --entrypoint bash local/web-deploy-dev-base:latest -lc '
+            set -eu
+            command -v node npm go gofmt yq helm docker psql
+            node --version
+            npm --version
+            go version
+            yq --version
+            helm version
+            docker --version
+            docker compose version
+            test -x /usr/lib/postgresql/17/bin/postgres
+            psql --version
+          '
       - name: Verify the Debian release in the bases
         run: |
-          for image in local/web-deploy-ts-base:latest local/web-deploy-go-toolchain:latest local/web-deploy-go-base:latest local/web-deploy-dev-base:latest local/web-deploy-ops-tools:latest; do
+          for image in local/web-deploy-ts-base:latest local/web-deploy-ts-build:latest local/web-deploy-go-base:latest local/web-deploy-go-build:latest local/web-deploy-dev-base:latest local/web-deploy-ops-tools:latest; do
             test "$(docker run --rm --entrypoint sh "$image" -c '. /etc/os-release; printf %s "$VERSION_ID"')" = "13"
           done
 

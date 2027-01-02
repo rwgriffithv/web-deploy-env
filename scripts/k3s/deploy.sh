@@ -347,7 +347,7 @@ else
         fail "Pinned registry at ${REGISTRY_HOST}:${K3S_REGISTRY_PORT:-5000} is unreachable; run k3s/setup-host.sh on the registry host."
     # shellcheck disable=SC2034 # consumed by sourced base-images.sh/docker.sh
     FORCE_OVERWRITE=true
-    build_toolkit_base_images "${SUBMODULE_DIR}" "$(k3s_ops_repo_prefix)"
+    build_production_base_images "${SUBMODULE_DIR}" "$(k3s_ops_repo_prefix)"
     declare -A IMAGE_DIGEST_OVERRIDES=()
     for svc in "${REQUIRED_IMAGES[@]}"; do
         case "$svc" in

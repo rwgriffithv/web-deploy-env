@@ -2,10 +2,11 @@
 # shellcheck disable=SC2016,SC2317
 #
 # Source-mutation coverage for image-lineage ownership/checking:
-# - Node/Go/Debian owners and dev-base copy mechanism;
-# - template/service/ops-tools consumers;
+# - Node/Go/Debian runtime owners and ts-build/go-build/dev-base lineage;
+# - portable Node/Go/dev tooling ownership and pins (yq/Helm/Docker CLI/Compose);
+# - template/service/ops-tools consumers and production builders never using dev-base;
 # - service-catalog external refs and derived Compose/Helm/template literals;
-# - base-image build order and --force support;
+# - production-only K3s base build order plus host --force support;
 # - CI tool pins and build order;
 # - optional parent and agent/remote-dev derived declarations.
 #
@@ -42,9 +43,17 @@ path.write_text(text.replace(old, new, 1))
 PY
 }
 
-node_version="$(sed -nE 's/^ARG NODE_VERSION=([^[:space:]]+).*$/\1/p' "${ROOT}/docker/Dockerfile.ts-base" | head -n 1)"
-go_version="$(sed -nE 's/^ARG GO_VERSION=([^[:space:]]+).*$/\1/p' "${ROOT}/docker/Dockerfile.go-toolchain" | head -n 1)"
-[[ -n "$node_version" && -n "$go_version" ]] ||
+arg_value() {
+    sed -nE "s/^ARG $2=([^[:space:]]+).*$/\\1/p" "$1" | head -n 1
+}
+
+node_version="$(arg_value "${ROOT}/docker/Dockerfile.ts-base" NODE_VERSION)"
+go_version="$(arg_value "${ROOT}/docker/Dockerfile.go-build" GO_VERSION)"
+yq_version="$(arg_value "${ROOT}/docker/Dockerfile.dev-base" YQ_VERSION)"
+helm_version="$(arg_value "${ROOT}/docker/Dockerfile.dev-base" HELM_VERSION)"
+docker_cli_version="$(arg_value "${ROOT}/docker/Dockerfile.dev-base" DOCKER_CLI_VERSION)"
+docker_compose_version="$(arg_value "${ROOT}/docker/Dockerfile.dev-base" DOCKER_COMPOSE_VERSION)"
+[[ -n "$node_version" && -n "$go_version" && -n "$yq_version" && -n "$helm_version" && -n "$docker_cli_version" && -n "$docker_compose_version" ]] ||
     fail_test "could not read owner versions from Dockerfiles"
 node_major="${node_version%%.*}"
 next_node_major=$((node_major + 1))
@@ -69,7 +78,8 @@ build_fixture() {
         "${dir}/agent/remote-dev"
 
     cp "${ROOT}/docker/Dockerfile.ts-base" \
-        "${ROOT}/docker/Dockerfile.go-toolchain" \
+        "${ROOT}/docker/Dockerfile.ts-build" \
+        "${ROOT}/docker/Dockerfile.go-build" \
         "${ROOT}/docker/Dockerfile.go-base" \
         "${ROOT}/docker/Dockerfile.dev-base" \
         "${ROOT}/docker/Dockerfile.ops-tools" \
@@ -108,16 +118,16 @@ services:
   app:
     build:
       args:
-        APP_DEV_BASE_IMAGE=${APP_DEV_BASE_IMAGE:-web-deploy-ts-base:latest}
+        TS_BUILD_IMAGE=${TS_BUILD_IMAGE:-web-deploy-ts-build:latest}
         APP_PROD_BASE_IMAGE=${APP_PROD_BASE_IMAGE:-web-deploy-go-base:latest}
-        GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}
+        GO_BUILD_IMAGE=${GO_BUILD_IMAGE:-web-deploy-go-build:latest}
         CADDY_IMAGE=${CADDY_IMAGE:-caddy:2.11.9-alpine}
 YAML
 
     cat >"${wde}/deploy/compose/.env.example" <<'ENV'
-# APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest
+# TS_BUILD_IMAGE=web-deploy-ts-build:latest
 # APP_PROD_BASE_IMAGE=web-deploy-go-base:latest
-# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest
+# GO_BUILD_IMAGE=web-deploy-go-build:latest
 # CADDY_IMAGE=caddy:2.11.9-alpine
 ENV
 
@@ -148,7 +158,7 @@ module example.com/fixture-parent/server
 
 go ${go_version}
 MOD
-    cat >"${dir}/parent/.github/workflows/ci.yml" <<'YAML'
+    cat >"${dir}/parent/.github/workflows/ci.yml" <<YAML
 name: Fixture Parent CI
 on: push
 jobs:
@@ -161,9 +171,14 @@ jobs:
       - name: Build bases
         run: |
           docker build -t local/web-deploy-ts-base:latest -f web-deploy-env/docker/Dockerfile.ts-base web-deploy-env
-          docker build -t local/web-deploy-go-toolchain:latest -f web-deploy-env/docker/Dockerfile.go-toolchain web-deploy-env
           docker build -t local/web-deploy-go-base:latest -f web-deploy-env/docker/Dockerfile.go-base web-deploy-env
+          docker build -t local/web-deploy-ts-build:latest --build-arg IMAGE_REGISTRY=local -f web-deploy-env/docker/Dockerfile.ts-build web-deploy-env
+          docker build -t local/web-deploy-go-build:latest --build-arg IMAGE_REGISTRY=local -f web-deploy-env/docker/Dockerfile.go-build web-deploy-env
           docker build -t local/web-deploy-dev-base:latest --build-arg IMAGE_REGISTRY=local -f web-deploy-env/docker/Dockerfile.dev-base web-deploy-env
+      - name: Install pinned tools
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-v${helm_version}-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
+          curl -fsSL "https://github.com/mikefarah/yq/releases/download/v${yq_version}/yq_linux_amd64" -o /tmp/yq
       - uses: actions/setup-node@v7.0.1
         with:
           node-version-file: .nvmrc
@@ -181,9 +196,9 @@ USER developer
 DOCKER
     cat >"${dir}/agent/remote-dev/Dockerfile" <<'DOCKER'
 ARG IMAGE_REGISTRY=local
-ARG GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest
+ARG GO_BUILD_IMAGE=web-deploy-go-build:latest
 ARG REMOTE_DEV_BASE_IMAGE=local/agent-dev-env:latest
-FROM ${IMAGE_REGISTRY}/${GO_TOOLCHAIN_IMAGE} AS build
+FROM ${IMAGE_REGISTRY}/${GO_BUILD_IMAGE} AS build
 FROM ${REMOTE_DEV_BASE_IMAGE} AS runtime
 USER developer
 DOCKER
@@ -255,8 +270,7 @@ replace_once "${work_dir}/web-deploy-env/deploy/service-catalog.json" \
     'caddy:2.11.9-alpine' 'caddy:latest'
 assert_check_fails "catalog floating external tag" "must be version-pinned"
 
-prepare_case
-# --- Owner Dockerfiles ------------------------------------------------------
+# --- Owner Dockerfiles / lineage -------------------------------------------
 prepare_case
 replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.ts-base" \
     'FROM node:${NODE_VERSION}-trixie-slim' 'FROM node:26-trixie-slim'
@@ -267,9 +281,36 @@ printf 'FROM node:26-trixie-slim\n' >>"${work_dir}/web-deploy-env/templates/Dock
 assert_check_fails "Node literal outside owner" "Node version/base literal"
 
 prepare_case
-replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.go-toolchain" \
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.ts-build" \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-ts-base:latest' \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest'
+assert_check_fails "ts-build inheritance" "Dockerfile.ts-build must inherit"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.ts-build" \
+    'ARG IMAGE_REGISTRY=local' $'ARG IMAGE_REGISTRY=local\nARG NODE_VERSION=26.0.0'
+assert_check_fails "ts-build independent Node version" "Dockerfile.ts-build must not own Node"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.go-build" \
     'FROM golang:${GO_VERSION}-trixie' 'FROM golang:1.27-trixie'
 assert_check_fails "Go owner mutation" "must build FROM golang:"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.go-build" \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest' \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-dev-base:latest'
+assert_check_fails "go-build inheritance" "Dockerfile.go-build must inherit"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.go-build" \
+    'COPY --from=go-toolchain /usr/local/go /usr/local/go' \
+    'COPY --from=go-toolchain /usr/local/go/bin/go /usr/local/go/bin/go'
+assert_check_fails "go-build Go copy source" "must copy /usr/local/go"
+
+prepare_case
+printf 'RUN apt-get install -y golang-go\n' >>"${work_dir}/web-deploy-env/docker/Dockerfile.go-build"
+assert_check_fails "go-build Go package reinstall" "must not reinstall Go packages"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
@@ -278,13 +319,40 @@ assert_check_fails "dev-base independent Go version" "must not declare an indepe
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
-    'COPY --from=go-toolchain /usr/local/go /usr/local/go' \
-    'COPY --from=go-toolchain /usr/local/go/bin/go /usr/local/go/bin/go'
-assert_check_fails "dev-base Go copy source" "must copy /usr/local/go"
+    'FROM ${IMAGE_REGISTRY}/web-deploy-go-build:latest' \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest'
+assert_check_fails "dev-base inheritance" "Dockerfile.dev-base must inherit"
 
 prepare_case
-printf 'RUN apt-get install -y golang-go\n' >>"${work_dir}/web-deploy-env/docker/Dockerfile.dev-base"
-assert_check_fails "dev-base Go package reinstall" "must not reinstall Go packages"
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-ts-build:latest AS ts-build' \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-ts-base:latest AS ts-build'
+assert_check_fails "dev-base Node copy source" "Dockerfile.dev-base must copy Node from"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
+    "    postgresql-17 \\" "    postgresql \\"
+assert_check_fails "dev-base PostgreSQL server package" "must install PostgreSQL 17 server"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
+    "ARG YQ_VERSION=${yq_version}" 'ARG YQ_VERSION=latest'
+assert_check_fails "yq owner pin" "ARG YQ_VERSION=<X.Y.Z>"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
+    "ARG HELM_VERSION=${helm_version}" 'ARG HELM_VERSION=latest'
+assert_check_fails "Helm owner pin" "ARG HELM_VERSION=<X.Y.Z>"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
+    "ARG DOCKER_CLI_VERSION=${docker_cli_version}" 'ARG DOCKER_CLI_VERSION=latest'
+assert_check_fails "Docker CLI owner pin" "ARG DOCKER_CLI_VERSION=<X.Y.Z>"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
+    "ARG DOCKER_COMPOSE_VERSION=${docker_compose_version}" 'ARG DOCKER_COMPOSE_VERSION=latest'
+assert_check_fails "Compose owner pin" "ARG DOCKER_COMPOSE_VERSION=<X.Y.Z>"
 
 prepare_case
 printf 'FROM golang:1.27.5-trixie AS leaked\n' >>"${work_dir}/web-deploy-env/templates/Dockerfile.vite-go"
@@ -303,16 +371,22 @@ assert_check_fails "ops-tools own Debian base" 'must inherit ${IMAGE_REGISTRY}/w
 # --- Template/service consumers --------------------------------------------
 prepare_case
 replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.vite-go" \
-    'ARG GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest' \
-    'ARG GO_TOOLCHAIN_IMAGE=web-deploy-ts-base:latest'
-assert_check_fails "template GO_TOOLCHAIN_IMAGE default drift" \
-    "templates/Dockerfile.vite-go must default GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest"
+    'ARG GO_BUILD_IMAGE=web-deploy-go-build:latest' \
+    'ARG GO_BUILD_IMAGE=web-deploy-go-base:latest'
+assert_check_fails "template GO_BUILD_IMAGE default drift" \
+    "templates/Dockerfile.vite-go must default GO_BUILD_IMAGE=web-deploy-go-build:latest"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.vite-go" \
-    'FROM ${IMAGE_REGISTRY}/${GO_TOOLCHAIN_IMAGE} AS server-build' \
-    'FROM web-deploy-go-toolchain:latest AS server-build'
+    'FROM ${IMAGE_REGISTRY}/${GO_BUILD_IMAGE} AS server-build' \
+    'FROM web-deploy-go-build:latest AS server-build'
 assert_check_fails "template non-registry toolkit ref" "must be registry-relative"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.vite-go" \
+    'ARG TS_BUILD_IMAGE=web-deploy-ts-build:latest' \
+    'ARG TS_BUILD_IMAGE=web-deploy-dev-base:latest'
+assert_check_fails "template dev-base build base" "must not consume the development base"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.ts" \
@@ -333,9 +407,15 @@ assert_check_fails "go-service runtime base" "runtime stage must use"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/services/media-server/Dockerfile" \
-    'FROM ${IMAGE_REGISTRY}/web-deploy-dev-base:latest AS build' \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-go-build:latest AS build' \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-dev-base:latest AS build'
+assert_check_fails "media cgo builder lineage" "must not consume the development base"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/services/media-server/Dockerfile" \
+    'FROM ${IMAGE_REGISTRY}/web-deploy-go-build:latest AS build' \
     'FROM ${IMAGE_REGISTRY}/web-deploy-ts-base:latest AS build'
-assert_check_fails "media cgo builder lineage" "builder must inherit"
+assert_check_fails "media builder wrong family" "builder must inherit"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/services/speech-server/Dockerfile" \
@@ -346,10 +426,17 @@ assert_check_fails "speech runtime base lineage" "runtime must inherit"
 # --- Compose / env / Helm derived literals ---------------------------------
 prepare_case
 replace_once "${work_dir}/web-deploy-env/deploy/compose/docker-compose.yml" \
-    'GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}' \
-    'GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-ts-base:latest}'
-assert_check_fails "Compose GO_TOOLCHAIN_IMAGE drift" \
-    'must pass GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}'
+    'GO_BUILD_IMAGE=${GO_BUILD_IMAGE:-web-deploy-go-build:latest}' \
+    'GO_BUILD_IMAGE=${GO_BUILD_IMAGE:-web-deploy-ts-build:latest}'
+assert_check_fails "Compose GO_BUILD_IMAGE drift" \
+    'must pass GO_BUILD_IMAGE=${GO_BUILD_IMAGE:-web-deploy-go-build:latest}'
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/deploy/compose/docker-compose.yml" \
+    'TS_BUILD_IMAGE=${TS_BUILD_IMAGE:-web-deploy-ts-build:latest}' \
+    'TS_BUILD_IMAGE=${TS_BUILD_IMAGE:-web-deploy-ts-base:latest}'
+assert_check_fails "Compose TS_BUILD_IMAGE drift" \
+    'must pass TS_BUILD_IMAGE default web-deploy-ts-build:latest'
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/deploy/compose/docker-compose.yml" \
@@ -364,10 +451,10 @@ assert_check_fails "Compose cloudflared derived literal" "does not match deploy/
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/deploy/compose/.env.example" \
-    '# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest' \
-    '# GO_TOOLCHAIN_IMAGE=web-deploy-ts-base:latest'
-assert_check_fails "env example GO_TOOLCHAIN_IMAGE drift" \
-    "must document '# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest'"
+    '# GO_BUILD_IMAGE=web-deploy-go-build:latest' \
+    '# GO_BUILD_IMAGE=web-deploy-ts-build:latest'
+assert_check_fails "env example GO_BUILD_IMAGE drift" \
+    "must document '# GO_BUILD_IMAGE=web-deploy-go-build:latest'"
 
 prepare_case
 printf '          image: caddy:2.10.0-alpine\n' >>"${work_dir}/web-deploy-env/deploy/k3s/charts/templates/sample.yaml"
@@ -386,22 +473,41 @@ from pathlib import Path
 path = Path(sys.argv[1])
 text = path.read_text()
 text = text.replace(
-    '"${image_registry}/web-deploy-ts-base:latest"', "__TS_TOKEN__"
+    '"${image_registry}/web-deploy-go-base:latest"', "__GO_TOKEN__"
 )
 text = text.replace(
-    '"${image_registry}/web-deploy-go-toolchain:latest"',
-    '"${image_registry}/web-deploy-ts-base:latest"',
+    '"${image_registry}/web-deploy-ts-build:latest"',
+    '"${image_registry}/web-deploy-go-base:latest"',
 )
-text = text.replace("__TS_TOKEN__", '"${image_registry}/web-deploy-go-toolchain:latest"')
+text = text.replace("__GO_TOKEN__", '"${image_registry}/web-deploy-ts-build:latest"')
 path.write_text(text)
 PY
-assert_check_fails "base build order swap" "must build bases in order"
+assert_check_fails "production base build order swap" "must build production bases in order"
+
+prepare_case
+python3 - "${work_dir}/web-deploy-env/scripts/lib/base-images.sh" <<'PY'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text()
+marker = '    build_image_if_needed "Go build image"'
+idx = text.index(marker)
+text = text[:idx] + '    build_dev_base_image "${submodule_dir}" "${image_registry}"\n' + text[idx:]
+path.write_text(text)
+PY
+assert_check_fails "production base helper builds dev-base" "must not build the development base"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/scripts/k3s/deploy.sh" \
-    'build_toolkit_base_images "${SUBMODULE_DIR}" "$(k3s_ops_repo_prefix)"' \
+    'build_production_base_images "${SUBMODULE_DIR}" "$(k3s_ops_repo_prefix)"' \
+    'build_toolkit_base_images "${SUBMODULE_DIR}" "$(k3s_ops_repo_prefix)"'
+assert_check_fails "K3s deploy requires dev-base" "must not require/build the development base"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/scripts/k3s/deploy.sh" \
+    'build_production_base_images "${SUBMODULE_DIR}" "$(k3s_ops_repo_prefix)"' \
     'true'
-assert_check_fails "K3s deploy base build wiring" "must build/preload toolkit base images through build_toolkit_base_images"
+assert_check_fails "K3s deploy production base build wiring" "must build/preload production base images"
 
 prepare_case
 python3 - "${work_dir}/web-deploy-env/scripts/setup-host.sh" <<'PY'
@@ -415,24 +521,30 @@ assert_check_fails "setup-host --force support" "must support --force base image
 # --- CI image build order, tool pins, and duplicated pins ------------------
 prepare_case
 replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
-    'curl -fsSL "https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz" -o /tmp/helm.tar.gz' \
+    "curl -fsSL \"https://get.helm.sh/helm-v${helm_version}-linux-amd64.tar.gz\" -o /tmp/helm.tar.gz" \
     'curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash -s -- --version v3.16.2'
 assert_check_fails "CI unpinned Helm installer" "unpinned Helm get-helm-3 installer fetch"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
-    'https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64' \
-    'https://github.com/mikefarah/yq/releases/download/v4.45.4/yq_linux_amd64'
-assert_check_fails "CI yq version drift" "yq download v4.45.4 must equal yq owner"
-
-prepare_case
-replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
-    'ARG YQ_VERSION=4.44.3' 'ARG YQ_VERSION=latest'
-assert_check_fails "yq owner pin" "ARG YQ_VERSION=<X.Y.Z>"
+    "https://github.com/mikefarah/yq/releases/download/v${yq_version}/yq_linux_amd64" \
+    "https://github.com/mikefarah/yq/releases/download/v9.9.9/yq_linux_amd64"
+assert_check_fails "CI yq version drift" "yq download v9.9.9 must equal yq owner"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
-    'GO_VERSION: "1.27.5"' 'GO_VERSION: "1.26.0"'
+    "https://get.helm.sh/helm-v${helm_version}-linux-amd64.tar.gz" \
+    "https://get.helm.sh/helm-v9.9.9-linux-amd64.tar.gz"
+assert_check_fails "CI Helm version drift" "Helm download v9.9.9 must equal Helm owner"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
+    "HELM_VERSION: \"${helm_version}\"" 'HELM_VERSION: "9.9.9"'
+assert_check_fails "CI Helm env drift" "workflow HELM_VERSION"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
+    "GO_VERSION: \"${go_version}\"" 'GO_VERSION: "1.26.0"'
 assert_check_fails "CI Go version drift" "workflow GO_VERSION"
 
 prepare_case
@@ -442,9 +554,15 @@ assert_check_fails "CI staticcheck unpinned" "is not explicitly version-pinned"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
-    $'      - name: Build Go service base\n        run: docker build -t local/web-deploy-go-base:latest -f docker/Dockerfile.go-base .\n      - name: Build development base' \
+    $'      - name: Build Go build image\n        run: docker build -t local/web-deploy-go-build:latest --build-arg IMAGE_REGISTRY=local -f docker/Dockerfile.go-build .\n      - name: Build development base' \
     $'      - name: Build development base'
-assert_check_fails "CI images build order" "must build Dockerfile.go-base"
+assert_check_fails "CI images build order" "images job must build in order"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
+    '--build-arg IMAGE_REGISTRY=local -f docker/Dockerfile.ts-build .' \
+    '-f docker/Dockerfile.ts-build .'
+assert_check_fails "CI images registry arg" "must pass --build-arg IMAGE_REGISTRY=local to the Dockerfile.ts-build build"
 
 # --- Parent derived declarations -------------------------------------------
 prepare_case
@@ -476,13 +594,29 @@ assert_check_fails "parent CI Go literal drift" "parent: CI setup-go go-version"
 
 prepare_case
 replace_once "${work_dir}/parent/.github/workflows/ci.yml" \
-    $'          docker build -t local/web-deploy-go-toolchain:latest -f web-deploy-env/docker/Dockerfile.go-toolchain web-deploy-env\n' ''
+    $'          docker build -t local/web-deploy-go-build:latest --build-arg IMAGE_REGISTRY=local -f web-deploy-env/docker/Dockerfile.go-build web-deploy-env\n' ''
 assert_check_fails "parent CI base build order" "parent: CI base image build order"
+
+prepare_case
+replace_once "${work_dir}/parent/.github/workflows/ci.yml" \
+    "https://get.helm.sh/helm-v${helm_version}-linux-amd64.tar.gz" \
+    "https://get.helm.sh/helm-v9.9.9-linux-amd64.tar.gz"
+assert_check_fails "parent CI Helm version drift" "parent: CI Helm download v9.9.9"
+
+prepare_case
+replace_once "${work_dir}/parent/.github/workflows/ci.yml" \
+    "https://github.com/mikefarah/yq/releases/download/v${yq_version}/yq_linux_amd64" \
+    "https://github.com/mikefarah/yq/releases/download/v9.9.9/yq_linux_amd64"
+assert_check_fails "parent CI yq version drift" "parent: CI yq download v9.9.9"
 
 # --- Agent/remote-dev inheritance ------------------------------------------
 prepare_case
 printf 'ARG GO_VERSION=1.27.5\n' >>"${work_dir}/agent/.devcontainer/base/Dockerfile"
 assert_check_fails "agent devcontainer independent Go" "must not declare GO_VERSION"
+
+prepare_case
+printf 'ARG HELM_VERSION=9.9.9\n' >>"${work_dir}/agent/.devcontainer/base/Dockerfile"
+assert_check_fails "agent devcontainer independent Helm" "must not declare HELM_VERSION"
 
 prepare_case
 replace_once "${work_dir}/agent/.devcontainer/base/Dockerfile" \
@@ -492,9 +626,9 @@ assert_check_fails "agent devcontainer base inheritance" 'must inherit ${IMAGE_R
 
 prepare_case
 replace_once "${work_dir}/agent/remote-dev/Dockerfile" \
-    'ARG GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest' \
+    'ARG GO_BUILD_IMAGE=web-deploy-go-build:latest' \
     'ARG GO_VERSION=1.27.5'
-assert_check_fails "remote-dev independent Go" "must default GO_TOOLCHAIN_IMAGE"
+assert_check_fails "remote-dev independent Go" "must default GO_BUILD_IMAGE"
 
 prepare_case
 replace_once "${work_dir}/agent/remote-dev/Dockerfile" \
@@ -511,7 +645,7 @@ assert_check_fails "remote-dev external derived literal" "does not match deploy/
 # --- Base-image helper build order (stubbed builder, no Docker) ------------
 helper_dir="${tmp_dir}/helper"
 mkdir -p "${helper_dir}/docker"
-for dockerfile in Dockerfile.ts-base Dockerfile.go-toolchain Dockerfile.go-base Dockerfile.dev-base; do
+for dockerfile in Dockerfile.ts-base Dockerfile.ts-build Dockerfile.go-base Dockerfile.go-build Dockerfile.dev-base; do
     : >"${helper_dir}/docker/${dockerfile}"
 done
 calls_file="${tmp_dir}/base-image-calls"
@@ -530,17 +664,42 @@ calls_file="${tmp_dir}/base-image-calls"
     build_toolkit_base_images "$helper_dir" "registry.example/team/"
 )
 mapfile -t base_calls <"$calls_file"
-[[ ${#base_calls[@]} -eq 4 ]] ||
-    fail_test "base helper should build four images, got ${#base_calls[@]}"
+[[ ${#base_calls[@]} -eq 5 ]] ||
+    fail_test "base helper should build five images, got ${#base_calls[@]}"
 [[ "${base_calls[0]}" == *"|registry.example/team/web-deploy-ts-base:latest|"* && "${base_calls[0]}" == *"/Dockerfile.ts-base|"* ]] ||
     fail_test "unexpected ts-base build call: ${base_calls[0]}"
-[[ "${base_calls[1]}" == *"|registry.example/team/web-deploy-go-toolchain:latest|"* && "${base_calls[1]}" == *"/Dockerfile.go-toolchain|"* ]] ||
-    fail_test "unexpected go-toolchain build call: ${base_calls[1]}"
-[[ "${base_calls[2]}" == *"|registry.example/team/web-deploy-go-base:latest|"* && "${base_calls[2]}" == *"/Dockerfile.go-base|"* ]] ||
-    fail_test "unexpected go-base build call: ${base_calls[2]}"
-[[ "${base_calls[3]}" == *"|registry.example/team/web-deploy-dev-base:latest|"* && "${base_calls[3]}" == *"/Dockerfile.dev-base|"* ]] ||
-    fail_test "unexpected dev-base build call: ${base_calls[3]}"
-[[ "${base_calls[3]}" == *"--build-arg IMAGE_REGISTRY=registry.example/team" ]] ||
-    fail_test "dev-base build must pass normalized IMAGE_REGISTRY: ${base_calls[3]}"
+[[ "${base_calls[1]}" == *"|registry.example/team/web-deploy-go-base:latest|"* && "${base_calls[1]}" == *"/Dockerfile.go-base|"* ]] ||
+    fail_test "unexpected go-base build call: ${base_calls[1]}"
+[[ "${base_calls[2]}" == *"|registry.example/team/web-deploy-ts-build:latest|"* && "${base_calls[2]}" == *"/Dockerfile.ts-build|"* ]] ||
+    fail_test "unexpected ts-build build call: ${base_calls[2]}"
+[[ "${base_calls[3]}" == *"|registry.example/team/web-deploy-go-build:latest|"* && "${base_calls[3]}" == *"/Dockerfile.go-build|"* ]] ||
+    fail_test "unexpected go-build build call: ${base_calls[3]}"
+[[ "${base_calls[4]}" == *"|registry.example/team/web-deploy-dev-base:latest|"* && "${base_calls[4]}" == *"/Dockerfile.dev-base|"* ]] ||
+    fail_test "unexpected dev-base build call: ${base_calls[4]}"
+[[ "${base_calls[4]}" == *"--build-arg IMAGE_REGISTRY=registry.example/team" ]] ||
+    fail_test "dev-base build must pass normalized IMAGE_REGISTRY: ${base_calls[4]}"
+
+: >"$calls_file"
+(
+    fail() { printf '%s\n' "$*" >&2; exit 1; }
+    build_image_if_needed() {
+        local label="$1" image="$2" dockerfile="$3" context="$4"
+        shift 4
+        printf '%s|%s|%s|%s|%s\n' "$label" "$image" "$dockerfile" "$context" "$*" >>"$calls_file"
+    }
+    # shellcheck disable=SC2034
+    FORCE_OVERWRITE=false
+    # shellcheck source=../lib/base-images.sh
+    # shellcheck disable=SC1091
+    source "${ROOT}/scripts/lib/base-images.sh"
+    build_production_base_images "$helper_dir" "registry.example/team"
+)
+mapfile -t prod_calls <"$calls_file"
+[[ ${#prod_calls[@]} -eq 4 ]] ||
+    fail_test "production base helper should build four images, got ${#prod_calls[@]}"
+for call in "${prod_calls[@]}"; do
+    [[ "$call" != *"Dockerfile.dev-base"* && "$call" != *"web-deploy-dev-base"* ]] ||
+        fail_test "production base helper must not build dev-base: ${call}"
+done
 
 printf 'image lineage tests passed\n'

@@ -1,14 +1,14 @@
-# Media service image. The builder is the shared development base (Go
-# toolchain copied from web-deploy-go-toolchain + libvips headers); the runtime
-# is the common Go service base plus the libvips shared library. Neither
-# deployment base carries dev tooling.
+# Media service image. The builder is the production Go build base (Go
+# toolchain plus shared C/cgo build dependencies including libvips headers);
+# the runtime is the common Go service base plus the libvips shared library.
+# Neither deployment base carries dev/test tooling.
 #
 # Build context: web-deploy-env/ (media-server and go-authkit live under services/).
 # Compose tags the built service as
 # <IMAGE_REGISTRY>/<DEPLOYMENT_NAME>-media:latest.
 ARG IMAGE_REGISTRY=local
 
-FROM ${IMAGE_REGISTRY}/web-deploy-dev-base:latest AS build
+FROM ${IMAGE_REGISTRY}/web-deploy-go-build:latest AS build
 WORKDIR /src
 # The service consumes the shared auth library through a relative replace.
 # Copy only module metadata first so dependency downloads stay cached.
@@ -20,8 +20,8 @@ WORKDIR /src
 COPY services/go-authkit ./services/go-authkit
 COPY services/media-server ./services/media-server
 WORKDIR /src/services/media-server
-# The development base runs as the non-root developer user, so the artifact
-# goes to /tmp (writable) instead of a root-owned /out.
+# The build base runs as the non-root developer user, so the artifact goes to
+# /tmp (writable) instead of a root-owned output directory.
 RUN GOWORK=off CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /tmp/server ./cmd/server
 
 FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest AS prod

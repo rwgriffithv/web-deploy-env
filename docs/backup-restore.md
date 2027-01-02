@@ -565,6 +565,6 @@ the latest successful base and within the media capture point.
   explicitly. If that host is down, no automatic run occurs until it returns or
   the operator runs `k3s/backup.sh` manually from that host; stale last-success
   checks alert on this.
-- K3s lifecycle values and timer checks require the pinned `yq` prerequisite
-  owned by `docker/Dockerfile.dev-base` (`ARG YQ_VERSION=4.44.3`, inherited by
-  `agent-dev-env`); exact version mismatch fails closed.
+- K3s lifecycle values and timer checks require `yq` to be present on `PATH`;
+  its pinned version is owned by `docker/Dockerfile.dev-base` and inherited by
+  the devcontainer, while CI installs checked copies of that pin.

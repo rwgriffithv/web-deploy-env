@@ -1,36 +1,50 @@
-# Development/toolchain base for parent-project devcontainers and for building
-# the Go backend services this toolkit ships. It is never a runtime base:
-# deployment runs on web-deploy-ts-base (app) or web-deploy-go-base (Go
-# services). The media and speech services use this image as their cgo builder.
+# Development/test base for parent-project devcontainers, local development,
+# and E2E. Inherits the production Go build image (Go toolchain and shared
+# C/cgo build dependencies) and copies the Node/npm distribution from the
+# TypeScript build image, then adds dev/test-only tooling: PostgreSQL 17 server
+# and client, pinned Helm/yq/Docker CLI with Compose plugin, and local media
+# runtime libraries. Never a runtime base and never a production builder.
 #
 # The image name is fixed (web-deploy-dev-base:latest) and registry-relative;
 # IMAGE_REGISTRY relocates it. Consumers that need a different base own it.
 #
-# Docker images are single-parent, so this inherits the TS/Node base and layers
-# the Go toolchain (copied from the single-owner web-deploy-go-toolchain image)
-# plus the native build dependencies on top. The Go service runtime image stays
-# toolchain-free.
+# Manual build:
+#   docker build -t local/web-deploy-dev-base:latest \
+#     --build-arg IMAGE_REGISTRY=local \
+#     -f web-deploy-env/docker/Dockerfile.dev-base web-deploy-env
 ARG IMAGE_REGISTRY=local
-FROM ${IMAGE_REGISTRY}/web-deploy-go-toolchain:latest AS go-toolchain
-
-FROM ${IMAGE_REGISTRY}/web-deploy-ts-base:latest
-
-# Single pinned yq owner for the development/test environment and K3s host
-# prerequisite checks. Consumers (CI workflows, lifecycle checks) must match.
 ARG YQ_VERSION=4.44.3
+ARG HELM_VERSION=3.16.2
+ARG DOCKER_CLI_VERSION=27.5.1
+ARG DOCKER_COMPOSE_VERSION=2.32.4
+
+FROM ${IMAGE_REGISTRY}/web-deploy-ts-build:latest AS ts-build
+
+FROM ${IMAGE_REGISTRY}/web-deploy-go-build:latest
+
+ARG YQ_VERSION
+ARG HELM_VERSION
+ARG DOCKER_CLI_VERSION
+ARG DOCKER_COMPOSE_VERSION
 
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    curl \
-    bzip2 \
-    pkg-config \
-    postgresql-client \
-    libvips-dev \
-    libheif-plugin-aomenc \
-    libopus-dev \
     ffmpeg \
+    gzip \
+    libatomic1 \
+    libheif-plugin-aomenc \
+    postgresql-17 \
+    postgresql-client \
+    python3 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ts-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=ts-build /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=ts-build /usr/local/include/node /usr/local/include/node
+
+RUN ln -sf node /usr/local/bin/nodejs \
+    && ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 RUN yq_arch="$(dpkg --print-architecture)" \
     && case "$yq_arch" in amd64|arm64) ;; *) echo "Unsupported yq architecture: ${yq_arch}" >&2; exit 1 ;; esac \
@@ -39,31 +53,33 @@ RUN yq_arch="$(dpkg --print-architecture)" \
     && rm -f /tmp/yq \
     && yq --version
 
-COPY --from=go-toolchain /usr/local/go /usr/local/go
-ENV GOPATH=/home/developer/go
-ENV PATH=/usr/local/go/bin:/home/developer/go/bin:$PATH
-RUN mkdir -p "$GOPATH/bin" && chown -R developer:developer "$GOPATH"
-# Debian's /etc/profile resets PATH for login shells, dropping the Go paths
-# above. Restore them after that reset so tmux/VS Code login shells and the
-# processes they launch see the same toolchain as non-login processes.
-RUN printf '%s\n' \
-        '# Restore the Go toolchain after /etc/profile resets PATH.' \
-        'if [ -x /usr/local/go/bin/go ]; then' \
-        '    case ":$PATH:" in' \
-        '        *:/usr/local/go/bin:*) ;;' \
-        '        *) PATH="/usr/local/go/bin:$PATH" ;;' \
-        '    esac' \
-        'fi' \
-        'if [ -d /home/developer/go/bin ]; then' \
-        '    case ":$PATH:" in' \
-        '        *:/home/developer/go/bin:*) ;;' \
-        '        *) PATH="/home/developer/go/bin:$PATH" ;;' \
-        '    esac' \
-        'fi' \
-        'export PATH' \
-        > /etc/profile.d/go.sh \
-    && chmod 0644 /etc/profile.d/go.sh \
-    && bash -lc 'go version && command -v gofmt'
+RUN helm_arch="$(dpkg --print-architecture)" \
+    && case "$helm_arch" in amd64|arm64) ;; *) echo "Unsupported Helm architecture: ${helm_arch}" >&2; exit 1 ;; esac \
+    && curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${helm_arch}.tar.gz" -o /tmp/helm.tar.gz \
+    && tar -xzf /tmp/helm.tar.gz -C /tmp \
+    && install -m 0755 "/tmp/linux-${helm_arch}/helm" /usr/local/bin/helm \
+    && rm -rf /tmp/helm.tar.gz "/tmp/linux-${helm_arch}" \
+    && helm version
+
+RUN docker_arch="$(dpkg --print-architecture)" \
+    && case "$docker_arch" in amd64) docker_arch=x86_64 ;; arm64) docker_arch=aarch64 ;; *) echo "Unsupported Docker CLI architecture: ${docker_arch}" >&2; exit 1 ;; esac \
+    && curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz \
+    && tar -xzf /tmp/docker.tgz -C /tmp docker/docker \
+    && install -d -m 0755 /usr/local/lib/docker/cli-plugins \
+    && install -m 0755 /tmp/docker/docker /usr/local/bin/docker \
+    && rm -rf /tmp/docker.tgz /tmp/docker \
+    && docker --version
+
+RUN compose_arch="$(dpkg --print-architecture)" \
+    && case "$compose_arch" in amd64) compose_arch=x86_64 ;; arm64) compose_arch=aarch64 ;; *) echo "Unsupported Docker Compose architecture: ${compose_arch}" >&2; exit 1 ;; esac \
+    && curl -fsSL "https://github.com/docker/compose/releases/download/v${DOCKER_COMPOSE_VERSION}/docker-compose-linux-${compose_arch}" -o /tmp/docker-compose \
+    && install -m 0755 /tmp/docker-compose /usr/local/lib/docker/cli-plugins/docker-compose \
+    && rm -f /tmp/docker-compose \
+    && docker compose version
+
+RUN bash -lc 'node --version && npm --version && go version && command -v gofmt' \
+    && /usr/lib/postgresql/17/bin/postgres --version \
+    && psql --version
 
 WORKDIR /app
 USER developer

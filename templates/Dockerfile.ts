@@ -23,18 +23,18 @@
 #
 #   docker build -t local/app:dev \
 #     --build-arg IMAGE_REGISTRY=local \
-#     --build-arg APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest \
+#     --build-arg TS_BUILD_IMAGE=web-deploy-ts-build:latest \
 #     --build-arg APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest \
 #     --target prod .
 #
-# APP_DEV_BASE_IMAGE and APP_PROD_BASE_IMAGE are toolkit base names relative to
+# TS_BUILD_IMAGE and APP_PROD_BASE_IMAGE are toolkit base names relative to
 # IMAGE_REGISTRY; CADDY_IMAGE is a full image reference.
 ARG IMAGE_REGISTRY=local
-ARG APP_DEV_BASE_IMAGE=web-deploy-ts-base:latest
+ARG TS_BUILD_IMAGE=web-deploy-ts-build:latest
 ARG APP_PROD_BASE_IMAGE=web-deploy-ts-base:latest
 ARG CADDY_IMAGE=caddy:2.11.9-alpine
 
-FROM ${IMAGE_REGISTRY}/${APP_DEV_BASE_IMAGE} AS build
+FROM ${IMAGE_REGISTRY}/${TS_BUILD_IMAGE} AS build
 WORKDIR /app
 USER root
 # Manifests first so dependency installs stay cached when only source changes.

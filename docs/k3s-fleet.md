@@ -19,12 +19,11 @@ timers. There is no cloud storage, S3/R2, NAS appliance, or disk partitioning.
   the canonical declaration must still exist. `K3S_VALUES_FILE` is
   shell/fleet-only and never read from `.env`. This repository's root
   `k3s-values.yaml` symlinks `deploy/k3s/values/starter-values.yaml`.
-- **Mandatory pinned `yq`:** K3s values parsing/serialization requires
-  `yq` at the exact version owned by `docker/Dockerfile.dev-base`
-  (`ARG YQ_VERSION=4.44.3`, inherited by `agent-dev-env`; there is no awk
-  fallback). `k3s-config.sh`, `k3s/setup-host.sh`, parity checks, and
-  `image-lineage.sh` enforce the prerequisite/version/owner; a mismatch fails
-  closed. Compose-only projects never require `yq` or Helm.
+- **Mandatory `yq`:** K3s values parsing/serialization requires `yq`
+  (version owned by `docker/Dockerfile.dev-base`, inherited by the
+  devcontainer; no awk fallback). `k3s-config.sh` and `k3s/setup-host.sh`
+  require it to be present; CI copies are checked against the owner by
+  `image-lineage.sh`. Compose-only projects never require `yq` or Helm.
 - **Strict documented YAML subset:** `scripts/lib/k3s-config.sh` pre-scans with
   a repo-owned python3 lexical check rejecting duplicate keys and anchors/aliases/
   merge keys/tags before invoking `yq`, then validates shape and catalog facts.
@@ -142,7 +141,7 @@ service-enabled env flags or generated chart specs.
 - `scripts/checks/compose-deploy.sh` is the mandatory Compose baseline gate
   (Docker Compose + python3; no Helm/yq).
 - `scripts/checks/k3s-parity.sh` is the full real-render K3s gate (Docker
-  Compose, Helm, mandatory pinned `yq`, python3) and runs only when the
+  Compose, Helm, mandatory `yq`, python3) and runs only when the
   canonical `k3s-values.yaml` declaration exists. It validates selected-set
   parity, direct service-ID chart rendering, DNS/port, mounts, probes/grace,
   env/URL/issuer contracts, connection budget, initdb/Caddy/backup contracts.
@@ -284,7 +283,7 @@ without SSH, token fetch, stage execution, run-state mutation, or execute lock.
 - INT/TERM reports the in-flight host/action and exits nonzero; a remote stage
   may continue or be partially applied. Cross-checkout or multi-machine
   concurrency is one-operator; the local lock serializes only the same checkout.
-- Tool prerequisites (`docker`, `kubectl`, `helm`, pinned `yq`, `python3`,
+- Tool prerequisites (`docker`, `kubectl`, `helm`, `yq`, `python3`,
   `curl`, etc.) are stage-owned; a missing tool can fail after an earlier phase
   or host has changed. Remote script revision skew beyond the values hash is an
   operator responsibility: keep identical checkout commits on all targets.
@@ -317,7 +316,7 @@ without initializing `agent-dev-env`:
 ./setup.sh --k3s --values web-deploy-env/deploy/k3s/values/starter-values.yaml --stage bootstrap
 ```
 
-Then on any admin host with kubectl/helm/pinned yq and the declared key host:
+Then on any admin host with kubectl/helm/`yq` and the declared key host:
 
 ```bash
 ./web-deploy-env/scripts/k3s/bootstrap.sh --values ...   # stable env/secrets/selection/namespace/PV/dir + preflight + bootstrap stamp
@@ -332,8 +331,8 @@ Then on any admin host with kubectl/helm/pinned yq and the declared key host:
 NFS exports (marked `/etc/exports` block, NFSv4.1, `root_squash`, configured
 client CIDR), registry static pod/config (`K3S_REGISTRY_IMAGE` must be a
 digest-pinned reference; it is preloaded into node containerd), node
-`registries.yaml`, key/timer/admin-kubeconfig prerequisites, and verifies the
-pinned `yq` prerequisite. One-time upstream images are acquired only from
+`registries.yaml`, key/timer/admin-kubeconfig prerequisites, and verifies that
+`yq` is available (version owned by `docker/Dockerfile.dev-base`). One-time upstream images are acquired only from
 digest-pinned `K3S_PINNED_IMAGES` entries; after bootstrap, runtime pulls use
 only the local registry. The approved pinned PGO and pgBackRest deployment
 (CRD and images) must be installed before bootstrap; bootstrap fails closed if
@@ -354,10 +353,11 @@ It does not build images, deploy workloads, or install timers.
 
 `k3s/deploy.sh` owns runtime state: it validates the bootstrap stamp/stable
 objects and timer paths read-only, builds/pushes toolkit bases
-(`web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`,
-`web-deploy-dev-base` in dependency order under the fleet `imageRegistry`;
-`--force` rebuilds existing bases) and active service/app/caddy/ops-tools
-images, resolves digest-pinned image references, applies PGO `PostgresCluster`
+(`web-deploy-ts-base`, `web-deploy-go-base`, `web-deploy-ts-build`,
+`web-deploy-go-build` in dependency order under the fleet `imageRegistry`;
+`--force` rebuilds existing production bases; the development-only
+`web-deploy-dev-base` is neither required nor built) and active
+service/app/caddy/ops-tools images, resolves digest-pinned image references, applies PGO `PostgresCluster`
 + pgBackRest NFS repository (script is single schedule/retention owner; PGO
 auto-schedule/expire disabled; `BACKUP_PERIOD=off` renders `archive_mode=off`),
 runs the DB/role-only initdb Job from `docker/initdb/01-provision.sh` using the
@@ -592,8 +592,8 @@ machinery: values-file `publicOrigin`/`backup` blocks and fixed
 declaration is required; `deployment-identity` projection derives per-deployment
 namespaces/PVs/dirs/repos/timers; `--namespace`/`K3S_NAMESPACE` are removed;
 manifests are data-only and reject registry-bearing/identity-bearing shapes;
-drill requires separate project directory plus live context env vars; yq is a
-mandatory exact-version prerequisite owned by `docker/Dockerfile.dev-base`.
+drill requires separate project directory plus live context env vars; `yq` is
+mandatory and its version is owned by `docker/Dockerfile.dev-base`.
 Compose env ownership places generic `DATABASE_MAX_*`/connection-timing and
 `MEDIA_UPLOAD_*` bounds in service-owned `.env.<service>` templates, while K3s
 charts still inject values/chart defaults for those keys;

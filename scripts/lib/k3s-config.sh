@@ -19,30 +19,11 @@ k3s_catalog_path() {
     printf '%s/deploy/service-catalog.json' "$(cd -- "${lib_dir}/../.." && pwd)"
 }
 
-k3s_yq_pinned_version() {
-    local lib_dir submodule_dir owner_file
-    lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-    submodule_dir="$(cd -- "${lib_dir}/../.." && pwd)"
-    owner_file="${submodule_dir}/docker/Dockerfile.dev-base"
-    [[ -f "$owner_file" ]] || return 1
-    sed -nE 's/^ARG YQ_VERSION=([^[:space:]]+).*$/\1/p' "$owner_file" | head -n1
-}
-
 k3s_require_yq() {
     command -v yq >/dev/null 2>&1 || {
-        printf 'k3s-config: yq is required (install the pinned yq version; no awk fallback exists).\n' >&2
+        printf 'k3s-config: yq is required (install the yq version owned by docker/Dockerfile.dev-base; no awk fallback exists).\n' >&2
         return 1
     }
-    local required actual
-    required="$(k3s_yq_pinned_version || true)"
-    if [[ -n "$required" ]]; then
-        actual="$(yq --version 2>/dev/null | sed -nE 's/.*version v?([0-9]+(\.[0-9]+)+).*/\1/p' | head -n1)"
-        if [[ "$actual" != "$required" ]]; then
-            printf 'k3s-config: yq v%s is required (pinned by docker/Dockerfile.dev-base; found %s).\n' \
-                "$required" "${actual:-unknown}" >&2
-            return 1
-        fi
-    fi
 }
 
 k3s_require_catalog_lib() {

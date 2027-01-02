@@ -1,0 +1,20 @@
+# Node/TypeScript production build base: adds build-only system tools on top
+# of the production Node runtime base. Never a runtime base; deployment runs
+# on web-deploy-ts-base. Built by bootstrap as registry-relative
+# web-deploy-ts-build:latest.
+#
+# Manual build:
+#   docker build -t local/web-deploy-ts-build:latest \
+#     --build-arg IMAGE_REGISTRY=local \
+#     -f web-deploy-env/docker/Dockerfile.ts-build web-deploy-env
+ARG IMAGE_REGISTRY=local
+FROM ${IMAGE_REGISTRY}/web-deploy-ts-base:latest
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+USER developer

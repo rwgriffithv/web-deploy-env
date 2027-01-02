@@ -12,14 +12,14 @@
 #
 # Runtime is web-deploy-go-base (Debian slim + CA certs + UID 1000 developer),
 # built by bootstrap.sh from docker/Dockerfile.go-base. The builder is the
-# toolkit Go toolchain image (web-deploy-go-toolchain:latest, registry-relative;
-# version owned by docker/Dockerfile.go-toolchain). It is separate from the Node
+# production Go build base (web-deploy-go-build:latest, registry-relative;
+# version owned by docker/Dockerfile.go-build). It is separate from the Node
 # app image on purpose: Go services ship static binaries and need no Node.
 ARG IMAGE_REGISTRY=local
-ARG GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest
+ARG GO_BUILD_IMAGE=web-deploy-go-build:latest
 ARG SERVICE_DIR=services/auth-server
 
-FROM ${IMAGE_REGISTRY}/${GO_TOOLCHAIN_IMAGE} AS build
+FROM ${IMAGE_REGISTRY}/${GO_BUILD_IMAGE} AS build
 ARG SERVICE_DIR
 WORKDIR /src
 # The service consumes the shared auth library through a relative replace.
@@ -34,10 +34,10 @@ COPY ${SERVICE_DIR} ./${SERVICE_DIR}
 WORKDIR /src/${SERVICE_DIR}
 # Static binary: the runtime image has no libc toolchain or Node.
 ARG MAIN_PACKAGE=./cmd/server
-RUN GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/server ${MAIN_PACKAGE}
+RUN GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/server ${MAIN_PACKAGE}
 
 FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest AS prod
-COPY --from=build /out/server /app/server
+COPY --from=build /tmp/server /app/server
 USER developer
 # The service binary owns its port (service config defaults) and exposes a
 # `healthcheck` subcommand for Docker/Compose health checks.
