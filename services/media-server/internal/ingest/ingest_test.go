@@ -154,6 +154,8 @@ func newFixture(t *testing.T) *fixture {
 			return filepath.Join(dir, "media", "tmp")
 		case "DATABASE_URL":
 			return testdb.DSN(t)
+		case "AUTH_SERVICE_URL":
+			return "http://auth:8082"
 		}
 		return ""
 	})

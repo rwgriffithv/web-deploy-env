@@ -64,6 +64,7 @@ func newEnvWith(t *testing.T, overrides map[string]string) *env {
 		"MEDIA_DATA_DIR":          filepath.Join(dir, "media", "data"),
 		"MEDIA_TMP_DIR":           filepath.Join(dir, "media", "tmp"),
 		"DATABASE_URL":            testdb.DSN(t),
+		"AUTH_SERVICE_URL":        "http://auth:8082",
 		"MEDIA_API_TOKEN":         apiToken,
 		"MEDIA_MAX_UPLOAD_MB":     "1",
 		"MEDIA_RATE_LIMIT_UPLOAD": "1000",

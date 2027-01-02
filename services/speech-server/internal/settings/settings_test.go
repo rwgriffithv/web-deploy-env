@@ -17,8 +17,9 @@ import (
 func testConfig(t *testing.T, overrides map[string]string) config.Config {
 	t.Helper()
 	values := map[string]string{
-		"PUBLIC_ORIGIN": "https://example.test",
-		"DATABASE_URL":  "postgres://speech_app:pass@postgres:5432/speech?sslmode=disable",
+		"PUBLIC_ORIGIN":           "https://example.test",
+		"DATABASE_URL":            "postgres://speech_app:pass@postgres:5432/speech?sslmode=disable",
+		"SPEECH_AUTH_SERVICE_URL": "http://auth:8082",
 	}
 	for key, value := range overrides {
 		values[key] = value

@@ -42,6 +42,7 @@ func newEnvWith(t *testing.T, overrides map[string]string) *env {
 	t.Helper()
 	values := map[string]string{
 		"DATABASE_URL":       testdb.DSN(t),
+		"AUTH_SERVICE_URL":   "http://auth:8082",
 		"MESSAGE_API_TOKEN":  testAPIToken,
 		"MESSAGE_CURSOR_KEY": testCursorKey,
 		"PUBLIC_ORIGIN":      "https://app.example",
