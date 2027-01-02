@@ -4,7 +4,7 @@
 # by parent-owned framework subset compositions. The including root project
 # directory owns .env files, host paths, processor-selected Caddyfile, and
 # parent-owned Caddyfile.app. Service/port/health/grace facts are owned by
-# deploy/service-catalog.json and verified by scripts/check-deploy-parity.sh.
+# deploy/service-catalog.json and verified by scripts/checks/compose-deploy.sh.
 
 x-logging: &default-logging
   driver: "json-file"
@@ -53,13 +53,12 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
       - POSTGRES_DB=postgres
       - AUTH_DB_PASSWORD=${AUTH_DB_PASSWORD:-}
-      - MEDIA_DB_PASSWORD=${MEDIA_DB_PASSWORD:-}
-      - MESSAGE_DB_PASSWORD=${MESSAGE_DB_PASSWORD:-}
-      - SPEECH_DB_PASSWORD=${SPEECH_DB_PASSWORD:-}
       - APP_DB_PASSWORD=${APP_DB_PASSWORD:-}
+      - INITDB_ROLES_FILE=/etc/web-deploy/initdb.roles
     volumes:
       - ${HOST_POSTGRES_DATA_DIR:-./data/postgres}:/var/lib/postgresql/data
       - ./web-deploy-env/docker/initdb:/docker-entrypoint-initdb.d:ro
+      - ./.state/compose/initdb.roles:/etc/web-deploy/initdb.roles:ro
     networks:
       - backend
     shm_size: 128mb
@@ -109,24 +108,12 @@ services:
     environment:
       - DATABASE_URL=${APP_DATABASE_URL:-}
       - APP_SERVER_PORT=${APP_SERVER_PORT:-3000}
-      - MEDIA_SERVICE_URL=http://media:${MEDIA_PORT:-8081}
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
-      - SPEECH_SERVICE_URL=http://speech:${SPEECH_PORT:-8083}
-      - MESSAGE_SERVICE_URL=http://message:${MESSAGE_PORT:-8084}
       # Shared canonical public origin used to build verification links.
       - PUBLIC_ORIGIN=https://${DOMAIN}
-      # Shared service tokens: forwarded explicitly instead of loading .env
-      # into every container. The app calls all four backend services, so it
-      # needs all four tokens.
-      - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
+      # Shared core service token; optional provider token/URL/content-key
+      # wiring is supplied by the bootstrap-generated selection override.
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
-      - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
-      - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
-      # App-managed message content key (server-only; app container only).
-      - MESSAGE_CONTENT_KEY=${MESSAGE_CONTENT_KEY:-}
-      # Optional operator-triggered managed-content key ring (app only).
-      - MESSAGE_CONTENT_PREVIOUS_KEYS=${MESSAGE_CONTENT_PREVIOUS_KEYS:-}
-      - MESSAGE_CONTENT_MAX_KEYS=${MESSAGE_CONTENT_MAX_KEYS:-}
     networks:
       - backend
     # deploy.sh runs the seed job after the backend services are healthy and
@@ -175,13 +162,10 @@ services:
     # network. Local development uses `npm run dev` instead.
     environment:
       - DOMAIN=${DOMAIN}
-      - MEDIA_MAX_UPLOAD_MB=${MEDIA_MAX_UPLOAD_MB:-100}
-      - MEDIA_PORT=${MEDIA_PORT:-8081}
       - APP_SERVER_PORT=${APP_SERVER_PORT:-3000}
       - AUTH_PORT=${AUTH_PORT:-8082}
-      - SPEECH_PORT=${SPEECH_PORT:-8083}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./.state/compose/Caddyfile:/etc/caddy/Caddyfile:ro
       # Selected service route snippets imported by the shared Caddyfile.
       - ./web-deploy-env/deploy/compose/caddy/services:/etc/caddy/services:ro
       # Shared edge client-IP/header/security policy imported by the Caddyfile.

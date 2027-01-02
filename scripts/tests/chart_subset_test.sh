@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Exercise the framework-subset K3s values fixture with real Helm renders.
-# Verifies selected workloads/routes only, NFS storage guarantees, pod
-# hardening, resource limits, and PDB replica derivation.
+# Exercise the framework-subset and core-only K3s values fixtures with real
+# Helm renders. Verifies selected workloads/routes only, bootstrap-owned PV vs
+# namespaced PVC ownership, pod hardening, resource limits, and PDB replica
+# derivation.
 #
 set -euo pipefail
 
@@ -29,14 +30,16 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 starter="${ROOT}/deploy/k3s/values/starter-values.yaml"
 subset="${ROOT}/deploy/k3s/values/framework-subset-example.yaml"
+core="${ROOT}/deploy/k3s/values/core-only-example.yaml"
 caddyfile="${ROOT}/deploy/compose/Caddyfile"
 app_config="${ROOT}/scripts/tests/fixtures/Caddyfile.app"
+origin="https://subset.example.invalid"
 
 helm lint "${ROOT}/deploy/k3s/charts/platform" -f "$starter" -f "$subset" \
-    --set media.nfsServer=node-c --set media.nfsPath=/srv/web-deploy/media >/dev/null ||
+    --set "publicOrigin=${origin}" --set media.pvName=media-pv-subset >/dev/null ||
     fail_test "platform chart lint failed for the subset fixture"
 helm template platform "${ROOT}/deploy/k3s/charts/platform" -f "$starter" -f "$subset" \
-    --set media.nfsServer=node-c --set media.nfsPath=/srv/web-deploy/media >"${tmp}/platform.yaml" ||
+    --set "publicOrigin=${origin}" --set media.pvName=media-pv-subset >"${tmp}/platform.yaml" ||
     fail_test "platform chart render failed for the subset fixture"
 yq -o=json ea '.' "${tmp}/platform.yaml" >"${tmp}/platform.json" ||
     fail_test "unable to convert subset platform render to JSON"
@@ -44,6 +47,7 @@ yq -o=json ea '.' "${tmp}/platform.yaml" >"${tmp}/platform.json" ||
 app_args=(
     "${ROOT}/deploy/k3s/charts/app"
     -f "$starter" -f "$subset"
+    --set "publicOrigin=${origin}"
     --set-file "caddy.caddyfile=${caddyfile}"
     --set-file "caddy.appConfig=${app_config}"
     --set-file "caddy.snippets.auth=${ROOT}/deploy/compose/caddy/services/auth.caddy"
@@ -56,14 +60,41 @@ helm template app "${app_args[@]}" >"${tmp}/app.yaml" ||
 yq -o=json ea '.' "${tmp}/app.yaml" >"${tmp}/app.json" ||
     fail_test "unable to convert subset app render to JSON"
 
-python3 - "${tmp}/platform.json" "${tmp}/app.json" "$caddyfile" "$app_config" <<'PY'
+helm lint "${ROOT}/deploy/k3s/charts/platform" -f "$core" \
+    --set "publicOrigin=${origin}" >/dev/null ||
+    fail_test "platform chart lint failed for the core-only fixture"
+helm template platform "${ROOT}/deploy/k3s/charts/platform" -f "$core" \
+    --set "publicOrigin=${origin}" >"${tmp}/core-platform.yaml" ||
+    fail_test "platform chart render failed for the core-only fixture"
+yq -o=json ea '.' "${tmp}/core-platform.yaml" >"${tmp}/core-platform.json" ||
+    fail_test "unable to convert core-only platform render to JSON"
+
+core_app_args=(
+    "${ROOT}/deploy/k3s/charts/app"
+    -f "$core"
+    --set "publicOrigin=${origin}"
+    --set-file "caddy.caddyfile=${caddyfile}"
+    --set-file "caddy.appConfig=${app_config}"
+    --set-file "caddy.snippets.auth=${ROOT}/deploy/compose/caddy/services/auth.caddy"
+)
+helm lint "${core_app_args[@]}" >/dev/null ||
+    fail_test "app chart lint failed for the core-only fixture"
+helm template app "${core_app_args[@]}" >"${tmp}/core-app.yaml" ||
+    fail_test "app chart render failed for the core-only fixture"
+yq -o=json ea '.' "${tmp}/core-app.yaml" >"${tmp}/core-app.json" ||
+    fail_test "unable to convert core-only app render to JSON"
+
+python3 - "${tmp}/platform.json" "${tmp}/app.json" "${tmp}/core-platform.json" "${tmp}/core-app.json" \
+    "$caddyfile" "$app_config" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-platform_path, app_path, caddyfile_path, app_config_path = sys.argv[1:]
+platform_path, app_path, core_platform_path, core_app_path, caddyfile_path, app_config_path = sys.argv[1:]
 platform = json.loads(Path(platform_path).read_text())
 app = json.loads(Path(app_path).read_text())
+core_platform = json.loads(Path(core_platform_path).read_text())
+core_app = json.loads(Path(core_app_path).read_text())
 
 
 def docs(data):
@@ -104,28 +135,31 @@ if services != ["auth", "media"]:
 pdbs = sorted(d["metadata"]["name"] for d in by_kind(platform_docs, "PodDisruptionBudget"))
 if pdbs != ["auth", "media"]:
     fail(f"subset platform PodDisruptionBudgets must be [auth, media], got {pdbs}")
-config = next((d for d in by_kind(platform_docs, "ConfigMap") if d["metadata"]["name"] == "platform-config"), None)
-if not config or (config.get("data") or {}).get("composition.services") != "auth,media":
-    fail(f"subset platform-config composition.services mismatch: {config}")
+config = next((d for d in by_kind(platform_docs, "ConfigMap") if d["metadata"]["name"] == "platform-runtime"), None)
+data = (config or {}).get("data") or {}
+if data.get("composition.services") != "auth,media":
+    fail(f"subset platform-runtime composition.services mismatch: {data}")
+if data.get("database.listenerConnections") != "2":
+    fail(f"subset platform-runtime listener count mismatch: {data}")
+if data.get("media.mountPath") != "/var/lib/media":
+    fail(f"subset platform-runtime media.mountPath mismatch: {data}")
 
-pvs = by_kind(platform_docs, "PersistentVolume")
+# Cluster-scoped PVs are bootstrap-owned; the chart renders only the
+# namespaced consumer PVC referencing the derived PV name.
+if by_kind(platform_docs, "PersistentVolume"):
+    fail("platform chart must not render cluster-scoped PersistentVolumes")
 pvcs = by_kind(platform_docs, "PersistentVolumeClaim")
-if len(pvs) != 1 or len(pvcs) != 1:
-    fail(f"media subset must render one PV and PVC, got {len(pvs)}/{len(pvcs)}")
-pv = pvs[0]
-expected_mounts = ["nfsvers=4.1", "hard", "timeo=600", "retrans=2", "actimeo=0", "lookupcache=none"]
-if (pv.get("spec") or {}).get("mountOptions") != expected_mounts:
-    fail(f"media PV mountOptions mismatch: {(pv.get('spec') or {}).get('mountOptions')}")
-if (pv.get("spec") or {}).get("persistentVolumeReclaimPolicy") != "Retain":
-    fail("media PV must use Retain reclaim policy")
-if (pv.get("metadata") or {}).get("annotations", {}).get("helm.sh/resource-policy") != "keep":
-    fail("media PV must carry helm.sh/resource-policy keep")
-if (pv.get("spec") or {}).get("nfs") != {"server": "node-c", "path": "/srv/web-deploy/media"}:
-    fail(f"media PV NFS source mismatch: {(pv.get('spec') or {}).get('nfs')}")
-if (pv.get("spec") or {}).get("accessModes") != ["ReadWriteMany"]:
-    fail(f"media PV accessModes mismatch: {(pv.get('spec') or {}).get('accessModes')}")
-if (pvcs[0].get("spec") or {}).get("accessModes") != ["ReadWriteMany"]:
-    fail("media PVC must request ReadWriteMany")
+if len(pvcs) != 1:
+    fail(f"media subset must render one PVC, got {len(pvcs)}")
+pvc = pvcs[0]
+if pvc["metadata"]["name"] != "media-shared":
+    fail(f"subset PVC must be media-shared, got {pvc['metadata'].get('name')}")
+if (pvc.get("spec") or {}).get("volumeName") != "media-pv-subset":
+    fail(f"media PVC must reference derived PV media-pv-subset: {(pvc.get('spec') or {}).get('volumeName')}")
+if (pvc.get("spec") or {}).get("accessModes") != ["ReadWriteMany"]:
+    fail(f"media PVC accessModes mismatch: {(pvc.get('spec') or {}).get('accessModes')}")
+if (pvc.get("metadata") or {}).get("annotations", {}).get("helm.sh/resource-policy") != "keep":
+    fail("media PVC must carry helm.sh/resource-policy keep")
 
 for dep in by_kind(platform_docs, "Deployment"):
     name = dep["metadata"]["name"]
@@ -152,6 +186,9 @@ for dep in by_kind(platform_docs, "Deployment"):
         resources = container.get("resources") or {}
         if not (resources.get("requests") and resources.get("limits")):
             fail(f"{name} container must declare resource requests and limits")
+        image = str(container.get("image", ""))
+        if "/default/" not in image:
+            fail(f"{name} image must use the release namespace segment: {image}")
     resources = dep["spec"]["template"]["spec"].get("resources")
     if resources is not None:
         fail(f"{name} must not set pod-level resources; use container resources")
@@ -175,6 +212,26 @@ for name, source in (("caddy-config", caddyfile_path), ("caddy-app-config", app_
     expected = Path(source).read_text()
     if cm is None or expected not in ((cm.get("data") or {}).values()):
         fail(f"{name} ConfigMap does not contain the expected source bytes")
+
+# Core-only fixture: auth is always rendered; no optional workload, route,
+# PVC, media mount, or inactive optional env key appears.
+core_platform_docs = docs(core_platform)
+core_app_docs = docs(core_app)
+if sorted(d["metadata"]["name"] for d in by_kind(core_platform_docs, "Deployment")) != ["auth"]:
+    fail("core-only platform must render only the core auth Deployment")
+if by_kind(core_platform_docs, "PersistentVolumeClaim"):
+    fail("core-only selection must not render a media PVC")
+core_config = next((d for d in by_kind(core_platform_docs, "ConfigMap") if d["metadata"]["name"] == "platform-runtime"), None)
+core_data = (core_config or {}).get("data") or {}
+if core_data.get("composition.services") != "auth":
+    fail(f"core-only composition.services mismatch: {core_data}")
+if "media.mountPath" in core_data:
+    fail(f"core-only platform-runtime must not include inert media fields: {core_data}")
+if sorted(d["metadata"]["name"] for d in by_kind(core_app_docs, "Deployment")) != ["app", "caddy", "tunnel"]:
+    fail("core-only app chart must still render core Deployments")
+core_caddy_services = next((d for d in by_kind(core_app_docs, "ConfigMap") if d["metadata"]["name"] == "caddy-services"), None)
+if sorted(((core_caddy_services or {}).get("data") or {}).keys()) != ["auth.caddy"]:
+    fail("core-only caddy-services must contain only auth.caddy")
 PY
 
 printf 'K3s chart subset tests passed\n'

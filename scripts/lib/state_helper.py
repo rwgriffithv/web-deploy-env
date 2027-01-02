@@ -247,6 +247,95 @@ def command_db_role(args: list[str]) -> None:
     print(db_role(catalog_data(args[0]), args[1]))
 
 
+def _active_selection_from_inventory(catalog: dict[str, Any], services: list[str]) -> list[str]:
+    catalog_services = catalog.get("services") or {}
+    selection = catalog.get("selection") or {}
+    selectable_classes = set(selection.get("selectableClasses") or ["optional"])
+    optional = sorted(
+        name
+        for name in services
+        if name in catalog_services and catalog_services[name].get("class") == "optional"
+    )
+    for name in optional:
+        info = catalog_services[name]
+        if info.get("selectable") is not True or info.get("class") not in selectable_classes:
+            die(f"manifest serviceInventory contains non-selectable service: {name}")
+    # Core database services are always active and must be present.
+    core_db = sorted(
+        name
+        for name, info in catalog_services.items()
+        if info.get("class") == "core" and info.get("databaseService")
+    )
+    expected = sorted(set(core_db) | set(optional))
+    if services != expected:
+        die(
+            "manifest serviceInventory must equal the canonical active database inventory "
+            f"({','.join(expected)}); got {','.join(services)}"
+        )
+    if selection.get("enforceDependencyClosure", True):
+        active = {
+            name
+            for name, info in catalog_services.items()
+            if info.get("class") in ("core", "one_shot")
+        } | set(optional)
+        for name in sorted(active):
+            info = catalog_services.get(name)
+            if not isinstance(info, dict):
+                continue
+            for dep in info.get("dependsOn") or []:
+                if dep not in active:
+                    die(f"manifest selection violates dependency closure: {name} requires {dep}")
+    return optional
+
+
+def _active_image_keys(catalog: dict[str, Any], optional: list[str], form: str) -> set[str]:
+    catalog_services = catalog.get("services") or {}
+    if form == "k3s":
+        images = (catalog.get("k3s") or {}).get("images") or {}
+        keys = set(images.get("always") or [])
+        optional_map = images.get("optional") or {}
+        for name in optional:
+            key = optional_map.get(name)
+            if key:
+                keys.add(key)
+        return keys
+    keys = set()
+    for name, info in catalog_services.items():
+        if info.get("class") not in ("core", "optional"):
+            continue
+        if info.get("class") == "optional" and name not in optional:
+            continue
+        key = info.get("imageKey")
+        if key:
+            keys.add(key)
+    return keys
+
+
+def _require_string_field(data: dict[str, Any], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        die(f"manifest field {key} must be a non-empty string")
+    return value
+
+
+def _validate_media_capture(data: dict[str, Any], fields: list[str], label: str) -> None:
+    value = data.get("mediaCapture")
+    if not isinstance(value, dict):
+        die(f"manifest {label} is missing mediaCapture")
+    expected = set(fields)
+    if set(value.keys()) != expected:
+        die(
+            f"manifest {label} mediaCapture fields must be exactly {','.join(fields)}; "
+            f"got {','.join(sorted(value.keys()))}"
+        )
+    for key in fields:
+        item = value.get(key)
+        if not isinstance(item, str):
+            die(f"manifest mediaCapture.{key} must be a string")
+        if key != "holdId" and not item:
+            die(f"manifest mediaCapture.{key} must be a non-empty string timestamp")
+
+
 def validate_manifest(args: list[str]) -> None:
     if len(args) != 3:
         die("validate-manifest requires manifest, catalog, form", 2)
@@ -258,7 +347,7 @@ def validate_manifest(args: list[str]) -> None:
     if not isinstance(data, dict):
         die("manifest is not a JSON object")
 
-    required = (
+    common = [
         "backupId",
         "windowId",
         "captureTime",
@@ -269,7 +358,27 @@ def validate_manifest(args: list[str]) -> None:
         "serviceInventory",
         "imageDigests",
         "artifacts",
-    )
+        "keyArchiveEntry",
+    ]
+    if form == "compose":
+        allowed = set(common) | {"databases", "mediaCapture"}
+        required = common + ["databases"]
+    else:
+        allowed = set(common) | {
+            "platformChartVersion",
+            "appChartVersion",
+            "databaseSnapshot",
+            "mediaHold",
+            "mediaCapture",
+        }
+        required = common + ["platformChartVersion", "appChartVersion", "databaseSnapshot"]
+
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        for key in unknown:
+            if key in ("registryCapture", "deployment"):
+                die(f"manifest contains removed/forbidden field: {key}")
+            die(f"manifest contains unknown field: {key}")
     for key in required:
         if key not in data:
             die(f"manifest missing required field: {key}")
@@ -277,9 +386,49 @@ def validate_manifest(args: list[str]) -> None:
     backup_id = data.get("backupId")
     if not isinstance(backup_id, str) or not BACKUP_ID_RE.match(backup_id):
         die(f"manifest backupId is not current-shape: {backup_id!r}")
-    for key in ("windowId", "captureTime", "startedAt", "completedAt", "writingRelease"):
-        if not isinstance(data.get(key), str) or not data[key]:
-            die(f"manifest field {key} must be a non-empty string")
+    for key in ("windowId", "captureTime", "startedAt", "completedAt"):
+        _require_string_field(data, key)
+    writing_release = _require_string_field(data, "writingRelease")
+    if form == "compose":
+        parts = writing_release.split(":")
+        if len(parts) != 2 or parts[0] != "compose" or not parts[1]:
+            die(
+                "compose manifest writingRelease must be release-only metadata "
+                f"(compose:<release>), got {writing_release!r}"
+            )
+    else:
+        parts = writing_release.split(":")
+        if (
+            len(parts) != 3
+            or parts[0] != "k3s"
+            or not parts[1].startswith("platform-")
+            or not parts[2].startswith("app-")
+        ):
+            die(
+                "k3s manifest writingRelease must be release-only metadata "
+                f"(k3s:platform-<ver>:app-<ver>), got {writing_release!r}"
+            )
+        for key in ("platformChartVersion", "appChartVersion"):
+            _require_string_field(data, key)
+        snapshot = data.get("databaseSnapshot")
+        if not isinstance(snapshot, dict):
+            die("k3s manifest is missing databaseSnapshot")
+        expected_snapshot = {
+            "type",
+            "stanza",
+            "recoveryLabel",
+            "captureTime",
+            "captureStart",
+            "captureEnd",
+        }
+        if set(snapshot.keys()) != expected_snapshot:
+            die(
+                "k3s manifest databaseSnapshot fields must be exactly "
+                f"{','.join(sorted(expected_snapshot))}"
+            )
+        for key in expected_snapshot:
+            if not isinstance(snapshot.get(key), str) or not snapshot[key]:
+                die(f"k3s manifest databaseSnapshot.{key} must be a non-empty string")
 
     def inventory(field: str) -> list[str]:
         value = data.get(field)
@@ -291,9 +440,11 @@ def validate_manifest(args: list[str]) -> None:
             if not isinstance(item, str) or not item:
                 die(f"manifest {field} contains a non-string entry")
             if item in seen:
-                die(f"manifest {field} contains duplicate service {item!r} (pre-fix duplicate-manifest backups are unsupported)")
+                die(f"manifest {field} contains duplicate service {item!r}")
             seen.add(item)
             result.append(item)
+        if result != sorted(result):
+            die(f"manifest {field} must be in canonical sorted order")
         return result
 
     services = inventory("serviceInventory")
@@ -303,25 +454,37 @@ def validate_manifest(args: list[str]) -> None:
             f"manifest schemaInventory ({','.join(schemas)}) does not match serviceInventory ({','.join(services)})"
         )
 
-    known_services = set((catalog.get("services") or {}).keys())
+    catalog_services = catalog.get("services") or {}
     for service in services:
-        if service not in known_services:
+        info = catalog_services.get(service)
+        if not isinstance(info, dict):
             die(f"manifest serviceInventory contains unknown service: {service}")
-        info = (catalog.get("services") or {}).get(service) or {}
         if not info.get("databaseService"):
             die(f"manifest serviceInventory contains non-database service: {service}")
         if info.get("class") not in ("core", "optional"):
             die(f"manifest serviceInventory contains non-deployment service: {service}")
 
+    optional = _active_selection_from_inventory(catalog, services)
+
+    expected_images = _active_image_keys(catalog, optional, form)
     digests = data.get("imageDigests")
     if not isinstance(digests, dict) or not digests:
         die("manifest imageDigests must be a non-empty object")
+    if set(digests.keys()) != expected_images:
+        missing = sorted(expected_images - set(digests.keys()))
+        extra = sorted(set(digests.keys()) - expected_images)
+        die(
+            "manifest imageDigests keys must match active catalog images"
+            + (f" (missing: {','.join(missing)})" if missing else "")
+            + (f" (extra: {','.join(extra)})" if extra else "")
+        )
     for service, digest in digests.items():
         if not isinstance(service, str) or not re.match(r"^[A-Za-z0-9_-]+$", service):
             die(f"manifest imageDigests has an invalid service key: {service!r}")
         if not isinstance(digest, str) or not SHA256_RE.match(digest):
             die(f"manifest imageDigests[{service}] is not a sha256 digest")
 
+    media_active = "media" in services
     artifacts = data.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         die("manifest artifacts must be a non-empty array")
@@ -329,6 +492,8 @@ def validate_manifest(args: list[str]) -> None:
     for entry in artifacts:
         if not isinstance(entry, dict):
             die("manifest artifact entry is not an object")
+        if set(entry.keys()) != {"path", "sha256", "size"}:
+            die(f"manifest artifact entry fields must be path/sha256/size: {entry!r}")
         rel = entry.get("path")
         sha = entry.get("sha256")
         size = entry.get("size")
@@ -347,14 +512,10 @@ def validate_manifest(args: list[str]) -> None:
     paths = set(artifact_paths)
     if form == "compose":
         expected = {f"db/{service}.dump" for service in services}
-        if "media" in services:
-            expected.add("media/data.tar.gz")
     else:
-        expected = {"registry/data.tar.gz"}
-        if "media" in services:
-            expected.add("media/data.tar.gz")
-        if "auth" in services:
-            expected.add(f"keys/key_archive_{backup_id}.tar.gz")
+        expected = {f"keys/key_archive_{backup_id}.tar.gz"}
+    if media_active:
+        expected.add("media/data.tar.gz")
     missing = sorted(expected - paths)
     extra = sorted(paths - expected)
     if missing:
@@ -362,21 +523,18 @@ def validate_manifest(args: list[str]) -> None:
     if extra:
         die(f"manifest contains unexpected extra artifacts: {', '.join(extra)}")
 
-    if "auth" in services:
-        key_entry = data.get("keyArchiveEntry")
-        if not isinstance(key_entry, str) or not key_entry or Path(key_entry).name != key_entry:
-            die("manifest keyArchiveEntry must name a key catalog entry when auth is selected")
-    elif data.get("keyArchiveEntry"):
-        die("manifest has keyArchiveEntry but auth is not in serviceInventory")
+    key_entry = data.get("keyArchiveEntry")
+    if not isinstance(key_entry, str) or not key_entry or Path(key_entry).name != key_entry:
+        die("manifest keyArchiveEntry must name a key catalog entry")
 
     if form == "compose":
         databases = data.get("databases")
         if not isinstance(databases, list) or len(databases) != len(services):
-            die("compose manifest databases must contain one entry per selected service")
+            die("compose manifest databases must contain one entry per active DB service")
         db_services = []
         for entry in databases:
-            if not isinstance(entry, dict):
-                die("compose manifest database entry is not an object")
+            if not isinstance(entry, dict) or set(entry.keys()) != {"service", "database"}:
+                die("compose manifest database entry has an invalid shape")
             svc = entry.get("service")
             db = entry.get("database")
             if not isinstance(svc, str) or not isinstance(db, str):
@@ -388,13 +546,26 @@ def validate_manifest(args: list[str]) -> None:
                 die(f"compose manifest databases contains unselected service: {svc}")
             if db != db_service(catalog, svc):
                 die(f"compose manifest database name mismatch for {svc}: {db}")
-        if sorted(db_services) != sorted(services):
-            die("compose manifest databases do not match serviceInventory")
-
-    if form == "k3s":
-        # K3s physical database restore is captured as one PGO/pgBackRest base.
-        if not isinstance(data.get("databaseSnapshot"), dict):
-            die("k3s manifest is missing databaseSnapshot")
+        if sorted(db_services) != services:
+            die("compose manifest databases do not match canonical serviceInventory")
+        if media_active:
+            _validate_media_capture(data, ["holdId", "copyStart", "copyEnd"], "compose")
+        elif "mediaCapture" in data:
+            die("compose manifest has mediaCapture but media is not in serviceInventory")
+    else:
+        if media_active:
+            hold = data.get("mediaHold")
+            if not isinstance(hold, dict) or set(hold.keys()) != {"holdId", "leaseSeconds"}:
+                die("k3s manifest mediaHold must contain exactly holdId/leaseSeconds")
+            if not isinstance(hold.get("holdId"), str) or not hold["holdId"]:
+                die("k3s manifest mediaHold.holdId must be a non-empty string")
+            lease = hold.get("leaseSeconds")
+            if not isinstance(lease, int) or isinstance(lease, bool) or lease < 1:
+                die("k3s manifest mediaHold.leaseSeconds must be a positive integer")
+            _validate_media_capture(data, ["copyStart", "copyEnd"], "k3s")
+        else:
+            if "mediaHold" in data or "mediaCapture" in data:
+                die("k3s manifest has media fields but media is not in serviceInventory")
 
 
 def command_manifest_artifacts(args: list[str]) -> None:

@@ -3,15 +3,28 @@
 # scripts/reconcile-refs.sh <compose-command...>
 #
 # Read-only cross-service restore reference reconciliation. Discovers every
-# auth-subject reference column (auth_sub or *_auth_sub) in the app, message,
-# and media databases and compares its non-empty values with auth.users.sub.
-# It never mutates data and exits 1 when any drift is reported.
+# auth-subject reference column (auth_sub or *_auth_sub) in the active
+# database services (app and selected optional services) and compares its
+# non-empty values with auth.users.sub. Auth is always active/core. It never
+# mutates data and exits 1 when any drift is reported.
 #
 # Modes:
 #   compose  (default)  Pass the pinned Compose command as positional args.
 #   kubectl             Set RECONCILE_PSQL_MODE=kubectl, RECONCILE_NAMESPACE,
 #                       and RECONCILE_PG_POD (no positional args).
+#
+# Active optional services:
+#   RECONCILE_SELECTED_OPTIONAL  Space-separated selected optional service IDs
+#                                (default empty = core-only: app + auth).
 set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+CATALOG="${RECONCILE_CATALOG:-${SUBMODULE_DIR}/deploy/service-catalog.json}"
+
+# shellcheck source=lib/catalog.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/catalog.sh"
 
 usage() {
     cat <<'USAGE'
@@ -19,12 +32,14 @@ Usage: reconcile-refs.sh [--] <compose-command> [args...]
        RECONCILE_PSQL_MODE=kubectl reconcile-refs.sh
 
 Report-only cross-service auth-subject reference reconciliation. Discovers
-auth-subject reference columns in the app, message, and media databases and
-compares non-empty values with auth.users.sub. Never mutates data; exits 1
-when drift or an incomplete audit is reported.
+auth-subject reference columns in the active app/auth/selected-optional
+databases and compares non-empty values with auth.users.sub. Never mutates
+data; exits 1 when drift or an incomplete audit is reported.
 
 Environment:
   RECONCILE_PSQL_MODE=compose|kubectl   Backend (default compose)
+  RECONCILE_SELECTED_OPTIONAL           Space-separated selected optional IDs
+  RECONCILE_CATALOG                     Service catalog path override
   POSTGRES_USER=postgres                Database user
   RECONCILE_KUBECTL_BIN=kubectl         Kubectl binary (kubectl mode)
   RECONCILE_NAMESPACE                  Namespace (required in kubectl mode)
@@ -91,6 +106,22 @@ case "$PSQL_MODE" in
         ;;
 esac
 
+# Derive the active audited database set from catalog metadata and the
+# invocation selection. Auth is the reference set (core, always active).
+# shellcheck disable=SC2086 # space-separated optional IDs are split deliberately
+read -r -a SELECTED_OPTIONAL <<<"${RECONCILE_SELECTED_OPTIONAL:-}"
+catalog_require "$CATALOG" ||
+    { printf 'reconcile-refs: invalid service catalog %s\n' "$CATALOG" >&2; exit 2; }
+catalog_validate_selection "$CATALOG" "${SELECTED_OPTIONAL[@]}" ||
+    { printf 'reconcile-refs: invalid selected optional services: %s\n' "${RECONCILE_SELECTED_OPTIONAL:-}" >&2; exit 2; }
+mapfile -t AUDITED_DB_SERVICES < <(catalog_active_db_services "$CATALOG" "${SELECTED_OPTIONAL[@]}") ||
+    { printf 'reconcile-refs: cannot derive active database services from catalog\n' >&2; exit 2; }
+AUDITED_SERVICES=()
+for svc in "${AUDITED_DB_SERVICES[@]}"; do
+    [[ -n "$svc" && "$svc" != "auth" ]] || continue
+    AUDITED_SERVICES+=("$svc")
+done
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/reconcile-refs.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
@@ -119,7 +150,7 @@ LC_ALL=C sort -u "${work}/auth_subs" -o "${work}/auth_subs"
 
 drift=0
 check_db_columns() {
-    local db="$1" label="$2"
+    local db="$1"
     local columns
     if ! columns="$(psql_query "$db" "SELECT table_schema || '.' || table_name || '|' || column_name FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog','information_schema') AND (column_name = 'auth_sub' OR column_name LIKE '%\\_auth\\_sub' ESCAPE '\\') ORDER BY table_schema, table_name, column_name")"; then
         printf 'reconcile-refs: failed to discover auth reference columns in database %s.\n' "$db" >&2
@@ -133,7 +164,7 @@ check_db_columns() {
         column="${entry#*|}"
         local schema="${schema_table%%.*}"
         table="${schema_table#*.}"
-        refs="${work}/refs"
+        refs="${work}/refs-${db}"
         local qschema="${schema//\"/\"\"}" qtable="${table//\"/\"\"}" qcolumn="${column//\"/\"\"}"
         if ! psql_query "$db" "SELECT DISTINCT \"${qcolumn}\" FROM \"${qschema}\".\"${qtable}\" WHERE \"${qcolumn}\" IS NOT NULL AND \"${qcolumn}\" <> ''" >"$refs"; then
             printf 'reconcile-refs: failed to query %s.%s.%s.%s.\n' "$db" "$schema" "$table" "$column" >&2
@@ -143,22 +174,20 @@ check_db_columns() {
         missing="$(LC_ALL=C comm -23 "$refs" "${work}/auth_subs" | grep -v '^$' || true)"
         if [[ -n "$missing" ]]; then
             count="$(printf '%s\n' "$missing" | wc -l | tr -d ' ')"
-            printf 'DRIFT: %s.%s.%s.%s has %s unreferenced auth subject(s) (%s)\n' \
-                "$db" "$schema" "$table" "$column" "$count" "$label"
+            printf 'DRIFT: %s.%s.%s.%s has %s unreferenced auth subject(s)\n' \
+                "$db" "$schema" "$table" "$column" "$count"
             drift=1
         fi
     done <<<"$columns"
 }
 
-check_db_columns app "app role/identity/crypto ownership" ||
-    { printf 'reconcile-refs: reference audit incomplete (app).\n' >&2; exit 1; }
-check_db_columns message "message sender/owner/member ownership" ||
-    { printf 'reconcile-refs: reference audit incomplete (message).\n' >&2; exit 1; }
-check_db_columns media "media owner reference" ||
-    { printf 'reconcile-refs: reference audit incomplete (media).\n' >&2; exit 1; }
+for svc in "${AUDITED_SERVICES[@]}"; do
+    check_db_columns "$svc" ||
+        { printf 'reconcile-refs: reference audit incomplete (%s).\n' "$svc" >&2; exit 1; }
+done
 
 if (( drift == 0 )); then
-    printf 'reconcile-refs: clean (no unreferenced auth subjects found)\n'
+    printf 'reconcile-refs: clean (no unreferenced auth subjects found in: auth %s)\n' "${AUDITED_SERVICES[*]}"
     exit 0
 fi
 printf 'reconcile-refs: drift reported; operator sign-off required before exposing traffic\n' >&2

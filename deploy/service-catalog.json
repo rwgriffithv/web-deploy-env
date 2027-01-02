@@ -3,7 +3,6 @@
   "owner": "web-deploy-env/deploy/service-catalog.json",
   "selection": {
     "starter": [
-      "auth",
       "media",
       "message",
       "speech"
@@ -11,19 +10,21 @@
     "selectableClasses": [
       "optional"
     ],
-    "requireNonEmpty": true,
+    "requireNonEmpty": false,
     "rejectUnknown": true,
     "rejectDuplicates": true,
     "enforceDependencyClosure": true,
     "invalidCases": [
-      "empty selection",
       "unknown service id",
       "duplicate service id",
+      "non-selectable service or core id in optional selection",
       "dependency closure violation",
-      "missing or extra Caddy route snippet",
-      "catalog missing or unknown key",
-      "catalog port collision",
-      "profile or Job mismatch"
+      "missing or extra selected/omitted Compose service fragment, core file, or non-catalog include path",
+      "duplicate canonical include path",
+      "missing/extra route snippet for selected/unselected service",
+      "missing required core/auth-keys/seed files",
+      "catalog metadata/import mismatch",
+      "non-sequence optional declaration"
     ]
   },
   "externalImages": {
@@ -31,14 +32,14 @@
       "ref": "postgres:17.6-trixie",
       "consumers": [
         "deploy/compose/base.yml",
-        "scripts/k3s-deploy.sh"
+        "scripts/k3s/deploy.sh"
       ]
     },
     "cloudflared": {
       "ref": "cloudflare/cloudflared:2026.12.2",
       "consumers": [
         "deploy/compose/base.yml",
-        "scripts/k3s-deploy.sh"
+        "scripts/k3s/deploy.sh"
       ]
     },
     "caddy": {
@@ -61,12 +62,6 @@
       "reserveConnections": 32,
       "healthConnectionPerReplica": 1,
       "listenerConnectionPerReplica": 1,
-      "listenerServices": [
-        "auth",
-        "media",
-        "message",
-        "speech"
-      ],
       "maxConnections": {
         "composeDefault": 200,
         "k3sDefault": 400
@@ -278,7 +273,8 @@
           "session_verification"
         ],
         "podLocal": []
-      }
+      },
+      "imageKey": "app"
     },
     "seed": {
       "class": "one_shot",
@@ -289,7 +285,7 @@
       "composeProfiles": [
         "seed"
       ],
-      "composeRequired": false,
+      "composeRequired": true,
       "dependsOn": [
         "postgres",
         "auth"
@@ -309,13 +305,18 @@
           ".env.seed"
         ],
         "composeKeys": [
+          "APP_SERVER_PORT",
           "AUTH_API_TOKEN",
           "AUTH_SERVICE_URL",
           "DATABASE_URL",
           "MEDIA_API_TOKEN",
           "MEDIA_SERVICE_URL",
           "MESSAGE_API_TOKEN",
+          "MESSAGE_CONTENT_KEY",
+          "MESSAGE_CONTENT_MAX_KEYS",
+          "MESSAGE_CONTENT_PREVIOUS_KEYS",
           "MESSAGE_SERVICE_URL",
+          "PUBLIC_ORIGIN",
           "SPEECH_API_TOKEN",
           "SPEECH_SERVICE_URL"
         ],
@@ -378,7 +379,7 @@
       "protection": null
     },
     "auth": {
-      "class": "optional",
+      "class": "core",
       "workload": "long-running",
       "chart": "platform",
       "helmName": "auth",
@@ -388,7 +389,7 @@
       "dependsOn": [
         "postgres"
       ],
-      "selectable": true,
+      "selectable": false,
       "port": 8082,
       "portEnv": "AUTH_PORT",
       "composeHealth": {
@@ -460,7 +461,9 @@
             "multipliesByReplicas": true
           }
         ]
-      }
+      },
+      "listener": true,
+      "imageKey": "auth"
     },
     "media": {
       "class": "optional",
@@ -602,7 +605,9 @@
             "multipliesByReplicas": true
           }
         ]
-      }
+      },
+      "listener": true,
+      "imageKey": "media"
     },
     "message": {
       "class": "optional",
@@ -683,7 +688,9 @@
             "multipliesByReplicas": true
           }
         ]
-      }
+      },
+      "listener": true,
+      "imageKey": "message"
     },
     "speech": {
       "class": "optional",
@@ -776,7 +783,9 @@
             "multipliesByReplicas": true
           }
         ]
-      }
+      },
+      "listener": true,
+      "imageKey": "speech"
     },
     "caddy": {
       "class": "core",
@@ -840,7 +849,8 @@
           "SPEECH_PORT"
         ]
       },
-      "protection": null
+      "protection": null,
+      "imageKey": "caddy"
     },
     "tunnel": {
       "class": "core",
@@ -871,7 +881,8 @@
           "TUNNEL_TOKEN"
         ]
       },
-      "protection": null
+      "protection": null,
+      "imageKey": "tunnel"
     },
     "opsTools": {
       "class": "one_shot",
@@ -894,7 +905,8 @@
       "databaseService": null,
       "routeSnippet": null,
       "env": null,
-      "protection": null
+      "protection": null,
+      "imageKey": "opsTools"
     },
     "postgresInitdb": {
       "class": "one_shot",
@@ -917,7 +929,716 @@
       "databaseService": null,
       "routeSnippet": null,
       "env": null,
-      "protection": null
+      "protection": null,
+      "imageKey": "postgresInitdb"
+    }
+  },
+  "compose": {
+    "baseFile": "deploy/compose/base.yml",
+    "coreFiles": [
+      "deploy/compose/base.yml",
+      "deploy/compose/services/auth.yml",
+      "deploy/compose/services/auth-keys.yml",
+      "deploy/compose/services/seed.yml"
+    ],
+    "caddyfile": "deploy/compose/Caddyfile",
+    "routeDir": "deploy/compose/caddy/services",
+    "initdbScript": "docker/initdb/01-provision.sh",
+    "stateDir": ".state/compose",
+    "seedProfile": "seed",
+    "authKeysProfile": "auth-keys"
+  },
+  "wiring": {
+    "APP_DB_PASSWORD": {
+      "provider": "postgres",
+      "kind": "postgresPassword"
+    },
+    "APP_SERVER_PORT": {
+      "provider": "app",
+      "kind": "port"
+    },
+    "AUTH_API_TOKEN": {
+      "provider": "auth",
+      "kind": "token"
+    },
+    "AUTH_DB_PASSWORD": {
+      "provider": "postgres",
+      "kind": "postgresPassword"
+    },
+    "AUTH_ISSUER": {
+      "provider": "domain",
+      "kind": "derivedOriginIssuer"
+    },
+    "AUTH_KEY_DIR": {
+      "provider": "operator",
+      "kind": "operator"
+    },
+    "AUTH_PORT": {
+      "provider": "auth",
+      "kind": "port"
+    },
+    "AUTH_SERVICE_URL": {
+      "provider": "auth",
+      "kind": "url"
+    },
+    "DATABASE_LOCK_MAX_CONNS": {
+      "provider": "operator",
+      "kind": "operator"
+    },
+    "DATABASE_MAX_IDLE_CONNS": {
+      "provider": "operator",
+      "kind": "operator"
+    },
+    "DATABASE_MAX_OPEN_CONNS": {
+      "provider": "operator",
+      "kind": "operator"
+    },
+    "DATABASE_URL": {
+      "provider": "postgres",
+      "kind": "databaseDsn"
+    },
+    "DOMAIN": {
+      "provider": "operator",
+      "kind": "operator"
+    },
+    "MEDIA_API_TOKEN": {
+      "provider": "media",
+      "kind": "token",
+      "selectionTargets": {
+        "app": "${MEDIA_API_TOKEN:-}",
+        "seed": "${MEDIA_API_TOKEN:-}"
+      }
+    },
+    "MEDIA_DATA_DIR": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MEDIA_DB_PASSWORD": {
+      "provider": "media",
+      "kind": "postgresPassword",
+      "selectionTargets": {
+        "postgres": "${MEDIA_DB_PASSWORD:-}"
+      }
+    },
+    "MEDIA_MAX_UPLOAD_MB": {
+      "provider": "media",
+      "kind": "operator",
+      "selectionTargets": {
+        "caddy": "${MEDIA_MAX_UPLOAD_MB:-100}"
+      }
+    },
+    "MEDIA_PORT": {
+      "provider": "media",
+      "kind": "port",
+      "selectionTargets": {
+        "caddy": "${MEDIA_PORT:-8081}"
+      }
+    },
+    "MEDIA_SERVICE_URL": {
+      "provider": "media",
+      "kind": "url",
+      "selectionTargets": {
+        "app": "http://media:${MEDIA_PORT:-8081}",
+        "seed": "http://media:${MEDIA_PORT:-8081}"
+      }
+    },
+    "MEDIA_TMP_DIR": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MEDIA_UPLOAD_CHUNK_BYTES": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MEDIA_UPLOAD_FINISH_MAX_DURATION": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MEDIA_UPLOAD_LEASE_TTL": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MEDIA_UPLOAD_REQUEST_MAX_DURATION": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MEDIA_UPLOAD_SESSION_TTL": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MEDIA_UPLOAD_STALL_TIMEOUT": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MEDIA_UPLOAD_TERMINAL_RETENTION": {
+      "provider": "media",
+      "kind": "operator"
+    },
+    "MESSAGE_API_TOKEN": {
+      "provider": "message",
+      "kind": "token",
+      "selectionTargets": {
+        "app": "${MESSAGE_API_TOKEN:-}",
+        "seed": "${MESSAGE_API_TOKEN:-}"
+      }
+    },
+    "MESSAGE_CONTENT_KEY": {
+      "provider": "message",
+      "kind": "contentKey",
+      "selectionTargets": {
+        "app": "${MESSAGE_CONTENT_KEY:-}"
+      }
+    },
+    "MESSAGE_CONTENT_MAX_KEYS": {
+      "provider": "message",
+      "kind": "contentKey",
+      "selectionTargets": {
+        "app": "${MESSAGE_CONTENT_MAX_KEYS:-}"
+      }
+    },
+    "MESSAGE_CONTENT_PREVIOUS_KEYS": {
+      "provider": "message",
+      "kind": "contentKey",
+      "selectionTargets": {
+        "app": "${MESSAGE_CONTENT_PREVIOUS_KEYS:-}"
+      }
+    },
+    "MESSAGE_CURSOR_KEY": {
+      "provider": "message",
+      "kind": "contentKey"
+    },
+    "MESSAGE_DB_PASSWORD": {
+      "provider": "message",
+      "kind": "postgresPassword",
+      "selectionTargets": {
+        "postgres": "${MESSAGE_DB_PASSWORD:-}"
+      }
+    },
+    "MESSAGE_PORT": {
+      "provider": "message",
+      "kind": "port"
+    },
+    "MESSAGE_SERVICE_URL": {
+      "provider": "message",
+      "kind": "url",
+      "selectionTargets": {
+        "app": "http://message:${MESSAGE_PORT:-8084}",
+        "seed": "http://message:${MESSAGE_PORT:-8084}"
+      }
+    },
+    "PGSSLROOTCERT": {
+      "provider": "operator",
+      "kind": "operator"
+    },
+    "POSTGRES_DB": {
+      "provider": "postgres",
+      "kind": "operator"
+    },
+    "POSTGRES_PASSWORD": {
+      "provider": "postgres",
+      "kind": "operator"
+    },
+    "POSTGRES_USER": {
+      "provider": "postgres",
+      "kind": "operator"
+    },
+    "PUBLIC_ORIGIN": {
+      "provider": "domain",
+      "kind": "derivedOriginIssuer"
+    },
+    "SPEECH_API_TOKEN": {
+      "provider": "speech",
+      "kind": "token",
+      "selectionTargets": {
+        "app": "${SPEECH_API_TOKEN:-}",
+        "seed": "${SPEECH_API_TOKEN:-}"
+      }
+    },
+    "SPEECH_AUTH_SERVICE_URL": {
+      "provider": "auth",
+      "kind": "url"
+    },
+    "SPEECH_DB_PASSWORD": {
+      "provider": "speech",
+      "kind": "postgresPassword",
+      "selectionTargets": {
+        "postgres": "${SPEECH_DB_PASSWORD:-}"
+      }
+    },
+    "SPEECH_PORT": {
+      "provider": "speech",
+      "kind": "port",
+      "selectionTargets": {
+        "caddy": "${SPEECH_PORT:-8083}"
+      }
+    },
+    "SPEECH_SERVICE_URL": {
+      "provider": "speech",
+      "kind": "url",
+      "selectionTargets": {
+        "app": "http://speech:${SPEECH_PORT:-8083}",
+        "seed": "http://speech:${SPEECH_PORT:-8083}"
+      }
+    },
+    "TUNNEL_TOKEN": {
+      "provider": "operator",
+      "kind": "operator"
+    },
+    "SPEECH_TTS_MAX_CONCURRENCY": {
+      "provider": "speech",
+      "kind": "operator"
+    },
+    "SPEECH_TTS_QUEUE_DEPTH": {
+      "provider": "speech",
+      "kind": "operator"
+    }
+  },
+  "env": {
+    "files": [
+      {
+        "file": ".env",
+        "example": ".env.example",
+        "trigger": "always"
+      },
+      {
+        "file": ".env.app",
+        "example": ".env.app.example",
+        "parentExample": ".env.example",
+        "trigger": "always"
+      },
+      {
+        "file": ".env.auth",
+        "example": ".env.auth.example",
+        "trigger": "always"
+      },
+      {
+        "file": ".env.seed",
+        "example": ".env.seed.example",
+        "parentExample": ".env.seed.example",
+        "parentExampleMode": "replace",
+        "trigger": "always"
+      },
+      {
+        "file": ".env.media",
+        "example": ".env.media.example",
+        "trigger": "service:media"
+      },
+      {
+        "file": ".env.message",
+        "example": ".env.message.example",
+        "trigger": "service:message"
+      },
+      {
+        "file": ".env.speech",
+        "example": ".env.speech.example",
+        "trigger": "service:speech"
+      }
+    ],
+    "generations": [
+      {
+        "file": ".env",
+        "key": "POSTGRES_PASSWORD",
+        "kind": "secret",
+        "trigger": "always"
+      },
+      {
+        "file": ".env",
+        "key": "APP_DB_PASSWORD",
+        "kind": "secret",
+        "trigger": "service:app"
+      },
+      {
+        "file": ".env",
+        "key": "AUTH_DB_PASSWORD",
+        "kind": "secret",
+        "trigger": "service:auth"
+      },
+      {
+        "file": ".env",
+        "key": "MEDIA_DB_PASSWORD",
+        "kind": "secret",
+        "trigger": "service:media"
+      },
+      {
+        "file": ".env",
+        "key": "MESSAGE_DB_PASSWORD",
+        "kind": "secret",
+        "trigger": "service:message"
+      },
+      {
+        "file": ".env",
+        "key": "SPEECH_DB_PASSWORD",
+        "kind": "secret",
+        "trigger": "service:speech"
+      },
+      {
+        "file": ".env",
+        "key": "APP_DATABASE_URL",
+        "kind": "dsn",
+        "service": "app",
+        "role": "app_app",
+        "database": "app",
+        "passwordKey": "APP_DB_PASSWORD",
+        "trigger": "service:app"
+      },
+      {
+        "file": ".env",
+        "key": "AUTH_DATABASE_URL",
+        "kind": "dsn",
+        "service": "auth",
+        "role": "auth_app",
+        "database": "auth",
+        "passwordKey": "AUTH_DB_PASSWORD",
+        "trigger": "service:auth"
+      },
+      {
+        "file": ".env",
+        "key": "MEDIA_DATABASE_URL",
+        "kind": "dsn",
+        "service": "media",
+        "role": "media_app",
+        "database": "media",
+        "passwordKey": "MEDIA_DB_PASSWORD",
+        "trigger": "service:media"
+      },
+      {
+        "file": ".env",
+        "key": "MESSAGE_DATABASE_URL",
+        "kind": "dsn",
+        "service": "message",
+        "role": "message_app",
+        "database": "message",
+        "passwordKey": "MESSAGE_DB_PASSWORD",
+        "trigger": "service:message"
+      },
+      {
+        "file": ".env",
+        "key": "SPEECH_DATABASE_URL",
+        "kind": "dsn",
+        "service": "speech",
+        "role": "speech_app",
+        "database": "speech",
+        "passwordKey": "SPEECH_DB_PASSWORD",
+        "trigger": "service:speech"
+      },
+      {
+        "file": ".env",
+        "key": "AUTH_API_TOKEN",
+        "kind": "secret",
+        "trigger": "service:auth"
+      },
+      {
+        "file": ".env",
+        "key": "MEDIA_API_TOKEN",
+        "kind": "secret",
+        "trigger": "service:media"
+      },
+      {
+        "file": ".env",
+        "key": "MESSAGE_API_TOKEN",
+        "kind": "secret",
+        "trigger": "service:message"
+      },
+      {
+        "file": ".env",
+        "key": "SPEECH_API_TOKEN",
+        "kind": "secret",
+        "trigger": "service:speech"
+      },
+      {
+        "file": ".env",
+        "key": "MESSAGE_CONTENT_KEY",
+        "kind": "secret",
+        "trigger": "service:message"
+      },
+      {
+        "file": ".env.message",
+        "key": "MESSAGE_CURSOR_KEY",
+        "kind": "secret",
+        "trigger": "service:message"
+      }
+    ],
+    "operatorWarnings": [
+      "DOMAIN",
+      "TUNNEL_TOKEN"
+    ]
+  },
+  "storage": {
+    "services": {
+      "postgres": {
+        "hostEnv": "HOST_POSTGRES_DATA_DIR",
+        "default": "./data/postgres",
+        "kind": "postgres",
+        "trigger": "always",
+        "dirs": [
+          "."
+        ],
+        "mode": "700"
+      },
+      "auth": {
+        "hostEnv": "HOST_AUTH_KEY_DIR",
+        "default": "./data/auth-keys",
+        "kind": "auth-keys",
+        "trigger": "service:auth",
+        "dirs": [
+          "."
+        ],
+        "mode": "700",
+        "lock": ".key-ops.lock",
+        "k3s": {
+          "role": "auth-key-host",
+          "hostPathKey": "authKeys",
+          "exportHostKey": "authKeys",
+          "uidGidKey": "authKeys",
+          "mountPath": "/auth-keys"
+        }
+      },
+      "media": {
+        "hostEnv": "HOST_MEDIA_DATA_DIR",
+        "default": "./data/media",
+        "kind": "media",
+        "trigger": "service:media",
+        "dirs": [
+          "data",
+          "tmp"
+        ],
+        "mode": "770",
+        "k3s": {
+          "role": "nfs-media-export",
+          "hostPathKey": "mediaExport",
+          "exportHostKey": "media",
+          "uidGidKey": "media",
+          "pvc": "media-shared",
+          "mountPath": "/media"
+        }
+      }
+    },
+    "backup": {
+      "role": "nfs-backup-export",
+      "hostPathKey": "backupExport",
+      "exportHostKey": "backup",
+      "uidGidKey": "backup",
+      "pvc": "postgres-repo1",
+      "mountPath": "/backup"
+    },
+    "registry": {
+      "role": "oci-registry-host",
+      "hostPathKey": "registryData",
+      "exportHostKey": "registry",
+      "uidGidKey": "registry"
+    }
+  },
+  "backup": {
+    "databaseServices": {
+      "always": [
+        "app",
+        "auth"
+      ],
+      "optional": {
+        "media": "media",
+        "message": "message",
+        "speech": "speech"
+      }
+    },
+    "composeDumpTemplate": "db/{service}.dump",
+    "media": {
+      "trigger": "service:media",
+      "artifact": "media/data.tar.gz",
+      "holdRequired": true,
+      "helperVolume": "media-shared",
+      "helperMode": "with_media"
+    },
+    "authKeys": {
+      "always": true,
+      "archiveTemplate": "keys/key_archive_{backupId}.tar.gz",
+      "manifestField": "keyArchiveEntry"
+    },
+    "images": {
+      "membership": "active"
+    },
+    "manifest": {
+      "commonRequired": [
+        "backupId",
+        "windowId",
+        "captureTime",
+        "startedAt",
+        "completedAt",
+        "writingRelease",
+        "schemaInventory",
+        "serviceInventory",
+        "imageDigests",
+        "artifacts",
+        "keyArchiveEntry"
+      ],
+      "composeRequired": [
+        "databases"
+      ],
+      "composeConditionalMedia": [
+        "mediaCapture"
+      ],
+      "composeMediaCaptureFields": [
+        "holdId",
+        "copyStart",
+        "copyEnd"
+      ],
+      "k3sRequired": [
+        "platformChartVersion",
+        "appChartVersion",
+        "databaseSnapshot"
+      ],
+      "k3sConditionalMedia": [
+        "mediaHold",
+        "mediaCapture"
+      ],
+      "k3sMediaHoldFields": [
+        "holdId",
+        "leaseSeconds"
+      ],
+      "k3sMediaCaptureFields": [
+        "copyStart",
+        "copyEnd"
+      ],
+      "k3sDatabaseSnapshotFields": [
+        "type",
+        "stanza",
+        "recoveryLabel",
+        "captureTime",
+        "captureStart",
+        "captureEnd"
+      ],
+      "databaseEntryFields": [
+        "service",
+        "database"
+      ],
+      "releaseOnlyWritingRelease": true,
+      "forbidFields": {
+        "compose": [
+          "platformChartVersion",
+          "appChartVersion",
+          "databaseSnapshot",
+          "mediaHold",
+          "registryCapture",
+          "deployment"
+        ],
+        "k3s": [
+          "databases",
+          "registryCapture",
+          "deployment"
+        ]
+      }
+    }
+  },
+  "k3s": {
+    "roles": {
+      "core": [
+        "k3s-control-plane",
+        "oci-registry-host",
+        "auth-key-host",
+        "backup-timer-host",
+        "nfs-backup-export"
+      ],
+      "optional": {
+        "media": [
+          "nfs-media-export"
+        ]
+      },
+      "minControlPlane": 3,
+      "singleton": [
+        "nfs-media-export",
+        "nfs-backup-export",
+        "oci-registry-host",
+        "auth-key-host",
+        "backup-timer-host"
+      ]
+    },
+    "infrastructure": {
+      "backup": {
+        "role": "nfs-backup-export",
+        "exportHost": "backup",
+        "hostPath": "backupExport",
+        "uidGid": "backup",
+        "trigger": "always",
+        "pv": "backup",
+        "requiredExportHost": true
+      },
+      "registry": {
+        "role": "oci-registry-host",
+        "exportHost": "registry",
+        "hostPath": "registryData",
+        "uidGid": "registry",
+        "trigger": "always"
+      },
+      "authKeys": {
+        "role": "auth-key-host",
+        "exportHost": "authKeys",
+        "hostPath": "authKeys",
+        "uidGid": "authKeys",
+        "trigger": "always"
+      },
+      "backupTimer": {
+        "role": "backup-timer-host",
+        "exportHost": "backupTimer",
+        "trigger": "always"
+      },
+      "media": {
+        "role": "nfs-media-export",
+        "exportHost": "media",
+        "hostPath": "mediaExport",
+        "uidGid": "media",
+        "trigger": "service:media",
+        "pv": "media",
+        "requiredExportHost": true
+      }
+    },
+    "images": {
+      "always": [
+        "app",
+        "caddy",
+        "tunnel",
+        "auth",
+        "opsTools",
+        "postgresInitdb"
+      ],
+      "optional": {
+        "media": "media",
+        "message": "message",
+        "speech": "speech"
+      }
+    },
+    "helperOperations": {
+      "mediaArchiveCopy": {
+        "mode": "with_media",
+        "requires": "service:media"
+      },
+      "mediaRestore": {
+        "mode": "with_media",
+        "requires": "service:media"
+      },
+      "mediaReconcile": {
+        "mode": "with_media",
+        "requires": "service:media"
+      },
+      "preCheck": {
+        "mode": "backup_only"
+      },
+      "index": {
+        "mode": "backup_only"
+      },
+      "prune": {
+        "mode": "backup_only"
+      },
+      "metadata": {
+        "mode": "backup_only"
+      },
+      "keyBackup": {
+        "mode": "backup_only"
+      },
+      "keyRestore": {
+        "mode": "backup_only"
+      },
+      "preDropVerify": {
+        "mode": "backup_only"
+      }
     }
   }
 }

@@ -1,9 +1,9 @@
 # deploy/compose/services/seed.yml
 #
-# One-shot initialization job (profile: seed). deploy.sh starts only the
-# selected backend services, waits for health, runs this job to completion, then
-# starts the app release. The parent may omit this fragment when its app image
-# has no /app/seed contract.
+# One-shot initialization job (profile: seed). Every project includes this
+# definition; deploy.sh starts only selected backends, waits for health, runs
+# this job to completion, then starts the app release. Direct
+# `docker compose run seed` is unsupported.
 services:
   seed:
     profiles: ["seed"]
@@ -25,26 +25,16 @@ services:
       - .env.seed
     environment:
       - DATABASE_URL=${APP_DATABASE_URL:-}
+      - APP_SERVER_PORT=${APP_SERVER_PORT:-3000}
       - AUTH_SERVICE_URL=http://auth:${AUTH_PORT:-8082}
-      - MEDIA_SERVICE_URL=http://media:${MEDIA_PORT:-8081}
-      - SPEECH_SERVICE_URL=http://speech:${SPEECH_PORT:-8083}
-      - MESSAGE_SERVICE_URL=http://message:${MESSAGE_PORT:-8084}
       - AUTH_API_TOKEN=${AUTH_API_TOKEN:-}
-      - MEDIA_API_TOKEN=${MEDIA_API_TOKEN:-}
-      - SPEECH_API_TOKEN=${SPEECH_API_TOKEN:-}
-      - MESSAGE_API_TOKEN=${MESSAGE_API_TOKEN:-}
+      - PUBLIC_ORIGIN=https://${DOMAIN}
     networks:
       - backend
     depends_on:
       postgres:
         condition: service_healthy
       auth:
-        condition: service_healthy
-      media:
-        condition: service_healthy
-      speech:
-        condition: service_healthy
-      message:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true

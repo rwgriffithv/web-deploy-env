@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 #
-# scripts/k3s-backup.sh
+# scripts/k3s/backup.sh
 #
-# Online, no-outage K3s fleet backup. Never scales workloads to zero and never
-# quiesces writers. Sequence: under a host flock, acquire the media
-# destructive-cleanup hold -> run an online pgBackRest base backup and record
-# its recovery label/DB time -> copy durable media data/ with a pinned helper
-# Job (tmp/ excluded) -> put the pinned registry into read-only maintenance
-# mode and archive its hostPath data directory -> capture the plaintext auth
-# key archive from the key host -> verify artifact checksums -> write the
-# per-entry catalog records and manifest atomically last via a helper Job ->
-# release the hold -> apply configurable retention/space policy.
+# Online, no-outage data-only K3s fleet backup. Never scales workloads to zero
+# and never quiesces writers. Sequence: under a host flock, acquire the media
+# destructive-cleanup hold (only when media is selected) -> run an online
+# pgBackRest base backup and record its recovery label/DB time -> copy durable
+# media data/ with a pinned helper Job (tmp/ excluded; only when media is
+# selected) -> capture the plaintext auth key archive from the key host (auth
+# is core) -> verify artifact checksums -> write the per-entry catalog records
+# and manifest atomically last via a helper Job -> release the hold -> apply
+# configurable retention/space policy. The OCI registry is cluster
+# infrastructure and is never backed up or archived.
 #
 # The script runs on an operator admin host with kubectl and does not need
 # direct node filesystem/NFS mounts. PGO owns pgBackRest/WAL configuration;
@@ -21,61 +22,59 @@ umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck disable=SC2034
-SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/logging.sh"
+source "${SUBMODULE_DIR}/scripts/lib/logging.sh"
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/env.sh"
+source "${SUBMODULE_DIR}/scripts/lib/env.sh"
 # shellcheck source=lib/host-guard.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/host-guard.sh"
+source "${SUBMODULE_DIR}/scripts/lib/host-guard.sh"
 # shellcheck source=lib/k3s-config.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-config.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-config.sh"
 # shellcheck source=lib/k3s-runtime.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-runtime.sh"
 # shellcheck source=lib/k3s-idempotency.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-idempotency.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-idempotency.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-ops.sh"
-# shellcheck source=lib/k3s-registry.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-registry.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-ops.sh"
 # shellcheck source=lib/backup-config.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/backup-config.sh"
+source "${SUBMODULE_DIR}/scripts/lib/backup-config.sh"
 # shellcheck source=lib/key-ops.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/key-ops.sh"
+source "${SUBMODULE_DIR}/scripts/lib/key-ops.sh"
 # shellcheck source=lib/catalog.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/catalog.sh"
+source "${SUBMODULE_DIR}/scripts/lib/catalog.sh"
 # shellcheck source=lib/state.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/state.sh"
+source "${SUBMODULE_DIR}/scripts/lib/state.sh"
 # shellcheck source=lib/lifecycle-lock.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/lifecycle-lock.sh"
+source "${SUBMODULE_DIR}/scripts/lib/lifecycle-lock.sh"
 # shellcheck source=lib/backup-state.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/backup-state.sh"
+source "${SUBMODULE_DIR}/scripts/lib/backup-state.sh"
 
 usage() {
     cat <<'EOF'
-Usage: k3s-backup.sh [--values FILE] [--dry-run]
+Usage: k3s/backup.sh [--values FILE] [--dry-run]
 
-Online no-outage backup of the K3s deployment described by the values file.
-Backup period/retention/max-bytes come from the values file backup block
-(validated by scripts/lib/backup-config.sh); BACKUP_DRY_RUN comes from .env
-(see docs/backup-restore.md). Runs
-under a host flock; scheduled runs use BACKUP_SCHEDULED=true and skip when
-another run already holds the lock.
+Online no-outage data-only backup of the K3s deployment described by the values
+file. Backup period/retention/max-bytes come from the project .env
+(BACKUP_PERIOD/BACKUP_RETENTION_DAYS/BACKUP_MAX_BYTES, validated by
+scripts/lib/backup-config.sh); BACKUP_DRY_RUN comes from .env (see
+docs/backup-restore.md). Runs on the declared backup-timer-host under a host
+flock; scheduled runs use BACKUP_SCHEDULED=true and skip when another run
+already holds the lock.
 EOF
 }
 
@@ -99,33 +98,29 @@ done
 
 k3s_runtime_init "$VALUES_ARG"
 k3s_ops_require_values
-k3s_backup_config_init "$VALUES_FILE" || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
 if [[ "$BACKUP_PERIOD" == "off" && "$BACKUP_PRERESET" != "true" ]]; then
     log "BACKUP_PERIOD=off; fleet backups and WAL archiving are disabled."
     exit 0
 fi
 
 require_host "K3s backup"
+k3s_require_backup_timer_host "K3s backup" ||
+    fail "k3s/backup.sh must run on the declared backup-timer-host '${BACKUP_TIMER_HOST}' (current '${LOCAL_HOSTNAME}')."
 command -v "$KUBECTL_BIN" >/dev/null 2>&1 || fail "kubectl not found (${KUBECTL_BIN})."
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required."
 command -v flock >/dev/null 2>&1 || fail "flock is required for backup serialization."
 
-DEPLOYMENT_NAME="${DEPLOYMENT_NAME:-$(basename "$PROJECT_DIR")}"
-export DEPLOYMENT_NAME
 CATALOG="${SUBMODULE_DIR}/deploy/service-catalog.json"
 mapfile -t SELECTED_SERVICES < <(k3s_composition_services "$VALUES_FILE")
-(( ${#SELECTED_SERVICES[@]} > 0 )) || fail "composition.services is empty in ${VALUES_FILE}."
 catalog_validate_selection "$CATALOG" "${SELECTED_SERVICES[@]}" ||
     fail "composition.services in ${VALUES_FILE} is invalid."
 declare -A SERVICE_SELECTED=()
 for svc in "${SELECTED_SERVICES[@]}"; do
-    case "$svc" in
-        auth|media|message|speech) SERVICE_SELECTED["$svc"]=1 ;;
-        *) fail "Unsupported composition service '${svc}' in ${VALUES_FILE}." ;;
-    esac
+    [[ -n "$svc" ]] || continue
+    SERVICE_SELECTED["$svc"]=1
 done
-mapfile -t BACKUP_DB_SERVICES < <(backup_db_services "$CATALOG" app "${SELECTED_SERVICES[@]}")
-(( ${#BACKUP_DB_SERVICES[@]} > 0 )) || fail "No database-owning services selected in ${VALUES_FILE}."
+mapfile -t BACKUP_DB_SERVICES < <(catalog_active_db_services "$CATALOG" "${SELECTED_SERVICES[@]}")
+(( ${#BACKUP_DB_SERVICES[@]} > 0 )) || fail "No active database-owning services resolved for ${VALUES_FILE}."
 BACKUP_REL_ROOT="${K3S_BACKUP_REL_ROOT:-backups}"
 BACKUP_REMOTE_ROOT="/backup/${BACKUP_REL_ROOT}"
 BACKUP_DIR="${BACKUP_DIR:-${PROJECT_DIR}/backups}"
@@ -143,11 +138,10 @@ if ! lifecycle_lock_acquire "$STATE_DIR" "$NAMESPACE"; then
     fail "Another lifecycle operation is already running (lock: $(lifecycle_lock_path "$STATE_DIR" "$NAMESPACE"))."
 fi
 
-"$KUBECTL_BIN" -n "$NAMESPACE" get namespace "$NAMESPACE" >/dev/null 2>&1 ||
-    fail "Namespace ${NAMESPACE} is missing. Run k3s-bootstrap.sh and k3s-deploy.sh first."
+k3s_ops_verify_namespace ||
+    fail "Namespace ${NAMESPACE} is missing or its identity markers do not match this deployment; run k3s/bootstrap.sh and k3s/deploy.sh first."
 [[ -n "$AUTH_KEY_HOST" ]] || fail "auth-key-host is not resolved from ${VALUES_FILE}."
-[[ -n "$REGISTRY_HOST" ]] || fail "oci-registry-host is not resolved from ${VALUES_FILE}."
-[[ -n "$REGISTRY_DATA_DIR" ]] || fail "hostPaths.registryData is missing in ${VALUES_FILE}."
+[[ -n "$BACKUP_HOST" ]] || fail "nfs-backup-export is not resolved from ${VALUES_FILE}."
 [[ -n "$HOST_AUTH_KEY_DIR" ]] || fail "hostPaths.authKeys is missing in ${VALUES_FILE}."
 
 HELPER_NODE="${K3S_HELPER_NODE:-$BACKUP_TIMER_HOST}"
@@ -164,7 +158,7 @@ IN_PROGRESS_FILE="${RUN_DIR}/in-progress.json"
 
 if [[ "$DRY_RUN" == "true" ]]; then
     log "[DRY-RUN] Would back up namespace ${NAMESPACE} as ${BACKUP_ID}"
-    log "[DRY-RUN] pgBackRest online base -> ${BACKUP_REMOTE_ROOT}; media data/ only; registry read-only archive; auth key archive"
+    log "[DRY-RUN] pgBackRest online base -> ${BACKUP_REMOTE_ROOT}; active DB services: ${BACKUP_DB_SERVICES[*]}; media data/ only when selected; auth key archive always"
     log "[DRY-RUN] Retention: ${BACKUP_RETENTION_DAYS} days, max ${BACKUP_MAX_BYTES} bytes, period ${BACKUP_PERIOD}"
     exit 0
 fi
@@ -178,7 +172,7 @@ if [[ -f "${STATE_DIR}/k3s/backups/.in-progress.json" ]]; then
         prior_check_job="$(k3s_ops_job_name "backup-prior")"
         prior_manifest="${STATE_DIR}/k3s/jobs/${prior_check_job}.yaml"
         prior_command="set -eu; root='${BACKUP_REMOTE_ROOT}'; if [ -f \$root/manifests/${prior_id}.json ]; then echo PRIOR_COMPLETE=1; else rm -rf \$root/artifacts/${prior_id}; rm -f \$root/catalog/entries/full-${prior_id}.json \$root/catalog/entries/${prior_id}-keys.json; echo PRIOR_CLEANED=1; fi"
-        k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$prior_manifest" "$prior_check_job" "$HELPER_NODE" "$prior_command" >/dev/null ||
+        k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$prior_manifest" "$prior_check_job" "$HELPER_NODE" "$prior_command" "backup_only" >/dev/null ||
             fail "Could not render prior-backup recovery helper Job."
         k3s_ops_run_job_manifest "$prior_check_job" "$prior_manifest" 600 ||
             fail "Could not inspect/clean prior incomplete backup ${prior_id}."
@@ -200,7 +194,6 @@ chmod 600 "${STATE_DIR}/k3s/backups/.in-progress.json"
 
 MEDIA_HOLD_ID=""
 MEDIA_HOLD_RENEW_PID=""
-REGISTRY_READONLY=false
 declare -A ARTIFACT_SHA=()
 declare -A ARTIFACT_SIZE=()
 
@@ -216,11 +209,6 @@ cleanup_backup() {
             --owner "backup:${DEPLOYMENT_NAME}" >/dev/null 2>&1 ||
             warn "Could not release media hold ${MEDIA_HOLD_ID}; it will expire after its lease."
         MEDIA_HOLD_ID=""
-    fi
-    if [[ "$REGISTRY_READONLY" == "true" ]]; then
-        k3s_registry_readonly_leave >/dev/null 2>&1 ||
-            warn "Could not restore registry read-write mode; inspect registry config before the next push."
-        REGISTRY_READONLY=false
     fi
     lifecycle_lock_release
     popd >/dev/null 2>&1 || true
@@ -249,6 +237,10 @@ media_hold_cmd() {
 }
 
 start_media_hold() {
+    if [[ -z "${SERVICE_SELECTED[media]:-}" ]]; then
+        log "Media is not in composition.services; skipping media hold."
+        return 0
+    fi
     if [[ "$BACKUP_OFFLINE" == "true" ]]; then
         log "Offline pre-reset backup: application workloads are stopped; skipping media hold (no writers)."
         return 0
@@ -300,20 +292,15 @@ pgbackrest_exec() {
     "$KUBECTL_BIN" -n "$NAMESPACE" exec "$pod" -c database -- pgbackrest --stanza=db "$@"
 }
 
-# Resolve immutable image digests for the manifest (core/helper images plus
-# the selected composition services only; unselected service images are not
-# recorded in a subset backup).
-digest_services=()
-declare -A DIGEST_SEEN=()
-for svc in app caddy tunnel "${SELECTED_SERVICES[@]}" opsTools postgresInitdb; do
-    [[ -n "${DIGEST_SEEN[$svc]:-}" ]] && continue
-    DIGEST_SEEN["$svc"]=1
-    digest_services+=("$svc")
-done
+# Resolve immutable image digests for the manifest from the active catalog
+# image keys (core/helper images plus selected optional services only).
+mapfile -t digest_services < <(k3s_required_images "$VALUES_FILE") ||
+    fail "Could not resolve active catalog images for ${VALUES_FILE}."
+(( ${#digest_services[@]} > 0 )) || fail "No active catalog images resolved for ${VALUES_FILE}."
 declare -A DIGESTS=()
 for svc in "${digest_services[@]}"; do
     DIGESTS["$svc"]="$(k3s_ops_image_digest "$svc")" ||
-        fail "Recorded image digest for ${svc} is missing; run k3s-deploy.sh first."
+        fail "Recorded image digest for ${svc} is missing; run k3s/deploy.sh first."
 done
 
 # Pre-capture free-space check (docs/backup-restore.md) runs in a short-lived
@@ -329,7 +316,11 @@ run_backup_preflight_helper() {
     else
         command="set -eu; avail_kb=\$(df -Pk /backup | tail -n1 | tr -s ' ' | cut -d' ' -f4); echo AVAIL_KB=\$avail_kb; echo MEDIA_BYTES=0"
     fi
-    k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$manifest" "$job" "$HELPER_NODE" "$command" >/dev/null ||
+    local mount_mode="backup_only"
+    if [[ -n "${SERVICE_SELECTED[media]:-}" ]]; then
+        mount_mode="with_media"
+    fi
+    k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$manifest" "$job" "$HELPER_NODE" "$command" "$mount_mode" >/dev/null ||
         fail "Could not render backup free-space preflight helper Job."
     k3s_ops_run_job_manifest "$job" "$manifest" 600 ||
         fail "Backup free-space preflight helper Job failed."
@@ -397,7 +388,7 @@ if [[ -n "${SERVICE_SELECTED[media]:-}" ]]; then
     mkdir -p "${STATE_DIR}/k3s/jobs"
     media_command="set -eu; mkdir -p '${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/media'; tar -C /media -czf '/work/data.tar.gz' data; mv '/work/data.tar.gz' '${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/media/data.tar.gz'; sha=\$(sha256sum '${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/media/data.tar.gz' | cut -d' ' -f1); size=\$(stat -c '%s' '${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/media/data.tar.gz'); echo ARTIFACT_SHA=\$sha; echo ARTIFACT_SIZE=\$size"
     MEDIA_COPY_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$media_manifest" "$media_job" "$HELPER_NODE" "$media_command" >/dev/null ||
+    k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$media_manifest" "$media_job" "$HELPER_NODE" "$media_command" "with_media" >/dev/null ||
         fail "Could not render the media backup helper Job."
     k3s_ops_run_job_manifest "$media_job" "$media_manifest" 3600 ||
         fail "Media backup helper Job failed; incomplete set discarded on rerun."
@@ -409,26 +400,10 @@ else
     log "Media is not in composition.services; skipping media durable data capture."
 fi
 
-# 4. Registry read-only maintenance mode + hostPath data-directory archive.
-log "Entering registry read-only maintenance mode on ${REGISTRY_HOST}..."
-k3s_registry_readonly_enter || fail "Could not enter registry read-only maintenance mode; archive not started."
-REGISTRY_READONLY=true
-REGISTRY_CAPTURE_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-reg_log_tmp="${RUN_DIR}/registry-archive.log"
-if ! k3s_registry_archive "${BACKUP_REL_ROOT}/artifacts/${BACKUP_ID}" "registry/data.tar.gz" >"$reg_log_tmp"; then
-    cat "$reg_log_tmp" >&2 || true
-    fail "Registry archive helper Job failed."
-fi
-REGISTRY_CAPTURE_END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-record_artifact "registry/data.tar.gz" "$(parse_log_value "$reg_log_tmp" ARTIFACT_SHA)" "$(parse_log_value "$reg_log_tmp" ARTIFACT_SIZE)"
-k3s_registry_readonly_leave || fail "Could not leave registry read-only maintenance mode after archive."
-REGISTRY_READONLY=false
-check_renewal
-
-# 5. Capture the plaintext auth key archive on the key host under the shared
-# key-operation lock only when auth is selected (never while a key mutation
-# marker is pending). The archive is sensitive backup data protected by
-# restrictive host/NFS permissions and encrypted off-site copies.
+# 4. Capture the plaintext auth key archive on the key host under the shared
+# key-operation lock (auth is core; never while a key mutation marker is
+# pending). The archive is sensitive backup data protected by restrictive
+# host/NFS permissions and encrypted off-site copies.
 KEY_ARCHIVE_SHA=""
 KEY_ARCHIVE_SIZE=""
 KEY_KIDS=""
@@ -436,33 +411,27 @@ KEY_CAPTURE_TIME=""
 key_entry_file=""
 key_artifact_rel=""
 KEY_ENTRY_BASENAME=""
-if [[ -n "${SERVICE_SELECTED[auth]:-}" ]]; then
-    log "Capturing auth key archive from ${AUTH_KEY_HOST}..."
-    key_job="$(k3s_ops_job_name "backup-keys")"
-    key_manifest="${STATE_DIR}/k3s/jobs/${key_job}.yaml"
-    key_artifact_rel="keys/key_archive_${BACKUP_ID}.tar.gz"
-    key_command="set -eu; exec 9</keys/.key-ops.lock; flock -x 9; test -f /keys/keys.json; test ! -e /keys/pending-operation.json; test ! -L /keys/keys.json; umask 077; before=\$(sha256sum /keys/keys.json | cut -d' ' -f1); all_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | sed -E 's/.*\"([^\"]+)\"\$/\\1/' | sort -u); test -n \"\$all_kids\"; rm -rf /work/keys; mkdir -p /work/keys '${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/keys'; cp -p /keys/keys.json /work/keys/keys.json; n=0; for kid in \$all_kids; do test -f \"/keys/\$kid.pem\"; test ! -L \"/keys/\$kid.pem\"; cp -p \"/keys/\$kid.pem\" \"/work/keys/\$kid.pem\"; n=\$((n+1)); done; test \"\$n\" -ge 1; after=\$(sha256sum /keys/keys.json | cut -d' ' -f1); test \"\$before\" = \"\$after\"; test ! -e /keys/pending-operation.json; out='${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/${key_artifact_rel}'; tmp=\"\$out.tmp.\$\$\"; tar -C /work/keys -czf \"\$tmp\" keys.json \$(printf '%s\\n' \$all_kids | sed 's/\$/.pem/'); mv -f \"\$tmp\" \"\$out\"; sha=\$(sha256sum \"\$out\" | cut -d' ' -f1); size=\$(stat -c '%s' \"\$out\"); echo ARTIFACT_SHA=\$sha; echo ARTIFACT_SIZE=\$size; active_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"|\"status\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | awk -F'\"' '/^\"kid\"/{k=\$4} /^\"status\"/{if (\$4==\"active\" || \$4==\"retiring\") print k}' | sort -u | paste -sd, -); echo KEY_KIDS=\$active_kids"
-    k3s_ops_render_helper_common "key-backup-job.yaml.tmpl" "$key_manifest" "$key_job" "$AUTH_KEY_HOST" "$key_command" \
-        "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
-        "KEY_DIR_TYPE=Directory" >/dev/null ||
-        fail "Could not render the auth key backup helper Job."
-    if ! k3s_ops_run_job_manifest "$key_job" "$key_manifest" 1800; then
-        fail "Auth key archive helper Job failed; incomplete set discarded on rerun."
-    fi
-    key_log="${STATE_DIR}/k3s/jobs/${key_job}.log"
-    KEY_ARCHIVE_SHA="$(parse_log_value "$key_log" ARTIFACT_SHA)"
-    KEY_ARCHIVE_SIZE="$(parse_log_value "$key_log" ARTIFACT_SIZE)"
-    KEY_KIDS="$(parse_log_value "$key_log" KEY_KIDS)"
-    record_artifact "$key_artifact_rel" "$KEY_ARCHIVE_SHA" "$KEY_ARCHIVE_SIZE"
-    KEY_CAPTURE_EPOCH="$(postgres_psql "$PRIMARY_POD" "SELECT floor(extract(epoch from clock_timestamp()))::bigint")"
-    [[ "$KEY_CAPTURE_EPOCH" =~ ^[0-9]+$ ]] || fail "Could not read PostgreSQL clock for key capture time."
-    KEY_CAPTURE_TIME="$(date -u -d "@${KEY_CAPTURE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
-    KEY_ENTRY_BASENAME="${BACKUP_ID}-keys.json"
-else
-    log "Auth is not in composition.services; skipping auth key archive capture."
+log "Capturing auth key archive from ${AUTH_KEY_HOST}..."
+key_job="$(k3s_ops_job_name "backup-keys")"
+key_manifest="${STATE_DIR}/k3s/jobs/${key_job}.yaml"
+key_artifact_rel="keys/key_archive_${BACKUP_ID}.tar.gz"
+key_command="set -eu; exec 9</keys/.key-ops.lock; flock -x 9; test -f /keys/keys.json; test ! -e /keys/pending-operation.json; test ! -L /keys/keys.json; umask 077; before=\$(sha256sum /keys/keys.json | cut -d' ' -f1); all_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | sed -E 's/.*\"([^\"]+)\"\$/\\1/' | sort -u); test -n \"\$all_kids\"; rm -rf /work/keys; mkdir -p /work/keys '${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/keys'; cp -p /keys/keys.json /work/keys/keys.json; n=0; for kid in \$all_kids; do test -f \"/keys/\$kid.pem\"; test ! -L \"/keys/\$kid.pem\"; cp -p \"/keys/\$kid.pem\" \"/work/keys/\$kid.pem\"; n=\$((n+1)); done; test \"\$n\" -ge 1; after=\$(sha256sum /keys/keys.json | cut -d' ' -f1); test \"\$before\" = \"\$after\"; test ! -e /keys/pending-operation.json; out='${BACKUP_REMOTE_ROOT}/artifacts/${BACKUP_ID}/${key_artifact_rel}'; tmp=\"\$out.tmp.\$\$\"; tar -C /work/keys -czf \"\$tmp\" keys.json \$(printf '%s\\n' \$all_kids | sed 's/\$/.pem/'); mv -f \"\$tmp\" \"\$out\"; sha=\$(sha256sum \"\$out\" | cut -d' ' -f1); size=\$(stat -c '%s' \"\$out\"); echo ARTIFACT_SHA=\$sha; echo ARTIFACT_SIZE=\$size; active_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"|\"status\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | awk -F'\"' '/^\"kid\"/{k=\$4} /^\"status\"/{if (\$4==\"active\" || \$4==\"retiring\") print k}' | sort -u | paste -sd, -); echo KEY_KIDS=\$active_kids"
+k3s_ops_render_helper_common "key-backup-job.yaml.tmpl" "$key_manifest" "$key_job" "$AUTH_KEY_HOST" "$key_command" "backup_only" \
+    "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
+    "KEY_DIR_TYPE=Directory" >/dev/null ||
+    fail "Could not render the auth key backup helper Job."
+if ! k3s_ops_run_job_manifest "$key_job" "$key_manifest" 1800; then
+    fail "Auth key archive helper Job failed; incomplete set discarded on rerun."
 fi
-check_renewal
-
+key_log="${STATE_DIR}/k3s/jobs/${key_job}.log"
+KEY_ARCHIVE_SHA="$(parse_log_value "$key_log" ARTIFACT_SHA)"
+KEY_ARCHIVE_SIZE="$(parse_log_value "$key_log" ARTIFACT_SIZE)"
+KEY_KIDS="$(parse_log_value "$key_log" KEY_KIDS)"
+record_artifact "$key_artifact_rel" "$KEY_ARCHIVE_SHA" "$KEY_ARCHIVE_SIZE"
+KEY_CAPTURE_EPOCH="$(postgres_psql "$PRIMARY_POD" "SELECT floor(extract(epoch from clock_timestamp()))::bigint")"
+[[ "$KEY_CAPTURE_EPOCH" =~ ^[0-9]+$ ]] || fail "Could not read PostgreSQL clock for key capture time."
+KEY_CAPTURE_TIME="$(date -u -d "@${KEY_CAPTURE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
+KEY_ENTRY_BASENAME="${BACKUP_ID}-keys.json"
 # Post-capture free-space contract: keep at least a 1 GiB reserve.
 run_backup_preflight_helper
 backup_check_post_capture "$BACKUP_DIR" "$PREFLIGHT_FREE_BYTES" ||
@@ -486,12 +455,10 @@ if [[ -n "$KEY_KIDS" ]]; then
     done
 fi
 
-if [[ -n "${SERVICE_SELECTED[auth]:-}" ]]; then
-    key_entry_file="${META_DIR}/key-entry.json"
-    printf '{"entryType":"key-archive","keyArchiveId":"backup-%s","operationId":"","kind":"backup","captureTime":"%s","kids":[%s],"backupWindowId":"%s","artifact":{"path":"artifacts/%s/%s","sha256":"%s","size":%s}}\n' \
-        "$BACKUP_ID" "$KEY_CAPTURE_TIME" "$kids_json" "$WINDOW_ID" \
-        "$BACKUP_ID" "$key_artifact_rel" "$KEY_ARCHIVE_SHA" "$KEY_ARCHIVE_SIZE" >"$key_entry_file"
-fi
+key_entry_file="${META_DIR}/key-entry.json"
+printf '{"entryType":"key-archive","keyArchiveId":"backup-%s","operationId":"","kind":"backup","captureTime":"%s","kids":[%s],"backupWindowId":"%s","artifact":{"path":"artifacts/%s/%s","sha256":"%s","size":%s}}\n' \
+    "$BACKUP_ID" "$KEY_CAPTURE_TIME" "$kids_json" "$WINDOW_ID" \
+    "$BACKUP_ID" "$key_artifact_rel" "$KEY_ARCHIVE_SHA" "$KEY_ARCHIVE_SIZE" >"$key_entry_file"
 printf '{"entryType":"full-backup","backupId":"%s","windowId":"%s","manifest":"manifests/%s.json","captureTime":"%s","completedAt":"%s"}\n' \
     "$BACKUP_ID" "$WINDOW_ID" "$BACKUP_ID" "$DB_NOW" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"${META_DIR}/full-entry.json"
 
@@ -525,7 +492,7 @@ fi
     printf '  "captureTime":"%s",\n' "$CAPTURE_TIME"
     printf '  "startedAt":"%s",\n' "$started_at"
     printf '  "completedAt":"%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf '  "writingRelease":"k3s:%s:platform-0.1.0:app-0.1.0",\n' "$NAMESPACE"
+    printf '  "writingRelease":"k3s:platform-0.1.0:app-0.1.0",\n'
     printf '  "platformChartVersion":"0.1.0",\n'
     printf '  "appChartVersion":"0.1.0",\n'
     printf '  "schemaInventory":['
@@ -551,11 +518,7 @@ fi
         printf '  "mediaHold":{"holdId":"%s","leaseSeconds":600},\n' "$MEDIA_HOLD_ID"
         printf '  "mediaCapture":{"copyStart":"%s","copyEnd":"%s"},\n' "$MEDIA_COPY_START" "$MEDIA_COPY_END"
     fi
-    printf '  "registryCapture":{"snapshotStart":"%s","snapshotEnd":"%s","readOnlyMaintenanceMode":true},\n' \
-        "$REGISTRY_CAPTURE_START" "$REGISTRY_CAPTURE_END"
-    if [[ -n "$KEY_ENTRY_BASENAME" ]]; then
-        printf '  "keyArchiveEntry":"%s",\n' "$KEY_ENTRY_BASENAME"
-    fi
+    printf '  "keyArchiveEntry":"%s",\n' "$KEY_ENTRY_BASENAME"
     printf '  "artifacts":[\n'
     cat "$artifact_entries_file"
     printf '\n  ]\n'
@@ -583,7 +546,7 @@ if [[ -n "$key_entry_file" ]]; then
     meta_command+=" cp /metadata/key-entry.json \$root/catalog/entries/${KEY_ENTRY_BASENAME}.tmp; mv \$root/catalog/entries/${KEY_ENTRY_BASENAME}.tmp \$root/catalog/entries/${KEY_ENTRY_BASENAME};"
 fi
 meta_command+=" cp /metadata/full-entry.json \$root/catalog/entries/full-${BACKUP_ID}.json.tmp; mv \$root/catalog/entries/full-${BACKUP_ID}.json.tmp \$root/catalog/entries/full-${BACKUP_ID}.json; cp /metadata/manifest.json \$root/manifests/${BACKUP_ID}.json.tmp; mv \$root/manifests/${BACKUP_ID}.json.tmp \$root/manifests/${BACKUP_ID}.json; sync \$root/manifests/${BACKUP_ID}.json; echo MANIFEST_WRITTEN=1"
-k3s_ops_render_helper_common "metadata-job.yaml.tmpl" "$meta_manifest" "$meta_job" "$HELPER_NODE" "$meta_command" \
+k3s_ops_render_helper_common "metadata-job.yaml.tmpl" "$meta_manifest" "$meta_job" "$HELPER_NODE" "$meta_command" "backup_only" \
     "METADATA_CONFIGMAP=${cfgmap}" >/dev/null ||
     fail "Could not render the backup metadata helper Job."
 if ! k3s_ops_run_job_manifest "$meta_job" "$meta_manifest" 600; then
@@ -622,7 +585,7 @@ apply_retention() {
     index_job="$(k3s_ops_job_name "backup-index")"
     index_manifest="${STATE_DIR}/k3s/jobs/${index_job}.yaml"
     index_command="set -eu; root='${BACKUP_REMOTE_ROOT}'; test -d \$root/manifests || exit 0; for t in \$root/manifests/*.json.pruned; do [ -f \$t ] || continue; b=\$(basename \$t .json.pruned); rm -rf \$root/artifacts/\$b; rm -f \$root/catalog/entries/full-\$b.json \$root/catalog/entries/\$b-keys.json; rm -f \$t; done; for d in \$root/artifacts/full_*; do [ -d \$d ] || continue; b=\$(basename \$d); if [ ! -f \$root/manifests/\$b.json ]; then rm -rf \$d; rm -f \$root/catalog/entries/full-\$b.json \$root/catalog/entries/\$b-keys.json; fi; done; for m in \$root/manifests/full_*.json; do [ -f \$m ] || continue; b=\$(basename \$m .json); ct=\$(sed -nE 's/.*\"captureTime\"[[:space:]]*:[[:space:]]*\"([^\"]+)\".*/\\1/p' \$m | head -n1); mt=\$(date -u -d \$ct +%s 2>/dev/null || echo 0); sz=0; if [ -d \$root/artifacts/\$b ]; then sz=\$(du -sb \$root/artifacts/\$b | cut -f1); fi; echo INDEX=\$b:\$mt:\$sz; done; avail_kb=\$(df -Pk /backup | tail -n1 | tr -s ' ' | cut -d' ' -f4); echo AVAIL_KB=\$avail_kb"
-    k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$index_manifest" "$index_job" "$HELPER_NODE" "$index_command" >/dev/null ||
+    k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$index_manifest" "$index_job" "$HELPER_NODE" "$index_command" "backup_only" >/dev/null ||
         fail "Could not render the backup index helper Job."
     if ! k3s_ops_run_job_manifest "$index_job" "$index_manifest" 600; then
         fail "Could not read backup retention index; refusing to prune."
@@ -683,7 +646,7 @@ apply_retention() {
             prune_job="$(k3s_ops_job_name "backup-prune")"
             prune_manifest="${STATE_DIR}/k3s/jobs/${prune_job}.yaml"
             prune_command="set -eu; root='${BACKUP_REMOTE_ROOT}'; test -f \$root/manifests/${bid}.json; mv \$root/manifests/${bid}.json \$root/manifests/${bid}.json.pruned; rm -rf \$root/artifacts/${bid}; rm -f \$root/catalog/entries/full-${bid}.json \$root/catalog/entries/${bid}-keys.json; rm -f \$root/manifests/${bid}.json.pruned; echo PRUNED=${bid}"
-            k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$prune_manifest" "$prune_job" "$HELPER_NODE" "$prune_command" >/dev/null ||
+            k3s_ops_render_helper_common "backup-helper-job.yaml.tmpl" "$prune_manifest" "$prune_job" "$HELPER_NODE" "$prune_command" "backup_only" >/dev/null ||
                 fail "Could not render the backup prune helper Job."
             k3s_ops_run_job_manifest "$prune_job" "$prune_manifest" 600 ||
                 fail "Prune helper Job failed while pruning ${bid}; rerun retention with the next backup."

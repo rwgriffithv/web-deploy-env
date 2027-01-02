@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/k3s-setup-host.sh
+# scripts/k3s/setup-host.sh
 #
 # Applies only the roles declared for this hostname in the fleet values'
 # hostRoles map. Roles are explicit; this script never auto-detects or infers
@@ -11,33 +11,33 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck disable=SC2034
-SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/logging.sh"
+source "${SUBMODULE_DIR}/scripts/lib/logging.sh"
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/project-root.sh"
+source "${SUBMODULE_DIR}/scripts/lib/project-root.sh"
 # shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/env.sh"
+source "${SUBMODULE_DIR}/scripts/lib/env.sh"
 # shellcheck source=lib/k3s-config.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-config.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-config.sh"
 # shellcheck source=lib/k3s-runtime.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-runtime.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-ops.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-ops.sh"
 # shellcheck source=lib/k3s-idempotency.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-idempotency.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-idempotency.sh"
 
 usage() {
     cat <<'EOF'
-Usage: k3s-setup-host.sh [--values FILE] [--force]
+Usage: k3s/setup-host.sh [--values FILE] [--force]
 
 Applies the declared fleet roles for the current hostname to this Linux host:
   k3s-control-plane, k3s-agent, nfs-media-export, nfs-backup-export,
@@ -71,6 +71,8 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+k3s_require_yq ||
+    fail "K3s setup-host requires the pinned yq tool (owner: docker/Dockerfile.dev-base)."
 k3s_runtime_init "$VALUES_ARG"
 k3s_ops_require_values
 if [[ "$FORCE" == true ]]; then
@@ -197,7 +199,7 @@ k3s_node_token_read() {
 ensure_ntp() {
     if command -v timedatectl >/dev/null 2>&1; then
         if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" != "yes" ]]; then
-            warn "NTP is not synchronized on ${LOCAL_HOST}; k3s-bootstrap.sh will fail required clock checks until it is."
+            warn "NTP is not synchronized on ${LOCAL_HOST}; k3s/bootstrap.sh will fail required clock checks until it is."
         fi
     fi
 }
@@ -479,15 +481,17 @@ setup_nfs_export() {
     if ! run_root test -d "$export_path"; then
         run_root mkdir -p "$export_path"
     fi
-    if [[ "$role" == "nfs-media-export" ]]; then
-        run_root test -d "${export_path}/data" || run_root mkdir -p "${export_path}/data"
-        run_root test -d "${export_path}/tmp" || run_root mkdir -p "${export_path}/tmp"
+    # Raw shared export root ownership/mode only. Per-deployment children are
+    # owned by bootstrap's pinned probes; existing children are never rewritten.
+    if [[ "$(run_root stat -c '%u:%g' "$export_path" 2>/dev/null || true)" != "${uid}:${gid}" ]]; then
+        run_root chown "${uid}:${gid}" "$export_path"
     fi
-    if [[ -n "$(run_root find "$export_path" \( ! -uid "$uid" -o ! -gid "$gid" \) -print -quit 2>/dev/null)" ]]; then
-        run_root chown -R "${uid}:${gid}" "$export_path"
+    local want_mode="770"
+    if [[ "$role" == "nfs-backup-export" ]]; then
+        want_mode="700"
     fi
-    if [[ -n "$(run_root find "$export_path" -type d ! -perm 0770 -print -quit 2>/dev/null)" ]]; then
-        run_root find "$export_path" -type d -exec chmod 770 {} +
+    if [[ "$(run_root stat -c '%a' "$export_path" 2>/dev/null || true)" != "$want_mode" ]]; then
+        run_root chmod "$want_mode" "$export_path"
     fi
     local clients="${K3S_NFS_CLIENT_CIDR:-10.0.0.0/8}"
     # NFSv4.1 only. root_squash + all_squash maps every client identity onto
@@ -550,19 +554,15 @@ setup_nfs_export() {
 if has_role nfs-media-export; then
     media_uid_gid="$(k3s_uid_gid "$VALUES_FILE" media)"
     [[ -n "$media_uid_gid" ]] || media_uid_gid="1000:1000"
-    setup_nfs_export nfs-media-export "$MEDIA_EXPORT_DIR" "$media_uid_gid" 1
+    setup_nfs_export nfs-media-export "$MEDIA_EXPORT_ROOT" "$media_uid_gid" 1
 fi
 
 if has_role nfs-backup-export; then
     backup_uid_gid="$(k3s_uid_gid "$VALUES_FILE" backup)"
     [[ -n "$backup_uid_gid" ]] || backup_uid_gid="1000:1000"
-    setup_nfs_export nfs-backup-export "$BACKUP_EXPORT_DIR" "$backup_uid_gid" 2
-    # Backup export owns the pgBackRest repository and backup artifacts. It
-    # stays operator-private; operator-copied off-cluster archives are
-    # encrypted outside these paths.
-    if [[ "$(root_file_mode "$BACKUP_EXPORT_DIR")" != "700" ]]; then
-        run_root chmod 700 "$BACKUP_EXPORT_DIR"
-    fi
+    setup_nfs_export nfs-backup-export "$BACKUP_EXPORT_ROOT" "$backup_uid_gid" 2
+    # Backup export root stays operator-private; operator-copied off-cluster
+    # archives are encrypted outside these paths.
 fi
 
 if has_role oci-registry-host; then
@@ -675,51 +675,25 @@ spec:
 YAML
     root_install_if_changed "$registry_manifest" "${manifests_dir}/${manifest_name}" 0644 "$REGISTRY_UID" "$REGISTRY_GID" ||
         fail "Could not write registry static pod manifest for oci-registry-host."
-    # One-shot helper Jobs pinned to this host run as the configured non-root
-    # registry UID/GID and must be able to move the static pod manifest during
-    # restore/quiesce.
-    if [[ "$(root_file_owner "$manifests_dir" | cut -d: -f2)" != "$REGISTRY_GID" ||
-        "$(root_file_mode "$manifests_dir")" != "775" ]]; then
-        run_root chgrp "$REGISTRY_GID" "$manifests_dir"
-        run_root chmod 775 "$manifests_dir"
-    fi
     success "Role oci-registry-host: configured pinned host registry under ${REGISTRY_DATA_DIR}."
 fi
 
 if has_role auth-key-host; then
-    [[ -n "$HOST_AUTH_KEY_DIR" && "$HOST_AUTH_KEY_DIR" == /* ]] ||
-        fail "Role auth-key-host requires an absolute hostPaths.authKeys (got '${HOST_AUTH_KEY_DIR}')."
-    if ! run_root test -d "$HOST_AUTH_KEY_DIR"; then
-        run_root mkdir -p "$HOST_AUTH_KEY_DIR"
+    [[ -n "$HOST_AUTH_KEY_ROOT" && "$HOST_AUTH_KEY_ROOT" == /* ]] ||
+        fail "Role auth-key-host requires an absolute hostPaths.authKeys (got '${HOST_AUTH_KEY_ROOT}')."
+    if ! run_root test -d "$HOST_AUTH_KEY_ROOT"; then
+        run_root mkdir -p "$HOST_AUTH_KEY_ROOT"
     fi
-    if [[ "$(root_file_owner "$HOST_AUTH_KEY_DIR")" != "${KEY_UID}:${KEY_GID}" ]]; then
-        run_root chown "${KEY_UID}:${KEY_GID}" "$HOST_AUTH_KEY_DIR"
+    if [[ "$(root_file_owner "$HOST_AUTH_KEY_ROOT")" != "${KEY_UID}:${KEY_GID}" ]]; then
+        run_root chown "${KEY_UID}:${KEY_GID}" "$HOST_AUTH_KEY_ROOT"
     fi
-    if [[ "$(root_file_mode "$HOST_AUTH_KEY_DIR")" != "700" ]]; then
-        run_root chmod 700 "$HOST_AUTH_KEY_DIR"
+    if [[ "$(root_file_mode "$HOST_AUTH_KEY_ROOT")" != "700" ]]; then
+        run_root chmod 700 "$HOST_AUTH_KEY_ROOT"
     fi
-    key_lock="${HOST_AUTH_KEY_DIR}/.key-ops.lock"
-    if ! run_root test -e "$key_lock"; then
-        run_root touch "$key_lock"
-    fi
-    if [[ "$(root_file_owner "$key_lock")" != "${KEY_UID}:${KEY_GID}" ]]; then
-        run_root chown "${KEY_UID}:${KEY_GID}" "$key_lock"
-    fi
-    if [[ "$(root_file_mode "$key_lock")" != "600" ]]; then
-        run_root chmod 600 "$key_lock"
-    fi
-    # Key files are always 0600 and never symlinks.
-    if find "$HOST_AUTH_KEY_DIR" -maxdepth 1 -mindepth 1 -type l -print -quit 2>/dev/null | grep -q .; then
-        fail "Auth key directory ${HOST_AUTH_KEY_DIR} must not contain symlinks."
-    fi
-    while IFS= read -r key_file; do
-        [[ -n "$key_file" ]] || continue
-        if [[ "$(root_file_mode "$key_file")" != "600" ]]; then
-            run_root chmod 600 "$key_file"
-        fi
-    done < <(find "$HOST_AUTH_KEY_DIR" -maxdepth 1 -type f -print 2>/dev/null || true)
+    # Raw auth-key root only; deployment children and .key-ops.lock are
+    # bootstrap-owned, and existing child keys are never rewritten here.
     require_kubectl_for_role auth-key-host
-    success "Role auth-key-host: secured ${HOST_AUTH_KEY_DIR} (0700/0600, owner ${KEY_UID}:${KEY_GID})."
+    success "Role auth-key-host: secured raw root ${HOST_AUTH_KEY_ROOT} (0700, owner ${KEY_UID}:${KEY_GID})."
 fi
 
 if has_role backup-timer-host; then

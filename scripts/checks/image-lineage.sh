@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/check-image-lineage.sh
+# scripts/checks/image-lineage.sh
 #
 # Single lineage/derived-declaration checker for toolkit image owners:
 # - Node owner: docker/Dockerfile.ts-base (NODE_VERSION)
@@ -16,13 +16,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="${SCRIPT_DIR}/.."
+ROOT="${SCRIPT_DIR}/../.."
 PARENT_ROOT=""
 AGENT_ROOT=""
 
 usage() {
     cat <<'EOF'
-Usage: check-image-lineage.sh [options]
+Usage: image-lineage.sh [options]
 
 Options:
   --root DIR          web-deploy-env root (default: script parent)
@@ -40,17 +40,17 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --root)
-            [[ $# -ge 2 ]] || { printf 'check-image-lineage: --root requires a directory\n' >&2; exit 2; }
+            [[ $# -ge 2 ]] || { printf 'image-lineage: --root requires a directory\n' >&2; exit 2; }
             ROOT="$2"
             shift
             ;;
         --parent-root)
-            [[ $# -ge 2 ]] || { printf 'check-image-lineage: --parent-root requires a directory\n' >&2; exit 2; }
+            [[ $# -ge 2 ]] || { printf 'image-lineage: --parent-root requires a directory\n' >&2; exit 2; }
             PARENT_ROOT="$2"
             shift
             ;;
         --agent-root)
-            [[ $# -ge 2 ]] || { printf 'check-image-lineage: --agent-root requires a directory\n' >&2; exit 2; }
+            [[ $# -ge 2 ]] || { printf 'image-lineage: --agent-root requires a directory\n' >&2; exit 2; }
             AGENT_ROOT="$2"
             shift
             ;;
@@ -67,7 +67,7 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
-            printf 'check-image-lineage: unknown option: %s\n' "$1" >&2
+            printf 'image-lineage: unknown option: %s\n' "$1" >&2
             exit 2
             ;;
     esac
@@ -83,7 +83,7 @@ if [[ -n "$AGENT_ROOT" ]]; then
 fi
 
 command -v python3 >/dev/null 2>&1 || {
-    printf 'check-image-lineage: python3 is required\n' >&2
+    printf 'image-lineage: python3 is required\n' >&2
     exit 1
 }
 
@@ -122,17 +122,6 @@ def arg_defaults(text):
 def from_lines(text):
     return re.findall(r"^FROM\s+(.+?)\s*$", text or "", re.M)
 
-
-# --- No central versions manifest ------------------------------------------
-for forbidden_versions in (
-    root / "deploy" / "versions.json",
-    root / "versions.json",
-):
-    if forbidden_versions.exists():
-        fail(
-            f"{forbidden_versions.relative_to(root)} is forbidden: image-lineage "
-            "owners are the Dockerfiles and deploy/service-catalog.json (no central versions file)"
-        )
 
 # --- Required canonical owner: deploy/service-catalog.json -----------------
 catalog_path = root / "deploy" / "service-catalog.json"
@@ -237,6 +226,12 @@ if re.search(r"^FROM\s+.*(?:golang|node):", go_base or "", re.M) or "ARG GO_VERS
 
 dev_base = read_rel(root, "docker/Dockerfile.dev-base")
 dev_text = dev_base or ""
+dev_base_args = arg_defaults(dev_text)
+yq_version = dev_base_args.get("YQ_VERSION")
+if not yq_version or not re.fullmatch(r"\d+\.\d+\.\d+", yq_version):
+    fail("docker/Dockerfile.dev-base must declare ARG YQ_VERSION=<X.Y.Z> as the single yq owner")
+if "mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_" not in dev_text or "/usr/local/bin/yq" not in dev_text:
+    fail("docker/Dockerfile.dev-base must install the pinned yq binary into /usr/local/bin/yq")
 if "GO_VERSION" in dev_text or "golang:" in dev_text:
     fail("docker/Dockerfile.dev-base must not declare an independent Go version or golang: base")
 if re.search(r"^FROM\s+.*\bnode:\d", dev_text, re.M) or "NODE_VERSION" in dev_text:
@@ -359,7 +354,7 @@ for base in source_roots:
         if not path.is_file():
             continue
         rel = path.relative_to(root).as_posix()
-        if rel.startswith("scripts/tests/") or rel == "scripts/check-image-lineage.sh":
+        if rel.startswith(("scripts/tests/", "scripts/checks/")):
             continue
         if path.suffix not in {".sh", ".yml", ".yaml", ".tmpl", ".example", ".env"} and not path.name.startswith(
             ("Dockerfile", ".env")
@@ -380,8 +375,6 @@ for rel, path in source_files:
         fail(f"{rel}: Debian base literal is only allowed in docker/Dockerfile.go-base")
     if rel != "docker/Dockerfile.go-toolchain" and re.search(r"^ARG\s+GO_VERSION=", text, re.M):
         fail(f"{rel}: GO_VERSION is only allowed in docker/Dockerfile.go-toolchain")
-    if "GO_IMAGE" in text:
-        fail(f"{rel}: GO_IMAGE was removed; use registry-relative GO_TOOLCHAIN_IMAGE")
     if rel.endswith("Dockerfile") or "/Dockerfile." in rel:
         for match in re.finditer(r"^FROM\s+([^\s]+)", text, re.M):
             image = match.group(1)
@@ -483,7 +476,7 @@ for path in sorted((root / "deploy" / "k3s").rglob("*")):
         if image not in {ref for ref in external_refs.values() if ref}:
             fail(f"{rel}: Helm/job literal image {image!r} must be a catalog-owned external ref or digest placeholder")
 
-for rel in ("scripts/k3s-deploy.sh", ".github/workflows/ci.yml"):
+for rel in ("scripts/k3s/deploy.sh", ".github/workflows/ci.yml"):
     text = read_rel(root, rel, required=False)
     if text is not None:
         check_refs(rel, text)
@@ -507,15 +500,17 @@ if all(pos >= 0 for pos in positions) and positions != sorted(positions):
 for rel in (
     "scripts/bootstrap.sh",
     "scripts/setup-host.sh",
-    "scripts/k3s-bootstrap.sh",
 ):
     text = read_rel(root, rel) or ""
     if "build_toolkit_base_images" not in text:
         fail(f"{rel} must call build_toolkit_base_images")
     if "FORCE_OVERWRITE" not in text or "--force" not in text:
         fail(f"{rel} must support --force base image rebuilds")
-if "build_toolkit_base_images" not in (read_rel(root, "scripts/k3s-deploy.sh") or ""):
-    fail("scripts/k3s-deploy.sh must build/preload toolkit base images through build_toolkit_base_images")
+k3s_deploy_text = read_rel(root, "scripts/k3s/deploy.sh") or ""
+if "build_toolkit_base_images" not in k3s_deploy_text:
+    fail("scripts/k3s/deploy.sh must build/preload toolkit base images through build_toolkit_base_images")
+if "FORCE_OVERWRITE" not in k3s_deploy_text:
+    fail("scripts/k3s/deploy.sh must rebuild toolkit base images with FORCE_OVERWRITE for digest rollout")
 
 # --- CI image build order and tool pins -------------------------------------
 def workflow_job(text, name):
@@ -585,6 +580,18 @@ for path in workflow_files:
             fail(f"{rel}: go install {match.group(1)}@{version} is not explicitly version-pinned")
         if "staticcheck" in match.group(1):
             staticcheck_versions.add(version)
+    for match in re.finditer(r"^\s*YQ_VERSION:\s*['\"]?([^'\"\s#]+)", text, re.M):
+        if yq_version and match.group(1) != yq_version:
+            fail(
+                f"{rel}: workflow YQ_VERSION {match.group(1)!r} must equal yq owner "
+                f"docker/Dockerfile.dev-base YQ_VERSION {yq_version!r}"
+            )
+    for match in re.finditer(r"mikefarah/yq/releases/download/v([^/\"'\s]+)/", text):
+        if yq_version and match.group(1) != yq_version:
+            fail(
+                f"{rel}: yq download v{match.group(1)} must equal yq owner "
+                f"docker/Dockerfile.dev-base YQ_VERSION {yq_version!r}"
+            )
     workflow_go_versions = [
         match.group(1)
         for match in re.finditer(
@@ -652,8 +659,6 @@ if parent_root is not None:
         fail("parent: missing .github/workflows/ci.yml")
     else:
         parent_ci = parent_workflow_path.read_text()
-        if "GO_IMAGE" in parent_ci:
-            fail("parent: CI references removed GO_IMAGE; use GO_TOOLCHAIN_IMAGE")
         parent_build_order = [
             "Dockerfile.ts-base",
             "Dockerfile.go-toolchain",
@@ -686,12 +691,22 @@ if parent_root is not None:
         for match in re.finditer(r"^\s*go-version-file:\s*['\"]?([^'\"\s]+)", parent_ci, re.M):
             if match.group(1) != "server/go.mod":
                 fail(f"parent: CI setup-go go-version-file must be server/go.mod, got {match.group(1)!r}")
+        for match in re.finditer(r"^\s*YQ_VERSION:\s*['\"]?([^'\"\s#]+)", parent_ci, re.M):
+            if yq_version and match.group(1) != yq_version:
+                fail(
+                    f"parent: CI YQ_VERSION {match.group(1)!r} must equal yq owner "
+                    f"docker/Dockerfile.dev-base YQ_VERSION {yq_version!r}"
+                )
+        for match in re.finditer(r"mikefarah/yq/releases/download/v([^/\"'\s]+)/", parent_ci):
+            if yq_version and match.group(1) != yq_version:
+                fail(
+                    f"parent: CI yq download v{match.group(1)} must equal yq owner "
+                    f"docker/Dockerfile.dev-base YQ_VERSION {yq_version!r}"
+                )
         check_refs("parent .github/workflows/ci.yml", parent_ci)
     parent_env_example = parent_root / ".env.example"
     if parent_env_example.is_file():
         parent_env = parent_env_example.read_text()
-        if "GO_IMAGE" in parent_env:
-            fail("parent: .env.example references removed GO_IMAGE; use GO_TOOLCHAIN_IMAGE")
     dockerfile_path = parent_root / "Dockerfile"
     if dockerfile_path.is_symlink():
         target = dockerfile_path.resolve()
@@ -699,12 +714,8 @@ if parent_root is not None:
             fail(f"parent: Dockerfile symlink target missing: {dockerfile_path.readlink()}")
         elif target.parent.name == "templates":
             template_text = target.read_text()
-            if "GO_IMAGE" in template_text:
-                fail("parent: selected toolkit Dockerfile template still uses GO_IMAGE")
     elif dockerfile_path.is_file():
         parent_df = dockerfile_path.read_text()
-        if "GO_IMAGE" in parent_df:
-            fail("parent: root Dockerfile still uses GO_IMAGE; use GO_TOOLCHAIN_IMAGE or own custom bases")
 
 # --- Optional agent-dev-env / remote-dev lineage ----------------------------
 if agent_root is not None:
@@ -718,9 +729,12 @@ if agent_root is not None:
             fail("agent-dev-env: .devcontainer/base/Dockerfile must default AGENT_DEV_BASE_IMAGE=web-deploy-dev-base:latest")
         if "FROM ${IMAGE_REGISTRY}/${AGENT_DEV_BASE_IMAGE}" not in dev_agent:
             fail("agent-dev-env: .devcontainer/base/Dockerfile must inherit ${IMAGE_REGISTRY}/${AGENT_DEV_BASE_IMAGE}")
-        for forbidden in ("GO_VERSION", "GO_IMAGE", "golang:", "NODE_VERSION"):
+        for forbidden in ("GO_VERSION", "golang:", "NODE_VERSION", "YQ_VERSION", "mikefarah/yq"):
             if forbidden in dev_agent:
-                fail(f"agent-dev-env: .devcontainer/base/Dockerfile must not declare {forbidden} (inherits toolkit bases)")
+                fail(
+                    f"agent-dev-env: .devcontainer/base/Dockerfile must not declare {forbidden} "
+                    "(inherits toolkit base yq/toolchains)"
+                )
         if re.search(r"\bnode:\d", dev_agent):
             fail("agent-dev-env: .devcontainer/base/Dockerfile must not declare a Node literal")
     remote_dockerfile_path = agent_root / "remote-dev" / "Dockerfile"
@@ -733,7 +747,7 @@ if agent_root is not None:
             fail("agent-dev-env: remote-dev/Dockerfile must default GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest")
         if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{GO_TOOLCHAIN_IMAGE\}\s+AS\s+\w+", remote_df, re.M):
             fail("agent-dev-env: remote-dev/Dockerfile build stage must use ${IMAGE_REGISTRY}/${GO_TOOLCHAIN_IMAGE}")
-        for forbidden in ("GO_VERSION", "GO_IMAGE", "golang:", "NODE_VERSION"):
+        for forbidden in ("GO_VERSION", "golang:", "NODE_VERSION"):
             if forbidden in remote_df:
                 fail(f"agent-dev-env: remote-dev/Dockerfile must not declare {forbidden}")
         if not re.search(r"^FROM\s+\$\{REMOTE_DEV_BASE_IMAGE[^\s]*\}\s+AS\s+runtime", remote_df, re.M):
@@ -742,8 +756,6 @@ if agent_root is not None:
     if remote_compose_path.is_file():
         remote_compose = remote_compose_path.read_text()
         check_refs("agent-dev-env/remote-dev/docker-compose.yml", remote_compose)
-        if "GO_IMAGE" in remote_compose:
-            fail("agent-dev-env/remote-dev/docker-compose.yml references removed GO_IMAGE")
 
 if failures:
     for message in failures:

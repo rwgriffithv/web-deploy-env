@@ -193,7 +193,7 @@ func Load(env Env) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	authServiceURL, err := originEnv("SPEECH_AUTH_SERVICE_URL", stringEnv(env, "SPEECH_AUTH_SERVICE_URL", "http://auth:8082"))
+	authServiceURL, err := originEnv("SPEECH_AUTH_SERVICE_URL", stringEnv(env, "SPEECH_AUTH_SERVICE_URL", ""))
 	if err != nil {
 		return Config{}, err
 	}

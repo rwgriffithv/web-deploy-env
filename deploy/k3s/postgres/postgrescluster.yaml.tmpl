@@ -39,15 +39,15 @@ spec:
           volume:
             volumeClaimSpec:
               accessModes: ["ReadWriteMany"]
-              storageClassName: web-deploy-backup-nfs
+              storageClassName: ""
               volumeName: "__BACKUP_PV__"
               resources:
                 requests:
                   storage: 150Gi
       # PGO auto-scheduled base backups and retention are deliberately not
-      # configured: k3s-backup.sh / the host systemd timer is the single
+      # configured: k3s/backup.sh / the host systemd timer is the single
       # schedule and retention owner for pgBackRest bases, WAL, media,
-      # registry, key archives, manifests, and catalog entries.
+      # key archives, manifests, and catalog entries.
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

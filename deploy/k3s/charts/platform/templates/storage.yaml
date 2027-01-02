@@ -1,27 +1,5 @@
 {{- if has "media" .Values.composition.services }}
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: {{ .Values.media.pvName | default "media-shared-pv" }}
-  annotations:
-    helm.sh/resource-policy: keep
-spec:
-  capacity:
-    storage: {{ .Values.media.size | default "20Gi" }}
-  accessModes: ["ReadWriteMany"]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: {{ .Values.media.storageClassName | default "web-deploy-media-nfs" }}
-  mountOptions:
-    - nfsvers=4.1
-    - hard
-    - timeo=600
-    - retrans=2
-    - actimeo=0
-    - lookupcache=none
-  nfs:
-    server: {{ include "webdeploy.required" (dict "msg" "media.nfsServer is required" "value" .Values.media.nfsServer) }}
-    path: {{ include "webdeploy.required" (dict "msg" "media.nfsPath is required" "value" .Values.media.nfsPath) }}
+{{- $pvName := include "webdeploy.required" (dict "msg" "media.pvName is required when media is selected (bootstrap owns the cluster-scoped PV)" "value" .Values.media.pvName) }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -32,7 +10,7 @@ metadata:
 spec:
   accessModes: ["ReadWriteMany"]
   storageClassName: {{ .Values.media.storageClassName | default "web-deploy-media-nfs" }}
-  volumeName: {{ .Values.media.pvName | default "media-shared-pv" }}
+  volumeName: {{ $pvName }}
   resources:
     requests:
       storage: {{ .Values.media.size | default "20Gi" }}

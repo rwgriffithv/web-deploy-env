@@ -1,7 +1,8 @@
 # Default framework chart values. Parent compositions override composition.services
 # with the selected service IDs and supply deployment values/secrets/digests.
 composition:
-  services: [auth, media, message, speech]
+  # Optional service IDs only; auth is core and always active.
+  services: []
 
 database:
   maxOpenConns: 8
@@ -9,7 +10,7 @@ database:
   lockMaxConns: 8
   listenerConnections: 1
 
-publicOrigin: "https://example.invalid"
+publicOrigin: ""  # Required runtime Helm override derived from .env DOMAIN
 imageRegistry: "registry.local/web-deploy"
 imageDigests:
   auth: ""
@@ -43,15 +44,14 @@ media:
   storageClassName: web-deploy-media-nfs
   size: 20Gi
   mountPath: /var/lib/media
-  nfsServer: ""
-  nfsPath: /srv/web-deploy/media
+  pvName: ""
 secrets:
   database: postgres-app-secrets
   serviceTokens: platform-service-tokens
   authSigningKeys: auth-signing-keys
 
 # Container UID:GID pairs. media must match values.hostRoles/uidGid.media used
-# by k3s-setup-host.sh for the shared media export ownership.
+# by k3s/setup-host.sh for the shared media export ownership.
 uidGid:
   auth: "1000:1000"
   media: "1000:1000"

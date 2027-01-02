@@ -42,17 +42,21 @@ spec:
           ports: [{name: http, containerPort: 80}]
           env:
             - name: DOMAIN
-              value: {{ .Values.publicOrigin | replace "https://" "" | replace "http://" "" | quote }}
+              value: {{ include "app.publicOrigin" . | replace "https://" "" | replace "http://" "" | quote }}
             - name: APP_SERVER_PORT
               value: "3000"
-            - name: MEDIA_PORT
-              value: "8081"
             - name: AUTH_PORT
               value: "8082"
-            - name: SPEECH_PORT
-              value: "8083"
+            {{- if has "media" .Values.composition.services }}
+            - name: MEDIA_PORT
+              value: "8081"
             - name: MEDIA_MAX_UPLOAD_MB
               value: "100"
+            {{- end }}
+            {{- if has "speech" .Values.composition.services }}
+            - name: SPEECH_PORT
+              value: "8083"
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz

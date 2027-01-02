@@ -7,7 +7,8 @@
 {{- $svc := .svc -}}
 {{- $digest := index .root.Values.imageDigests $svc -}}
 {{- $checked := include "webdeploy.required" (dict "msg" (printf "imageDigests.%s is required" $svc) "value" $digest) -}}
-{{- printf "%s/%s@%s" .root.Values.imageRegistry $svc $checked -}}
+{{- $registry := trimSuffix "/" .root.Values.imageRegistry -}}
+{{- printf "%s/%s/%s@%s" $registry .root.Release.Namespace $svc $checked -}}
 {{- end -}}
 
 {{- define "platform.secretName" -}}
@@ -19,6 +20,7 @@
 {{- $svc := .svc -}}
 {{- $dbSecret := include "platform.secretName" $root -}}
 {{- $tokenSecret := include "webdeploy.required" (dict "msg" "secrets.serviceTokens is required" "value" $root.Values.secrets.serviceTokens) -}}
+{{- $publicOrigin := include "webdeploy.required" (dict "msg" "publicOrigin is required (derived from .env DOMAIN by k3s/deploy.sh)" "value" $root.Values.publicOrigin) -}}
 - name: DATABASE_URL
   valueFrom:
     secretKeyRef:
@@ -38,7 +40,7 @@
 - name: AUTH_KEY_DIR
   value: /app/data/auth/keys
 - name: AUTH_ISSUER
-  value: {{ $root.Values.publicOrigin | quote }}
+  value: {{ $publicOrigin | quote }}
 - name: AUTH_API_TOKEN
   valueFrom:
     secretKeyRef:
@@ -88,12 +90,12 @@
 - name: AUTH_SERVICE_URL
   value: http://auth:8082
 - name: PUBLIC_ORIGIN
-  value: {{ $root.Values.publicOrigin | quote }}
+  value: {{ $publicOrigin | quote }}
 {{- else if eq $svc "speech" }}
 - name: SPEECH_PORT
   value: "8083"
 - name: PUBLIC_ORIGIN
-  value: {{ $root.Values.publicOrigin | quote }}
+  value: {{ $publicOrigin | quote }}
 - name: SPEECH_AUTH_SERVICE_URL
   value: http://auth:8082
 - name: SPEECH_API_TOKEN

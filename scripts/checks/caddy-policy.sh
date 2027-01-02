@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/check-caddy-policy.sh
+# scripts/checks/caddy-policy.sh
 #
 # Source-level Caddy edge-policy check derived from
 # deploy/service-catalog.json edgePolicy. Asserts the shared edge-policy snippet
@@ -14,16 +14,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-ROOT="${PARITY_ROOT:-$SUBMODULE_DIR}"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+ROOT="${CADDY_POLICY_ROOT:-$SUBMODULE_DIR}"
 CATALOG="${CATALOG_FILE:-}"
 
 usage() {
     cat <<'USAGE'
-Usage: check-caddy-policy.sh [options]
+Usage: caddy-policy.sh [options]
 
 Options:
-  --root PATH                 web-deploy-env root (default PARITY_ROOT or script parent)
+  --root PATH                 web-deploy-env root (default CADDY_POLICY_ROOT or script parent)
   --catalog PATH              service catalog path (default <root>/deploy/service-catalog.json)
   --copy PATH                 Byte-compare a derived local edge-policy copy to the owner
   --derived-caddyfile PATH    Validate a form-local Caddyfile (for example remote-dev)
@@ -31,7 +31,7 @@ Options:
   -h, --help                  Show this help and exit
 
 Environment:
-  PARITY_ROOT                 Default web-deploy-env root
+  CADDY_POLICY_ROOT                 Default web-deploy-env root
   CATALOG_FILE                Default catalog path override
 USAGE
 }
@@ -41,22 +41,22 @@ derived_caddyfiles=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --root)
-            [[ $# -ge 2 ]] || { printf 'check-caddy-policy: --root requires a path\n' >&2; exit 2; }
+            [[ $# -ge 2 ]] || { printf 'caddy-policy: --root requires a path\n' >&2; exit 2; }
             ROOT="$2"
             shift
             ;;
         --catalog)
-            [[ $# -ge 2 ]] || { printf 'check-caddy-policy: --catalog requires a path\n' >&2; exit 2; }
+            [[ $# -ge 2 ]] || { printf 'caddy-policy: --catalog requires a path\n' >&2; exit 2; }
             CATALOG="$2"
             shift
             ;;
         --copy)
-            [[ $# -ge 2 ]] || { printf 'check-caddy-policy: --copy requires a path\n' >&2; exit 2; }
+            [[ $# -ge 2 ]] || { printf 'caddy-policy: --copy requires a path\n' >&2; exit 2; }
             copies+=("$2")
             shift
             ;;
         --derived-caddyfile)
-            [[ $# -ge 2 ]] || { printf 'check-caddy-policy: --derived-caddyfile requires a path\n' >&2; exit 2; }
+            [[ $# -ge 2 ]] || { printf 'caddy-policy: --derived-caddyfile requires a path\n' >&2; exit 2; }
             derived_caddyfiles+=("$2")
             shift
             ;;

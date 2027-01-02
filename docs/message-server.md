@@ -78,7 +78,7 @@ the `moderation_*` tables use the block-list/manual-warning shape, `groups` has
 no `kind` column (direct groups are identified by the reserved `label='direct'`),
 and the capability contract is revision 3 with five purposes. Existing databases with an older schema or contract shape are unsupported and
 require the destructive guarded reset (`deploy.sh --reset-schemas message` or
-`k3s-deploy.sh --reset-schemas message`) and re-seed described under
+`k3s/deploy.sh --reset-schemas message`) and re-seed described under
 [Reset and deletion limitations](#reset-and-deletion-limitations).
 
 At startup the service initializes its current PostgreSQL schema under an
@@ -722,7 +722,7 @@ verification resend cooldown uses auth_sub.
   five purposes. Existing databases with an unsupported schema or
   contract shape are not migrated or backfilled. Drop and recreate the
   `message` logical database through `deploy.sh --reset-schemas message` or
-  `k3s-deploy.sh --reset-schemas message` (destructive) and re-seed; this discards all message
+  `k3s/deploy.sh --reset-schemas message` (destructive) and re-seed; this discards all message
   data — messages, deliveries, groups, memberships, threads, audiences,
   addresses, preferences, email/fan-out jobs, tombstones, moderation
   lexicon/warnings/bans/events, durable GC run state, and settings — with no

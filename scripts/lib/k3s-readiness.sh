@@ -7,7 +7,7 @@
 # Source this file; defines functions only. Requires k3s-config.sh.
 #
 #   k3s_readiness_check_declared_nodes <values-file> [kubectl-bin]
-#       Immediate check (used by k3s-bootstrap.sh). Writes named missing/NotReady
+#       Immediate check (used by k3s/bootstrap.sh). Writes named missing/NotReady
 #       diagnostics to stderr and returns nonzero on failure.
 #   k3s_readiness_wait <values-file> <kubectl-bin> <timeout-seconds> [poll-seconds]
 #       Bounded wait used by the fleet commander. Validates timeout/poll and
@@ -24,7 +24,7 @@ k3s_readiness_check_declared_nodes() {
         -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
         2>/dev/null || true)"
     if [[ -z "$status_lines" ]]; then
-        printf 'No Kubernetes nodes found. Complete k3s-setup-host.sh and K3s cluster join before bootstrap.\n' >&2
+        printf 'No Kubernetes nodes found. Complete k3s/setup-host.sh and K3s cluster join before bootstrap.\n' >&2
         return 1
     fi
     while read -r node status; do
@@ -34,7 +34,7 @@ k3s_readiness_check_declared_nodes() {
     while IFS= read -r host; do
         [[ -n "$host" ]] || continue
         if [[ -z "${node_ready[$host]:-}" ]]; then
-            printf "Declared host '%s' is not a registered Kubernetes node. Register/join it with k3s-setup-host.sh first.\n" "$host" >&2
+            printf "Declared host '%s' is not a registered Kubernetes node. Register/join it with k3s/setup-host.sh first.\n" "$host" >&2
             failed=1
         elif [[ "${node_ready[$host]}" != "True" ]]; then
             printf "Declared host '%s' is NotReady. Repair the node before bootstrap.\n" "$host" >&2

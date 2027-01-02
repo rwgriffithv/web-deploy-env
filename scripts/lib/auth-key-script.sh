@@ -49,28 +49,23 @@ auth_key_script_init() {
     [[ -f "$COMPOSE_FILE" ]] || fail "Missing ${COMPOSE_FILE}. Run bootstrap.sh first."
     HOST_AUTH_KEY_DIR="${HOST_AUTH_KEY_DIR:-./data/auth-keys}"
     BACKUP_DIR="${BACKUP_DIR:-./backups}"
-    if [[ -z "${DEPLOYMENT_NAME:-}" ]]; then
-        local domain
-        domain="$(env_value "$ENV_FILE" DOMAIN || true)"
-        [[ -n "$domain" ]] || fail "DOMAIN is required in .env to derive DEPLOYMENT_NAME."
-        DEPLOYMENT_NAME="$(deployment_name "$(basename "$PROJECT_DIR")" "$domain")" ||
-            fail "Unable to derive DEPLOYMENT_NAME."
-    fi
+    [[ -n "${DEPLOYMENT_NAME:-}" ]] ||
+        fail "DEPLOYMENT_NAME is not set; run deploy.sh (or bootstrap then deploy) to derive and persist it."
     export DEPLOYMENT_NAME
+    python3 "${SUBMODULE_DIR}/scripts/lib/compose_state.py" validate "$PROJECT_DIR" "$SUBMODULE_DIR" ||
+        fail "Compose selection state is missing or stale; run bootstrap.sh then deploy.sh."
     require_docker
     require_compose
     compose_cmd=(
         docker compose
         -p "$DEPLOYMENT_NAME"
         -f "$COMPOSE_FILE"
+        -f "${PROJECT_DIR}/.state/compose/selection.yml"
         --project-directory "$PROJECT_DIR"
         --env-file "$ENV_FILE"
     )
-    local services
-    services="$(compose_services "${compose_cmd[@]}")" ||
+    compose_services "${compose_cmd[@]}" >/dev/null ||
         fail "Unable to read Compose services."
-    service_in_list auth "$services" ||
-        fail "The current Compose service set does not include auth."
     [[ -d "$HOST_AUTH_KEY_DIR" ]] ||
         fail "Host auth key directory does not exist: ${HOST_AUTH_KEY_DIR}. Run bootstrap.sh first."
     chmod 700 "$HOST_AUTH_KEY_DIR"

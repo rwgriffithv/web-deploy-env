@@ -37,12 +37,6 @@ source "${SCRIPT_DIR}/lib/project-root.sh"
 # shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/env.sh"
-# shellcheck source=lib/backup-config.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/backup-config.sh"
-# shellcheck source=lib/host-timer.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/host-timer.sh"
 
 ########################################
 # Parse Arguments
@@ -157,36 +151,6 @@ info "Caching deployment infrastructure images (Force: ${FORCE_OVERWRITE})..."
 for image in "${images[@]}"; do
     pull_image "$image"
 done
-
-########################################
-# Host Backup Timer / Prerequisites (Compose)
-########################################
-
-if [[ -f "${PROJECT_DIR}/.env" ]]; then
-    backup_config_init || fail "Invalid backup configuration in ${PROJECT_DIR}/.env."
-    if [[ -w "$(host_timer_unit_dir)" || -n "${WEB_DEPLOY_SYSTEMD_DIR:-}" || -n "${SYSTEMCTL_BIN:-}" ]]; then
-        (
-            pushd "$PROJECT_DIR" >/dev/null
-            trap 'popd >/dev/null 2>&1 || true' EXIT
-            DEPLOYMENT_NAME="${DEPLOYMENT_NAME:-}"
-            if [[ -z "$DEPLOYMENT_NAME" ]]; then
-                domain="$(env_value "${PROJECT_DIR}/.env" DOMAIN || true)"
-                [[ -n "$domain" ]] || {
-                    echo "DOMAIN is not set; skipping host backup timer until bootstrap/deploy." >&2
-                    exit 0
-                }
-                # shellcheck source=lib/deployment-name.sh
-                # shellcheck disable=SC1091
-                source "${SCRIPT_DIR}/lib/deployment-name.sh"
-                DEPLOYMENT_NAME="$(deployment_name "$(basename "$PROJECT_DIR")" "$domain")"
-            fi
-            export DEPLOYMENT_NAME
-            install_host_backup_timer "web-deploy-backup-${DEPLOYMENT_NAME}" "${SUBMODULE_DIR}/scripts/backup.sh"
-        ) || warn "Host backup timer could not be installed; deploy.sh will retry on the host."
-    elif [[ "${BACKUP_PERIOD:-}" != "off" ]]; then
-        warn "Host backup timer install skipped (run setup-host.sh as root or set WEB_DEPLOY_SYSTEMD_DIR)."
-    fi
-fi
 
 ########################################
 # Final Summary

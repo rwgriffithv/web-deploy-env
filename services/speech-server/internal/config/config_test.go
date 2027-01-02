@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,8 +15,9 @@ func env(values map[string]string) Env {
 
 func baseSpeechEnv() map[string]string {
 	return map[string]string{
-		"DATABASE_URL":  "postgres://speech_app:pass@postgres:5432/speech?sslmode=disable",
-		"PUBLIC_ORIGIN": "https://example.test",
+		"DATABASE_URL":            "postgres://speech_app:pass@postgres:5432/speech?sslmode=disable",
+		"PUBLIC_ORIGIN":           "https://example.test",
+		"SPEECH_AUTH_SERVICE_URL": "http://auth:8082",
 	}
 }
 
@@ -78,6 +80,14 @@ func TestDatabaseURLRequired(t *testing.T) {
 	delete(envs, "DATABASE_URL")
 	if _, err := Load(env(envs)); err == nil {
 		t.Fatal("expected DATABASE_URL error")
+	}
+}
+
+func TestAuthServiceURLRequired(t *testing.T) {
+	envs := baseSpeechEnv()
+	delete(envs, "SPEECH_AUTH_SERVICE_URL")
+	if _, err := Load(env(envs)); err == nil || !strings.Contains(err.Error(), "SPEECH_AUTH_SERVICE_URL") {
+		t.Fatalf("expected SPEECH_AUTH_SERVICE_URL error, got %v", err)
 	}
 }
 

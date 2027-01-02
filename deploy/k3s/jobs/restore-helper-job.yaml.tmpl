@@ -39,19 +39,14 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: media-shared
-              mountPath: /media
-            - name: backup-nfs
+__MEDIA_VOLUME_MOUNT__            - name: backup-nfs
               mountPath: /backup
               readOnly: true
             - name: work
               mountPath: /work
       volumes:
-        - name: media-shared
+__MEDIA_VOLUME__        - name: backup-nfs
           persistentVolumeClaim:
-            claimName: __MEDIA_PVC__
-        - name: backup-nfs
-          persistentVolumeClaim:
-            claimName: __BACKUP_PVC__
+            claimName: postgres-repo1
         - name: work
           emptyDir: {}

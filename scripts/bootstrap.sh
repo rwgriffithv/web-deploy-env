@@ -2,7 +2,11 @@
 #
 # scripts/bootstrap.sh
 #
-# Bootstraps a parent repository using the shared web-deploy-env submodule.
+# Stable bootstrap for a parent repository using the committed web-deploy-env
+# submodule: selection validation, env-init, bounded .state/compose selection
+# state, host data dirs, base images, and toolkit template links. Bootstrap
+# owns stable configuration only; deploy.sh derives identity and reconciles the
+# host backup timer.
 #
 set -euo pipefail
 
@@ -24,6 +28,9 @@ source "${SUBMODULE_DIR}/scripts/lib/env.sh"
 # shellcheck source=lib/env-init.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/env-init.sh"
+# shellcheck source=lib/catalog.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/catalog.sh"
 # shellcheck source=lib/data-dir.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/data-dir.sh"
@@ -36,32 +43,21 @@ source "${SUBMODULE_DIR}/scripts/lib/base-images.sh"
 # shellcheck source=lib/host-guard.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/host-guard.sh"
-# shellcheck source=lib/deployment-name.sh
-# shellcheck disable=SC1091
-source "${SUBMODULE_DIR}/scripts/lib/deployment-name.sh"
-# shellcheck source=lib/host-timer.sh
-# shellcheck disable=SC1091
-source "${SUBMODULE_DIR}/scripts/lib/host-timer.sh"
 # shellcheck source=lib/backup-config.sh
 # shellcheck disable=SC1091
 source "${SUBMODULE_DIR}/scripts/lib/backup-config.sh"
 
-# Prefer the shared project-root helper (it handles invocation from a
-# subdirectory). On a first run the compose file does not exist yet, so the
-# helper falls back to the script directory; in that case the submodule's parent
-# is the project root.
 PROJECT_DIR="$(project_root "${BASH_SOURCE[0]}")"
 if [[ "$PROJECT_DIR" == "$SUBMODULE_DIR" || "$PROJECT_DIR" == "$SUBMODULE_DIR"/* ]]; then
     PROJECT_DIR="$(dirname -- "$SUBMODULE_DIR")"
 fi
 SUBMODULE_REL="${SUBMODULE_DIR#"${PROJECT_DIR}/"}"
+CATALOG="${SUBMODULE_DIR}/deploy/service-catalog.json"
+ENV_FILE="${PROJECT_DIR}/.env"
 
 [[ -d "$PROJECT_DIR" ]] || fail "Cannot resolve the parent repository from '$SUBMODULE_DIR'."
 pushd "$PROJECT_DIR" >/dev/null
 trap 'popd >/dev/null 2>&1 || true' EXIT
-
-# Load .env without overriding values already set in the shell.
-load_env "${PROJECT_DIR}/.env"
 
 ########################################
 # Parse Arguments
@@ -85,16 +81,16 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --help|-h)
-            cat <<EOF
+            cat <<'EOF'
 Usage: bootstrap.sh [options]
 
 Options:
   --copy              Replace toolkit symlinks with project-owned copies
   --symlink           Symlink templates from the submodule (default)
-  --force             Force overwrite existing templates / rebuild the
-                      toolkit base images (ts-base, go-toolchain, go-base,
-                      dev-base; never overwrites env files, data, Dockerfile,
-                      or Caddyfile.app)
+  --force             Force refresh toolkit-owned templates / rebuild the
+                      toolkit base images (never overwrites env files, data,
+                      a differing parent docker-compose.yml/Caddyfile, or
+                      Dockerfile)
 EOF
             exit 0
             ;;
@@ -109,130 +105,226 @@ done
 ########################################
 
 require_host "Bootstrap"
-
 require_docker
 
 ########################################
-# Build Base Images
+# 1) Compose root template + selection validation (Compose lifecycle is K3s-unaware)
 ########################################
 
-IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
-
-# Local base images are latest-only. There is no image version tag and no
-# release process: after pulling toolkit updates, rerun bootstrap.sh --force.
-# Order: ts-base, go-toolchain, go-base, then dev-base (which consumes ts-base
-# and copies the Go toolchain from go-toolchain).
-build_toolkit_base_images "${SUBMODULE_DIR}" "${IMAGE_REGISTRY}"
-
-########################################
-# Create data directories
-########################################
-
-HOST_POSTGRES_DATA_DIR="${HOST_POSTGRES_DATA_DIR:-./data/postgres}"
-HOST_MEDIA_DATA_DIR="${HOST_MEDIA_DATA_DIR:-./data/media}"
-HOST_AUTH_KEY_DIR="${HOST_AUTH_KEY_DIR:-./data/auth-keys}"
-
-# Keep host paths inside the operator's own account. The validator explains the
-# small, user-scoped rule; it is not a system-directory blocklist.
-validate_or_fail() {
-    local name="$1" value="$2"
-    validate_data_dir "$value" "$PROJECT_DIR" "$name"
-}
-if ! HOST_POSTGRES_DATA_DIR="$(validate_or_fail HOST_POSTGRES_DATA_DIR "$HOST_POSTGRES_DATA_DIR")"; then
-    fail "Refusing to use HOST_POSTGRES_DATA_DIR as a data directory."
-fi
-if ! HOST_MEDIA_DATA_DIR="$(validate_or_fail HOST_MEDIA_DATA_DIR "$HOST_MEDIA_DATA_DIR")"; then
-    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
-fi
-if ! HOST_AUTH_KEY_DIR="$(validate_or_fail HOST_AUTH_KEY_DIR "$HOST_AUTH_KEY_DIR")"; then
-    fail "Refusing to use HOST_AUTH_KEY_DIR as a key directory."
-fi
-
-# Shared media filesystem: durable data/ and disposable scratch tmp/ are
-# siblings under one host root. Scratch is not wiped on ordinary deployment.
-mkdir -p "${HOST_MEDIA_DATA_DIR}/data" "${HOST_MEDIA_DATA_DIR}/tmp"
-mkdir -p "${HOST_AUTH_KEY_DIR}" "${HOST_POSTGRES_DATA_DIR}"
-
-set_data_permissions() {
-    local dir
-    for dir in "$@"; do
-        find "$dir" -type d -exec chmod 770 {} +
-        find "$dir" -type f -exec chmod 660 {} +
-    done
+STARTER_ROOT="${SUBMODULE_DIR}/deploy/compose/docker-compose.yml"
+ROOT_COMPOSE="${PROJECT_DIR}/docker-compose.yml"
+compose_state_helper() {
+    python3 "${SUBMODULE_DIR}/scripts/lib/compose_state.py" "$@"
 }
 
-if chown -R 1000:1000 "${HOST_MEDIA_DATA_DIR}" "${HOST_AUTH_KEY_DIR}" 2>/dev/null; then
-    set_data_permissions "${HOST_MEDIA_DATA_DIR}"
+write_toolkit_template() {
+    local template="$1" target="$2" label="$3"
+    if [[ "$MODE" == "symlink" ]]; then
+        mkdir -p "$(dirname -- "$target")"
+        ln -sfn "${SUBMODULE_REL}/deploy/compose/${template#"${SUBMODULE_DIR}"/deploy/compose/}" "$target" 2>/dev/null ||
+            ln -sfn "$template" "$target"
+    else
+        cp -- "$template" "$target"
+        success "Copied template: ${label}"
+    fi
+}
+
+# Compose root copy predicate: symlink to starter or regular byte-identical to
+# the current starter template is toolkit-owned; any differing regular root is
+# parent-owned and preserved even with --force.
+if [[ ! -e "$ROOT_COMPOSE" && ! -L "$ROOT_COMPOSE" ]]; then
+    ln -sfn "${SUBMODULE_REL}/deploy/compose/docker-compose.yml" "$ROOT_COMPOSE"
+    success "Created toolkit Compose root: docker-compose.yml"
 else
-    warn "Could not chown ${HOST_MEDIA_DATA_DIR} and ${HOST_AUTH_KEY_DIR} to 1000:1000."
-    warn "Run: sudo chown -R 1000:1000 ${HOST_MEDIA_DATA_DIR} ${HOST_AUTH_KEY_DIR}"
-    set_data_permissions "${HOST_MEDIA_DATA_DIR}"
-fi
-# Signing keys are stricter than ordinary media data: 0700 directory; key
-# files are 0600 and checked by the auth runtime/CLI.
-chmod 700 "${HOST_AUTH_KEY_DIR}"
-umask 077
-: >>"${HOST_AUTH_KEY_DIR}/.key-ops.lock"
-chmod 600 "${HOST_AUTH_KEY_DIR}/.key-ops.lock"
-umask 022
-find "${HOST_AUTH_KEY_DIR}" -maxdepth 1 -type f -exec chmod 600 {} +
-# Compose runs PostgreSQL as the stack's 1000:1000 host UID/GID (supported by
-# the official image's arbitrary --user mode), so the bind-mounted data
-# directory stays owned by the host account and remains removable without sudo.
-if chown 1000:1000 "${HOST_POSTGRES_DATA_DIR}" 2>/dev/null; then
-    chmod 700 "${HOST_POSTGRES_DATA_DIR}"
-elif [[ -O "${HOST_POSTGRES_DATA_DIR}" ]]; then
-    chmod 700 "${HOST_POSTGRES_DATA_DIR}"
-    warn "Could not chown ${HOST_POSTGRES_DATA_DIR} to 1000:1000."
-    warn "Run: sudo chown 1000:1000 ${HOST_POSTGRES_DATA_DIR}"
-else
-    fail "PostgreSQL data directory '${HOST_POSTGRES_DATA_DIR}' exists but is not owned by the current host user or 1000:1000. This release runs PostgreSQL as 1000:1000 so the data directory stays host-user-owned; remove the old incompatible directory and rerun bootstrap."
+    copy_rc=0
+    compose_state_helper toolkit-copy "$STARTER_ROOT" "$ROOT_COMPOSE" || copy_rc=$?
+    if (( copy_rc == 0 )); then
+        if [[ -L "$ROOT_COMPOSE" ]]; then
+            if [[ "$MODE" == "copy" ]]; then
+                rm -f "$ROOT_COMPOSE"
+                cp -- "$STARTER_ROOT" "$ROOT_COMPOSE"
+                success "Copied toolkit-owned Compose root."
+            else
+                ln -sfn "${SUBMODULE_REL}/deploy/compose/docker-compose.yml" "$ROOT_COMPOSE"
+            fi
+        elif [[ "$FORCE_OVERWRITE" == true && "$MODE" == "symlink" ]]; then
+            rm -f "$ROOT_COMPOSE"
+            ln -sfn "${SUBMODULE_REL}/deploy/compose/docker-compose.yml" "$ROOT_COMPOSE"
+            success "Refreshed toolkit-owned Compose root copy as symlink."
+        elif [[ "$FORCE_OVERWRITE" == true && "$MODE" == "copy" ]]; then
+            cp -- "$STARTER_ROOT" "$ROOT_COMPOSE"
+        else
+            info "Keeping existing toolkit-owned Compose root copy: docker-compose.yml"
+        fi
+    else
+        info "Preserving parent-owned docker-compose.yml selection."
+    fi
 fi
 
-# Validate deployment backup configuration early (single owner: backup-config).
+# Parse/validate the parent Compose root selection before any env/data mutation.
+mapfile -t SELECTED_OPTIONAL < <(compose_state_helper selected-optional "$PROJECT_DIR" "$SUBMODULE_DIR") ||
+    fail "Compose root selection validation failed."
+compose_state_helper validate-root "$PROJECT_DIR" "$SUBMODULE_DIR" ||
+    fail "Compose root selection validation failed."
+
+# Root Caddyfile predicate: toolkit-owned symlink/byte-equal is refreshed; a
+# differing regular root fails named (move custom policy to Caddyfile.app).
+SHARED_CADDYFILE="${SUBMODULE_DIR}/deploy/compose/Caddyfile"
+ROOT_CADDYFILE="${PROJECT_DIR}/Caddyfile"
+if [[ ! -e "$ROOT_CADDYFILE" && ! -L "$ROOT_CADDYFILE" ]]; then
+    if [[ "$MODE" == "symlink" ]]; then
+        ln -sfn "${SUBMODULE_REL}/deploy/compose/Caddyfile" "$ROOT_CADDYFILE"
+    else
+        cp -- "$SHARED_CADDYFILE" "$ROOT_CADDYFILE"
+    fi
+else
+    copy_rc=0
+    compose_state_helper toolkit-copy "$SHARED_CADDYFILE" "$ROOT_CADDYFILE" || copy_rc=$?
+    if (( copy_rc == 0 )); then
+        if [[ -L "$ROOT_CADDYFILE" ]]; then
+            if [[ "$MODE" == "copy" ]]; then
+                rm -f "$ROOT_CADDYFILE"
+                cp -- "$SHARED_CADDYFILE" "$ROOT_CADDYFILE"
+            else
+                ln -sfn "${SUBMODULE_REL}/deploy/compose/Caddyfile" "$ROOT_CADDYFILE"
+            fi
+        elif [[ "$FORCE_OVERWRITE" == true && "$MODE" == "symlink" ]]; then
+            rm -f "$ROOT_CADDYFILE"
+            ln -sfn "${SUBMODULE_REL}/deploy/compose/Caddyfile" "$ROOT_CADDYFILE"
+        elif [[ "$FORCE_OVERWRITE" == true && "$MODE" == "copy" ]]; then
+            cp -- "$SHARED_CADDYFILE" "$ROOT_CADDYFILE"
+        fi
+    else
+        fail "Project root Caddyfile differs from the shared toolkit Caddyfile. Project custom route policy belongs in parent-owned Caddyfile.app; restore/diff the root Caddyfile and rerun bootstrap."
+    fi
+fi
+
+# Canonical k3s-values.yaml is the sole per-project K3s-support declaration.
+# Bootstrap refreshes only a toolkit-owned starter symlink/copy; absence means
+# Compose-only and differing regular files are parent-owned.
+STARTER_VALUES="${SUBMODULE_DIR}/deploy/k3s/values/starter-values.yaml"
+ROOT_VALUES="${PROJECT_DIR}/k3s-values.yaml"
+if [[ -e "$ROOT_VALUES" || -L "$ROOT_VALUES" ]]; then
+    copy_rc=0
+    compose_state_helper toolkit-copy "$STARTER_VALUES" "$ROOT_VALUES" || copy_rc=$?
+    if (( copy_rc == 0 )); then
+        if [[ -L "$ROOT_VALUES" ]]; then
+            if [[ "$MODE" == "copy" ]]; then
+                rm -f "$ROOT_VALUES"
+                cp -- "$STARTER_VALUES" "$ROOT_VALUES"
+            else
+                ln -sfn "${SUBMODULE_REL}/deploy/k3s/values/starter-values.yaml" "$ROOT_VALUES"
+            fi
+        elif [[ "$FORCE_OVERWRITE" == true && "$MODE" == "symlink" ]]; then
+            rm -f "$ROOT_VALUES"
+            ln -sfn "${SUBMODULE_REL}/deploy/k3s/values/starter-values.yaml" "$ROOT_VALUES"
+        elif [[ "$FORCE_OVERWRITE" == true && "$MODE" == "copy" ]]; then
+            cp -- "$STARTER_VALUES" "$ROOT_VALUES"
+        fi
+    fi
+fi
+
+# Load .env without overriding values already set in the shell.
+load_env "$ENV_FILE"
+
+########################################
+# 2) Stable env-init + backup policy validation
+########################################
+
+if ! backup_config_env_validate "$ENV_FILE"; then
+    fail "Invalid backup configuration syntax in .env."
+fi
 if ! backup_config_init; then
     fail "Invalid backup configuration in .env."
 fi
 
+init_deployment_env_files "${SUBMODULE_DIR}" "${PROJECT_DIR}" "${SELECTED_OPTIONAL[@]}"
+
 ########################################
-# Ensure secrets
+# 3) Render bounded .state/compose selection state (stamp last)
 ########################################
 
-# Real env files are provisioned from the authoritative examples on first run.
-# Existing files are never overwritten, modified, merged, or migrated.
-ENV_FILE="${PROJECT_DIR}/.env"
-env_file_existed=false
-[[ -f "$ENV_FILE" ]] && env_file_existed=true
-init_deployment_env_files "${SUBMODULE_DIR}" "${PROJECT_DIR}"
+compose_state_helper render "$PROJECT_DIR" "$SUBMODULE_DIR" ||
+    fail "Could not render .state/compose selection state."
 
-# Install/remove the host backup timer when systemd unit access is available.
-# setup-host.sh installs it on hosts it prepares; bootstrap/deploy re-assert
-# the rendered timer after configuration exists. When .env already existed,
-# setup-host.sh already emitted the host-preparation warning; only warn here
-# for a fresh bootstrap that just created the env.
-if [[ -w "$(host_timer_unit_dir)" || -n "${WEB_DEPLOY_SYSTEMD_DIR:-}" || -n "${SYSTEMCTL_BIN:-}" ]]; then
-    if timer_domain="$(env_value "$ENV_FILE" DOMAIN)"; then
-        timer_deployment="$(deployment_name "$(basename "$PROJECT_DIR")" "$timer_domain")"
-        if ! install_host_backup_timer "web-deploy-backup-${timer_deployment}" "${SUBMODULE_DIR}/scripts/backup.sh"; then
-            fail "Could not render/install the host backup timer."
-        fi
-    elif [[ "$env_file_existed" == false ]]; then
-        warn "DOMAIN is not set; host backup timer installation deferred until deploy.sh."
+########################################
+# 4) Active host data directories from catalog storage metadata
+########################################
+
+validate_or_fail() {
+    local name="$1" value="$2"
+    validate_data_dir "$value" "$PROJECT_DIR" "$name"
+}
+
+while IFS= read -r storage_entry; do
+    [[ -n "$storage_entry" ]] || continue
+    storage_kind="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("kind",""))' "$storage_entry")"
+    host_env="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("hostEnv",""))' "$storage_entry")"
+    default_dir="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("default",""))' "$storage_entry")"
+    storage_mode="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("mode",""))' "$storage_entry")"
+    raw_dir="${!host_env:-$default_dir}"
+    if ! resolved_dir="$(validate_or_fail "$host_env" "$raw_dir")"; then
+        fail "Refusing to use ${host_env} as a data directory."
     fi
-elif [[ "$env_file_existed" == false && "${BACKUP_PERIOD:-}" != "off" ]]; then
-    warn "Host backup timer install skipped (run setup-host.sh as root or set WEB_DEPLOY_SYSTEMD_DIR)."
-fi
-
+    printf -v "$host_env" '%s' "$resolved_dir"
+    # shellcheck disable=SC2163 # $host_env holds the variable name to export
+    export "$host_env"
+    case "$storage_kind" in
+        postgres)
+            mkdir -p "$resolved_dir"
+            if chown 1000:1000 "$resolved_dir" 2>/dev/null; then
+                chmod 700 "$resolved_dir"
+            elif [[ -O "$resolved_dir" ]]; then
+                chmod 700 "$resolved_dir"
+                warn "Could not chown ${resolved_dir} to 1000:1000."
+                warn "Run: sudo chown 1000:1000 ${resolved_dir}"
+            else
+                fail "PostgreSQL data directory '${resolved_dir}' exists but is not owned by the current host user or 1000:1000. This release runs PostgreSQL as 1000:1000 so the data directory stays host-user-owned; remove the old incompatible directory and rerun bootstrap."
+            fi
+            ;;
+        auth-keys)
+            mkdir -p "$resolved_dir"
+            if chown -R 1000:1000 "$resolved_dir" 2>/dev/null; then :; else
+                warn "Could not chown ${resolved_dir} to 1000:1000."
+                warn "Run: sudo chown -R 1000:1000 ${resolved_dir}"
+            fi
+            chmod 700 "$resolved_dir"
+            umask 077
+            : >>"${resolved_dir}/.key-ops.lock"
+            chmod 600 "${resolved_dir}/.key-ops.lock"
+            umask 022
+            find "$resolved_dir" -maxdepth 1 -type f -exec chmod 600 {} +
+            ;;
+        media)
+            mkdir -p "${resolved_dir}/data" "${resolved_dir}/tmp"
+            if chown -R 1000:1000 "$resolved_dir" 2>/dev/null; then :; else
+                warn "Could not chown ${resolved_dir} to 1000:1000."
+                warn "Run: sudo chown -R 1000:1000 ${resolved_dir}"
+            fi
+            find "$resolved_dir" -type d -exec chmod "${storage_mode:-770}" {} +
+            find "$resolved_dir" -type f -exec chmod 660 {} +
+            ;;
+        *)
+            fail "Unsupported catalog storage kind '${storage_kind}' for ${host_env}."
+            ;;
+    esac
+done < <(catalog_storage_active "$CATALOG" "${SELECTED_OPTIONAL[@]}")
 
 ########################################
-# Sync infrastructure templates
+# 5) Build toolkit base images
+########################################
+
+IMAGE_REGISTRY="${IMAGE_REGISTRY:-local}"
+build_toolkit_base_images "${SUBMODULE_DIR}" "${IMAGE_REGISTRY}"
+
+########################################
+# 6) Sync remaining infrastructure templates and utility script links
 ########################################
 
 sync_template() {
     local source="$1" target="$2"
     local target_path="${PROJECT_DIR}/${target}"
     if [[ "$MODE" == "symlink" ]]; then
-        # Do not silently replace a project-owned copy from a previous --copy run.
         if [[ -e "$target_path" && ! -L "$target_path" ]]; then
             if [[ "$FORCE_OVERWRITE" == true ]]; then
                 rm -rf "$target_path"
@@ -243,8 +335,6 @@ sync_template() {
         fi
         ln -sfn "${SUBMODULE_REL}/${source}" "$target_path"
     else
-        # A symlink is toolkit-owned, so --copy replaces it without --force.
-        # A regular file or directory is project-owned and needs --force.
         if [[ -L "$target_path" ]]; then
             rm -f "$target_path"
         elif [[ -e "$target_path" ]]; then
@@ -261,13 +351,8 @@ sync_template() {
 }
 
 info "Syncing infrastructure templates (${MODE})..."
-sync_template "deploy/compose/docker-compose.yml" "docker-compose.yml"
-sync_template "deploy/compose/Caddyfile" "Caddyfile"
 sync_template "templates/.dockerignore" ".dockerignore"
 
-# Dockerfile selection is parent-owned. Preserve an existing symlink (to any
-# toolkit template) or parent-owned regular file; create the default template
-# only when no Dockerfile exists. --force never clobbers the selection.
 DOCKERFILE_PATH="${PROJECT_DIR}/Dockerfile"
 if [[ -e "$DOCKERFILE_PATH" || -L "$DOCKERFILE_PATH" ]]; then
     info "Preserving existing Dockerfile (parent-selected template symlink or custom file)."
@@ -281,15 +366,9 @@ else
 fi
 success "Templates synchronized."
 
-########################################
-# Expose utility scripts
-########################################
-
 info "Linking utility scripts..."
 for script in deploy backup restore down; do
     target_path="${PROJECT_DIR}/${script}.sh"
-    # The names are reserved, but never silently replace a project-owned file.
-    # A symlink (including one from a previous run) is toolkit-owned.
     if [[ -e "$target_path" && ! -L "$target_path" ]]; then
         if [[ "$FORCE_OVERWRITE" == true ]]; then
             rm -rf "$target_path"
@@ -310,6 +389,6 @@ echo -e "\n----------------------------------------"
 success "Bootstrap complete."
 echo "  Next steps:"
 echo "   1. Create a Cloudflare tunnel and set DOMAIN + TUNNEL_TOKEN in .env"
-echo "   2. Run ./deploy.sh to build and start"
+echo "   2. Run ./deploy.sh to derive identity, build and start"
 echo "      Use ./deploy.sh --skip-build to restart with existing images"
 echo "   3. Run ./down.sh to stop all services"

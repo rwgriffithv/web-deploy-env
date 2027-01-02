@@ -2,6 +2,7 @@ package config
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,7 +13,8 @@ func getenv(values map[string]string) func(string) string {
 
 func baseMediaEnv() map[string]string {
 	return map[string]string{
-		"DATABASE_URL": "postgres://media_app:pass@postgres:5432/media?sslmode=disable",
+		"DATABASE_URL":     "postgres://media_app:pass@postgres:5432/media?sslmode=disable",
+		"AUTH_SERVICE_URL": "http://auth:8082",
 	}
 }
 
@@ -48,15 +50,19 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
-func TestDatabaseURLRequired(t *testing.T) {
-	if _, err := Load(getenv(map[string]string{})); err == nil {
-		t.Fatal("expected DATABASE_URL error")
+func TestDatabaseURLAndAuthServiceURLRequired(t *testing.T) {
+	if _, err := Load(getenv(map[string]string{})); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("expected DATABASE_URL error, got %v", err)
+	}
+	if _, err := Load(getenv(map[string]string{"DATABASE_URL": "postgres://u:p@db:5432/media"})); err == nil || !strings.Contains(err.Error(), "AUTH_SERVICE_URL") {
+		t.Fatalf("expected AUTH_SERVICE_URL error, got %v", err)
 	}
 }
 
 func TestExplicitValues(t *testing.T) {
 	cfg, err := Load(getenv(map[string]string{
 		"DATABASE_URL":               "postgres://u:p@db:5432/media",
+		"AUTH_SERVICE_URL":           "http://auth:8082",
 		"MEDIA_DATA_DIR":             "/data/media/data",
 		"MEDIA_TMP_DIR":              "/data/media/tmp",
 		"MEDIA_UPLOAD_CHUNK_BYTES":   "1048576",

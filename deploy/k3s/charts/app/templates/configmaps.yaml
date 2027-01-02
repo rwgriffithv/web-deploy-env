@@ -17,7 +17,9 @@ kind: ConfigMap
 metadata:
   name: caddy-services
 data:
-{{- range $svc := .Values.composition.services }}
+{{- $routeServices := list "auth" -}}
+{{- range $svc := .Values.composition.services }}{{- $routeServices = append $routeServices $svc }}{{- end }}
+{{- range $svc := $routeServices }}
 {{- $val := index $.Values.caddy.snippets $svc }}
   {{ $svc }}.caddy: {{ include "webdeploy.required" (dict "msg" (printf "caddy.snippets.%s is required" $svc) "value" $val) | quote }}
 {{- end }}

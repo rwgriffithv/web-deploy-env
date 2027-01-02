@@ -28,6 +28,9 @@ source "${SCRIPT_DIR}/lib/deployment-name.sh"
 # shellcheck source=lib/services.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/services.sh"
+# shellcheck source=lib/catalog.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/catalog.sh"
 # shellcheck source=lib/backup-config.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/backup-config.sh"
@@ -90,6 +93,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if ! backup_config_env_validate "${PROJECT_DIR}/.env"; then
+    fail "Invalid backup configuration syntax."
+fi
 if ! backup_config_init; then
     fail "Invalid backup configuration."
 fi
@@ -98,11 +104,13 @@ if [[ "$BACKUP_PERIOD" == "off" && "$BACKUP_PRERESET" != "true" ]]; then
     exit 0
 fi
 
+python3 "${SCRIPT_DIR}/lib/compose_state.py" validate "$PROJECT_DIR" "$SUBMODULE_DIR" ||
+    fail "Compose selection state is missing or stale; run bootstrap.sh then deploy.sh."
+mapfile -t SELECTED_OPTIONAL < <(python3 "${SCRIPT_DIR}/lib/compose_state.py" selected-optional "$PROJECT_DIR" "$SUBMODULE_DIR") ||
+    fail "Unable to resolve selected optional services from the Compose root."
+
 if [[ -z "${DEPLOYMENT_NAME:-}" ]]; then
-    backup_domain="$(env_value .env DOMAIN || true)"
-    [[ -n "$backup_domain" ]] || fail "DEPLOYMENT_NAME is not set and DOMAIN is missing."
-    DEPLOYMENT_NAME="$(deployment_name "$(basename "$PROJECT_DIR")" "$backup_domain")" ||
-        fail "Unable to derive DEPLOYMENT_NAME."
+    fail "DEPLOYMENT_NAME is not set; run deploy.sh (or bootstrap then deploy) to derive and persist it."
 fi
 export DEPLOYMENT_NAME
 
@@ -117,6 +125,7 @@ compose_cmd=(
     docker compose
     -p "$DEPLOYMENT_NAME"
     -f "$COMPOSE_FILE"
+    -f "${PROJECT_DIR}/.state/compose/selection.yml"
     --project-directory "$PROJECT_DIR"
 )
 if [[ -f "$ENV_FILE" ]]; then
@@ -146,11 +155,13 @@ mapfile -t present_db_services < <(backup_db_services "$CATALOG" "${compose_serv
     fail "Unable to derive database-owning services from catalog."
 (( ${#present_db_services[@]} > 0 )) || fail "No database-owning services present in Compose model."
 
-if ! media_data_resolved="$(validate_data_dir "$HOST_MEDIA_DATA_DIR" "$PROJECT_DIR" HOST_MEDIA_DATA_DIR)"; then
-    fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
-fi
-HOST_MEDIA_DATA_DIR="$media_data_resolved"
+MEDIA_SELECTED=false
 if service_in_list media "$compose_services_output"; then
+    MEDIA_SELECTED=true
+    if ! media_data_resolved="$(validate_data_dir "$HOST_MEDIA_DATA_DIR" "$PROJECT_DIR" HOST_MEDIA_DATA_DIR)"; then
+        fail "Refusing to use HOST_MEDIA_DATA_DIR as a data directory."
+    fi
+    HOST_MEDIA_DATA_DIR="$media_data_resolved"
     [[ -d "${HOST_MEDIA_DATA_DIR}/data" ]] ||
         fail "Media durable data directory missing: ${HOST_MEDIA_DATA_DIR}/data"
 fi
@@ -217,7 +228,9 @@ fi
 if [[ "$DRY_RUN" == "true" ]]; then
     log "[DRY-RUN] Would create online backup ${BACKUP_ID} in ${BACKUP_DIR}"
     log "[DRY-RUN] Databases: ${present_db_services[*]}"
-    log "[DRY-RUN] Media durable data: ${HOST_MEDIA_DATA_DIR}/data (tmp excluded)"
+    if [[ "$MEDIA_SELECTED" == true ]]; then
+        log "[DRY-RUN] Media durable data: ${HOST_MEDIA_DATA_DIR}/data (tmp excluded)"
+    fi
     log "[DRY-RUN] Retention: ${BACKUP_RETENTION_DAYS} days, max ${BACKUP_MAX_BYTES} bytes, period ${BACKUP_PERIOD}"
     exit 0
 fi
@@ -269,7 +282,7 @@ trap cleanup_backup EXIT
 trap 'warn "Backup interrupted; incomplete set will be discarded on rerun."; exit 1' INT TERM
 
 media_hold_start() {
-    if ! service_in_list media "$compose_services_output"; then
+    if [[ "$MEDIA_SELECTED" != true ]]; then
         return 0
     fi
     if [[ "$BACKUP_OFFLINE" == "true" ]]; then
@@ -312,19 +325,17 @@ for service in "${present_db_services[@]}"; do
     dump_rel="db/${service}.dump"
     mkdir -p "${ARTIFACT_DIR}/db"
     log "Running online pg_dump for database ${service}..."
-    start_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     "${compose_cmd[@]}" exec -T postgres pg_dump -Fc -U "${POSTGRES_USER:-postgres}" -d "$service" \
         >"${ARTIFACT_DIR}/${dump_rel}" ||
         fail "pg_dump failed for database ${service}."
-    end_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     record_artifact "$dump_rel"
-    printf '%s{"service":"%s","database":"%s","path":"%s","captureStart":"%s","captureEnd":"%s","sha256":"%s","size":%s}\n' \
-        "$db_entry_sep" "$service" "$service" "$dump_rel" "$start_ts" "$end_ts" "${ARTIFACT_SHA[$dump_rel]}" "${ARTIFACT_SIZE[$dump_rel]}" >>"$DB_ENTRIES_FILE"
+    printf '%s{"service":"%s","database":"%s"}\n' \
+        "$db_entry_sep" "$service" "$service" >>"$DB_ENTRIES_FILE"
     db_entry_sep=","
 done
 
 # Online durable media data/ copy under the hold (never tmp/).
-if service_in_list media "$compose_services_output"; then
+if [[ "$MEDIA_SELECTED" == true ]]; then
     media_rel="media/data.tar.gz"
     mkdir -p "${ARTIFACT_DIR}/media"
     log "Copying durable media data/ online (tmp excluded)..."
@@ -338,11 +349,10 @@ fi
 # Auth key archive/catalog entry: plaintext sensitive backup data protected by
 # restrictive host/NFS permissions and encrypted off-site copies.
 key_entry_file=""
-if service_in_list auth "$compose_services_output"; then
-    log "Capturing auth key archive..."
-    key_entry_file="$(key_ops_capture_archive "${BACKUP_ID}-keys" "backup" "$WINDOW_ID")" ||
-        fail "Failed to capture auth key archive."
-fi
+log "Capturing auth key archive..."
+key_entry_file="$(key_ops_capture_archive "${BACKUP_ID}-keys" "backup" "$WINDOW_ID")" ||
+    fail "Failed to capture auth key archive."
+[[ -n "$key_entry_file" ]] || fail "Auth key archive capture did not produce a catalog entry."
 
 if [[ -f "${STATE_DIR}/backup-renew-failed.$$" ]]; then
     rm -f "${STATE_DIR}/backup-renew-failed.$$"
@@ -373,9 +383,13 @@ done
 # for image bytes, which Compose retains locally).
 image_digests_file="${STATE_DIR}/backup-digests.$$"
 : >"$image_digests_file"
+active_images_output="$(catalog_active_service_images "$CATALOG" "${SELECTED_OPTIONAL[@]}")" ||
+    fail "Unable to derive active catalog image keys."
+mapfile -t active_image_services <<<"$active_images_output"
+(( ${#active_image_services[@]} > 0 )) || fail "No active catalog image keys resolved."
 first=true
-for service in app caddy tunnel auth media message speech; do
-    service_in_list "$service" "$compose_services_output" || continue
+for service in "${active_image_services[@]}"; do
+    [[ -n "$service" ]] || continue
     cid="$("${compose_cmd[@]}" ps -q "$service" 2>/dev/null | head -n1 || true)"
     digest="unknown"
     if [[ -n "$cid" ]]; then
@@ -406,7 +420,7 @@ manifest_tmp="$(mktemp "${BACKUP_DIR}/manifests/${BACKUP_ID}.json.XXXXXX")"
     printf '  "captureTime":"%s",\n' "$DB_NOW"
     printf '  "startedAt":"%s",\n' "$DB_BASELINE"
     printf '  "completedAt":"%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf '  "writingRelease":"compose:%s",\n' "${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}"
+    printf '  "writingRelease":"compose:%s",\n' "${COMPOSE_CONTRACT_RELEASE:-1}"
     printf '  "schemaInventory":['
     schema_sep=""
     for service in "${present_db_services[@]}"; do
@@ -426,11 +440,11 @@ manifest_tmp="$(mktemp "${BACKUP_DIR}/manifests/${BACKUP_ID}.json.XXXXXX")"
     printf '  "databases":[\n'
     cat "$DB_ENTRIES_FILE"
     printf '  ],\n'
-    printf '  "mediaCapture":{"holdId":"%s","copyStart":"%s","copyEnd":"%s"},\n' \
-        "${MEDIA_HOLD_ID:-}" "${media_start:-}" "${media_end:-}"
-    if [[ -n "$key_entry_file" ]]; then
-        printf '  "keyArchiveEntry":"%s",\n' "$(basename "$key_entry_file")"
+    if [[ "$MEDIA_SELECTED" == true ]]; then
+        printf '  "mediaCapture":{"holdId":"%s","copyStart":"%s","copyEnd":"%s"},\n' \
+            "${MEDIA_HOLD_ID:-}" "${media_start:-}" "${media_end:-}"
     fi
+    printf '  "keyArchiveEntry":"%s",\n' "$(basename "$key_entry_file")"
     printf '  "artifacts":[\n'
     cat "$artifact_entries_file"
     printf '\n  ]\n'

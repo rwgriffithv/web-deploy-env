@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Regression tests for the full-lifecycle K3s fleet commander
-# (scripts/k3s-fleet.sh + scripts/lib/k3s-fleet.sh):
+# (scripts/k3s/fleet.sh + scripts/lib/k3s-fleet.sh):
 # - profile/template/schema/allowlist/preflight-matrix drift checks;
 # - profile parsing/precedence/validation and relative path resolution;
 # - CLI flag/stage gating, dry-run local-only behavior, and strict SSH/local
@@ -30,7 +30,7 @@ for ambient_var in K3S_HOSTNAME RESET_SCHEMAS_CONFIRM K3S_TOKEN K3S_SERVER_ARGS 
     K3S_FLEET_SSH_IDENTITY_FILE K3S_FLEET_SSH_PROXY_JUMP K3S_FLEET_KUBECONFIG KUBECONFIG \
     DATABASE_MAX_OPEN_CONNS DATABASE_MAX_IDLE_CONNS DATABASE_LOCK_MAX_CONNS BACKUP_DIR \
     KUBECTL_BIN HELM_BIN SYSTEMCTL_BIN WEB_DEPLOY_SYSTEMD_DIR HOST_TIMER_KUBECONFIG \
-    K3S_SERVER_URL K3S_NFS_CLIENT_CIDR K3S_KEY_UID_GID K3S_BACKUP_PV K3S_PG_MAX_CONNECTIONS \
+    K3S_SERVER_URL K3S_NFS_CLIENT_CIDR K3S_KEY_UID_GID K3S_PG_MAX_CONNECTIONS \
     POSTGRES_UPSTREAM_IMAGE TUNNEL_UPSTREAM_IMAGE POSTGRES_IMAGE; do
     unset "$ambient_var" 2>/dev/null || true
 done
@@ -75,6 +75,11 @@ source "${ROOT}/scripts/lib/k3s-config.sh"
 # shellcheck disable=SC1091
 source "${ROOT}/scripts/lib/k3s-fleet.sh"
 
+if ! command -v yq >/dev/null 2>&1; then
+    printf 'SKIP: yq not available; K3s fleet/values tests deferred to CI/host.\n'
+    exit 0
+fi
+
 # ---------------------------------------------------------------------------
 # Template/schema/allowlist/template drift checks
 # ---------------------------------------------------------------------------
@@ -83,7 +88,7 @@ mapfile -t DECLARED_HOSTS < <(k3s_hosts "$STARTER_VALUES")
 declare -A K3S_FLEET_HOST_IDS=()
 K3S_FLEET_HOST_IDS=()
 for host in "${DECLARED_HOSTS[@]}"; do
-    # shellcheck disable=SC2034 # read by sourced lib/k3s-fleet.sh functions
+    # shellcheck disable=SC2034 # read by sourced lib/k3s/fleet.sh functions
     K3S_FLEET_HOST_IDS["$host"]="$(k3s_fleet_normalize_host_id "$host")"
 done
 declare -A PROFILE_VALUE=()
@@ -110,7 +115,7 @@ while IFS= read -r key; do
         fail_test "allowlist key ${key} is also classified excluded"
     fi
     if [[ ! -f "${ROOT}/scripts/${key}" ]] &&
-        ! grep -Rqw --exclude-dir=tests --exclude='k3s-fleet.sh' -- "$key" "${ROOT}/scripts"; then
+        ! grep -Rqw --exclude-dir=tests --exclude='k3s/fleet.sh' -- "$key" "${ROOT}/scripts"; then
         fail_test "allowlist key ${key} is not consumed by any delegated script/lib"
     fi
 done < <(k3s_fleet_all_allowlist_keys)
@@ -119,8 +124,8 @@ for key in $K3S_FLEET_EXCLUDED_ENV; do
         fail_test "template must not assign excluded key ${key}"
     fi
 done
-if grep -Fq 'K3S_FLEET_ADMIN_HOST' "$TEMPLATE" || grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/k3s-fleet.sh" ||
-    grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/lib/k3s-fleet.sh"; then
+if grep -Fq 'K3S_FLEET_ADMIN_HOST' "$TEMPLATE" || grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/k3s/fleet.sh" ||
+    grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/lib/k3s/fleet.sh"; then
     fail_test "fleet must not define an admin-host override key"
 fi
 
@@ -167,16 +172,16 @@ assert_eq "${PROFILE_VALUE[K3S_SERVER_ARGS]}" "--disable=traefik" "profile singl
 # ---------------------------------------------------------------------------
 # Preflight matrix and target/helper contracts
 # ---------------------------------------------------------------------------
-assert_eq "$(k3s_fleet_preflight_spec setup-host)" 'k3s-setup-host.sh|true|true|role|false|none' "setup-host spec"
+assert_eq "$(k3s_fleet_preflight_spec setup-host)" 'k3s/setup-host.sh|true|true|role|false|none' "setup-host spec"
 assert_eq "$(k3s_fleet_preflight_spec readiness)" 'lib/k3s-readiness.sh|false|false|true|false|config' "readiness spec"
-assert_eq "$(k3s_fleet_preflight_spec bootstrap)" 'k3s-bootstrap.sh|true|false|true|false|none' "bootstrap spec"
-assert_eq "$(k3s_fleet_preflight_spec deploy)" 'k3s-deploy.sh|true|false|true|true|none' "deploy spec"
-assert_eq "$(k3s_fleet_preflight_spec schema-reset)" 'k3s-deploy.sh|true|false|true|true|none' "schema-reset spec"
-assert_eq "$(k3s_fleet_preflight_spec backup)" 'k3s-backup.sh|true|false|true|true|none' "backup spec"
-assert_eq "$(k3s_fleet_preflight_spec down)" 'k3s-down.sh|true|false|true|false|none' "down spec"
-assert_eq "$(k3s_fleet_preflight_spec restore)" 'k3s-restore.sh|true|false|true|true|none' "restore spec"
+assert_eq "$(k3s_fleet_preflight_spec bootstrap)" 'k3s/bootstrap.sh|true|false|true|false|none' "bootstrap spec"
+assert_eq "$(k3s_fleet_preflight_spec deploy)" 'k3s/deploy.sh|true|false|true|true|none' "deploy spec"
+assert_eq "$(k3s_fleet_preflight_spec schema-reset)" 'k3s/deploy.sh|true|false|true|true|none' "schema-reset spec"
+assert_eq "$(k3s_fleet_preflight_spec backup)" 'k3s/backup.sh|true|false|true|true|none' "backup spec"
+assert_eq "$(k3s_fleet_preflight_spec down)" 'k3s/down.sh|true|false|true|false|none' "down spec"
+assert_eq "$(k3s_fleet_preflight_spec restore)" 'k3s/restore.sh|true|false|true|true|none' "restore spec"
 for action in auth-keys-provision auth-keys-rotate auth-keys-prune auth-keys-emergency-rotate; do
-    assert_eq "$(k3s_fleet_preflight_spec "$action")" "k3s-${action}.sh|true|false|true|true|none" "${action} spec"
+    assert_eq "$(k3s_fleet_preflight_spec "$action")" "k3s/${action}.sh|true|false|true|true|none" "${action} spec"
 done
 for action in setup-host readiness bootstrap auth-keys-provision auth-keys-rotate auth-keys-prune \
     auth-keys-emergency-rotate deploy schema-reset backup down restore; do
@@ -289,11 +294,11 @@ assert_eq "$ssh_argv" \
     'ssh|-T|-o|BatchMode=yes|-o|StrictHostKeyChecking=yes|-i|/home/deploy/.ssh/id_ed25519|-p|2222|-l|deploy|-J|bastion.example.invalid|-o|HostName=192.0.2.20|node-b|bash|-s' \
     "strict SSH argv"
 CFG_VALUE=()
-# shellcheck disable=SC2034 # read by sourced lib/k3s-fleet.sh functions
+# shellcheck disable=SC2034 # read by sourced lib/k3s/fleet.sh functions
 CFG_VALUE=()
-# shellcheck disable=SC2034 # read by sourced lib/k3s-fleet.sh functions
+# shellcheck disable=SC2034 # read by sourced lib/k3s/fleet.sh functions
 CFG_VALUE["node-b|ADDRESS"]="node-b"
-# shellcheck disable=SC2034 # read by sourced lib/k3s-fleet.sh functions
+# shellcheck disable=SC2034 # read by sourced lib/k3s/fleet.sh functions
 CFG_VALUE["node-b|USER"]=""
 k3s_fleet_build_ssh_argv node-b
 ssh_argv="$(printf '%s\n' "${K3S_FLEET_SSH_ARGV[@]}" | paste -sd'|' -)"
@@ -301,9 +306,9 @@ assert_eq "$ssh_argv" \
     'ssh|-T|-o|BatchMode=yes|-o|StrictHostKeyChecking=yes|-o|HostName=node-b|node-b|bash|-s' \
     "minimal SSH argv"
 
-relative_script="$(k3s_fleet_relative_script /srv/project /srv/project/scripts/k3s-deploy.sh)"
-assert_eq "$relative_script" "scripts/k3s-deploy.sh" "relative script path"
-if k3s_fleet_relative_script /srv/project /opt/outside/k3s-deploy.sh >/dev/null 2>&1; then
+relative_script="$(k3s_fleet_relative_script /srv/project /srv/project/scripts/k3s/deploy.sh)"
+assert_eq "$relative_script" "scripts/k3s/deploy.sh" "relative script path"
+if k3s_fleet_relative_script /srv/project /opt/outside/k3s/deploy.sh >/dev/null 2>&1; then
     fail_test "script outside project directory should fail"
 fi
 k3s_fleet_validate_wait_timeout 180 || fail_test "default wait timeout rejected"
@@ -436,20 +441,25 @@ reset_records() {
 }
 
 make_fleet_layout() {
-    local dir="$1" wde_name="${2:-web-deploy-env}" with_compose="${3:-yes}"
+    local dir="$1" wde_name="${2:-web-deploy-env}"
     local stage
-    mkdir -p "${dir}/${wde_name}/scripts/lib" "${dir}/${wde_name}/deploy/k3s/values" "${dir}/backups"
-    cp "${ROOT}/scripts/k3s-fleet.sh" "${dir}/${wde_name}/scripts/k3s-fleet.sh"
+    mkdir -p "${dir}/${wde_name}/scripts/lib" "${dir}/${wde_name}/deploy/k3s/values" \
+        "${dir}/${wde_name}/deploy/k3s/charts/app/templates" "${dir}/backups"
+    cp "${ROOT}/scripts/k3s/fleet.sh" "${dir}/${wde_name}/scripts/k3s/fleet.sh"
     cp -a "${ROOT}/scripts/lib/." "${dir}/${wde_name}/scripts/lib/"
+    cp "$ROOT/deploy/service-catalog.json" "${dir}/${wde_name}/deploy/service-catalog.json"
+    cp -a "$ROOT/deploy/compose" "${dir}/${wde_name}/deploy/compose"
+    cp "$ROOT/deploy/k3s/charts/app/templates/seed-job.yaml" \
+        "${dir}/${wde_name}/deploy/k3s/charts/app/templates/seed-job.yaml"
     cp "$STARTER_VALUES" "${dir}/${wde_name}/deploy/k3s/values/starter-values.yaml"
+    cp "$STARTER_VALUES" "${dir}/k3s-values.yaml"
     cp "$TEMPLATE" "${dir}/${wde_name}/deploy/k3s/.env.k3s-fleet.example"
-    chmod +x "${dir}/${wde_name}/scripts/k3s-fleet.sh"
-    if [[ "$with_compose" == "yes" ]]; then
-        printf 'services: {}\n' >"${dir}/docker-compose.yml"
-    fi
-    for stage in k3s-setup-host.sh k3s-bootstrap.sh k3s-auth-keys-provision.sh k3s-auth-keys-rotate.sh \
-        k3s-auth-keys-prune.sh k3s-auth-keys-emergency-rotate.sh k3s-deploy.sh k3s-backup.sh \
-        k3s-down.sh k3s-restore.sh; do
+    chmod +x "${dir}/${wde_name}/scripts/k3s/fleet.sh"
+    sed "s#web-deploy-env/#${wde_name}/#g" "$ROOT/deploy/compose/docker-compose.yml" \
+        >"${dir}/docker-compose.yml"
+    for stage in k3s/setup-host.sh k3s/bootstrap.sh k3s/auth-keys-provision.sh k3s/auth-keys-rotate.sh \
+        k3s/auth-keys-prune.sh k3s/auth-keys-emergency-rotate.sh k3s/deploy.sh k3s/backup.sh \
+        k3s/down.sh k3s/restore.sh; do
         cat >"${dir}/${wde_name}/scripts/${stage}" <<'FAKESTAGE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -539,7 +549,7 @@ record_types() {
         elif grep -Fq 'k3s_readiness_wait' "$stdin"; then
             type="readiness"
         elif grep -Fq 'exec bash ' "$stdin"; then
-            type="stage:$(grep -oE 'k3s-[a-z-]+\.sh' "$stdin" | tail -n1)"
+            type="stage:$(grep -oE 'k3s/[a-z-]+\.sh' "$stdin" | tail -n1)"
         else
             type="unknown"
         fi
@@ -603,12 +613,12 @@ sed 's/^  node-a:$/  "node-a":/' "$STARTER_VALUES" >"${dry_layout}/custom/quoted
 reset_records
 expect_ok "precedence dry-run" env \
     K3S_FLEET_SSH_PORT=2300 K3S_SERVER_ARGS='--from-shell value' \
-    "${dry_layout}/web-deploy-env/scripts/k3s-fleet.sh" \
+    "${dry_layout}/web-deploy-env/scripts/k3s/fleet.sh" \
     --config profiles/custom.env --stage all --force --skip-build --wait-timeout 45 \
     --host-port node-b=2400 --host-user node-b=cliuser
 assert_contains "$LAST_OUT" "DRY RUN (local validation only" "dry-run banner"
 assert_contains "$LAST_OUT" "profile: ${dry_layout}/profiles/custom.env" "relative config resolution"
-assert_contains "$LAST_OUT" "values: web-deploy-env/deploy/k3s/values/starter-values.yaml (sha256 " "default values forwarding"
+assert_contains "$LAST_OUT" "values: k3s-values.yaml (sha256 " "default values forwarding"
 assert_contains "$LAST_OUT" "topology: first-control-plane=node-a admin-target=node-b auth-key-target=node-a" "plan topology"
 assert_contains "$LAST_OUT" "transport: ssh node-a user=globaluser address=ssh-config/default port=2300 proxy-jump=ssh-config/default" "node-a precedence"
 assert_contains "$LAST_OUT" "transport: ssh node-b user=cliuser address=192.0.2.20 port=2400 proxy-jump=ssh-config/default" "node-b precedence"
@@ -634,31 +644,31 @@ write_profile "${tmp_dir}/fallthrough.env" "K3S_FLEET_REMOTE_DIR=${dry_layout}
 K3S_FLEET_KUBECONFIG=${dry_layout}/kubeconfig
 K3S_FLEET_SSH_PORT=2200"
 expect_ok "empty shell fallthrough dry-run" env K3S_FLEET_SSH_PORT= \
-    "${dry_layout}/web-deploy-env/scripts/k3s-fleet.sh" --config "${tmp_dir}/fallthrough.env" --stage down
+    "${dry_layout}/web-deploy-env/scripts/k3s/fleet.sh" --config "${tmp_dir}/fallthrough.env" --stage down
 assert_contains "$LAST_OUT" "transport: ssh node-b user=ssh-config/default address=ssh-config/default port=2200" "empty shell falls through"
 
 # Default profile discovery at project root.
 write_default_profile "$dry_layout"
-expect_ok "default profile dry-run" "${dry_layout}/web-deploy-env/scripts/k3s-fleet.sh" --stage down
+expect_ok "default profile dry-run" "${dry_layout}/web-deploy-env/scripts/k3s/fleet.sh" --stage down
 assert_contains "$LAST_OUT" "profile: ${dry_layout}/.env.k3s-fleet" "default profile discovery"
 rm -f "${dry_layout}/.env.k3s-fleet"
 
 # Relative values resolution from project root and hostname grammar failure.
-expect_ok "relative values dry-run" "${dry_layout}/web-deploy-env/scripts/k3s-fleet.sh" \
+expect_ok "relative values dry-run" "${dry_layout}/web-deploy-env/scripts/k3s/fleet.sh" \
     --config profiles/custom.env --values custom/values.yaml --stage down
 assert_contains "$LAST_OUT" "values: custom/values.yaml (sha256 " "relative values forwarding"
 expect_fail_literal "quoted host key values rejected" "bare hostname" \
-    "${dry_layout}/web-deploy-env/scripts/k3s-fleet.sh" \
+    "${dry_layout}/web-deploy-env/scripts/k3s/fleet.sh" \
     --config profiles/custom.env --values custom/quoted.yaml --stage down
 
 # Help precedence and parser/flag gating.
-expect_ok "help precedence" "${dry_layout}/web-deploy-env/scripts/k3s-fleet.sh" --help --unknown --execute --dry-run
-assert_contains "$LAST_OUT" "Usage: k3s-fleet.sh [options]" "help usage"
+expect_ok "help precedence" "${dry_layout}/web-deploy-env/scripts/k3s/fleet.sh" --help --unknown --execute --dry-run
+assert_contains "$LAST_OUT" "Usage: k3s/fleet.sh [options]" "help usage"
 assert_contains "$LAST_OUT" "VALIDATION ONLY — NOT PREFLIGHT" "help dry-run label"
 assert_contains "$LAST_OUT" "there is no admin override" "help no-admin note"
 assert_contains "$LAST_OUT" "does not run the parent .env.app/.env.seed append step" "help parent-env note"
 
-fleet_cmd="${dry_layout}/web-deploy-env/scripts/k3s-fleet.sh"
+fleet_cmd="${dry_layout}/web-deploy-env/scripts/k3s/fleet.sh"
 expect_fail_literal "equals-form unsupported" "unknown option: --stage=all" "$fleet_cmd" --config profiles/custom.env --stage=all
 expect_fail_literal "missing stage value" "requires a non-empty value" "$fleet_cmd" --config profiles/custom.env --stage
 expect_fail_literal "flag-like stage value" "does not start with '-'" "$fleet_cmd" --config profiles/custom.env --stage --force
@@ -741,8 +751,8 @@ assert_contains "$LAST_OUT" "class: convergent" "down class"
 exec_layout="${tmp_dir}/exec-layout"
 make_fleet_layout "$exec_layout"
 write_default_profile "$exec_layout"
-fleet="${exec_layout}/web-deploy-env/scripts/k3s-fleet.sh"
-values_forward="web-deploy-env/deploy/k3s/values/starter-values.yaml"
+fleet="${exec_layout}/web-deploy-env/scripts/k3s/fleet.sh"
+values_forward="k3s-values.yaml"
 
 reset_records
 expect_ok "all execute" env FAKE_TOKEN_READY_AFTER=1 "$fleet" --execute
@@ -750,42 +760,42 @@ expected_records="$(cat <<'EOF'
 preflight node-a
 preflight node-b
 preflight node-c
-stage:k3s-setup-host.sh node-a
+stage:k3s/setup-host.sh node-a
 token node-a
-stage:k3s-setup-host.sh node-b
-stage:k3s-setup-host.sh node-c
+stage:k3s/setup-host.sh node-b
+stage:k3s/setup-host.sh node-c
 preflight node-b
 preflight node-b
 readiness node-b
-stage:k3s-bootstrap.sh node-b
+stage:k3s/bootstrap.sh node-b
 preflight node-a
 preflight node-b
-stage:k3s-auth-keys-provision.sh node-a
-stage:k3s-deploy.sh node-b
+stage:k3s/auth-keys-provision.sh node-a
+stage:k3s/deploy.sh node-b
 EOF
 )"
 assert_eq "$(record_types)" "$expected_records" "all action record order"
 expected_stages="$(cat <<'EOF'
-k3s-setup-host.sh node-a
-k3s-setup-host.sh node-b
-k3s-setup-host.sh node-c
-k3s-bootstrap.sh node-b
-k3s-auth-keys-provision.sh node-a
-k3s-deploy.sh node-b
+k3s/setup-host.sh node-a
+k3s/setup-host.sh node-b
+k3s/setup-host.sh node-c
+k3s/bootstrap.sh node-b
+k3s/auth-keys-provision.sh node-a
+k3s/deploy.sh node-b
 EOF
 )"
 assert_eq "$(stage_order)" "$expected_stages" "all action stage order"
-assert_stage_args k3s-setup-host.sh node-a "--values|${values_forward}" "setup-host node-a args"
-assert_stage_args k3s-setup-host.sh node-b "--values|${values_forward}" "setup-host node-b args"
-assert_stage_args k3s-bootstrap.sh node-b "--values|${values_forward}" "bootstrap args"
-assert_stage_args k3s-auth-keys-provision.sh node-a "--values|${values_forward}" "provision args"
-assert_stage_args k3s-deploy.sh node-b "--values|${values_forward}" "deploy args"
-assert_stage_env_line k3s-setup-host.sh node-b "K3S_TOKEN=${TOKEN_SECRET}" "joiner node-b token via stdin env"
-assert_stage_env_line k3s-setup-host.sh node-c "K3S_TOKEN=${TOKEN_SECRET}" "joiner node-c token via stdin env"
-assert_no_stage_env_line k3s-setup-host.sh node-a "K3S_TOKEN=" "first control plane receives no token"
-assert_no_stage_env_line k3s-bootstrap.sh node-b "K3S_TOKEN=" "bootstrap receives no token"
-assert_no_stage_env_line k3s-deploy.sh node-b "K3S_TOKEN=" "deploy receives no token"
-assert_stage_env_line k3s-deploy.sh node-b "KUBECONFIG=${exec_layout}/kubeconfig" "deploy receives profile kubeconfig"
+assert_stage_args k3s/setup-host.sh node-a "--values|${values_forward}" "setup-host node-a args"
+assert_stage_args k3s/setup-host.sh node-b "--values|${values_forward}" "setup-host node-b args"
+assert_stage_args k3s/bootstrap.sh node-b "--values|${values_forward}" "bootstrap args"
+assert_stage_args k3s/auth-keys-provision.sh node-a "--values|${values_forward}" "provision args"
+assert_stage_args k3s/deploy.sh node-b "--values|${values_forward}" "deploy args"
+assert_stage_env_line k3s/setup-host.sh node-b "K3S_TOKEN=${TOKEN_SECRET}" "joiner node-b token via stdin env"
+assert_stage_env_line k3s/setup-host.sh node-c "K3S_TOKEN=${TOKEN_SECRET}" "joiner node-c token via stdin env"
+assert_no_stage_env_line k3s/setup-host.sh node-a "K3S_TOKEN=" "first control plane receives no token"
+assert_no_stage_env_line k3s/bootstrap.sh node-b "K3S_TOKEN=" "bootstrap receives no token"
+assert_no_stage_env_line k3s/deploy.sh node-b "K3S_TOKEN=" "deploy receives no token"
+assert_stage_env_line k3s/deploy.sh node-b "KUBECONFIG=${exec_layout}/kubeconfig" "deploy receives profile kubeconfig"
 assert_strict_ssh_records
 assert_not_contains "$LAST_OUT" "$TOKEN_SECRET" "token must not appear in commander output"
 if grep -RIl -- "$TOKEN_SECRET" "${exec_layout}/web-deploy-env/.state" >/dev/null 2>&1; then
@@ -807,7 +817,7 @@ assert_eq "$(stat -c '%a' "${exec_layout}/web-deploy-env/.state/k3s-fleet.lock")
 assert_eq "$(stat -c '%a' "${exec_layout}/web-deploy-env/.state")" "700" "state directory mode"
 # Setup-host preflight carries the matrix checks (sudo yes, kubeconfig role rule
 # false for control planes, env not required, remote identity checked).
-setup_preflight_file="$(grep -Fl 'REL_SCRIPT=web-deploy-env/scripts/k3s-setup-host.sh' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
+setup_preflight_file="$(grep -Fl 'REL_SCRIPT=web-deploy-env/scripts/k3s/setup-host.sh' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
 [[ -n "$setup_preflight_file" ]] || fail_test "setup-host preflight script not recorded"
 assert_contains "$setup_preflight_file" "CHECK_SUDO=true" "setup-host preflight sudo"
 assert_contains "$setup_preflight_file" "CHECK_KUBECONFIG=false" "setup-host preflight kubeconfig role"
@@ -817,10 +827,10 @@ assert_contains "$setup_preflight_file" "CHECK_IDENTITY=true" "setup-host prefli
 # --force and --skip-build propagate only to their owning stages in all.
 reset_records
 expect_ok "all force skip-build" env FAKE_TOKEN_READY_AFTER=1 "$fleet" --execute --force --skip-build
-assert_stage_args k3s-setup-host.sh node-a "--values|${values_forward}|--force" "all setup-host force propagation"
-assert_stage_args k3s-bootstrap.sh node-b "--values|${values_forward}|--force" "all bootstrap force propagation"
-assert_stage_args k3s-auth-keys-provision.sh node-a "--values|${values_forward}" "all provision no force/skip-build"
-assert_stage_args k3s-deploy.sh node-b "--values|${values_forward}|--skip-build" "all deploy skip-build propagation"
+assert_stage_args k3s/setup-host.sh node-a "--values|${values_forward}|--force" "all setup-host force propagation"
+assert_stage_args k3s/bootstrap.sh node-b "--values|${values_forward}|--force" "all bootstrap force propagation"
+assert_stage_args k3s/auth-keys-provision.sh node-a "--values|${values_forward}" "all provision no force/skip-build"
+assert_stage_args k3s/deploy.sh node-b "--values|${values_forward}|--skip-build" "all deploy skip-build propagation"
 
 # Deploy preflight requires .env regular mode 600; no stage may run on failure.
 chmod 644 "${exec_layout}/.env"
@@ -839,12 +849,12 @@ chmod 600 "${exec_layout}/.env"
 # Deploy preflight matrix contents.
 reset_records
 expect_ok "deploy preflight record" "$fleet" --stage deploy --execute
-deploy_preflight_file="$(grep -Fl 'REL_SCRIPT=web-deploy-env/scripts/k3s-deploy.sh' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
+deploy_preflight_file="$(grep -Fl 'REL_SCRIPT=web-deploy-env/scripts/k3s/deploy.sh' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
 [[ -n "$deploy_preflight_file" ]] || fail_test "deploy preflight script not recorded"
 assert_contains "$deploy_preflight_file" "CHECK_SUDO=false" "deploy preflight sudo"
 assert_contains "$deploy_preflight_file" "CHECK_KUBECONFIG=true" "deploy preflight kubeconfig"
 assert_contains "$deploy_preflight_file" "REQUIRE_ENV=true" "deploy preflight env"
-assert_stage_args k3s-deploy.sh node-b "--values|${values_forward}" "deploy-only args"
+assert_stage_args k3s/deploy.sh node-b "--values|${values_forward}" "deploy-only args"
 
 # Restore guards: explicit target, --yes for execute, shape validation, marker
 # namespace note, and verbatim option forwarding.
@@ -861,11 +871,11 @@ reset_records
 expect_ok "restore execute" "$fleet" --stage restore --execute \
     --restore-backup backup-1 --restore-target-time 2027-01-01T00:00:00Z \
     --restore-accept-drift --yes
-assert_eq "$(record_types)" $'preflight node-b\nstage:k3s-restore.sh node-b' "restore record order"
-assert_stage_args k3s-restore.sh node-b \
+assert_eq "$(record_types)" $'preflight node-b\nstage:k3s/restore.sh node-b' "restore record order"
+assert_stage_args k3s/restore.sh node-b \
     "--values|${values_forward}|backup-1|--target-time|2027-01-01T00:00:00Z|--accept-drift|--yes" \
     "restore args"
-assert_no_stage_env_line k3s-restore.sh node-b "K3S_TOKEN=" "restore receives no token"
+assert_no_stage_env_line k3s/restore.sh node-b "K3S_TOKEN=" "restore receives no token"
 
 # Schema-reset guards: inherited confirmation only, verbatim list, pre-SSH
 # precondition, no phrase leakage from the wrapper.
@@ -881,10 +891,10 @@ done
 reset_records
 expect_ok "schema-reset execute" env RESET_SCHEMAS_CONFIRM='reset media auth' \
     "$fleet" --stage schema-reset --execute --reset-schemas media,auth
-assert_eq "$(record_types)" $'preflight node-b\nstage:k3s-deploy.sh node-b' "schema-reset record order"
-assert_stage_args k3s-deploy.sh node-b \
+assert_eq "$(record_types)" $'preflight node-b\nstage:k3s/deploy.sh node-b' "schema-reset record order"
+assert_stage_args k3s/deploy.sh node-b \
     "--values|${values_forward}|--reset-schemas|media,auth" "schema-reset verbatim args"
-assert_stage_env_line k3s-deploy.sh node-b "RESET_SCHEMAS_CONFIRM=reset media auth" "schema-reset env forwarding"
+assert_stage_env_line k3s/deploy.sh node-b "RESET_SCHEMAS_CONFIRM=reset media auth" "schema-reset env forwarding"
 assert_not_contains "$LAST_OUT" "reset media auth" "wrapper must not print confirmation phrase"
 if grep -RIl -- 'reset media auth' "${exec_layout}/web-deploy-env/.state" >/dev/null 2>&1; then
     fail_test "confirmation phrase leaked into local state"
@@ -901,17 +911,17 @@ assert_eq "$(record_types | wc -l)" "0" "profile confirmation rejection happens 
 # Backup stage flags and explicit new-operation behavior.
 reset_records
 expect_ok "backup execute dry-run flag" "$fleet" --stage backup --execute --backup-dry-run
-assert_stage_args k3s-backup.sh node-b "--values|${values_forward}|--dry-run" "backup dry-run forwarding"
+assert_stage_args k3s/backup.sh node-b "--values|${values_forward}|--dry-run" "backup dry-run forwarding"
 reset_records
 expect_ok "backup execute" "$fleet" --stage backup --execute
-assert_stage_args k3s-backup.sh node-b "--values|${values_forward}" "backup args"
+assert_stage_args k3s/backup.sh node-b "--values|${values_forward}" "backup args"
 
 # Down does not require .env and routes to the admin target.
 mv "${exec_layout}/.env" "${exec_layout}/.env.off"
 reset_records
 expect_ok "down execute without env" "$fleet" --stage down --execute
-assert_eq "$(record_types)" $'preflight node-b\nstage:k3s-down.sh node-b' "down record order"
-assert_stage_args k3s-down.sh node-b "--values|${values_forward}" "down args"
+assert_eq "$(record_types)" $'preflight node-b\nstage:k3s/down.sh node-b' "down record order"
+assert_stage_args k3s/down.sh node-b "--values|${values_forward}" "down args"
 mv "${exec_layout}/.env.off" "${exec_layout}/.env"
 chmod 600 "${exec_layout}/.env"
 
@@ -919,18 +929,18 @@ chmod 600 "${exec_layout}/.env"
 for auth_stage in auth-keys-provision auth-keys-rotate auth-keys-prune auth-keys-emergency-rotate; do
     reset_records
     expect_ok "${auth_stage} execute" "$fleet" --stage "$auth_stage" --execute
-    assert_eq "$(record_types)" "preflight node-a"$'\n'"stage:k3s-${auth_stage}.sh node-a" "${auth_stage} record order"
-    assert_stage_args "k3s-${auth_stage}.sh" node-a "--values|${values_forward}" "${auth_stage} args"
+    assert_eq "$(record_types)" "preflight node-a"$'\n'"stage:k3s/${auth_stage}.sh node-a" "${auth_stage} record order"
+    assert_stage_args "k3s/${auth_stage}.sh" node-a "--values|${values_forward}" "${auth_stage} args"
 done
 
 # Bootstrap runs readiness then bootstrap on the admin target without .env.
 mv "${exec_layout}/.env" "${exec_layout}/.env.off"
 reset_records
 expect_ok "bootstrap execute without env" "$fleet" --stage bootstrap --execute
-assert_eq "$(record_types)" $'preflight node-b\npreflight node-b\nreadiness node-b\nstage:k3s-bootstrap.sh node-b' \
+assert_eq "$(record_types)" $'preflight node-b\npreflight node-b\nreadiness node-b\nstage:k3s/bootstrap.sh node-b' \
     "bootstrap record order"
-assert_stage_args k3s-bootstrap.sh node-b "--values|${values_forward}" "bootstrap-only args"
-bootstrap_preflight_file="$(grep -Fl 'REL_SCRIPT=web-deploy-env/scripts/k3s-bootstrap.sh' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
+assert_stage_args k3s/bootstrap.sh node-b "--values|${values_forward}" "bootstrap-only args"
+bootstrap_preflight_file="$(grep -Fl 'REL_SCRIPT=web-deploy-env/scripts/k3s/bootstrap.sh' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
 [[ -n "$bootstrap_preflight_file" ]] || fail_test "bootstrap preflight script not recorded"
 assert_contains "$bootstrap_preflight_file" "REQUIRE_ENV=false" "bootstrap preflight does not require env"
 mv "${exec_layout}/.env.off" "${exec_layout}/.env"
@@ -943,10 +953,10 @@ assert_eq "$(record_types)" "$(cat <<'EOF'
 preflight node-a
 preflight node-b
 preflight node-c
-stage:k3s-setup-host.sh node-a
+stage:k3s/setup-host.sh node-a
 token node-a
-stage:k3s-setup-host.sh node-b
-stage:k3s-setup-host.sh node-c
+stage:k3s/setup-host.sh node-b
+stage:k3s/setup-host.sh node-c
 preflight node-b
 readiness node-b
 EOF
@@ -955,13 +965,13 @@ EOF
 # Fail-fast on stage failure: stop at first failure, no auto-retry/cleanup.
 reset_records
 expect_fail_literal "all bootstrap fail-fast" "Stage failure: action='bootstrap' host='node-b' exit=7" \
-    env FAKE_TOKEN_READY_AFTER=1 FAKE_STAGE_FAIL=k3s-bootstrap.sh FAKE_STAGE_EXIT=7 "$fleet" --execute
+    env FAKE_TOKEN_READY_AFTER=1 FAKE_STAGE_FAIL=k3s/bootstrap.sh FAKE_STAGE_EXIT=7 "$fleet" --execute
 assert_eq "$LAST_RC" "7" "stage failure propagates exit status"
 expected="$(cat <<'EOF'
-k3s-setup-host.sh node-a
-k3s-setup-host.sh node-b
-k3s-setup-host.sh node-c
-k3s-bootstrap.sh node-b
+k3s/setup-host.sh node-a
+k3s/setup-host.sh node-b
+k3s/setup-host.sh node-c
+k3s/bootstrap.sh node-b
 EOF
 )"
 assert_eq "$(stage_order)" "$expected" "all fail-fast stops before auth/deploy"
@@ -980,7 +990,7 @@ expect_fail_literal "ambiguous remote outcome" \
     env FAKE_SSH_FAIL_HOST=node-b FAKE_SSH_FAIL_PATTERN='exec bash' "$fleet" --stage deploy --execute
 assert_eq "$LAST_RC" "255" "ambiguous transport exit status"
 [[ ! -s "$FAKE_STAGE_LOG" ]] || fail_test "ambiguous transport stage must not have run locally"
-assert_eq "$(record_types)" $'preflight node-b\nstage:k3s-deploy.sh node-b' \
+assert_eq "$(record_types)" $'preflight node-b\nstage:k3s/deploy.sh node-b' \
     "ambiguous transport must not be retried"
 
 # Local execute lock serializes same-checkout execute operations; dry-run is
@@ -1009,16 +1019,16 @@ K3S_FLEET_KUBECONFIG=${local_layout}/kubeconfig
 K3S_FLEET_HOST_NODE_B_ADDRESS=local
 PROFILE
 chmod 600 "${local_layout}/.env.k3s-fleet"
-local_fleet="${local_layout}/web-deploy-env/scripts/k3s-fleet.sh"
+local_fleet="${local_layout}/web-deploy-env/scripts/k3s/fleet.sh"
 reset_records
 expect_fail_literal "local identity mismatch" "local identity (K3S_HOSTNAME or hostname -s) is 'wrong'" \
     env K3S_HOSTNAME=wrong "$local_fleet" --stage down --execute
 assert_eq "$(record_types | wc -l)" "0" "local identity mismatch must not contact hosts"
 reset_records
 expect_ok "local down execute" env K3S_HOSTNAME=node-b "$local_fleet" --stage down --execute
-assert_eq "$(stage_order)" "k3s-down.sh node-b" "local stage routing"
+assert_eq "$(stage_order)" "k3s/down.sh node-b" "local stage routing"
 assert_eq "$(record_types | wc -l)" "0" "local transport must not call ssh"
-assert_stage_env_line k3s-down.sh node-b "K3S_HOSTNAME=node-b" "local stage hostname"
+assert_stage_env_line k3s/down.sh node-b "K3S_HOSTNAME=node-b" "local stage hostname"
 assert_eq "$(awk -F'\t' '$1=="STAGE"{print $4}' "$FAKE_STAGE_LOG")" "$local_layout" "local stage cwd pinned to project"
 write_profile "${tmp_dir}/multi-local.env" "K3S_FLEET_REMOTE_DIR=${local_layout}
 K3S_FLEET_HOST_NODE_A_ADDRESS=local
@@ -1031,28 +1041,27 @@ expect_ok "local mixed setup-host execute" env K3S_HOSTNAME=node-b FAKE_TOKEN_RE
 expected="$(cat <<'EOF'
 preflight node-a
 preflight node-c
-stage:k3s-setup-host.sh node-a
+stage:k3s/setup-host.sh node-a
 token node-a
-stage:k3s-setup-host.sh node-c
+stage:k3s/setup-host.sh node-c
 EOF
 )"
 assert_eq "$(record_types)" "$expected" "local mixed setup-host has no ssh for local node-b"
 assert_eq "$(stage_order)" "$(cat <<'EOF'
-k3s-setup-host.sh node-a
-k3s-setup-host.sh node-b
-k3s-setup-host.sh node-c
+k3s/setup-host.sh node-a
+k3s/setup-host.sh node-b
+k3s/setup-host.sh node-c
 EOF
 )" "local mixed setup-host stage order"
-assert_stage_env_line k3s-setup-host.sh node-b "K3S_TOKEN=${TOKEN_SECRET}" "local joiner receives token via env"
-assert_stage_env_line k3s-setup-host.sh node-b "K3S_HOSTNAME=node-b" "local joiner hostname export"
+assert_stage_env_line k3s/setup-host.sh node-b "K3S_TOKEN=${TOKEN_SECRET}" "local joiner receives token via env"
+assert_stage_env_line k3s/setup-host.sh node-b "K3S_HOSTNAME=node-b" "local joiner hostname export"
 
 # Agent joiner + non-control-plane auth-key host preflight role rule.
 mkdir -p "${exec_layout}/custom"
 agent_values="${exec_layout}/custom/agent-values.yaml"
 cat >"$agent_values" <<'YAML'
 composition:
-  services: [auth, media, message, speech]
-publicOrigin: "https://starter.example.invalid"
+  services: [media, message, speech]
 hostRoles:
   node-a:
     - k3s-control-plane
@@ -1082,6 +1091,7 @@ uidGid:
   media: "1000:1000"
   backup: "1000:1000"
   registry: "1000:1000"
+  authKeys: "1000:1000"
 YAML
 expect_ok "agent fixture dry-run auth target" "$fleet" --values custom/agent-values.yaml --stage auth-keys-provision
 assert_contains "$LAST_OUT" "topology: first-control-plane=node-a admin-target=node-b auth-key-target=node-d" \
@@ -1094,11 +1104,11 @@ preflight node-a
 preflight node-b
 preflight node-c
 preflight node-d
-stage:k3s-setup-host.sh node-a
+stage:k3s/setup-host.sh node-a
 token node-a
-stage:k3s-setup-host.sh node-b
-stage:k3s-setup-host.sh node-c
-stage:k3s-setup-host.sh node-d
+stage:k3s/setup-host.sh node-b
+stage:k3s/setup-host.sh node-c
+stage:k3s/setup-host.sh node-d
 preflight node-b
 readiness node-b
 EOF
@@ -1110,12 +1120,12 @@ assert_contains "$node_d_preflight" "CHECK_KUBECONFIG=true" "non-control-plane a
 assert_contains "$node_d_preflight" "CHECK_IDENTITY=true" "agent preflight identity check"
 node_a_preflight="$(grep -Fl 'WANT_HOST=node-a' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
 assert_contains "$node_a_preflight" "CHECK_KUBECONFIG=false" "control-plane setup-host preflight skips pre-existing kubeconfig"
-assert_stage_args k3s-setup-host.sh node-d "--values|custom/agent-values.yaml" "agent fixture values forwarding"
-assert_stage_env_line k3s-setup-host.sh node-d "K3S_TOKEN=${TOKEN_SECRET}" "agent joiner receives token"
+assert_stage_args k3s/setup-host.sh node-d "--values|custom/agent-values.yaml" "agent fixture values forwarding"
+assert_stage_env_line k3s/setup-host.sh node-d "K3S_TOKEN=${TOKEN_SECRET}" "agent joiner receives token"
 
 # Standalone toolkit-directory layout, relative values, and explicit SSH fields.
 standalone="${tmp_dir}/standalone-layout"
-make_fleet_layout "$standalone" toolkit no
+make_fleet_layout "$standalone" toolkit
 mkdir -p "${standalone}/custom"
 cp "$STARTER_VALUES" "${standalone}/custom/values.yaml"
 : >"${standalone}/id_ed25519"
@@ -1130,12 +1140,12 @@ K3S_FLEET_HOST_NODE_B_ADDRESS=192.0.2.20
 PROFILE
 chmod 600 "${standalone}/.env.k3s-fleet"
 reset_records
-expect_ok "standalone layout execute" "${standalone}/toolkit/scripts/k3s-fleet.sh" \
+expect_ok "standalone layout execute" "${standalone}/toolkit/scripts/k3s/fleet.sh" \
     --values custom/values.yaml --stage down --execute
-assert_eq "$(record_types)" $'preflight node-b\nstage:k3s-down.sh node-b' "standalone layout record order"
-assert_stage_args k3s-down.sh node-b "--values|custom/values.yaml" "standalone relative values args"
+assert_eq "$(record_types)" $'preflight node-b\nstage:k3s/down.sh node-b' "standalone layout record order"
+assert_stage_args k3s/down.sh node-b "--values|custom/values.yaml" "standalone relative values args"
 assert_eq "$(awk -F'\t' '$1=="STAGE"{print $4}' "$FAKE_STAGE_LOG")" "$standalone" "standalone project cwd"
-preflight_file="$(grep -Fl 'REL_SCRIPT=toolkit/scripts/k3s-down.sh' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
+preflight_file="$(grep -Fl 'REL_SCRIPT=toolkit/scripts/k3s/down.sh' "${FAKE_SSH_RECORDS}"/*.stdin | head -n1)"
 [[ -n "$preflight_file" ]] || fail_test "standalone preflight did not use toolkit-relative script path"
 meta_file="${preflight_file%.stdin}.meta"
 mapfile -t ssh_args < <(sed -n 's/^ARG://p' "$meta_file")
@@ -1153,7 +1163,7 @@ dangerous_value="--disable=traefik \$(touch ${pwned}) ; echo injected"
 expect_ok "shell quoting execute" env FAKE_TOKEN_READY_AFTER=1 K3S_SERVER_ARGS="$dangerous_value" \
     "$fleet" --stage setup-host --execute
 [[ ! -e "$pwned" ]] || fail_test "stage-env value was executed instead of quoted"
-assert_stage_env_line k3s-setup-host.sh node-a "K3S_SERVER_ARGS=${dangerous_value}" \
+assert_stage_env_line k3s/setup-host.sh node-a "K3S_SERVER_ARGS=${dangerous_value}" \
     "stage env value preserved verbatim through quoting"
 assert_strict_ssh_records
 
@@ -1161,7 +1171,7 @@ assert_strict_ssh_records
 reset_records
 expect_ok "token retry" env FAKE_TOKEN_READY_AFTER=2 "$fleet" --stage setup-host --execute
 assert_eq "$(record_types | grep -c '^token node-a$')" "2" "token fetch retried until available"
-assert_stage_env_line k3s-setup-host.sh node-b "K3S_TOKEN=${TOKEN_SECRET}" "retried token delivered to joiner"
+assert_stage_env_line k3s/setup-host.sh node-b "K3S_TOKEN=${TOKEN_SECRET}" "retried token delivered to joiner"
 assert_not_contains "$LAST_OUT" "$TOKEN_SECRET" "retried token not logged"
 
 reset_records
@@ -1183,7 +1193,7 @@ reset_records
 expect_fail_literal "token timeout" "Timed out after 1s waiting for a non-empty cluster token from node-a" \
     env FAKE_TOKEN_READY_AFTER=999 "$fleet" --stage setup-host --execute --wait-timeout 1
 expected="$(cat <<'EOF'
-k3s-setup-host.sh node-a
+k3s/setup-host.sh node-a
 EOF
 )"
 assert_eq "$(stage_order)" "$expected" "token timeout stops before joiner setup"

@@ -8,8 +8,10 @@ env:
   # Every Go module is tested standalone; never use a workspace in CI.
   GOWORK: "off"
   # Single CI owner for the Go version; derived from docker/Dockerfile.go-toolchain
-  # and verified by scripts/check-image-lineage.sh.
+  # and verified by scripts/checks/image-lineage.sh.
   GO_VERSION: "1.27.5"
+  # yq is pinned by docker/Dockerfile.dev-base YQ_VERSION; workflow downloads
+  # must match that owner (verified by scripts/checks/image-lineage.sh).
 
 jobs:
   shellcheck:
@@ -18,7 +20,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: Verify script executable contract
         run: |
-          for script in scripts/*.sh scripts/tests/*.sh docker/initdb/01-provision.sh services/speech-server/scripts/fetch-models.sh; do
+          for script in scripts/*.sh scripts/checks/*.sh scripts/k3s/*.sh scripts/tests/*.sh docker/initdb/01-provision.sh services/speech-server/scripts/fetch-models.sh; do
             if [[ ! -x "$script" ]]; then
               echo "entry script is not executable in checkout: $script" >&2
               exit 1
@@ -32,13 +34,19 @@ jobs:
           done
       - name: ShellCheck scripts and tests (including sourced libs)
         run: |
-          shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/tests/*.sh \
+          shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/checks/*.sh \
+            scripts/k3s/*.sh scripts/tests/*.sh \
             docker/initdb/01-provision.sh services/speech-server/scripts/fetch-models.sh
 
   library-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      - name: Install pinned yq prerequisite
+        run: |
+          curl -fsSL "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64" -o /tmp/yq
+          sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+          yq --version
       - name: Test health wait helper
         run: bash scripts/tests/health_test.sh
       - name: Test env helpers
@@ -65,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Check image lineage and derived declarations
-        run: bash scripts/check-image-lineage.sh
+        run: bash scripts/checks/image-lineage.sh
       - name: Test image lineage source-mutation coverage
         run: bash scripts/tests/image_lineage_test.sh
 
@@ -367,22 +375,22 @@ jobs:
           go test -tags nolibopusfile ./...
       - run: go build -tags nolibopusfile ./...
 
-  deploy-parity:
+  deploy-contract:
     runs-on: ubuntu-latest
     env:
       PARITY_REQUIRE_TOOLS: "1"
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install parity tools
+      - name: Install pinned Helm and yq tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql-client
           mkdir -p /tmp/helm
           curl -fsSL "https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
           tar -xzf /tmp/helm.tar.gz -C /tmp/helm
           sudo install -m 0755 /tmp/helm/linux-amd64/helm /usr/local/bin/helm
           curl -fsSL "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64" -o /tmp/yq
           sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+          helm version
+          yq --version
       - name: Validate Caddy configuration with the shared route owners
         run: |
           docker run --rm \
@@ -394,43 +402,10 @@ jobs:
             -v "$PWD/deploy/compose/caddy/snippets:/etc/caddy/snippets:ro" \
             -v "$PWD/scripts/tests/fixtures/Caddyfile.app:/etc/caddy/Caddyfile.app:ro" \
             caddy:2.11.9-alpine caddy validate --config /etc/caddy/Caddyfile
-      - name: Run deployment parity check against a real project root
+      - name: Test Compose baseline and split contract checks
         run: |
-          project="$RUNNER_TEMP/parity-project"
-          rm -rf "$project"
-          mkdir -p "$project"
-          ln -s "$PWD" "$project/web-deploy-env"
-          ln -s web-deploy-env/deploy/compose/docker-compose.yml "$project/docker-compose.yml"
-          ln -s web-deploy-env/deploy/compose/Caddyfile "$project/Caddyfile"
-          cp scripts/tests/fixtures/Caddyfile.app "$project/Caddyfile.app"
-          cat >"$project/.env" <<'ENV'
-          DOMAIN=starter.example.invalid
-          TUNNEL_TOKEN=parity-test-token
-          DEPLOYMENT_NAME=parity-test
-          POSTGRES_PASSWORD=parity-test-postgres
-          AUTH_DB_PASSWORD=parity-test-auth
-          MEDIA_DB_PASSWORD=parity-test-media
-          MESSAGE_DB_PASSWORD=parity-test-message
-          SPEECH_DB_PASSWORD=parity-test-speech
-          APP_DB_PASSWORD=parity-test-app
-          AUTH_DATABASE_URL=postgres://auth_app:parity-test-auth@postgres:5432/auth?sslmode=disable
-          MEDIA_DATABASE_URL=postgres://media_app:parity-test-media@postgres:5432/media?sslmode=disable
-          MESSAGE_DATABASE_URL=postgres://message_app:parity-test-message@postgres:5432/message?sslmode=disable
-          SPEECH_DATABASE_URL=postgres://speech_app:parity-test-speech@postgres:5432/speech?sslmode=disable
-          APP_DATABASE_URL=postgres://app_app:parity-test-app@postgres:5432/app?sslmode=disable
-          AUTH_API_TOKEN=parity-test-auth-token
-          MEDIA_API_TOKEN=parity-test-media-token
-          MESSAGE_API_TOKEN=parity-test-message-token
-          SPEECH_API_TOKEN=parity-test-speech-token
-          MESSAGE_CONTENT_KEY=parity-test-message-content-key-000000
-          ENV
-          for name in app seed media auth speech message; do : >"$project/.env.${name}"; done
-          chmod 600 "$project"/.env "$project"/.env.*
-          PARITY_ROOT="$PWD" \
-          PARITY_PROJECT_DIR="$project" \
-          PARITY_CADDYFILE_APP="$project/Caddyfile.app" \
-            bash scripts/check-deploy-parity.sh
-      - name: Test parity mutation self-tests
-        run: bash scripts/tests/parity_test.sh
+          bash scripts/tests/compose_check_test.sh
+          bash scripts/tests/k3s_parity_test.sh
+          bash scripts/tests/deploy_contract_test.sh
       - name: Test K3s chart subset fixture renders
         run: bash scripts/tests/chart_subset_test.sh

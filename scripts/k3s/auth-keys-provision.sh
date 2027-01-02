@@ -1,41 +1,41 @@
 #!/usr/bin/env bash
-# scripts/k3s-auth-keys-provision.sh - K3s provision maintenance-window operation.
+# scripts/k3s/auth-keys-provision.sh - K3s provision maintenance-window operation.
 set -euo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck disable=SC2034
-SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/logging.sh"
+source "${SUBMODULE_DIR}/scripts/lib/logging.sh"
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/project-root.sh"
+source "${SUBMODULE_DIR}/scripts/lib/project-root.sh"
 # shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/env.sh"
+source "${SUBMODULE_DIR}/scripts/lib/env.sh"
 # shellcheck source=lib/host-guard.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/host-guard.sh"
+source "${SUBMODULE_DIR}/scripts/lib/host-guard.sh"
 # shellcheck source=lib/k3s-config.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-config.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-config.sh"
 # shellcheck source=lib/k3s-runtime.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-runtime.sh"
 # shellcheck source=lib/k3s-idempotency.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-idempotency.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-idempotency.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-ops.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-ops.sh"
 # shellcheck source=lib/key-ops.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/key-ops.sh"
+source "${SUBMODULE_DIR}/scripts/lib/key-ops.sh"
 # shellcheck source=lib/k3s-auth-key-script.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-auth-key-script.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-auth-key-script.sh"
 
 VALUES_ARG=""
 while [[ $# -gt 0 ]]; do

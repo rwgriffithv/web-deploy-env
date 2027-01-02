@@ -269,7 +269,7 @@ func Load(getenv func(string) string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	authServiceURL, err := originEnv("AUTH_SERVICE_URL", stringEnv(getenv, "AUTH_SERVICE_URL", "http://auth:8082"))
+	authServiceURL, err := originEnv("AUTH_SERVICE_URL", stringEnv(getenv, "AUTH_SERVICE_URL", ""))
 	if err != nil {
 		return Config{}, err
 	}

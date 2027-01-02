@@ -63,16 +63,52 @@ SELECT format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO %I', :'db', :'role')
 SQL
 }
 
-for spec in \
-    "auth_app:auth:AUTH_DB_PASSWORD" \
-    "media_app:media:MEDIA_DB_PASSWORD" \
-    "message_app:message:MESSAGE_DB_PASSWORD" \
-    "speech_app:speech:SPEECH_DB_PASSWORD" \
-    "app_app:app:APP_DB_PASSWORD"; do
-    IFS=: read -r role db password_env <<<"$spec"
+roles_file="${INITDB_ROLES_FILE:-/etc/web-deploy/initdb.roles}"
+command -v grep >/dev/null 2>&1 || true
+[[ -f "$roles_file" ]] || {
+    printf 'initdb: roles file not found: %s\n' "$roles_file" >&2
+    exit 1
+}
+line_no=0
+declare -A seen_roles=() seen_dbs=() seen_passwords=()
+role_count=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+    line_no=$((line_no + 1))
+    line="${line%$'\r'}"
+    [[ -n "$line" ]] || {
+        printf 'initdb: roles file %s line %d is empty (comments/blank lines are not allowed)\n' "$roles_file" "$line_no" >&2
+        exit 1
+    }
+    if [[ ! "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*):([A-Za-z_][A-Za-z0-9_]*):([A-Za-z_][A-Za-z0-9_]*)$ ]]; then
+        printf 'initdb: malformed roles file line %d in %s (expected role:database:passwordEnv)\n' "$line_no" "$roles_file" >&2
+        exit 1
+    fi
+    role="${BASH_REMATCH[1]}"
+    db="${BASH_REMATCH[2]}"
+    password_env="${BASH_REMATCH[3]}"
+    [[ -z "${seen_roles[$role]:-}" ]] || {
+        printf 'initdb: duplicate role %s in %s\n' "$role" "$roles_file" >&2
+        exit 1
+    }
+    [[ -z "${seen_dbs[$db]:-}" ]] || {
+        printf 'initdb: duplicate database %s in %s\n' "$db" "$roles_file" >&2
+        exit 1
+    }
+    [[ -z "${seen_passwords[$password_env]:-}" ]] || {
+        printf 'initdb: duplicate password env %s in %s\n' "$password_env" "$roles_file" >&2
+        exit 1
+    }
+    seen_roles["$role"]=1
+    seen_dbs["$db"]=1
+    seen_passwords["$password_env"]=1
+    role_count=$((role_count + 1))
     require_password "$password_env"
     ensure_role "$role" "${!password_env}"
     ensure_database "$db" "$role"
-done
+done <"$roles_file"
+(( role_count > 0 )) || {
+    printf 'initdb: roles file %s contains no active roles\n' "$roles_file" >&2
+    exit 1
+}
 
-printf 'initdb: provisioned roles and logical databases\n'
+printf 'initdb: provisioned %d active role(s) and logical database(s)\n' "$role_count"

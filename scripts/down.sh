@@ -74,9 +74,11 @@ require_host "Teardown"
 # host shell. On a fresh checkout (or a lost .env) derive it deterministically
 # from the project directory and DOMAIN, exactly like deploy.sh does.
 if [[ -z "${DEPLOYMENT_NAME:-}" ]]; then
-    down_domain="$(env_value .env DOMAIN || true)"
-    [[ -n "$down_domain" ]] || fail "DEPLOYMENT_NAME is not set and DOMAIN is missing; cannot identify the deployment. Set DOMAIN in .env (or run ./deploy.sh once)."
-    DEPLOYMENT_NAME="$(deployment_name "$(basename "$PROJECT_DIR")" "$down_domain")" \
+    deployment_domain_require "${DOMAIN:-}" ||
+        fail "DEPLOYMENT_NAME is not set and DOMAIN is missing; cannot identify the deployment. Set DOMAIN in .env (or run ./deploy.sh once)."
+    down_basename="$(deployment_project_basename "$PROJECT_DIR")" ||
+        fail "Unable to resolve the physical project directory basename."
+    DEPLOYMENT_NAME="$(deployment_name "$down_basename" "$DOMAIN")" \
         || fail "Unable to derive DEPLOYMENT_NAME (sha256sum is required)."
 fi
 export DEPLOYMENT_NAME

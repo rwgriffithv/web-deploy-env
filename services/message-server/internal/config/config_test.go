@@ -18,6 +18,7 @@ const testCursorKey = "0123456789abcdef0123456789abcdef"
 func baseMessageEnv() map[string]string {
 	return map[string]string{
 		"DATABASE_URL":       "postgres://message_app:pass@postgres:5432/message?sslmode=disable",
+		"AUTH_SERVICE_URL":   "http://auth:8082",
 		"PUBLIC_ORIGIN":      "https://app.example.com",
 		"MESSAGE_API_TOKEN":  "default-token",
 		"MESSAGE_CURSOR_KEY": testCursorKey,
@@ -77,6 +78,7 @@ func TestLoadRequirements(t *testing.T) {
 		expect string
 	}{
 		{"DATABASE_URL", "", "DATABASE_URL"},
+		{"AUTH_SERVICE_URL", "", "AUTH_SERVICE_URL"},
 		{"MESSAGE_API_TOKEN", "", "MESSAGE_API_TOKEN"},
 		{"MESSAGE_CURSOR_KEY", "short", "MESSAGE_CURSOR_KEY"},
 		{"PUBLIC_ORIGIN", "", "PUBLIC_ORIGIN"},

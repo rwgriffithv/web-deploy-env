@@ -1,0 +1,41 @@
+# Core-only framework fixture: auth and core infrastructure with no optional
+# services. Missing or empty composition.services both mean core-only; this
+# fixture declares the explicit empty list to exercise the same contract.
+composition:
+  services: []
+
+hostRoles:
+  node-a:
+    - k3s-control-plane
+    - oci-registry-host
+    - auth-key-host
+  node-b:
+    - k3s-control-plane
+    - nfs-backup-export
+    - backup-timer-host
+  node-c:
+    - k3s-control-plane
+
+exportHosts:
+  backup: node-b
+  registry: node-a
+  authKeys: node-a
+  backupTimer: node-b
+
+hostPaths:
+  backupExport: /srv/web-deploy/backup
+  registryData: /var/lib/web-deploy/registry
+  authKeys: /var/lib/web-deploy/auth-keys
+
+uidGid:
+  authKeys: "1000:1000"
+  backup: "1000:1000"
+  registry: "1000:1000"
+
+imageDigests:
+  app: "sha256:c7ee42cbfddfc3f992783b770f3f385b8d086b282abe49f5e81440ac024c64ee"
+  caddy: "sha256:4cd930a7cf92bfd439599a63f915f1d15cb7a66cb8c9e75a9bb73c1ae9f366a8"
+  tunnel: "sha256:1be75f7d5482dce3c0dc823aae3ce6173418fadf8b038b38e8dc2d140ae5fc78"
+  auth: "sha256:de13ff22fbd696541a3d4191f5fb881277c7eb29683c189f3bf2e764ed5dc829"
+  opsTools: "sha256:ba418245a3ce629569d7ab85387c419b4e356a1d7f914edd672628b862129730"
+  postgresInitdb: "sha256:4416c1bf19ec3df03cbe1dfd70a3cf224613b38fc38ad7551c253408c4c9ce57"

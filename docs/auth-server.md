@@ -42,12 +42,14 @@ The current design is session-rooted and asymmetric:
    ./deploy.sh
    ```
 
-   `deploy.sh` starts the present backend services, waits for their health
-   checks, runs the one-shot seed service when the model has one, then starts
-   the rest of the stack. The seed registers the app's first-party client
-   through `PUT /auth/api/v1/admin/clients/{clientId}`, reconciles the
-   configured account through the management API, and registers the present
-   services' capability contracts. It never writes the auth database directly.
+   `deploy.sh` validates bootstrap-owned Compose state, derives/persists
+   `DEPLOYMENT_NAME`, starts the active backend services, waits for their
+   health checks, always runs the standardized one-shot seed service, then
+   starts the rest of the active stack and reconciles the host backup timer.
+   The seed registers the app's first-party client through
+   `PUT /auth/api/v1/admin/clients/{clientId}`, reconciles the configured
+   account through the management API, and registers capability contracts for
+   the active services. It never writes the auth database directly.
 
 3. From the app's server code, log in and resolve the session:
 
@@ -154,7 +156,7 @@ Only a few values are deployment environment:
 | Variable | Owner | Meaning |
 |---|---|---|
 | `AUTH_API_TOKEN` | `.env` | Management/seed credential. Rotate deliberately. |
-| `AUTH_ISSUER` | `.env.auth` / Compose / K3s (required) | `iss` value, set to the canonical public origin (Compose derives `https://${DOMAIN}` for both the auth service and the auth-keys CLI; K3s uses `publicOrigin`). Must be an `http`/`https` origin with no path, query, fragment, or userinfo; canonicalization lowercases scheme/host and omits default ports. Missing, empty, or malformed values fail startup; there is no internal fallback. Everything now uses one issuer, so changing it is a stop-all cutover that requires one-time re-login. |
+| `AUTH_ISSUER` | `.env.auth` / Compose / K3s (required) | `iss` value, set to the canonical public origin. Compose derives `https://${DOMAIN}` for the auth service and auth-keys CLI; K3s derives `PUBLIC_ORIGIN=https://${DOMAIN}` from the same shared project `.env DOMAIN` via `scripts/lib/deployment-name.sh` (`scripts/lib/k3s-runtime.sh` exports it; Helm runtime override `values.publicOrigin` is serialized from it, and a missing chart value fails render with no fallback). Must be an `http`/`https` origin with no path, query, fragment, or userinfo; canonicalization lowercases scheme/host and omits default ports. Missing, empty, or malformed values fail startup; there is no internal fallback. Everything now uses one issuer, so changing it is a stop-all cutover that requires one-time re-login and a full identity-change lifecycle. |
 | `AUTH_KEY_DIR` | `.env.auth` / container env | Required key directory; no derived default. Compose fixes `/app/data/auth/keys`; K3s uses the provisioned Secret/emptyDir copy. |
 | `HOST_AUTH_KEY_DIR` | `.env` (host only) | Compose bind-mount source for the key directory (default `./data/auth-keys`); never passed to services. |
 | `DATABASE_URL` | `.env` -> Compose/K3s Secret | PostgreSQL DSN for role `auth_app` database `auth`. |
@@ -717,7 +719,7 @@ All mutation executes in one-shot maintenance windows orchestrated by scripts:
   stop auth replicas, run the `auth-keys` Compose profile one-shot service
   against the RW host bind, finalize, capture the key archive/catalog entry,
   restart auth, and verify JWKS.
-- K3s wrappers: `scripts/k3s-auth-keys-{provision,rotate,emergency-rotate,prune}.sh`
+- K3s wrappers: `scripts/k3s/auth-keys-{provision,rotate,emergency-rotate,prune}.sh`
   run on the `auth-key-host` node with local hostPath access and admin kubectl;
   they create/adopt/wait the approved A7 one-shot Job pinned to the key host
   (hostPath RW key dir, same auth image, backend network, DB Secret, and PGO
@@ -739,7 +741,7 @@ recovery action.
 
 Initial provision requires an empty/absent key directory and creates one
 active key, records the operation, finalizes/removes the marker, and captures
-a plaintext sensitive key archive/catalog entry. `deploy.sh`/`k3s-deploy.sh` run
+a plaintext sensitive key archive/catalog entry. `deploy.sh`/`k3s/deploy.sh` run
 provision before auth starts; if valid keys already exist and no operation is
 pending, provision is a logged no-op.
 
@@ -817,10 +819,10 @@ no compatibility read, and no dual schema.
 1. Back up the deployment (`./backup.sh`), including the auth DB and
    plaintext sensitive key archive, if anything must be preserved outside this
    app.
-2. Stop the deployment (`./down.sh` or `k3s-down.sh`).
+2. Stop the deployment (`./down.sh` or `k3s/down.sh`).
 3. Reset only the auth logical database with the guarded reset owner
    (`./deploy.sh --reset-schemas auth` or
-   `./web-deploy-env/scripts/k3s-deploy.sh --reset-schemas auth`) and remove or
+   `./web-deploy-env/scripts/k3s/deploy.sh --reset-schemas auth`) and remove or
    rebuild the key directory through the documented key-host/empty-key
    procedure (destroyed keys cannot validate old tokens); never hand-delete an
    arbitrary DB path.

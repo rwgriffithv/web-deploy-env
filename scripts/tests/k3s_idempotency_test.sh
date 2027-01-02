@@ -318,6 +318,12 @@ if cmd == "apply":
     (state / "applied.mode").write_text(mode, encoding="utf-8")
     sys.exit(0)
 
+if cmd == "patch" and len(rest) >= 3:
+    kind = rest[1]
+    payload = option("-p")
+    (state / f"last-patch-{kind}.json").write_text(payload, encoding="utf-8")
+    sys.exit(0)
+
 sys.stderr.write("unexpected kubectl invocation: " + " ".join(args) + "\n")
 sys.exit(2)
 PYSTUB
@@ -362,16 +368,27 @@ assert_eq "${K3S_OPS_CHANGED}" "false" "equal Secret must not apply"
 write_secret_fixture "app-db-credentials" "  A: ${alpha_b64}
   B: ${beta_b64}
   EXTRA: ${alpha_b64}"
+rm -f "${STUB_KUBECTL_STATE}/last-patch-secret.json"
 k3s_ops_apply_secret_if_changed "app-db-credentials" "$secret_env" ||
     fail_test "extra-key secret apply failed"
 assert_eq "${K3S_OPS_CHANGED}" "true" "extra Secret key is drift"
-assert_eq "$(cat "${STUB_KUBECTL_STATE}/applied.mode")" "600" "Secret apply manifest mode"
+secret_patch="$(cat "${STUB_KUBECTL_STATE}/last-patch-secret.json")"
+[[ "$secret_patch" == *'"EXTRA":null'* ]] ||
+    fail_test "extra Secret key patch must explicitly null stale EXTRA: ${secret_patch}"
+[[ "$secret_patch" == *"\"A\":\"${alpha_b64}\""* ]] ||
+    fail_test "extra Secret key patch must preserve desired A: ${secret_patch}"
+[[ "$secret_patch" == *"\"B\":\"${beta_b64}\""* ]] ||
+    fail_test "extra Secret key patch must preserve desired B: ${secret_patch}"
 
 write_secret_fixture "app-db-credentials" "  A: ${beta_b64}
   B: ${beta_b64}"
+rm -f "${STUB_KUBECTL_STATE}/last-patch-secret.json"
 k3s_ops_apply_secret_if_changed "app-db-credentials" "$secret_env" ||
     fail_test "changed-value secret apply failed"
 assert_eq "${K3S_OPS_CHANGED}" "true" "changed Secret value is drift"
+secret_patch="$(cat "${STUB_KUBECTL_STATE}/last-patch-secret.json")"
+[[ "$secret_patch" == *"\"A\":\"${alpha_b64}\""* ]] ||
+    fail_test "changed Secret value patch must update A: ${secret_patch}"
 
 rm -f "${STUB_KUBECTL_STATE}/current-secret-missing.yaml"
 k3s_ops_apply_secret_if_changed "missing" "$secret_env" ||
@@ -399,23 +416,27 @@ k3s_ops_apply_configmap_from_file "initdb-owner" "01-provision.sh" "$configmap_s
     fail_test "changed configmap apply failed"
 assert_eq "${K3S_OPS_CHANGED}" "true" "changed ConfigMap value is drift"
 
-: >"$STUB_KUBECTL_LOG"
-# shellcheck disable=SC2034 # read by sourced k3s-ops/state functions
-VALUES_FILE="${ROOT}/deploy/k3s/values/starter-values.yaml"
-# shellcheck disable=SC2034 # read by sourced k3s-ops functions
-STATE_DIR="${tmp_dir}/project/.state"
-# shellcheck disable=SC2034 # read by sourced k3s-ops functions
-NAMESPACE="test-ns"
-k3s_ops_write_role_metadata || fail_test "role metadata first write failed"
-[[ "$IDEMPOTENCY_CHANGED" == true ]] || fail_test "first role metadata write should report changed"
-role_meta="$(k3s_ops_role_metadata_path)"
-assert_eq "$(stat -c '%a' "$role_meta")" "600" "role metadata mode"
-assert_file_contains "$role_meta" '"node-a"' "role metadata hosts"
-role_meta_inode="$(stat -c '%i' "$role_meta")"
-k3s_ops_write_role_metadata || fail_test "role metadata second write failed"
-[[ "$IDEMPOTENCY_CHANGED" == false ]] || fail_test "unchanged role metadata should be no-op"
-assert_eq "$(stat -c '%i' "$role_meta")" "$role_meta_inode" "role metadata no-op inode"
-assert_file_not_contains "$STUB_KUBECTL_LOG" "apply -f -" "role metadata should not call kubectl"
+if command -v yq >/dev/null 2>&1; then
+    : >"$STUB_KUBECTL_LOG"
+    # shellcheck disable=SC2034 # read by sourced k3s-ops/state functions
+    VALUES_FILE="${ROOT}/deploy/k3s/values/starter-values.yaml"
+    # shellcheck disable=SC2034 # read by sourced k3s-ops functions
+    STATE_DIR="${tmp_dir}/project/.state"
+    # shellcheck disable=SC2034 # read by sourced k3s-ops functions
+    NAMESPACE="test-ns"
+    k3s_ops_write_role_metadata || fail_test "role metadata first write failed"
+    [[ "$IDEMPOTENCY_CHANGED" == true ]] || fail_test "first role metadata write should report changed"
+    role_meta="$(k3s_ops_role_metadata_path)"
+    assert_eq "$(stat -c '%a' "$role_meta")" "600" "role metadata mode"
+    assert_file_contains "$role_meta" '"node-a"' "role metadata hosts"
+    role_meta_inode="$(stat -c '%i' "$role_meta")"
+    k3s_ops_write_role_metadata || fail_test "role metadata second write failed"
+    [[ "$IDEMPOTENCY_CHANGED" == false ]] || fail_test "unchanged role metadata should be no-op"
+    assert_eq "$(stat -c '%i' "$role_meta")" "$role_meta_inode" "role metadata no-op inode"
+    assert_file_not_contains "$STUB_KUBECTL_LOG" "apply -f -" "role metadata should not call kubectl"
+else
+    printf 'SKIP: yq not available; role metadata convergence check deferred to CI/host.\n'
+fi
 
 # ---------------------------------------------------------------------------
 # Host timer convergence with a systemctl stub
@@ -451,7 +472,6 @@ chmod +x "${stub_bin}/systemctl"
 
 export HOST_TIMER_STUB_LOG="${tmp_dir}/systemctl.log"
 export HOST_TIMER_STUB_STATE="${tmp_dir}/systemctl-state"
-export HOST_TIMER_STUB_UNIT="web-deploy-k3s-backup.timer"
 mkdir -p "$HOST_TIMER_STUB_STATE"
 # shellcheck disable=SC2034 # read by sourced host-timer functions
 SYSTEMCTL_BIN="${stub_bin}/systemctl"
@@ -460,59 +480,62 @@ SUBMODULE_DIR="$ROOT"
 PROJECT_DIR="${tmp_dir}/timer-project"
 # shellcheck disable=SC2034 # read by sourced host-timer functions
 DEPLOYMENT_NAME="timer-test"
+timer_base="web-deploy-k3s-backup-${DEPLOYMENT_NAME}"
+export HOST_TIMER_STUB_UNIT="${timer_base}.timer"
+values_file="${ROOT}/deploy/k3s/values/starter-values.yaml"
 mkdir -p "$PROJECT_DIR" "$WEB_DEPLOY_SYSTEMD_DIR"
 # shellcheck disable=SC2034 # read by sourced backup-config functions
 BACKUP_PERIOD="24h"
 : >"$HOST_TIMER_STUB_LOG"
 
-install_host_backup_timer "web-deploy-k3s-backup" "${ROOT}/scripts/k3s-backup.sh" >/dev/null ||
+install_k3s_backup_timer "$timer_base" "${ROOT}/scripts/k3s/backup.sh" "$values_file" >/dev/null ||
     fail_test "first timer install failed"
 assert_file_contains "$HOST_TIMER_STUB_LOG" "daemon-reload" "first timer install reload"
-assert_file_contains "$HOST_TIMER_STUB_LOG" "restart web-deploy-k3s-backup.timer" "first timer install restart"
-assert_eq "$(stat -c '%a' "${WEB_DEPLOY_SYSTEMD_DIR}/web-deploy-k3s-backup.service")" "644" "service unit mode"
-service_inode="$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/web-deploy-k3s-backup.service")"
-timer_inode="$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/web-deploy-k3s-backup.timer")"
+assert_file_contains "$HOST_TIMER_STUB_LOG" "restart ${timer_base}.timer" "first timer install restart"
+assert_eq "$(stat -c '%a' "${WEB_DEPLOY_SYSTEMD_DIR}/${timer_base}.service")" "644" "service unit mode"
+service_inode="$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/${timer_base}.service")"
+timer_inode="$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/${timer_base}.timer")"
 
 : >"$HOST_TIMER_STUB_LOG"
-install_host_backup_timer "web-deploy-k3s-backup" "${ROOT}/scripts/k3s-backup.sh" >/dev/null ||
+install_k3s_backup_timer "$timer_base" "${ROOT}/scripts/k3s/backup.sh" "$values_file" >/dev/null ||
     fail_test "second timer install failed"
 assert_file_not_contains "$HOST_TIMER_STUB_LOG" "daemon-reload" "unchanged timer no reload"
 assert_file_not_contains "$HOST_TIMER_STUB_LOG" "restart " "unchanged timer no restart"
 assert_file_not_contains "$HOST_TIMER_STUB_LOG" "enable " "unchanged timer no enable"
-assert_eq "$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/web-deploy-k3s-backup.service")" "$service_inode" \
+assert_eq "$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/${timer_base}.service")" "$service_inode" \
     "unchanged timer unit must not be rewritten"
 
 : >"$HOST_TIMER_STUB_LOG"
 BACKUP_PERIOD="12h"
-install_host_backup_timer "web-deploy-k3s-backup" "${ROOT}/scripts/k3s-backup.sh" >/dev/null ||
+install_k3s_backup_timer "$timer_base" "${ROOT}/scripts/k3s/backup.sh" "$values_file" >/dev/null ||
     fail_test "changed timer install failed"
 assert_file_contains "$HOST_TIMER_STUB_LOG" "daemon-reload" "changed timer reload"
-assert_file_contains "$HOST_TIMER_STUB_LOG" "restart web-deploy-k3s-backup.timer" "changed timer restart"
-assert_eq "$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/web-deploy-k3s-backup.service")" "$service_inode" \
+assert_file_contains "$HOST_TIMER_STUB_LOG" "restart ${timer_base}.timer" "changed timer restart"
+assert_eq "$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/${timer_base}.service")" "$service_inode" \
     "period change should not rewrite unchanged service unit"
-[[ "$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/web-deploy-k3s-backup.timer")" != "$timer_inode" ]] ||
+[[ "$(stat -c '%i' "${WEB_DEPLOY_SYSTEMD_DIR}/${timer_base}.timer")" != "$timer_inode" ]] ||
     fail_test "changed timer unit should be rewritten"
 
 touch "${HOST_TIMER_STUB_STATE}/inactive"
 : >"$HOST_TIMER_STUB_LOG"
-install_host_backup_timer "web-deploy-k3s-backup" "${ROOT}/scripts/k3s-backup.sh" >/dev/null ||
+install_k3s_backup_timer "$timer_base" "${ROOT}/scripts/k3s/backup.sh" "$values_file" >/dev/null ||
     fail_test "inactive timer convergence failed"
 assert_file_not_contains "$HOST_TIMER_STUB_LOG" "daemon-reload" "inactive unchanged timer no reload"
-assert_file_contains "$HOST_TIMER_STUB_LOG" "enable web-deploy-k3s-backup.timer" "inactive timer enable"
-assert_file_contains "$HOST_TIMER_STUB_LOG" "start web-deploy-k3s-backup.timer" "inactive timer start"
+assert_file_contains "$HOST_TIMER_STUB_LOG" "enable ${timer_base}.timer" "inactive timer enable"
+assert_file_contains "$HOST_TIMER_STUB_LOG" "start ${timer_base}.timer" "inactive timer start"
 
 # shellcheck disable=SC2034 # read by sourced backup-config functions
 BACKUP_PERIOD="off"
 : >"$HOST_TIMER_STUB_LOG"
-install_host_backup_timer "web-deploy-k3s-backup" "${ROOT}/scripts/k3s-backup.sh" >/dev/null ||
+install_k3s_backup_timer "$timer_base" "${ROOT}/scripts/k3s/backup.sh" "$values_file" >/dev/null ||
     fail_test "first timer disable failed"
-assert_file_contains "$HOST_TIMER_STUB_LOG" "disable web-deploy-k3s-backup.timer" "timer disable"
+assert_file_contains "$HOST_TIMER_STUB_LOG" "disable ${timer_base}.timer" "timer disable"
 assert_file_contains "$HOST_TIMER_STUB_LOG" "daemon-reload" "removed timer reload"
-[[ ! -e "${WEB_DEPLOY_SYSTEMD_DIR}/web-deploy-k3s-backup.timer" ]] || fail_test "timer unit not removed"
-[[ ! -e "${WEB_DEPLOY_SYSTEMD_DIR}/web-deploy-k3s-backup.service" ]] || fail_test "service unit not removed"
+[[ ! -e "${WEB_DEPLOY_SYSTEMD_DIR}/${timer_base}.timer" ]] || fail_test "timer unit not removed"
+[[ ! -e "${WEB_DEPLOY_SYSTEMD_DIR}/${timer_base}.service" ]] || fail_test "service unit not removed"
 
 : >"$HOST_TIMER_STUB_LOG"
-install_host_backup_timer "web-deploy-k3s-backup" "${ROOT}/scripts/k3s-backup.sh" >/dev/null ||
+install_k3s_backup_timer "$timer_base" "${ROOT}/scripts/k3s/backup.sh" "$values_file" >/dev/null ||
     fail_test "second timer disable failed"
 assert_eq "$(wc -l <"$HOST_TIMER_STUB_LOG")" "0" "off timer rerun should make no systemctl calls"
 
@@ -666,23 +689,23 @@ state_write_restore_target "$legacy_marker" "full_20270101T000000Z_2" "legacy" \
 assert_eq "$(state_json_get "$legacy_marker" targetTime)" "2027-01-01T00:06:00Z" "5-arg marker targetTime"
 
 # shellcheck disable=SC2016 # literal shell source patterns
-assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'marker_time="$(state_json_get "$MARKER" targetTime' \
+assert_file_contains "${ROOT}/scripts/k3s/restore.sh" 'marker_time="$(state_json_get "$MARKER" targetTime' \
     "restore marker targetTime comparison"
 # shellcheck disable=SC2016 # literal shell source patterns
-assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'marker_drift="$(state_json_get "$MARKER" acceptDrift' \
+assert_file_contains "${ROOT}/scripts/k3s/restore.sh" 'marker_drift="$(state_json_get "$MARKER" acceptDrift' \
     "restore marker acceptDrift comparison"
 # shellcheck disable=SC2016 # literal shell source patterns
-assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'marker_removed_age="$(state_json_get "$MARKER" ageIdentitySecret' \
+assert_file_contains "${ROOT}/scripts/k3s/restore.sh" 'marker_removed_age="$(state_json_get "$MARKER" ageIdentitySecret' \
     "restore marker rejects removed age field"
-assert_file_not_contains "${ROOT}/scripts/k3s-restore.sh" "--age-identity-secret" "restore removed age flag"
+assert_file_not_contains "${ROOT}/scripts/k3s/restore.sh" "--age-identity-secret" "restore removed age flag"
 # shellcheck disable=SC2016 # literal shell source patterns
-assert_file_contains "${ROOT}/scripts/k3s-restore.sh" 'state_write_restore_target "$MARKER" "$BACKUP_ID" "$NAMESPACE" "$STARTED_AT" "$TARGET_TIME"' \
+assert_file_contains "${ROOT}/scripts/k3s/restore.sh" 'state_write_restore_target "$MARKER" "$BACKUP_ID" "$NAMESPACE" "$STARTED_AT" "$TARGET_TIME"' \
     "restore marker writes current shape"
 
 # ---------------------------------------------------------------------------
 # Static convergence contracts on stage scripts/libs
 # ---------------------------------------------------------------------------
-setup_script="${ROOT}/scripts/k3s-setup-host.sh"
+setup_script="${ROOT}/scripts/k3s/setup-host.sh"
 assert_file_contains "$setup_script" 'k3s_setup_install_decision' "setup-host decision helper"
 assert_file_contains "$setup_script" 'INSTALL_MARKER="/etc/web-deploy/k3s-install-state.json"' "setup-host marker path"
 assert_file_contains "$setup_script" 'root_install_if_changed' "setup-host compare-before-write"
@@ -703,23 +726,23 @@ if grep -Eq '^\s*run_root (tee|install).*registries\.yaml' "$setup_script"; then
     fail_test "setup-host must not unconditionally overwrite registries.yaml"
 fi
 
-bootstrap_script="${ROOT}/scripts/k3s-bootstrap.sh"
+bootstrap_script="${ROOT}/scripts/k3s/bootstrap.sh"
 assert_file_contains "$bootstrap_script" 'k3s_readiness_check_declared_nodes' "bootstrap readiness owner"
 assert_file_contains "$bootstrap_script" 'k3s_ops_apply_secret_if_changed' "bootstrap secret convergence"
-assert_file_contains "$bootstrap_script" 'k3s_ops_apply_configmap_from_file' "bootstrap configmap convergence"
+assert_file_contains "$bootstrap_script" 'k3s_ops_apply_configmap_files' "bootstrap configmap convergence"
 assert_file_contains "$bootstrap_script" 'cleanup_bootstrap' "bootstrap probe cleanup trap"
-assert_file_contains "$bootstrap_script" 'install_host_backup_timer' "bootstrap timer owner"
+assert_file_not_contains "$bootstrap_script" 'install_host_backup_timer' "bootstrap must not own host backup timer"
 readiness_line="$(grep -n 'k3s_readiness_check_declared_nodes' "$bootstrap_script" | head -n1 | cut -d: -f1)"
 role_meta_line="$(grep -n 'k3s_ops_write_role_metadata' "$bootstrap_script" | tail -n1 | cut -d: -f1)"
 (( readiness_line < role_meta_line )) ||
     fail_test "bootstrap must check node readiness before writing role metadata"
 
-deploy_script="${ROOT}/scripts/k3s-deploy.sh"
+deploy_script="${ROOT}/scripts/k3s/deploy.sh"
 # shellcheck disable=SC2016 # literal shell source pattern
 assert_file_contains "$deploy_script" 'idempotency_write_if_changed "$digest_file"' "deploy digest convergence"
-assert_file_contains "$deploy_script" 'install_host_backup_timer' "deploy timer owner"
+assert_file_contains "$deploy_script" 'install_k3s_backup_timer' "deploy timer owner"
 
-for key_script in k3s-auth-keys-provision.sh k3s-auth-keys-rotate.sh k3s-auth-keys-prune.sh k3s-auth-keys-emergency-rotate.sh; do
+for key_script in k3s/auth-keys-provision.sh k3s/auth-keys-rotate.sh k3s/auth-keys-prune.sh k3s/auth-keys-emergency-rotate.sh; do
     assert_file_contains "${ROOT}/scripts/${key_script}" 'lib/key-ops.sh' "key script key-ops source"
     assert_file_contains "${ROOT}/scripts/${key_script}" 'lib/k3s-auth-key-script.sh' "key script workflow source"
 done

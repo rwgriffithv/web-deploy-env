@@ -39,25 +39,35 @@ assert_eq() {
     [[ "$actual" == "$expected" ]] || fail_test "${label}: got '${actual}', expected '${expected}'"
 }
 
-# init_deployment_env_files provisions the complete stack env contract once.
+# Build a minimal submodule fixture with the catalog, shared libraries, and
+# Compose env examples required by init_deployment_env_files.
 submodule="${tmp_dir}/web-deploy-env"
-project="${tmp_dir}/project"
-mkdir -p "${submodule}/deploy" "$project"
+mkdir -p "${submodule}/deploy" "${submodule}/scripts"
 cp -R "${ROOT}/deploy/compose" "${submodule}/deploy/compose"
-cat >"${project}/.env.example" <<'ENV'
+cp "${ROOT}/deploy/service-catalog.json" "${submodule}/deploy/service-catalog.json"
+cp -R "${ROOT}/scripts/lib" "${submodule}/scripts/lib"
+
+write_parent_examples() {
+    local project="$1"
+    cat >"${project}/.env.example" <<'ENV'
 # Parent app guidance
 PARENT_APP_REQUIRED=
 # OPTIONAL_PARENT_APP=default
 ENV
-cat >"${project}/.env.seed.example" <<'ENV'
+    cat >"${project}/.env.seed.example" <<'ENV'
 # Parent seed guidance
 ADMIN_USERNAME=
 ADMIN_PASSWORD=
 # OPTIONAL_PARENT_SEED=default
 ENV
+}
 
-init_deployment_env_files "${submodule}" "${project}" >/dev/null 2>&1 ||
-    fail_test "init_deployment_env_files failed on a fresh project"
+# Full starter selection initializes every env file and secret.
+project="${tmp_dir}/project"
+mkdir -p "$project"
+write_parent_examples "$project"
+init_deployment_env_files "${submodule}" "${project}" media message speech >/dev/null 2>&1 ||
+    fail_test "init_deployment_env_files failed on a fresh selected project"
 
 for name in .env .env.app .env.seed .env.media .env.auth .env.speech .env.message; do
     file="${project}/${name}"
@@ -89,6 +99,9 @@ for key in POSTGRES_PASSWORD AUTH_DB_PASSWORD MEDIA_DB_PASSWORD MESSAGE_DB_PASSW
 done
 cursor_key="$(env_value "${project}/.env.message" MESSAGE_CURSOR_KEY || true)"
 [[ "$cursor_key" =~ ^[0-9a-f]{64}$ ]] || fail_test "MESSAGE_CURSOR_KEY was not generated in .env.message"
+message_content_key="$(env_value "${project}/.env" MESSAGE_CONTENT_KEY || true)"
+[[ "$message_content_key" =~ ^[0-9a-f]{64}$ ]] ||
+    fail_test "MESSAGE_CONTENT_KEY was not generated as 64 hex chars"
 
 auth_password="$(env_value "${project}/.env" AUTH_DB_PASSWORD)"
 auth_dsn="$(env_value "${project}/.env" AUTH_DATABASE_URL)"
@@ -98,7 +111,7 @@ auth_dsn="$(env_value "${project}/.env" AUTH_DATABASE_URL)"
 cp "${project}/.env" "${tmp_dir}/env.before"
 cp "${project}/.env.app" "${tmp_dir}/env.app.before"
 cp "${project}/.env.seed" "${tmp_dir}/env.seed.before"
-init_deployment_env_files "${submodule}" "${project}" >/dev/null 2>&1 ||
+init_deployment_env_files "${submodule}" "${project}" media message speech >/dev/null 2>&1 ||
     fail_test "second init_deployment_env_files run failed"
 cmp -s "${tmp_dir}/env.before" "${project}/.env" ||
     fail_test "init_deployment_env_files rewrote an existing .env"
@@ -106,6 +119,53 @@ cmp -s "${tmp_dir}/env.app.before" "${project}/.env.app" ||
     fail_test "init_deployment_env_files rewrote an existing .env.app"
 cmp -s "${tmp_dir}/env.seed.before" "${project}/.env.seed" ||
     fail_test "init_deployment_env_files rewrote an existing .env.seed"
+
+# Empty optional selection is valid core-only: only always env files and
+# core-derived secrets/DSNs are created.
+core_project="${tmp_dir}/project-core"
+mkdir -p "$core_project"
+write_parent_examples "$core_project"
+init_deployment_env_files "${submodule}" "${core_project}" >/dev/null 2>&1 ||
+    fail_test "init_deployment_env_files failed for core-only selection"
+for name in .env .env.app .env.seed .env.auth; do
+    file="${core_project}/${name}"
+    [[ -f "$file" ]] || fail_test "missing core-only env file: $name"
+    assert_eq "$(stat -c '%a' "$file")" "600" "mode of core-only $name"
+done
+for name in .env.media .env.message .env.speech; do
+    [[ ! -e "${core_project}/${name}" ]] ||
+        fail_test "core-only selection must not create ${name}"
+done
+for key in POSTGRES_PASSWORD APP_DB_PASSWORD AUTH_DB_PASSWORD APP_DATABASE_URL AUTH_DATABASE_URL AUTH_API_TOKEN; do
+    value="$(env_value "${core_project}/.env" "$key" || true)"
+    [[ -n "$value" ]] || fail_test "core-only did not generate ${key}"
+done
+for key in MEDIA_DB_PASSWORD MESSAGE_DB_PASSWORD SPEECH_DB_PASSWORD MEDIA_DATABASE_URL MESSAGE_DATABASE_URL SPEECH_DATABASE_URL MEDIA_API_TOKEN MESSAGE_API_TOKEN SPEECH_API_TOKEN MESSAGE_CONTENT_KEY; do
+    value="$(env_value "${core_project}/.env" "$key" || true)"
+    [[ -z "$value" ]] || fail_test "core-only unexpectedly generated ${key}"
+done
+[[ ! -e "${core_project}/.env.message" ]] ||
+    fail_test "core-only selection must not create message cursor env"
+
+# Subset selection creates only the selected optional env file and wiring.
+media_project="${tmp_dir}/project-media"
+mkdir -p "$media_project"
+write_parent_examples "$media_project"
+init_deployment_env_files "${submodule}" "${media_project}" media >/dev/null 2>&1 ||
+    fail_test "init_deployment_env_files failed for media-only selection"
+[[ -f "${media_project}/.env.media" ]] || fail_test "media-only selection missing .env.media"
+for name in .env.message .env.speech; do
+    [[ ! -e "${media_project}/${name}" ]] ||
+        fail_test "media-only selection must not create ${name}"
+done
+for key in MEDIA_DB_PASSWORD MEDIA_DATABASE_URL MEDIA_API_TOKEN; do
+    value="$(env_value "${media_project}/.env" "$key" || true)"
+    [[ -n "$value" ]] || fail_test "media-only selection did not generate ${key}"
+done
+for key in MESSAGE_CONTENT_KEY SPEECH_API_TOKEN; do
+    value="$(env_value "${media_project}/.env" "$key" || true)"
+    [[ -z "$value" ]] || fail_test "media-only selection unexpectedly generated ${key}"
+done
 
 # Template rendering is literal and fails closed on unresolved placeholders.
 template="${tmp_dir}/template.yaml"
@@ -126,10 +186,11 @@ if k3s_render_template "$template" "$unresolved" "bad-key=x" >/dev/null 2>&1; th
     fail_test "k3s_render_template accepted an invalid placeholder key"
 fi
 
-# Declared-node readiness barrier owner.
-readiness_bin="${tmp_dir}/readiness-bin"
-mkdir -p "$readiness_bin"
-cat >"${readiness_bin}/kubectl" <<'STUB'
+# Declared-node readiness barrier owner (requires mandatory yq values parser).
+if command -v yq >/dev/null 2>&1; then
+    readiness_bin="${tmp_dir}/readiness-bin"
+    mkdir -p "$readiness_bin"
+    cat >"${readiness_bin}/kubectl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "get" && "${2:-}" == "nodes" ]]; then
@@ -138,78 +199,92 @@ if [[ "${1:-}" == "get" && "${2:-}" == "nodes" ]]; then
 fi
 exit 2
 STUB
-chmod +x "${readiness_bin}/kubectl"
-readiness_values="${ROOT}/deploy/k3s/values/starter-values.yaml"
-healthy_nodes=$'node-a True\nnode-b True\nnode-c True\n'
+    chmod +x "${readiness_bin}/kubectl"
+    readiness_values="${ROOT}/deploy/k3s/values/starter-values.yaml"
+    healthy_nodes=$'node-a True\nnode-b True\nnode-c True\n'
 
-if ! READINESS_STUB_OUTPUT="$healthy_nodes" \
-    k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/ready.err"; then
-    fail_test "healthy declared nodes should pass readiness: $(cat "${tmp_dir}/ready.err")"
-fi
+    if ! READINESS_STUB_OUTPUT="$healthy_nodes" \
+        k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/ready.err"; then
+        fail_test "healthy declared nodes should pass readiness: $(cat "${tmp_dir}/ready.err")"
+    fi
 
-if READINESS_STUB_OUTPUT=$'node-a True\nnode-b True\n' \
-    k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/missing-node.err"; then
-    fail_test "missing declared node should fail readiness"
-fi
-grep -Fq "Declared host 'node-c' is not a registered Kubernetes node" "${tmp_dir}/missing-node.err" ||
-    fail_test "missing node diagnostic should name node-c"
+    if READINESS_STUB_OUTPUT=$'node-a True\nnode-b True\n' \
+        k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/missing-node.err"; then
+        fail_test "missing declared node should fail readiness"
+    fi
+    grep -Fq "Declared host 'node-c' is not a registered Kubernetes node" "${tmp_dir}/missing-node.err" ||
+        fail_test "missing node diagnostic should name node-c"
 
-if READINESS_STUB_OUTPUT=$'node-a True\nnode-b False\nnode-c True\n' \
-    k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/notready.err"; then
-    fail_test "NotReady declared node should fail readiness"
-fi
-grep -Fq "Declared host 'node-b' is NotReady" "${tmp_dir}/notready.err" ||
-    fail_test "NotReady diagnostic should name node-b"
+    if READINESS_STUB_OUTPUT=$'node-a True\nnode-b False\nnode-c True\n' \
+        k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/notready.err"; then
+        fail_test "NotReady declared node should fail readiness"
+    fi
+    grep -Fq "Declared host 'node-b' is NotReady" "${tmp_dir}/notready.err" ||
+        fail_test "NotReady diagnostic should name node-b"
 
-if READINESS_STUB_OUTPUT="" \
-    k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/no-nodes.err"; then
-    fail_test "empty node list should fail readiness"
-fi
-grep -Fq "No Kubernetes nodes found" "${tmp_dir}/no-nodes.err" ||
-    fail_test "empty node list diagnostic missing"
+    if READINESS_STUB_OUTPUT="" \
+        k3s_readiness_check_declared_nodes "$readiness_values" "${readiness_bin}/kubectl" >/dev/null 2>"${tmp_dir}/no-nodes.err"; then
+        fail_test "empty node list should fail readiness"
+    fi
+    grep -Fq "No Kubernetes nodes found" "${tmp_dir}/no-nodes.err" ||
+        fail_test "empty node list diagnostic missing"
 
-READINESS_STUB_OUTPUT="$healthy_nodes" \
-    k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 5 1 ||
-    fail_test "healthy readiness wait should succeed immediately"
+    READINESS_STUB_OUTPUT="$healthy_nodes" \
+        k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 5 1 ||
+        fail_test "healthy readiness wait should succeed immediately"
 
-if READINESS_STUB_OUTPUT=$'node-a True\nnode-b False\nnode-c True\n' \
-    k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 1 1 >/dev/null 2>"${tmp_dir}/wait-timeout.err"; then
-    fail_test "NotReady readiness wait should time out"
-fi
-grep -Fq "Declared host 'node-b' is NotReady" "${tmp_dir}/wait-timeout.err" ||
-    fail_test "readiness wait timeout should preserve named missing/NotReady diagnostics"
-grep -Fq "Timed out after 1s" "${tmp_dir}/wait-timeout.err" ||
-    fail_test "readiness wait timeout diagnostic missing"
+    if READINESS_STUB_OUTPUT=$'node-a True\nnode-b False\nnode-c True\n' \
+        k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 1 1 >/dev/null 2>"${tmp_dir}/wait-timeout.err"; then
+        fail_test "NotReady readiness wait should time out"
+    fi
+    grep -Fq "Declared host 'node-b' is NotReady" "${tmp_dir}/wait-timeout.err" ||
+        fail_test "readiness wait timeout should preserve named missing/NotReady diagnostics"
+    grep -Fq "Timed out after 1s" "${tmp_dir}/wait-timeout.err" ||
+        fail_test "readiness wait timeout diagnostic missing"
 
-if k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 0 1 >/dev/null 2>&1; then
-    fail_test "zero readiness timeout should fail"
-fi
-if k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 1 0 >/dev/null 2>&1; then
-    fail_test "zero readiness poll should fail"
+    if k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 0 1 >/dev/null 2>&1; then
+        fail_test "zero readiness timeout should fail"
+    fi
+    if k3s_readiness_wait "$readiness_values" "${readiness_bin}/kubectl" 1 0 >/dev/null 2>&1; then
+        fail_test "zero readiness poll should fail"
+    fi
+else
+    printf 'SKIP: yq not available; declared-node readiness parser checks deferred.\n'
 fi
 
 # Script contract regressions.
-bootstrap_script="${ROOT}/scripts/k3s-bootstrap.sh"
-deploy_script="${ROOT}/scripts/k3s-deploy.sh"
+bootstrap_script="${ROOT}/scripts/k3s/bootstrap.sh"
+deploy_script="${ROOT}/scripts/k3s/deploy.sh"
 grep -Fq 'lib/env-init.sh' "$bootstrap_script" ||
-    fail_test "k3s-bootstrap.sh must source env-init.sh"
+    fail_test "k3s/bootstrap.sh must source env-init.sh"
 grep -Fq 'init_deployment_env_files' "$bootstrap_script" ||
-    fail_test "k3s-bootstrap.sh must initialize deployment env files"
-if grep -RIn 'k3s_ensure_secret_env\|k3s-secrets\.env\|TUNNEL_TOKEN:-.*random_hex' \
-    "${ROOT}"/scripts/k3s-*.sh "${ROOT}/scripts/lib" >/dev/null; then
-    fail_test "duplicate K3s secret env/random TUNNEL_TOKEN fallback remains"
-fi
-for script in "${ROOT}"/scripts/k3s-*.sh; do
-    if grep -Fq 'backup_config_init' "$script" && ! grep -Fq 'k3s_backup_config_init' "$script"; then
-        fail_test "$(basename "$script") must load fleet backup config from values"
+    fail_test "k3s/bootstrap.sh must initialize deployment env files"
+for script in "${ROOT}"/scripts/k3s/*.sh; do
+    if [[ "$(basename "$script")" == "fleet.sh" ]]; then
+        grep -Fq 'lib/k3s-config.sh' "$script" ||
+            fail_test "k3s/fleet.sh must source the shared K3s config parser"
+        continue
     fi
+    grep -Fq 'lib/k3s-runtime.sh' "$script" ||
+        fail_test "$(basename "$script") must source the shared K3s runtime"
 done
+for script in bootstrap deploy backup restore; do
+    grep -Fq 'lib/backup-config.sh' "${ROOT}/scripts/k3s/${script}.sh" ||
+        fail_test "k3s/${script}.sh must source shared .env backup policy"
+done
+grep -Fq 'backup_config_init' "${ROOT}/scripts/lib/k3s-runtime.sh" ||
+    fail_test "K3s runtime must initialize shared .env backup policy"
 grep -Fq 'k3s_required_images' "$deploy_script" ||
-    fail_test "k3s-deploy.sh must derive required images from composition"
+    fail_test "k3s/deploy.sh must derive required images from composition"
 grep -Fq 'k3s_postgres_connection_budget' "$deploy_script" ||
-    fail_test "k3s-deploy.sh must derive the connection budget from values replicas"
+    fail_test "k3s/deploy.sh must derive the connection budget from values replicas"
 if grep -Fq 'platform_replicas=2' "$deploy_script"; then
-    fail_test "k3s-deploy.sh must not hardcode platform replicas"
+    fail_test "k3s/deploy.sh must not hardcode platform replicas"
 fi
+if grep -Fq 'install_host_backup_timer\|install_k3s_backup_timer' "$bootstrap_script"; then
+    fail_test "k3s/bootstrap.sh must not install or reconcile the backup timer"
+fi
+grep -Fq 'install_k3s_backup_timer' "$deploy_script" ||
+    fail_test "k3s/deploy.sh must own backup timer reconciliation"
 
 printf 'k3s runtime tests passed\n'

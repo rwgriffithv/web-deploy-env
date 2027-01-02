@@ -205,7 +205,7 @@ run_bootstrap "$custom" --force || fail_test "custom Dockerfile bootstrap failed
 [[ ! -L "$custom/Dockerfile" && "$(cat "$custom/Dockerfile")" == "FROM scratch" ]] ||
     fail_test "bootstrap must preserve a parent-owned regular Dockerfile"
 
-# --- Timer warning appears once across setup-host + bootstrap --------------
+# --- setup-host/bootstrap do not reconcile the deploy-owned backup timer ---
 if [[ ! -w /etc/systemd/system && -z "${WEB_DEPLOY_SYSTEMD_DIR:-}" && -z "${SYSTEMCTL_BIN:-}" ]]; then
     timer_project="$tmp_dir/timer"
     setup_bootstrap_project "$timer_project"
@@ -221,10 +221,15 @@ ENV
         bash "$timer_project/web-deploy-env/scripts/setup-host.sh" >"$timer_project/setup-host.out" 2>&1 ||
         fail_test "stub setup-host.sh failed: $(cat "$timer_project/setup-host.out")"
     run_bootstrap "$timer_project" || fail_test "stub bootstrap.sh failed: $(cat "$timer_project/out")"
-    timer_warnings="$(grep -h 'Host backup timer install skipped' \
-        "$timer_project/setup-host.out" "$timer_project/out" 2>/dev/null | awk 'END { print NR }')"
-    [[ "$timer_warnings" == "1" ]] ||
-        fail_test "expected one host backup timer skip warning across setup-host + bootstrap, got ${timer_warnings}"
+    timer_warnings="$({ grep -h 'Host backup timer install skipped' \
+        "$timer_project/setup-host.out" "$timer_project/out" 2>/dev/null || true; } | awk 'END { print NR }')"
+    [[ "$timer_warnings" == "0" ]] ||
+        fail_test "setup-host/bootstrap must not attempt deploy-owned timer reconciliation, got ${timer_warnings} warning(s)"
+    if grep -Fq 'install_host_backup_timer' \
+        "$timer_project/web-deploy-env/scripts/setup-host.sh" \
+        "$timer_project/web-deploy-env/scripts/bootstrap.sh"; then
+        fail_test "Compose deploy owns backup timer reconciliation; setup-host/bootstrap must not install timers"
+    fi
 
     off_project="$tmp_dir/timer-off"
     setup_bootstrap_project "$off_project"
@@ -246,7 +251,7 @@ ENV
     [[ "$off_warnings" == "0" ]] ||
         fail_test "expected no host backup timer skip warning with BACKUP_PERIOD=off, got ${off_warnings}"
 else
-    printf 'SKIP: systemd unit directory writable; timer warning dedupe not exercised locally.\n'
+    printf 'SKIP: systemd unit directory writable; setup-host/bootstrap timer ownership not exercised locally.\n'
 fi
 
 # --- Caddy validation with a fixture parent Caddyfile.app -------------------

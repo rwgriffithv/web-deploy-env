@@ -1,8 +1,18 @@
+{{- $active := list "auth" -}}
+{{- range $svc := .Values.composition.services }}{{- $active = append $active $svc }}{{- end }}
+{{- $listeners := 0 -}}
+{{- range $svc := $active -}}
+{{- if or (eq $svc "auth") (eq $svc "media") (eq $svc "message") (eq $svc "speech") -}}{{- $listeners = add $listeners 1 -}}{{- end -}}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: platform-runtime
 data:
-  composition.services: {{ join "," .Values.composition.services | quote }}
-  database.listenerConnections: {{ .Values.database.listenerConnections | quote }}
+  composition.services: {{ join "," $active | quote }}
+{{- if gt $listeners 0 }}
+  database.listenerConnections: {{ $listeners | quote }}
+{{- end }}
+{{- if has "media" .Values.composition.services }}
   media.mountPath: {{ .Values.media.mountPath | quote }}
+{{- end }}

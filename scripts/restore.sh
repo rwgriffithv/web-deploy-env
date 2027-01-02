@@ -54,6 +54,9 @@ source "${SCRIPT_DIR}/lib/lifecycle-lock.sh"
 # shellcheck source=lib/backup-state.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/backup-state.sh"
+# shellcheck source=lib/catalog.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/catalog.sh"
 
 PROJECT_DIR="$(project_root "${BASH_SOURCE[0]}")"
 pushd "$PROJECT_DIR" >/dev/null
@@ -142,14 +145,18 @@ done
     fail "restore.sh requires an explicitly selected backup manifest path or backup ID; implicit newest selection is not supported."
 
 load_env .env
+backup_config_env_validate "${PROJECT_DIR}/.env" || fail "Invalid backup configuration syntax."
+backup_config_init || fail "Invalid backup configuration."
 
 if [[ -z "${DEPLOYMENT_NAME:-}" ]]; then
-    restore_domain="$(env_value .env DOMAIN || true)"
-    [[ -n "$restore_domain" ]] || fail "DEPLOYMENT_NAME is not set and DOMAIN is missing."
-    DEPLOYMENT_NAME="$(deployment_name "$(basename "$PROJECT_DIR")" "$restore_domain")" ||
-        fail "Unable to derive DEPLOYMENT_NAME."
+    fail "DEPLOYMENT_NAME is not set; run deploy.sh (or bootstrap then deploy) to derive and persist it."
 fi
 export DEPLOYMENT_NAME
+
+python3 "${SCRIPT_DIR}/lib/compose_state.py" validate "$PROJECT_DIR" "$SUBMODULE_DIR" ||
+    fail "Compose selection state is missing or stale; run bootstrap.sh then deploy.sh."
+mapfile -t SELECTED_OPTIONAL < <(python3 "${SCRIPT_DIR}/lib/compose_state.py" selected-optional "$PROJECT_DIR" "$SUBMODULE_DIR") ||
+    fail "Unable to resolve selected optional services from the Compose root."
 
 command -v docker >/dev/null 2>&1 || fail "Docker is not available."
 docker info >/dev/null 2>&1 || fail "Docker daemon is not reachable."
@@ -162,6 +169,7 @@ compose_cmd=(
     docker compose
     -p "$DEPLOYMENT_NAME"
     -f "$COMPOSE_FILE"
+    -f "${PROJECT_DIR}/.state/compose/selection.yml"
     --project-directory "$PROJECT_DIR"
 )
 if [[ -f "$ENV_FILE" ]]; then
@@ -262,29 +270,27 @@ while IFS= read -r image_ref; do
     image_id="$(docker image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null || true)"
     [[ -n "$image_id" ]] && local_image_digests+=("$image_id")
 done < <("${compose_cmd[@]}" config --images 2>/dev/null || true)
+mapfile -t ALLOWED_IMAGE_KEYS < <(catalog_active_service_images "$CATALOG" "${SELECTED_OPTIONAL[@]}")
 for line in "${RELEASE_DIGEST_LINES[@]}"; do
     service="${line%% *}"
     digest="${line#* }"
     [[ -n "$service" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
+    if ! printf '%s\n' "${ALLOWED_IMAGE_KEYS[@]}" | grep -Fxq "$service"; then
+        restore_fail "Manifest contains release image entry not active for this deployment: '${service}'."
+    fi
     found=false
-    case "$service" in
-        app|caddy|auth|media|message|speech)
-            image_ref="${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-${service}:latest"
-            actual_id="$(docker image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null || true)"
-            [[ "$actual_id" == "$digest" ]] && found=true
-            ;;
-        tunnel)
-            for actual_id in "${local_image_digests[@]}"; do
-                if [[ "$actual_id" == "$digest" ]]; then
-                    found=true
-                    break
-                fi
-            done
-            ;;
-        *)
-            restore_fail "Manifest contains unknown release image entry '${service}'."
-            ;;
-    esac
+    if [[ "$service" == "tunnel" ]]; then
+        for actual_id in "${local_image_digests[@]}"; do
+            if [[ "$actual_id" == "$digest" ]]; then
+                found=true
+                break
+            fi
+        done
+    else
+        image_ref="${IMAGE_REGISTRY:-local}/${DEPLOYMENT_NAME}-${service}:latest"
+        actual_id="$(docker image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null || true)"
+        [[ "$actual_id" == "$digest" ]] && found=true
+    fi
     [[ "$found" == true ]] ||
         restore_fail "Release pairing mismatch: local image for '${service}' does not match recorded digest ${digest}. Deploy/load the matching release before restore."
 done
@@ -292,9 +298,8 @@ log "Verified release pairing: ${WRITING_RELEASE}; services: ${MANIFEST_DB_SERVI
 
 # Key archive entry/era/KID verification and archive integrity before touching data.
 key_entry_path=""
-if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
-    key_entry_rel="$(state_json_get "$BACKUP_FILE" keyArchiveEntry)"
-    [[ -n "$key_entry_rel" ]] || restore_fail "Manifest has no key archive entry; auth DB and key archive are a required pair."
+key_entry_rel="$(state_json_get "$BACKUP_FILE" keyArchiveEntry)"
+[[ -n "$key_entry_rel" ]] || restore_fail "Manifest has no key archive entry; auth is core and the key archive is always required."
     key_entry_path="${MANIFEST_BACKUP_ROOT}/catalog/entries/${key_entry_rel}"
     [[ -f "$key_entry_path" ]] || restore_fail "Missing key archive catalog entry: ${key_entry_path}"
     key_entry_type="$(state_json_get "$key_entry_path" entryType)"
@@ -344,10 +349,7 @@ if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
         [[ -f "${key_extract_dir}/${expected_kid}.pem" && ! -L "${key_extract_dir}/${expected_kid}.pem" ]] ||
             restore_fail "Extracted key archive is missing private key file for KID '${expected_kid}'."
     done
-    log "Key archive extracted and KID era verified."
-else
-    key_entry_rel=""
-fi
+log "Key archive extracted and KID era verified."
 
 # Resolve selected media/auth host targets only for services in the backup.
 HOST_MEDIA_RESOLVED=""
@@ -356,10 +358,8 @@ if service_in_list media "$SELECTED_SERVICES_NEWLINE"; then
     HOST_MEDIA_RESOLVED="$(validate_data_dir "$HOST_MEDIA_DATA_DIR" "$PROJECT_DIR" HOST_MEDIA_DATA_DIR)" ||
         restore_fail "Refusing to use HOST_MEDIA_DATA_DIR."
 fi
-if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
-    HOST_AUTH_RESOLVED="$(validate_data_dir "$HOST_AUTH_KEY_DIR" "$PROJECT_DIR" HOST_AUTH_KEY_DIR)" ||
-        restore_fail "Refusing to use HOST_AUTH_KEY_DIR."
-fi
+HOST_AUTH_RESOLVED="$(validate_data_dir "$HOST_AUTH_KEY_DIR" "$PROJECT_DIR" HOST_AUTH_KEY_DIR)" ||
+    restore_fail "Refusing to use HOST_AUTH_KEY_DIR."
 
 [[ -f "${SCRIPT_DIR}/reconcile-refs.sh" ]] || restore_fail "Missing reconcile-refs helper."
 
@@ -438,16 +438,14 @@ if service_in_list media "$SELECTED_SERVICES_NEWLINE"; then
     fi
 fi
 
-if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
-    log "Restoring auth signing keys..."
-    HOST_AUTH_KEY_DIR="$HOST_AUTH_RESOLVED"
-    rm -rf "$HOST_AUTH_KEY_DIR"
-    mkdir -p "$HOST_AUTH_KEY_DIR"
-    cp -a "${key_extract_dir}/." "${HOST_AUTH_KEY_DIR}/"
-    chmod 700 "$HOST_AUTH_KEY_DIR"
-    find "$HOST_AUTH_KEY_DIR" -type f -exec chmod 600 {} +
-    chown -R 1000:1000 "$HOST_AUTH_KEY_DIR" 2>/dev/null || warn "Could not chown auth key directory to 1000:1000."
-fi
+log "Restoring auth signing keys..."
+HOST_AUTH_KEY_DIR="$HOST_AUTH_RESOLVED"
+rm -rf "$HOST_AUTH_KEY_DIR"
+mkdir -p "$HOST_AUTH_KEY_DIR"
+cp -a "${key_extract_dir}/." "$HOST_AUTH_KEY_DIR/"
+chmod 700 "$HOST_AUTH_KEY_DIR"
+find "$HOST_AUTH_KEY_DIR" -type f -exec chmod 600 {} +
+chown -R 1000:1000 "$HOST_AUTH_KEY_DIR" 2>/dev/null || warn "Could not chown auth key directory to 1000:1000."
 
 # Report-only reconciliation: recorded in the report; never gates restore or
 # starts a deployment service.
@@ -462,14 +460,13 @@ if service_in_list media "$SELECTED_SERVICES_NEWLINE"; then
     fi
 fi
 REFS_RECONCILE="skipped"
-if service_in_list auth "$SELECTED_SERVICES_NEWLINE"; then
-    log "Running report-only cross-service reference reconciliation..."
-    if bash "${SCRIPT_DIR}/reconcile-refs.sh" "${compose_cmd[@]}" >/dev/null 2>&1; then
-        REFS_RECONCILE="clean"
-    else
-        REFS_RECONCILE="drift"
-        warn "Cross-service reference reconciliation reported drift (report-only; recorded in ${REPORT_PATH})."
-    fi
+log "Running report-only cross-service reference reconciliation..."
+if RECONCILE_SELECTED_OPTIONAL="${SELECTED_OPTIONAL[*]:-}" \
+    bash "${SCRIPT_DIR}/reconcile-refs.sh" "${compose_cmd[@]}" >/dev/null 2>&1; then
+    REFS_RECONCILE="clean"
+else
+    REFS_RECONCILE="drift"
+    warn "Cross-service reference reconciliation reported drift (report-only; recorded in ${REPORT_PATH})."
 fi
 
 # Leave the deployment down: stop the temporary PostgreSQL target and keep all

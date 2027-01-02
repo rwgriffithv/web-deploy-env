@@ -48,6 +48,9 @@ source "${SCRIPT_DIR}/lib/services.sh"
 # shellcheck source=lib/backup-config.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/backup-config.sh"
+# shellcheck source=lib/catalog.sh
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/lib/catalog.sh"
 # shellcheck source=lib/host-timer.sh
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/lib/host-timer.sh"
@@ -139,22 +142,39 @@ require_host "Deploy"
 # DOMAIN is the deployment identity input. Its format, the tunnel token, and
 # service/app values are validated by the consuming process, not by this
 # script. Only presence is required here to derive DEPLOYMENT_NAME.
-[[ -n "${DOMAIN:-}" ]] ||
+deployment_domain_require "${DOMAIN:-}" ||
     fail "DOMAIN is required to derive DEPLOYMENT_NAME; set DOMAIN in .env."
 
-# One deployment per project directory. The Compose project is namespaced by the
-# directory name and the deployment domain, so multiple deployments can share a
-# host without colliding on networks, containers, or built images.
-if ! DEPLOYMENT_NAME="$(deployment_name "$(basename "$PWD")" "$DOMAIN")"; then
+# Validate bootstrap-owned Compose selection state before persisting identity.
+python3 "${SCRIPT_DIR}/lib/compose_state.py" validate "$PROJECT_DIR" "$SUBMODULE_DIR" ||
+    fail "Compose selection state validation failed; run ./web-deploy-env/scripts/bootstrap.sh then retry deploy."
+
+# One deployment per project directory. The Compose project is namespaced by
+# the physical directory basename and the deployment domain, so multiple
+# deployments can share a host without colliding on networks, containers, or
+# built images.
+if ! project_basename="$(deployment_project_basename "$PROJECT_DIR")"; then
+    fail "Unable to resolve the physical project directory basename."
+fi
+if ! DEPLOYMENT_NAME="$(deployment_name "$project_basename" "$DOMAIN")"; then
     fail "Unable to derive DEPLOYMENT_NAME (sha256sum is required)."
 fi
 export DEPLOYMENT_NAME
 
 # Persist the derived name so `docker compose` in any host shell targets this
-# deployment. deploy.sh is the only writer; repeated runs replace the same
-# value idempotently. The shared helper creates .env if the values came only
-# from the shell.
+# deployment. deploy.sh is the only Compose writer; repeated runs replace the
+# same value idempotently. The shared helper creates .env if the values came
+# only from the shell.
 persist_env_value "${PROJECT_DIR}/.env" DEPLOYMENT_NAME "$DEPLOYMENT_NAME"
+
+# Validate timer paths early (before builds) so unsafe paths fail closed.
+host_timer_validate_path "project directory" "$PROJECT_DIR" ||
+    fail "Project directory path is not valid for host backup timer units."
+host_timer_validate_path "backup script" "${SUBMODULE_DIR}/scripts/backup.sh" ||
+    fail "Backup script path is not valid for host backup timer units."
+
+mapfile -t SELECTED_OPTIONAL < <(python3 "${SCRIPT_DIR}/lib/compose_state.py" selected-optional "$PROJECT_DIR" "$SUBMODULE_DIR") ||
+    fail "Unable to resolve selected optional services from the Compose root."
 
 ########################################
 # Compose Command
@@ -171,6 +191,7 @@ compose_cmd=(
     docker compose
     -p "$DEPLOYMENT_NAME"
     -f "$COMPOSE_FILE"
+    -f "${PROJECT_DIR}/.state/compose/selection.yml"
     --project-directory "$PROJECT_DIR"
     --env-file "$ENV_FILE"
 )
@@ -189,6 +210,12 @@ fi
 # the model own data directories and participate in seed startup.
 compose_services_output="$(compose_services "${compose_cmd[@]}")" \
     || fail "Unable to read the Compose services from ${COMPOSE_FILE}."
+
+# The standardized one-shot seed service is required in every Compose root.
+# Fail closed before any build, provisioning, or container mutation when the
+# model omits it. There is no seed-omission path.
+service_in_list seed "$compose_services_output" ||
+    fail "Compose root is missing the required standardized seed service; run bootstrap.sh and verify docker-compose.yml includes services/seed.yml."
 
 data_services=()
 while IFS= read -r service; do
@@ -212,6 +239,9 @@ for service in "${data_services[@]}"; do
 done
 
 # Validate deployment backup settings (single owner: lib/backup-config.sh).
+if ! backup_config_env_validate "${PROJECT_DIR}/.env"; then
+    fail "Invalid backup configuration syntax in .env."
+fi
 if ! backup_config_init; then
     fail "Invalid backup configuration in .env."
 fi
@@ -221,15 +251,14 @@ fi
 ########################################
 
 if [[ -n "$RESET_SCHEMAS" ]]; then
-    mapfile -t compose_service_list < <(printf '%s\n' "$compose_services_output" | sed '/^$/d')
-    present_reset_db_services="$(backup_db_services "$CATALOG" \
-        "${compose_service_list[@]}" postgres app)" || fail "Unable to derive reset targets from catalog."
+    mapfile -t present_reset_db_services < <(catalog_active_db_services "$CATALOG" "${SELECTED_OPTIONAL[@]}") ||
+        fail "Unable to derive reset targets from catalog."
     # shellcheck disable=SC2034 # consumed by sourced schema-reset.sh hooks
     RESET_SHELL_CONFIRM="$SHELL_RESET_SCHEMAS_CONFIRM"
     # shellcheck disable=SC2034 # consumed by sourced schema-reset.sh hooks
     RESET_DEPLOYMENT_NAME="$DEPLOYMENT_NAME"
     RESET_STATE_ROOT="${PROJECT_DIR}/.state"
-    schema_reset_parse_targets "$CATALOG" "$RESET_SCHEMAS" "$present_reset_db_services" ||
+    schema_reset_parse_targets "$CATALOG" "$RESET_SCHEMAS" "${present_reset_db_services[@]}" ||
         fail "--reset-schemas target validation failed."
 
     info "Breaking-schema reset targets: ${RESET_TARGETS_ARR[*]} (logical DBs: ${RESET_DATABASES_ARR[*]})."
@@ -307,7 +336,7 @@ if service_in_list postgres "$compose_services_output"; then
     info "Starting PostgreSQL and waiting for it to become healthy..."
     "${compose_cmd[@]}" up -d --wait --wait-timeout 300 postgres ||
         fail "PostgreSQL did not become healthy."
-    info "Applying PostgreSQL role/database provisioning..."
+    info "Applying PostgreSQL active-role/database provisioning..."
     "${compose_cmd[@]}" exec -T postgres bash /docker-entrypoint-initdb.d/01-provision.sh ||
         fail "PostgreSQL role/database provisioning failed."
 fi
@@ -320,28 +349,24 @@ if service_in_list auth "$compose_services_output"; then
         fail "Initial auth key provisioning failed; auth was not started."
 fi
 
-# The template provides an optional one-shot seed service. When it is present,
-# start and health-wait only the backend services present in the current
-# deployment, then run the seed job before starting the long-running stack.
-if service_in_list seed "$compose_services_output"; then
-    seed_backends=()
-    for service in auth media speech message; do
-        if service_in_list "$service" "$compose_services_output"; then
-            seed_backends+=("$service")
-        fi
-    done
-
-    if (( ${#seed_backends[@]} > 0 )); then
-        info "Starting ${seed_backends[*]} and waiting for them to become healthy..."
-        if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 300 "${seed_backends[@]}"; then
-            fail "${seed_backends[*]} did not become healthy; the seed job was not run."
-        fi
+# Start and health-wait only the backend services selected in the current
+# deployment, then always run the seed job before starting the long-running
+# stack. There is no seed-omission path.
+seed_backends=(auth)
+for service in "${SELECTED_OPTIONAL[@]}"; do
+    if service_in_list "$service" "$compose_services_output"; then
+        seed_backends+=("$service")
     fi
+done
 
-    info "Initializing the configured account and capability contracts..."
-    if ! "${compose_cmd[@]}" --profile seed run --rm seed; then
-        fail "Account or capability-contract initialization failed; the new app release was not started. A previously running release, if any, is still serving. Inspect the seed output above, fix .env.seed or service state, then rerun ./deploy.sh."
-    fi
+info "Starting ${seed_backends[*]} and waiting for them to become healthy..."
+if ! "${compose_cmd[@]}" up -d --wait --wait-timeout 300 "${seed_backends[@]}"; then
+    fail "${seed_backends[*]} did not become healthy; the seed job was not run."
+fi
+
+info "Initializing the configured account and capability contracts..."
+if ! "${compose_cmd[@]}" --profile seed run --rm seed; then
+    fail "Account or capability-contract initialization failed; the new app release was not started. A previously running release, if any, is still serving. Inspect the seed output above, fix .env.seed or service state, then rerun ./deploy.sh."
 fi
 
 info "Starting services..."

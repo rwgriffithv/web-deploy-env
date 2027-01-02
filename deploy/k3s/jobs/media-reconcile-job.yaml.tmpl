@@ -51,19 +51,13 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: media-shared
-              mountPath: __MEDIA_MOUNT_PATH__
-              readOnly: true
-            - name: pgo-ca
+__MEDIA_VOLUME_MOUNT__            - name: pgo-ca
               mountPath: /etc/pgo-ca
               readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
-        - name: media-shared
-          persistentVolumeClaim:
-            claimName: __MEDIA_CLAIM__
-        - name: pgo-ca
+__MEDIA_VOLUME__        - name: pgo-ca
           secret:
             secretName: "__PGO_CA_SECRET__"
             items:

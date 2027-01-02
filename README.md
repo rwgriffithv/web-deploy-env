@@ -25,9 +25,9 @@ From the project root, with this repository present as `web-deploy-env/`:
 ```bash
 ./web-deploy-env/scripts/setup-host.sh
 ./web-deploy-env/scripts/bootstrap.sh
-# bootstrap created .env, .env.app, .env.seed, .env.media, .env.auth, .env.speech, and .env.message from the examples (new .env.app/.env.seed include parent example guidance when present).
+# bootstrap created .env, .env.app, .env.seed and env files for selected optional services (auth/app/seed are core; media/message/speech are optional and may be empty/core-only). Starter root selects all optional services.
 # Set DOMAIN and TUNNEL_TOKEN in .env, then create the tunnel (docs/cloudflare-setup.md)
-./deploy.sh   # starts present backend services, runs the seed job when present, then starts the stack
+./deploy.sh   # validates .state/compose, derives identity, builds/starts active services, always runs the seed job, reconciles the host backup timer
 ```
 
 See [Installing into a Project](#installing-into-a-project) for configuration,
@@ -41,7 +41,7 @@ deployments on one host.
 
 ### Service Architecture
 
-Seven long-running Docker services plus a one-shot seed job, connected over three isolated networks:
+Core long-running services (`postgres`, `app`, `auth`, `caddy`, `tunnel`) plus the standardized one-shot `seed` job, with optional `media`, `message`, and `speech` services selected by the parent composition. The starter root selects all optional services (seven long-running app/edge services plus `postgres` and `seed`); an empty optional selection is core-only. Services connect over three isolated networks:
 
 ```
                     Cloudflare Edge
@@ -62,22 +62,24 @@ Seven long-running Docker services plus a one-shot seed job, connected over thre
                          media shared root: data/ + tmp/
 ```
 
-PostgreSQL is the single logical-cluster owner for the `auth`, `media`,
-`message`, `speech`, and `app` databases with one login role per service
-(`*_app`). `docker/initdb/01-provision.sh` is the only DB/role provisioning
-owner; media files stay on the shared media root (`data/` durable, `tmp/`
-scratch). There is no SQLite database or per-service database file.
+PostgreSQL is the single logical-cluster owner for the active service
+databases (`auth` and `app` core; `media`, `message`, and `speech` when
+selected) with one login role per active DB service (`*_app`).
+`docker/initdb/01-provision.sh` is the only DB/role provisioning owner driven
+by the active bootstrap-rendered roles file; media files stay on the shared
+media root (`data/` durable, `tmp/` scratch) only when media is selected. There
+is no SQLite database or per-service database file.
 
 | Service | Image | Networks | Purpose |
 |---------|-------|----------|---------|
 | **tunnel** | `cloudflare/cloudflared` (external ref owned by `deploy/service-catalog.json`; derived literal in Compose) | frontend only | Outbound-only connection to Cloudflare edge |
 | **caddy** | Build from `Dockerfile` target `caddy` (pinned `CADDY_IMAGE` base owned by `deploy/service-catalog.json`; derived default in [`deploy/compose/.env.example`](deploy/compose/.env.example)) | frontend + backend | Security gateway — shared edge routes, reverse proxy, security headers, network isolation; imports parent-owned `Caddyfile.app` |
 | **app** | Build from `Dockerfile` target `prod` | backend only | Application server implementing the app-service contract (`/app/start`, `/app/healthcheck`, `/app/seed`) on `APP_SERVER_PORT`; isolated from the internet |
-| **media** | Build from `services/media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Media storage, image/video/audio derivatives (durable workers), manifest API, active-active chunk uploads, capability-gated private reads |
+| **media** | Build from `services/media-server/Dockerfile` (Go, cgo/libvips + libheif AV1 plugin, ffmpeg) | backend only | Optional selectable service: media storage, image/video/audio derivatives (durable workers), manifest API, active-active chunk uploads, capability-gated private reads |
 | **auth** | Build from `docker/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=services/auth-server` (Go) | backend only | Identity: accounts, sessions, access/capability JWTs, JWKS, revocation (apps own roles) |
-| **speech** | Build from `services/speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
-| **message** | Build from `docker/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=services/message-server` (Go) | backend + egress | Opaque-envelope inbox/outbox, durable groups/flat threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, recipient notification preferences, optional metadata-only notification email with double opt-in address verification, durable email job queue, and backend-only capability/service-token API; no Caddy route, no content key. `egress` carries outbound SMTP only and is not published |
-| **seed** | Same as `app` (one-shot, profile `seed`, entrypoint `/app/seed`) | backend only | First-party client registration, first-account initialization, media/speech/message capability-contract registration, and optional active interrupt profile seed; run by `deploy.sh` after present backend services are healthy and before the app is (re)started (skipped when the service is absent from the Compose model) |
+| **speech** | Build from `services/speech-server/Dockerfile` (Go, cgo/sherpa-onnx, Opus) | backend only | Optional selectable service: speech recognition STT, detection-only phrase matching on finalized text, ASR-based interrupt detection, and Piper/VITS text-to-speech (TTS); capability-gated WebSocket and synthesis endpoints |
+| **message** | Build from `docker/Dockerfile.go-service` with context `web-deploy-env/` and `SERVICE_DIR=services/message-server` (Go) | backend + egress | Optional selectable service: opaque-envelope inbox/outbox, durable groups/flat threads with bounded fan-out, send-time explicit audiences and sealed cursor pagination, recipient notification preferences, optional metadata-only notification email with double opt-in address verification, durable email job queue, and backend-only capability/service-token API; no Caddy route, no content key. `egress` carries outbound SMTP only and is not published |
+| **seed** | Same as `app` (one-shot, profile `seed`, entrypoint `/app/seed`) | backend only | Standardized mandatory seed stage: first-party client registration, first-account initialization, active-service capability-contract registration, and optional active interrupt profile seed; always run by `deploy.sh` after active backend services are healthy and before the app is (re)started. No seed-omission path exists. |
 
 Each service port is configurable in `.env`; defaults are owned by [`deploy/compose/.env.example`](deploy/compose/.env.example) (see [Configuration](#1-configuration)).
 
@@ -95,16 +97,20 @@ published route classes and error contracts.
 
 ### Multiple Deployments on One Host
 
-Each project directory is one deployment. `deploy.sh` derives a
-deployment-scoped name and writes it to `.env`, so the Compose project, networks,
-containers, and images do not collide with another deployment on the same host.
-Each deployment is a separate trust domain; within one deployment, auth clients
-and service-local scoping are not a security boundary between mutually
-untrusted applications. See [Deployment identity](docs/deployment-identity.md#trust-domain)
-for the derivation, the short hash, the trust-domain consequence, the design
-assumptions, and the direct-Compose-command contract. For the step-by-step
-procedure (second checkout, env copy, registry prefix, second tunnel, isolation
-checks), see [Multiple deployments on one host](docs/host-multi-deployment.md).
+Each project directory is one deployment. Compose and K3s share one identity
+formula from the physical project-directory basename and effective `.env
+DOMAIN`. Compose `deploy.sh` is the only Compose script that derives that
+identity, persists `.env DEPLOYMENT_NAME`, and reconciles the per-deployment
+host backup timer; K3s `k3s/bootstrap.sh` persists the cache and other K3s
+scripts recompute identity read-only. Compose project, networks, containers,
+and images do not collide with another deployment on the same host. Each
+deployment is a separate trust domain; within one deployment, auth clients and
+service-local scoping are not a security boundary between mutually untrusted
+applications. See [Deployment identity](docs/deployment-identity.md#trust-domain)
+for the derivation, aliasing, namespacing, identity-change lifecycle, and
+direct-Compose-command contract. For the step-by-step procedure (second
+checkout, env copy, registry prefix, second tunnel, isolation checks), see
+[Multiple deployments on one host](docs/host-multi-deployment.md).
 
 ### Container Hardening
 
@@ -112,7 +118,7 @@ Every service in the compose template runs with:
 
 - `no-new-privileges` and `cap_drop: ALL` (`caddy` keeps only `NET_BIND_SERVICE` to bind :80)
 - no published host ports (tunnel-only ingress)
-- `app`, `media`, `auth`, `speech`, `message`, `seed`, `caddy`, and `tunnel` on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/config` + `/data` for Caddy)
+- every active service (`app`, `auth`, `seed`, `caddy`, `tunnel`, and selected `media`/`speech`/`message`) on a read-only root filesystem, with `tmpfs` for `/tmp` (and `/config` + `/data` for Caddy)
 
 Persistent state is PostgreSQL data under `${HOST_POSTGRES_DATA_DIR:-./data/postgres}`,
 the shared media root `${HOST_MEDIA_DATA_DIR:-./data/media}` (sibling durable
@@ -141,14 +147,14 @@ Every service — auth, media, speech, message, and the parent app alike — ini
 
 | Tier | Owner | What happens |
 |---|---|---|
-| **1. Provision** | `bootstrap.sh` + `docker/initdb/01-provision.sh` | Creates missing `.env*` files, host paths (PostgreSQL data, shared media `data/`+`tmp/`, auth key directory), generated secrets/DSNs, and syncs shared templates. `docker/initdb` is the single owner of the five logical databases and `*_app` roles; it creates roles/databases only, never tables or content. |
+| **1. Provision** | `bootstrap.sh` + `docker/initdb/01-provision.sh` | Creates missing `.env*` files for active services, host paths (PostgreSQL data, media `data/`+`tmp/` when selected, auth key directory), generated secrets/DSNs, syncs shared templates, and renders `.state/compose/{selection.yml,Caddyfile,initdb.roles,stamp.json}`. `docker/initdb` is the single owner of active logical databases and `*_app` roles driven by the generated active roles file; it creates roles/databases only, never tables or content. |
 | **2. Self-initialize** | Each service, at startup | Creates its current schema with `IF NOT EXISTS` and default settings (env-seeded on first boot, PostgreSQL-authoritative after) under a startup advisory lock. A current-shape database is a valid empty state. |
-| **3. Seed content** | The parent project | Application-meaningful initial data: first-party client/capability-contract registrations, first admin account + app roles from `.env.seed`, and optional active interrupt profile, created by the one-shot seed job. `deploy.sh` runs present backends to health, runs `seed` when present, then starts the app; failed seed leaves the previous release serving. |
+| **3. Seed content** | The parent project | Application-meaningful initial data: first-party client/capability-contract registrations, first admin account + app roles from `.env.seed`, and optional active interrupt profile, created by the standardized one-shot seed job. `deploy.sh` runs active backends to health, always runs `seed`, then starts the app; a missing seed definition fails closed and a failed seed leaves the previous release serving. |
 
 Each service owns its schema and initializes the current shape itself. There
 is no migration framework or compatibility logic: breaking schema changes use
 the guarded operator reset owner (`./deploy.sh --reset-schemas <list>` for
-Compose and `k3s-deploy.sh --reset-schemas <list>` for K3s) with stopped
+Compose and `k3s/deploy.sh --reset-schemas <list>` for K3s) with stopped
 workloads and unified confirmation (interactive exact `reset <targets>` or
 shell-only `RESET_SCHEMAS_CONFIRM="reset <targets>"`; non-TTY without it fails
 closed and env-file values are ignored). Reset takes a pre-reset backup
@@ -212,7 +218,7 @@ parent-project/
     ├── docker/             # Runtime bases, service Dockerfiles, initdb, ops-tools
     ├── services/           # auth, media, message, speech, go-authkit
     ├── templates/          # Parent app Dockerfile templates/.dockerignore
-    ├── scripts/            # Standard lifecycle + k3s-* + auth-keys-* + parity
+    ├── scripts/            # Standard lifecycle + k3s/ + auth-keys-* + checks/ + lib/ + tests/
     └── docs/               # Architecture, contracts, runbooks (incl. k3s-fleet.md)
 ```
 
@@ -276,7 +282,7 @@ healthchecked services must be `healthy` and services without a healthcheck must
 be `running`. `--all` includes stopped containers, so a service that exited
 immediately is reported instead of being omitted. Anything still not ready is
 reported and causes a non-zero exit. The detailed contract, including one-shot
-jobs, is in [Deploy Script](docs/deploy-script.md#6-health-check).
+jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 
 **Security note:** do not add debug/metrics endpoints to the public Caddy site. If external monitoring is required, prefer a separate authenticated endpoint, Cloudflare health checks to a dedicated non-sensitive path, or an internal-only listener.
 
@@ -317,17 +323,17 @@ git submodule update --init --recursive
 
 ### 1. Configuration
 
-Configuration is split across seven files, all created by `bootstrap.sh` (mode 600):
+Configuration is split across `.env`, `.env.app`, `.env.seed`, and per-service files; `bootstrap.sh`/`k3s/bootstrap.sh` create `.env`, `.env.app`, and `.env.seed` always, and `.env.<service>` plus service-only secrets/DSNs only for selected optional services (mode 600, copy-on-create, existing files preserved):
 
 | File | Loaded by | Ownership |
 |---|---|---|
-| `.env` | Compose interpolation and host-side scripts; never injected wholesale into a service | Shared deployment identity, required values (`DOMAIN`, `TUNNEL_TOKEN`), generated database passwords/DSNs and shared service tokens, host paths, and the app-only `MESSAGE_CONTENT_KEY` (exact 64 lowercase hex for managed content; Compose forwards it only to the app) |
+| `.env` | Compose interpolation and host-side scripts (and K3s shared deployment policy); never injected wholesale into a service | Single `DOMAIN` + derived `PUBLIC_ORIGIN`, required `TUNNEL_TOKEN`, derived `DEPLOYMENT_NAME` cache, generated database passwords/DSNs and shared service tokens for active services, shared backup policy (`BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`), host paths, and the app-only `MESSAGE_CONTENT_KEY` (exact 64 lowercase hex for managed content; Compose forwards it only to the app) |
 | `.env.app` | `app` only | App runtime and application configuration |
 | `.env.seed` | the one-shot `seed` job only (in addition to `.env.app`) | Seed-only credentials and one-time bootstrap values |
-| `.env.media` | `media` only | Media runtime and tuning |
-| `.env.auth` | `auth` only | Auth runtime, issuer, and tuning; signing keys are provisioned read-only under `HOST_AUTH_KEY_DIR` via the one-shot key scripts (see [auth-server.md](docs/auth-server.md)) |
-| `.env.speech` | `speech` only | Speech runtime, tuning, recognition/persona limits, and phrase-profile policy |
-| `.env.message` | `message` only | Message SMTP notification settings, required service-only `MESSAGE_CURSOR_KEY`, and first-boot rate-limit/retention/email/moderation seeds (no content key) |
+| `.env.media` | `media` only (created/populated when selected) | Media runtime and tuning |
+| `.env.auth` | `auth` only (core) | Auth runtime, issuer, and tuning; signing keys are provisioned read-only under `HOST_AUTH_KEY_DIR` via the one-shot key scripts (see [auth-server.md](docs/auth-server.md)) |
+| `.env.speech` | `speech` only (created/populated when selected) | Speech runtime, tuning, recognition/persona limits, and phrase-profile policy |
+| `.env.message` | `message` only (created/populated when selected) | Message SMTP notification settings, required service-only `MESSAGE_CURSOR_KEY`, and first-boot rate-limit/retention/email/moderation seeds (no content key) |
 
 The `.env*.example` files are the authoritative list of variable names, defaults, and comments: [`deploy/compose/.env.example`](deploy/compose/.env.example), [`deploy/compose/.env.app.example`](deploy/compose/.env.app.example), [`deploy/compose/.env.seed.example`](deploy/compose/.env.seed.example), [`deploy/compose/.env.media.example`](deploy/compose/.env.media.example), [`deploy/compose/.env.auth.example`](deploy/compose/.env.auth.example), [`deploy/compose/.env.speech.example`](deploy/compose/.env.speech.example), and [`deploy/compose/.env.message.example`](deploy/compose/.env.message.example). This README describes ownership and precedence, not a second copy of that list.
 
@@ -352,13 +358,13 @@ to signing-key access. Old `.tar.gz.age` archives are unsupported.
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
-`bootstrap.sh` generates any missing shared token, database password, or database DSN and writes it to the file that owns it (the media, auth, speech, and message management tokens; PostgreSQL role passwords and DSNs in `.env`; `MESSAGE_CONTENT_KEY` in `.env`; `MESSAGE_CURSOR_KEY` in `.env.message`). Service-only runtime values (generic PostgreSQL pool/timing bounds and media upload protocol bounds) live in the owning `.env.<service>` template and are read from that file; Compose does not forward them from `.env`. There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the key CLI provisions an Ed25519 key set under `HOST_AUTH_KEY_DIR` before auth starts, and serving replicas load it read-only (`AUTH_KEY_DIR`). The deployment seed registers the media, speech, and message contracts in auth and adds the app as a minter. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
+`bootstrap.sh` generates any missing shared token, database password, or database DSN for active services and writes it to the file that owns it (auth and selected optional service management tokens; PostgreSQL role passwords and DSNs in `.env`; `MESSAGE_CONTENT_KEY` in `.env` when message is selected; `MESSAGE_CURSOR_KEY` in `.env.message` when message is selected). Optional service URLs (`MEDIA_SERVICE_URL`, `MESSAGE_SERVICE_URL`, `SPEECH_SERVICE_URL`) empty/unset mean absent/unconfigured with no hardcoded cluster-host defaults; required `AUTH_SERVICE_URL` fails at consumer config. Service-only runtime values (generic PostgreSQL pool/timing bounds and media upload protocol bounds) live in the owning `.env.<service>` template and are read from that file; Compose does not forward them from `.env`. There is no media signing secret: auth signs capabilities, and media verifies them through JWKS. Auth signing keys are not env secrets: the key CLI provisions an Ed25519 key set under `HOST_AUTH_KEY_DIR` before auth starts, and serving replicas load it read-only (`AUTH_KEY_DIR`). The deployment seed registers the active optional media/speech/message contracts in auth and adds the app as a minter; absent optional integrations skip and log. Media behavior is described in [docs/media-server.md](docs/media-server.md) (API, storage layout, capability contract, limits); identity behavior in [docs/auth-server.md](docs/auth-server.md) (accounts, session/JWKS/capability model, key rotation, app integration); speech behavior in [docs/speech-server.md](docs/speech-server.md) (recognition/synthesis protocols, phrase profiles, limits); message behavior in [docs/message-server.md](docs/message-server.md) (routes, credentials, opaque envelopes, notification email, retention, limits).
 
 Application variables can be added to the owning service file and reach the container through `env_file` without touching `docker-compose.yml`.
 
 > **How it works:** each long-running service loads only its own env file. The one-shot seed job loads `.env.app` plus `.env.seed`; the app service never loads `.env.seed`. The shared `.env` is Compose interpolation input and is never injected wholesale; Compose forwards the few shared values a service actually needs (such as a service token) explicitly under `environment:`. A service therefore never receives another service's private secrets or the tunnel token; shared service tokens go only to the services that need them. Container-internal paths, service ports, and host paths are owned by `docker-compose.yml` and the example files, not repeated here. Docker Compose gives `environment:` precedence over `env_file`.
 
-`bootstrap.sh` sets ownership and permissions on the configured host data directories and refuses a data path that is the filesystem root, `$HOME` or one of its ancestors, the project root or one of its ancestors, or a project-local path outside `data/`. Paths outside the project root are allowed, for example a mounted volume; subdirectories of `$HOME` are allowed. The guard is deliberately small and scoped to the host user (these scripts do not run as root); see `agent-dev-env/rules/scripting.md`.
+`bootstrap.sh` sets ownership and permissions on the configured active host data directories and refuses a data path that is the filesystem root, `$HOME` or one of its ancestors, the project root or one of its ancestors, or a project-local path outside `data/`. Paths outside the project root are allowed, for example a mounted volume; subdirectories of `$HOME` are allowed. The guard is deliberately small and scoped to the host user (these scripts do not run as root); see `agent-dev-env/rules/scripting.md`.
 
 ### 2. Cloudflare Setup
 
@@ -384,15 +390,16 @@ runs directly from the toolkit path because bootstrap has not created the
 project-root utility links yet.
 
 Both scripts are idempotent — running them multiple times is safe. On first run
-`bootstrap.sh` creates `.env`, `.env.app`, `.env.seed`, `.env.media`,
-`.env.auth`, `.env.speech`, and `.env.message` from the matching
-`deploy/compose/.env*.example` files, with required values left empty and
-generated secrets filled in. A new `.env.app` also includes the parent
-`.env.example` guidance verbatim; a new `.env.seed` uses the parent
-`.env.seed.example` verbatim when present, falling back to the toolkit template.
-Existing env files are never overwritten, modified, merged, or migrated;
-`--force` may replace project-owned templates and rebuild images, but never
-touches an env file. Edit the real files in the project root, not the examples.
+`bootstrap.sh` validates the Compose root selection and creates `.env`,
+`.env.app`, `.env.seed`, and env files for selected optional services from the
+matching `deploy/compose/.env*.example` files, with required values left empty
+and generated secrets/DSNs filled in for active services. A new `.env.app` also
+includes the parent `.env.example` guidance verbatim; a new `.env.seed` uses the
+parent `.env.seed.example` verbatim when present, falling back to the toolkit
+template. Existing env files are never overwritten, modified, merged, or
+migrated; `--force` may replace project-owned templates and rebuild images,
+but never touches an env file. Edit the real files in the project root, not
+the examples.
 
 Env files are not migrated or merged. If their layout changes, recreate them
 from the current templates; do not add compatibility branches for old layouts.
@@ -421,20 +428,19 @@ and selection steps.
 | 1 | **OS check** — Requires Debian or Ubuntu |
 | 2 | **Verify Docker and Compose** — Checks `docker`, the daemon, and the Compose v2 plugin; exits if missing |
 | 3 | **Build toolkit bases** — Builds `web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`, then `web-deploy-dev-base` from the owner Dockerfiles in dependency order (`--force` rebuilds existing images) |
-| 4 | **Cache images** — Pre-pulls the literal images declared in `deploy/compose/docker-compose.yml` (`caddy`, `cloudflared`, `postgres`) plus the pinned `CADDY_IMAGE` base from the Dockerfile template catalog for faster deploys (`--force` re-pulls them) |
-| 5 | **Host backup timer** — When `.env` exists and systemd unit access is available (root, writable unit dir, or `WEB_DEPLOY_SYSTEMD_DIR`/`SYSTEMCTL_BIN` override), renders/enables the backup timer; otherwise warns and defers installation to `deploy.sh` on a host with systemd access |
+| 4 | **Cache images** — Pre-pulls the literal images declared in `deploy/compose/docker-compose.yml` (`caddy`, `cloudflared`, `postgres`) plus the pinned `CADDY_IMAGE` base from the Dockerfile template catalog for faster deploys (`--force` re-pulls them). Does not derive identity or install backup timers. |
 
 #### `bootstrap.sh`
 
 | Step | Action |
 |------|--------|
-| 1 | **Project-root resolution** — Resolves the project root from the invocation path; running from the submodule or a subdirectory is supported |
-| 2 | **Build toolkit base images in dependency order** — Builds `web-deploy-ts-base` (Node owner `Dockerfile.ts-base`), `web-deploy-go-toolchain` (Go owner `Dockerfile.go-toolchain`), `web-deploy-go-base` (Debian runtime owner `Dockerfile.go-base`), then `web-deploy-dev-base` (inherits ts-base, copies Go from go-toolchain, adds native build deps and PostgreSQL client tools; used by media/speech builders and devcontainers, never deployed). All are `${IMAGE_REGISTRY:-local}/...:latest`; skips existing images unless `--force` is passed after owner/Dockerfile changes |
-| 3 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR` (mode `0700`, `1000:1000` host ownership; Compose runs PostgreSQL as `1000:1000`), `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/` with `1000:1000` ownership/modes), and the mode-`0700` `HOST_AUTH_KEY_DIR` exist |
-| 4 | **Create env files** — Copies `deploy/compose/.env*.example` verbatim to `.env`, `.env.app`, `.env.media`, `.env.auth`, `.env.speech`, and `.env.message` when absent; a new `.env.app` also appends the parent `.env.example` guidance, and a new `.env.seed` uses the parent `.env.seed.example` (toolkit template fallback). Required active values ship empty, mode is 600, and existing files are never rewritten |
-| 5 | **Generate secrets/DSNs** — Creates any missing shared/service secret, PostgreSQL password, and per-service `DATABASE_URL` in the file that owns it (idempotent) |
-| 6 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates a default template only when missing |
-| 7 | **Link utility scripts** — Symlinks `deploy.sh`, `down.sh`, `backup.sh`, and `restore.sh` to the project root |
+| 1 | **Project-root resolution and selection validation** — Resolves project root; validates the current Compose root include set against `deploy/service-catalog.json` and optional selection closure (including empty core-only selection); preserves parent-owned Compose root/Caddyfile differences |
+| 2 | **Build toolkit base images in dependency order** — Builds `web-deploy-ts-base` (Node owner `Dockerfile.ts-base`), `web-deploy-go-toolchain` (Go owner `Dockerfile.go-toolchain`), `web-deploy-go-base` (Debian runtime owner `Dockerfile.go-base`), then `web-deploy-dev-base` (inherits ts-base, copies Go from go-toolchain, adds native build deps, PostgreSQL client tools, and the pinned yq owner; used by media/speech builders and devcontainers, never deployed). All are `${IMAGE_REGISTRY:-local}/...:latest`; skips existing images unless `--force` is passed after owner/Dockerfile changes |
+| 3 | **Create host state directories** — Ensures `HOST_POSTGRES_DATA_DIR` (mode `0700`, `1000:1000` ownership; Compose runs PostgreSQL as `1000:1000`), `HOST_MEDIA_DATA_DIR` (`data/` + `tmp/` when media is selected) and the mode-`0700` `HOST_AUTH_KEY_DIR` exist |
+| 4 | **Create env files and render state** — Runs shared env-init (copy-on-create, mode 600, selected optional services only, never rewrites existing files), then renders bounded `.state/compose/{selection.yml,Caddyfile,initdb.roles,stamp.json}` (stamp last) via `scripts/lib/compose_state.py` using the shared filtered Caddyfile renderer. Does not derive identity or install timers |
+| 5 | **Generate secrets/DSNs** — Creates any missing active service secret, PostgreSQL password, and per-service `DATABASE_URL` in the file that owns it (idempotent) |
+| 6 | **Sync infrastructure templates** — Symlinks (default) or copies (`--copy`) declarative shared `.dockerignore`, `docker-compose.yml`, and `Caddyfile` to the project root; preserves an existing parent-selected `Dockerfile` and creates default template only when missing |
+| 7 | **Link utility scripts** — Always symlinks `deploy.sh`, `down.sh`, `backup.sh`, `restore.sh`, auth-key wrappers, and optional shared skills to the project root |
 
 > **Important:** These scripts run on the **host machine**, not inside a devcontainer.
 > They verify Docker/Compose, pull and build images, and symlink infrastructure
@@ -453,14 +459,18 @@ and selection steps.
 
 ---
 
-Optional fleet path (`N >= 3` home Linux servers): the K3s + Helm lifecycle uses
-`web-deploy-env/scripts/k3s-{setup-host,bootstrap,deploy,down,backup,restore}.sh`
-with declared host roles, PostgreSQL PGO/pgBackRest, host NFSv4.1 exports, a
-pinned local registry, and the host systemd backup timer. `k3s-setup-host.sh` and
-`k3s-bootstrap.sh` are deploy-only equivalents that do not require
+Optional fleet path (`N >= 3` home Linux servers): K3s support is declared
+solely by canonical `<project-root>/k3s-values.yaml`, and the deploy-only
+lifecycle uses `web-deploy-env/scripts/k3s/{setup-host,bootstrap,deploy,down,backup,restore}.sh`
+plus `scripts/k3s/auth-keys-*.sh` with declared host roles/topology,
+PostgreSQL PGO/pgBackRest, host NFSv4.1 exports, a pinned local registry, and
+per-deployment host systemd backup timers. K3s lifecycle requires the mandatory
+pinned `yq` prerequisite owned by `docker/Dockerfile.dev-base` (inherited by
+`agent-dev-env`); Compose-only projects never need Helm or `yq`. `k3s/setup-host.sh`
+and `k3s/bootstrap.sh` are deploy-only equivalents that do not require
 `agent-dev-env`; a parent orchestrator can run them with
 `./setup.sh --k3s --values FILE --stage setup-host|bootstrap|all`.
-The optional full-lifecycle commander `web-deploy-env/scripts/k3s-fleet.sh`
+The optional full-lifecycle commander `web-deploy-env/scripts/k3s/fleet.sh`
 (or `./setup.sh --k3s --fleet ...`) runs `all`, `setup-host`, `bootstrap`,
 `auth-keys-*`, `deploy`, `schema-reset`, `backup`, `down`, and `restore` from
 one commander host over strict SSH or explicit `ADDRESS=local`, defaulting to a
@@ -468,8 +478,12 @@ local-validation-only dry-run. Its gitignored project-root profile is
 `.env.k3s-fleet`, with the authoritative tracked template
 [`deploy/k3s/.env.k3s-fleet.example`](deploy/k3s/.env.k3s-fleet.example).
 See [docs/k3s-fleet.md](docs/k3s-fleet.md) for commander usage, safety guards,
-and the single published bounded idempotency contract. `scripts/check-deploy-parity.sh`
-is the single Compose/Helm/Caddy/init-SQL/config parity check owner.
+and the single published bounded idempotency contract. Checks are split:
+`scripts/checks/compose-deploy.sh` is the mandatory Compose baseline,
+`scripts/checks/k3s-parity.sh` is the full K3s render parity gate (only for
+K3s-declared projects), and `scripts/checks/deploy-contract.sh` dispatches
+both; `scripts/checks/caddy-policy.sh` and `scripts/checks/image-lineage.sh`
+own edge-policy and image/tool lineage invariants.
 
 ## Deployment Checklist
 
@@ -481,7 +495,7 @@ Before deploying, verify these items:
 4. **Cloudflare tunnel** is created and pointing to `caddy:80` (HTTP)
 5. **DNS** resolves the domain to Cloudflare (nameservers or proxied DNS)
 6. **Backup** of existing data has been created (`./backup.sh`)
-7. **App-specific seed credentials** are set in `.env.seed` when the Compose model includes the `seed` service; `deploy.sh` runs the one-shot seed job before the app is (re)started
+7. **App-specific seed credentials** are set in `.env.seed`; every Compose model includes the standardized `seed` service and `deploy.sh` always runs the one-shot seed job before the app is (re)started
 
 ---
 
@@ -531,16 +545,16 @@ image's own tools:
 # Run the contract healthcheck
 docker compose exec app /app/healthcheck
 
-# Run the one-shot seed entrypoint against the mounted app data
-docker compose run --rm app /app/seed
-
 # Open a shell in the running app container
 docker compose exec app sh
 ```
 
+The standardized seed is deploy-managed only: run `./deploy.sh` (or rerun deploy)
+to execute the one-shot seed job with `.env.app` + `.env.seed` after active
+backends are healthy. Direct `docker compose run seed` is unsupported.
+`docker compose exec` opens commands in the active container, and
 `docker compose run` creates a temporary container linked to the same networks
-and volumes as the service. The `--rm` flag cleans it up automatically. The
-working directory is `/app`.
+and volumes. The working directory is `/app`.
 
 ---
 
@@ -576,7 +590,7 @@ The shared audit and update workflow is owned by
 Image lineage follows `docs/deployment-strategy.md`: each toolchain version has
 one owner at the Dockerfile/image that builds it, and external upstream images
 have one owner in `deploy/service-catalog.json`. There is no central
-`versions.json`; `scripts/check-image-lineage.sh` (with source-mutation coverage
+`versions.json`; `scripts/checks/image-lineage.sh` (with source-mutation coverage
 in `scripts/tests/image_lineage_test.sh`) verifies the owners, inheritance/copy
 stages, registry-relative toolkit refs, derived literals, build order, and CI
 tool pins.
@@ -612,9 +626,9 @@ and host checks are operator-run.
 | Node/TypeScript toolchain | `docker/Dockerfile.ts-base` (`NODE_VERSION`) | App/dev template bases and CI images verify the baked Node runtime; parent `.nvmrc`/`package.json`/CI are checked derived declarations | Run `npm run check:node` and parent checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
 | Go toolchain | `docker/Dockerfile.go-toolchain` (`GO_VERSION`) | `Dockerfile.dev-base` copies `/usr/local/go`; `Dockerfile.go-service`, app templates, service builders, and remote-dev consume `GO_TOOLCHAIN_IMAGE`; CI pins its Go version from the owner | Run `gofmt -l .` plus `go vet`, `staticcheck`, `go test -race`, and `go build` per module with `GOWORK=off` (speech with its documented tags); operator rebuilds `web-deploy-go-toolchain` and dependent images and runs host checks. |
 | Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files | Local `go-authkit` replace in each service `go.mod`; no committed workspace (see below) | Audit with `GOWORK=off go list -m -u all` and `govulncheck ./...` where available per module; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
-| Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian runtime owner); `docker/Dockerfile.ts-base`; `docker/Dockerfile.dev-base`; `docker/Dockerfile.ops-tools`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (app bases, `GO_TOOLCHAIN_IMAGE`, `CADDY_IMAGE`); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | `docs/deployment-strategy.md` (lineage catalog); `docs/app-service-contract.md`; `scripts/check-image-lineage.sh`; CI `images` job builds in lineage order and verifies Node/Go/Debian versions | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract; keep deployment/host tooling out of development bases. |
-| External deployed images | `deploy/service-catalog.json` (`postgres`, `cloudflared`, Caddy base) | Compose/Helm/templates/remote-dev derived literals; `scripts/check-image-lineage.sh` verifies derived refs | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. |
-| CI tools and actions | `.github/workflows/ci.yml` action tags, workflow `GO_VERSION`, `staticcheck`, Helm, and yq install pins | `scripts/check-image-lineage.sh` rejects floating installer/latest fetches and checks duplicated tool versions | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
+| Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian runtime owner); `docker/Dockerfile.ts-base`; `docker/Dockerfile.dev-base`; `docker/Dockerfile.ops-tools`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (app bases, `GO_TOOLCHAIN_IMAGE`, `CADDY_IMAGE`); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | `docs/deployment-strategy.md` (lineage catalog); `docs/app-service-contract.md`; `scripts/checks/image-lineage.sh`; CI `images` job builds in lineage order and verifies Node/Go/Debian versions | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract; keep deployment/host tooling out of development bases. |
+| External deployed images | `deploy/service-catalog.json` (`postgres`, `cloudflared`, Caddy base) | Compose/Helm/templates/remote-dev derived literals; `scripts/checks/image-lineage.sh` verifies derived refs | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. |
+| CI tools and actions | `.github/workflows/ci.yml` action tags, workflow `GO_VERSION`, `staticcheck`, Helm, and yq install pins | `scripts/checks/image-lineage.sh` rejects floating installer/latest fetches and checks duplicated tool versions | Run the workflow's local equivalents (Go/shell/ShellCheck tests) in the devcontainer; remote CI runs after operator push. |
 | External data artifacts (speech models) | `services/speech-server/models.lock`; `services/speech-server/models/NOTICE-*` | `docs/speech-server.md`; Compose speech resource profile | **Report-only** in the dependency workflow: investigate and report candidates only; never edit here. An actual update requires a separate `design-change` with quality, checksum, license/NOTICE, resource-profile, and host voice evaluation. |
 | Unpinned system packages | Runtime/base Dockerfiles (for example media/speech apt packages) and Debian bases | CI `images` job | Report as base-image refresh items only; do not add version pins. Verify via operator/CI image builds and host deploy smoke. |
 
@@ -646,9 +660,9 @@ Run `shellcheck -x` on `scripts/` and the other shell scripts (CI enforces this)
 
 The toolkit exposes standard commands to the project root:
 
-* **Deploy:** `./deploy.sh` (Builds the app, runs the one-shot seed job when present, and starts the containers)
+* **Deploy:** `./deploy.sh` (Validates bootstrap `.state/compose`, derives/persists identity, builds/starts active services, always runs the standardized seed job, and reconciles the host backup timer last)
 * **Down:** `./down.sh` (Stops the containers)
-* **Backup:** `./backup.sh` (Online/no-outage backup of selected logical DBs, durable media `data/` only, and a plaintext sensitive auth-key archive under a media hold; enforces the shared pre/post-capture free-space formula and configurable `BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`; see [docs/backup-restore.md](docs/backup-restore.md))
+* **Backup:** `./backup.sh` (Online/no-outage data-only backup of active logical DBs, durable media `data/` when selected, and the always-present plaintext sensitive auth-key archive under a media hold when active; enforces the shared pre/post-capture free-space formula and `.env` policy `BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`; see [docs/backup-restore.md](docs/backup-restore.md))
 * **Restore:** `./restore.sh <manifest-or-backup-id>` (Strict offline data-only replacement requiring an already stopped deployment and explicit existing backup; verifies manifest/unique inventory/checksums/key era/release pairing, replaces only selected PostgreSQL/media/keys under lock+marker, records report-only reconciliation, never starts/stops/scales services or runs seed, and leaves the deployment down; see [docs/backup-restore.md](docs/backup-restore.md))
 
 ---
@@ -672,7 +686,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/service-logging.md`**: Deployment wiring and concrete event names for the shared backend logging standards (service env files, remote-dev forwarding, retention, and HTTP/domain events).
 * **`docs/client-assets.md`**: Which services ship browser JavaScript, the per-service decision, and the test for adding another.
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
-* **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes, library layering, Compose identity, env initialization, and copy-vs-symlink.
+* **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes/layout, bootstrap vs deploy ownership, library layering, env initialization, checks, and copy-vs-symlink.
 * **`docs/deployment-identity.md`**: Deployment name derivation, one-deployment/one-trust-domain boundary, `.env` persistence, namespacing, assumptions, and direct Compose commands.
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.

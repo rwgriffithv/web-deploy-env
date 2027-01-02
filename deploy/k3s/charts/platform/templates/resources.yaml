@@ -1,9 +1,13 @@
 {{- $root := . -}}
-{{- $allowed := dict "auth" true "media" true "message" true "speech" true -}}
+{{- $allowed := dict "media" true "message" true "speech" true -}}
+{{- $services := list "auth" -}}
 {{- range $svc := .Values.composition.services }}
 {{- if not (hasKey $allowed $svc) }}
-{{- fail (printf "unsupported composition service %q" $svc) }}
+{{- fail (printf "unsupported or core composition service %q in composition.services" $svc) }}
 {{- end }}
+{{- $services = append $services $svc }}
+{{- end }}
+{{- range $svc := $services }}
 {{- $port := get (dict "auth" 8082 "media" 8081 "message" 8084 "speech" 8083) $svc }}
 {{- $replicas := int (index $root.Values.replicas $svc) }}
 {{- $uid := 1000 }}

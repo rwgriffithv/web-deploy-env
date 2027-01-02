@@ -16,7 +16,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
-CHECKER="${ROOT}/scripts/check-image-lineage.sh"
+CHECKER="${ROOT}/scripts/checks/image-lineage.sh"
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
@@ -60,6 +60,7 @@ build_fixture() {
         "${wde}/deploy/k3s/charts/templates" \
         "${wde}/.github/workflows" \
         "${wde}/scripts/lib" \
+        "${wde}/scripts/k3s" \
         "${wde}/services/media-server" \
         "${wde}/services/speech-server" \
         "${dir}/parent/server" \
@@ -81,9 +82,10 @@ build_fixture() {
     cp "${ROOT}/services/speech-server/Dockerfile" "${wde}/services/speech-server/Dockerfile"
     cp "${ROOT}/scripts/bootstrap.sh" \
         "${ROOT}/scripts/setup-host.sh" \
-        "${ROOT}/scripts/k3s-bootstrap.sh" \
-        "${ROOT}/scripts/k3s-deploy.sh" \
         "${wde}/scripts/"
+    cp "${ROOT}/scripts/k3s/bootstrap.sh" \
+        "${ROOT}/scripts/k3s/deploy.sh" \
+        "${wde}/scripts/k3s/"
     cp "${ROOT}/scripts/lib/base-images.sh" "${wde}/scripts/lib/base-images.sh"
     cp "${ROOT}/.github/workflows/ci.yml" "${wde}/.github/workflows/ci.yml"
 
@@ -254,13 +256,6 @@ replace_once "${work_dir}/web-deploy-env/deploy/service-catalog.json" \
 assert_check_fails "catalog floating external tag" "must be version-pinned"
 
 prepare_case
-python3 - "${work_dir}/web-deploy-env/deploy/versions.json" <<'PY'
-import sys
-from pathlib import Path
-Path(sys.argv[1]).write_text("{}\n")
-PY
-assert_check_fails "central versions file" "is forbidden"
-
 # --- Owner Dockerfiles ------------------------------------------------------
 prepare_case
 replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.ts-base" \
@@ -309,8 +304,9 @@ assert_check_fails "ops-tools own Debian base" 'must inherit ${IMAGE_REGISTRY}/w
 prepare_case
 replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.vite-go" \
     'ARG GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest' \
-    'ARG GO_IMAGE=golang:1.27.5-trixie'
-assert_check_fails "template GO_IMAGE revert" "must default GO_TOOLCHAIN_IMAGE"
+    'ARG GO_TOOLCHAIN_IMAGE=web-deploy-ts-base:latest'
+assert_check_fails "template GO_TOOLCHAIN_IMAGE default drift" \
+    "templates/Dockerfile.vite-go must default GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.vite-go" \
@@ -351,8 +347,9 @@ assert_check_fails "speech runtime base lineage" "runtime must inherit"
 prepare_case
 replace_once "${work_dir}/web-deploy-env/deploy/compose/docker-compose.yml" \
     'GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}' \
-    'GO_IMAGE=${GO_IMAGE:-golang:1.27.5-trixie}'
-assert_check_fails "Compose GO_IMAGE revert" "must pass GO_TOOLCHAIN_IMAGE"
+    'GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-ts-base:latest}'
+assert_check_fails "Compose GO_TOOLCHAIN_IMAGE drift" \
+    'must pass GO_TOOLCHAIN_IMAGE=${GO_TOOLCHAIN_IMAGE:-web-deploy-go-toolchain:latest}'
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/deploy/compose/docker-compose.yml" \
@@ -368,15 +365,16 @@ assert_check_fails "Compose cloudflared derived literal" "does not match deploy/
 prepare_case
 replace_once "${work_dir}/web-deploy-env/deploy/compose/.env.example" \
     '# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest' \
-    '# GO_IMAGE=golang:1.27.5-trixie'
-assert_check_fails "env example GO_IMAGE revert" "must document '# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest'"
+    '# GO_TOOLCHAIN_IMAGE=web-deploy-ts-base:latest'
+assert_check_fails "env example GO_TOOLCHAIN_IMAGE drift" \
+    "must document '# GO_TOOLCHAIN_IMAGE=web-deploy-go-toolchain:latest'"
 
 prepare_case
 printf '          image: caddy:2.10.0-alpine\n' >>"${work_dir}/web-deploy-env/deploy/k3s/charts/templates/sample.yaml"
 assert_check_fails "Helm Caddy derived literal" "does not match deploy/service-catalog.json"
 
 prepare_case
-replace_once "${work_dir}/web-deploy-env/scripts/k3s-deploy.sh" \
+replace_once "${work_dir}/web-deploy-env/scripts/k3s/deploy.sh" \
     'cloudflare/cloudflared:2026.12.2' 'cloudflare/cloudflared:2025.1.0'
 assert_check_fails "K3s script external literal" "does not match deploy/service-catalog.json"
 
@@ -400,10 +398,10 @@ PY
 assert_check_fails "base build order swap" "must build bases in order"
 
 prepare_case
-replace_once "${work_dir}/web-deploy-env/scripts/k3s-bootstrap.sh" \
-    'build_toolkit_base_images "${SUBMODULE_DIR}" "${K3S_IMAGE_REGISTRY}"' \
+replace_once "${work_dir}/web-deploy-env/scripts/k3s/deploy.sh" \
+    'build_toolkit_base_images "${SUBMODULE_DIR}" "$(k3s_ops_repo_prefix)"' \
     'true'
-assert_check_fails "K3s bootstrap base build wiring" "must call build_toolkit_base_images"
+assert_check_fails "K3s deploy base build wiring" "must build/preload toolkit base images through build_toolkit_base_images"
 
 prepare_case
 python3 - "${work_dir}/web-deploy-env/scripts/setup-host.sh" <<'PY'
@@ -420,6 +418,17 @@ replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
     'curl -fsSL "https://get.helm.sh/helm-v3.16.2-linux-amd64.tar.gz" -o /tmp/helm.tar.gz' \
     'curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash -s -- --version v3.16.2'
 assert_check_fails "CI unpinned Helm installer" "unpinned Helm get-helm-3 installer fetch"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
+    'https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64' \
+    'https://github.com/mikefarah/yq/releases/download/v4.45.4/yq_linux_amd64'
+assert_check_fails "CI yq version drift" "yq download v4.45.4 must equal yq owner"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.dev-base" \
+    'ARG YQ_VERSION=4.44.3' 'ARG YQ_VERSION=latest'
+assert_check_fails "yq owner pin" "ARG YQ_VERSION=<X.Y.Z>"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/.github/workflows/ci.yml" \
@@ -464,10 +473,6 @@ replace_once "${work_dir}/parent/.github/workflows/ci.yml" \
     '          go-version-file: server/go.mod' \
     $'          go-version-file: server/go.mod\n          go-version: \'1.26.0\''
 assert_check_fails "parent CI Go literal drift" "parent: CI setup-go go-version"
-
-prepare_case
-printf '# GO_IMAGE=golang:1.27.5-trixie\n' >>"${work_dir}/parent/.github/workflows/ci.yml"
-assert_check_fails "parent CI removed GO_IMAGE" "references removed GO_IMAGE"
 
 prepare_case
 replace_once "${work_dir}/parent/.github/workflows/ci.yml" \

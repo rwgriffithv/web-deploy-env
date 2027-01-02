@@ -1,0 +1,21 @@
+[Unit]
+Description=web-deploy-env K3s online backup (@DEPLOYMENT_NAME@)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@PROJECT_DIR@
+EnvironmentFile=@ENV_FILE@
+Environment=BACKUP_SCHEDULED=true
+@KUBECONFIG_ENV@
+ExecStart=/bin/bash @BACKUP_SCRIPT@ --values @VALUES_FILE@
+# The script itself serializes scheduled and manual runs with a host flock and
+# records its own exit status; journald owns the logs.
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=@TIMEOUT_START_SEC@
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes

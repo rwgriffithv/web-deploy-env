@@ -12,7 +12,7 @@ The root `Dockerfile` must define two build targets:
 
 | Target | Purpose | Requirements |
 | --- | --- | --- |
-| `prod` | Long-running app service image | Runs as UID/GID 1000 (`developer`); reads `APP_SERVER_PORT`; provides executable `/app/start` (long-running server), `/app/healthcheck` (exits 0 when healthy), and `/app/seed` (one-shot Tier 3 initialization, or omit the `seed` service when the app has no seed); defines no wrapper `ENTRYPOINT` that conflicts with Compose invocation. |
+| `prod` | Long-running app service image | Runs as UID/GID 1000 (`developer`); reads `APP_SERVER_PORT`; provides executable `/app/start` (long-running server), `/app/healthcheck` (exits 0 when healthy), and `/app/seed` (one-shot Tier 3 initialization). The standardized seed stage is mandatory for every project and mode: Compose roots always include `services/seed.yml`, `.env.seed` is always created/used, and `deploy.sh`/K3s always run it; there is no seed-omission path. Defines no wrapper `ENTRYPOINT` that conflicts with Compose invocation. |
 | `caddy` | Edge proxy image | Built from the pinned Caddy base (`CADDY_IMAGE`; defaults and comments are owned by [`deploy/compose/.env.example`](../deploy/compose/.env.example)); may bake built static assets (for example `/srv/app`); includes no application runtime such as Node or Go. |
 
 A runtime image must not require a toolchain it does not use. For example, a
@@ -23,10 +23,15 @@ Compose builds both targets from the root `Dockerfile`:
 
 - `app` builds target `prod`, invokes `command: ["/app/start"]`, and healthchecks
   with `/app/healthcheck`.
-- `seed` uses the same app image with `entrypoint: ["/app/seed"]`.
+- `seed` uses the same app image with `entrypoint: ["/app/seed"]` and always
+  runs in `deploy.sh` after active backend health waits and before the new app
+  release starts. `.env.seed` is always created and loaded only by the seed job.
 - `caddy` builds target `caddy`, tags `<IMAGE_REGISTRY>/<DEPLOYMENT_NAME>-caddy:latest`,
-  and mounts `./Caddyfile:/etc/caddy/Caddyfile:ro` plus
-  `./Caddyfile.app:/etc/caddy/Caddyfile.app:ro`.
+  mounts the bootstrap-rendered `.state/compose/Caddyfile` at
+  `/etc/caddy/Caddyfile` (shared filtered renderer output for the active
+  selection; shared source `deploy/compose/Caddyfile`), plus
+  `./Caddyfile.app:/etc/caddy/Caddyfile.app:ro`, the active route snippets, and
+  the shared edge-policy snippet.
 
 ## Environment Contract
 
@@ -42,6 +47,15 @@ are:
 | `GO_TOOLCHAIN_IMAGE` | Registry-relative Go build toolchain image (`web-deploy-go-toolchain:latest` by default), prefixed by `IMAGE_REGISTRY` in Go build stages. A parent needing a different Go toolchain overrides this with its own registry-relative toolchain image or owns its Dockerfile/base and pins. `GO_IMAGE` was removed with no compatibility alias. |
 | `CADDY_IMAGE` | Full Caddy base image reference passed to the caddy build; its default is owned by `deploy/service-catalog.json`. |
 
+Service URL keys follow `agent-dev-env/rules/env.md`: a required
+`AUTH_SERVICE_URL` fails at consumer configuration when empty/absent; optional
+`MEDIA_SERVICE_URL`, `MESSAGE_SERVICE_URL`, and `SPEECH_SERVICE_URL`
+empty/unset mean absent/unconfigured (no hardcoded cluster-host defaults).
+Optional service selection (`media`, `message`, `speech`) is parent-owned via
+the Compose root include set and matching K3s `composition.services`; an empty
+selection is core-only (`auth`, `app`, `seed`, `caddy`, `tunnel`, `postgres`).
+Selection is never encoded as env feature flags.
+
 `APP_DEV_BASE_IMAGE`, `APP_PROD_BASE_IMAGE`, and `GO_TOOLCHAIN_IMAGE` are
 registry-relative; `IMAGE_REGISTRY` remains the single registry prefix for
 toolkit-relative images. Toolkit version owners are `docker/Dockerfile.ts-base`
@@ -51,7 +65,7 @@ trixie runtime), and `docker/Dockerfile.dev-base` (inherits `web-deploy-ts-base`
 and copies `/usr/local/go` from the Go toolchain image). `deploy/service-catalog.json`
 owns external/base references (`postgres`, `cloudflared`, and the Caddy base);
 templates, Compose, Helm, and remote-dev keep checked derived literals. There is
-no central `versions.json`; `scripts/check-image-lineage.sh` verifies owners,
+no central `versions.json`; `scripts/checks/image-lineage.sh` verifies owners,
 lineage/copy stages, derived literals, build order, and CI tool pins. The only
 `prod` runtime bases are `web-deploy-ts-base` (Node) and `web-deploy-go-base`
 (Go); `docker/Dockerfile.ops-tools` inherits `web-deploy-go-base`.
@@ -60,8 +74,10 @@ lineage/copy stages, derived literals, build order, and CI tool pins. The only
 
 ## Caddy Contract
 
-`deploy/compose/Caddyfile` (symlinked to the parent root `Caddyfile`) owns the
-shared edge behavior:
+`deploy/compose/Caddyfile` is the shared source for the bootstrap/K3s filtered
+renderer (`scripts/lib/compose_state.py`), which imports only active service
+route snippets (core auth + selected optional). The shared source owns the edge
+behavior:
 
 - localhost `/healthz` health site;
 - `@internal` 404 boundary (including `/api/health`);
@@ -122,10 +138,11 @@ to every app build; a Node/Next parent must therefore override
 
 ### Selection and Bootstrap
 
-`bootstrap.sh` symlinks `docker-compose.yml`, `Caddyfile`, `.dockerignore`, and
-utility scripts, and builds the local base images in dependency order
-(`web-deploy-ts-base`, `web-deploy-go-toolchain`, `web-deploy-go-base`,
-`web-deploy-dev-base`). For `Dockerfile` it never overwrites or removes an
+`bootstrap.sh` validates the Compose root/selection, renders
+`.state/compose/{selection.yml,Caddyfile,initdb.roles,stamp.json}` (stamp
+last), symlinks `docker-compose.yml`, `.dockerignore`, and utility scripts, and
+builds the local base images in dependency order (`web-deploy-ts-base`,
+`web-deploy-go-toolchain`, `web-deploy-go-base`, `web-deploy-dev-base`). For `Dockerfile` it never overwrites or removes an
 existing symlink or parent-owned regular file (even with `--force`); it creates
 a default symlink to `templates/Dockerfile.ts` (or copies it with `--copy`) only
 when no root `Dockerfile` exists. Select a template by committing a tracked
@@ -144,6 +161,9 @@ git add Dockerfile
 application commands for the app, seed, or caddy services; it only invokes the
 image contract executables/entrypoints. Toolkit services (`auth`, `media`,
 `speech`, `message`) keep their own `/app/server healthcheck` probes. The
-exact eight services (`app`, `seed`, `caddy`, `auth`, `media`, `speech`,
-`message`, `tunnel`), networks, read-only roots, non-root users, and
-no-host-ports rule remain unchanged.
+active service set is derived from `deploy/service-catalog.json` and the
+parent's Compose root selection: `postgres`, `app`, `seed`, `auth`, `caddy`,
+and `tunnel` are core; `media`, `message`, and `speech` are optional and
+included only when selected (core-only has zero optional workloads). Networks,
+read-only roots, non-root users, and the no-host-ports rule apply to every
+active service.

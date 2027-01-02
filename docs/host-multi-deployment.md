@@ -8,8 +8,18 @@ deployment is not a security boundary between mutually untrusted apps (see
 [Deployment identity](deployment-identity.md#trust-domain)). All steps run on
 the host machine, not inside a devcontainer. Each deployment is a separate
 directory with its own `DOMAIN`, `TUNNEL_TOKEN`, `data/`, and `backups/`; see
-[Deployment identity](deployment-identity.md) for the naming, isolation, and
-direct-Compose contract.
+[Deployment identity](deployment-identity.md) for the shared Compose/K3s naming
+formula, isolation, aliasing, and direct-Compose contract.
+
+Compose `deploy.sh` is the only Compose script that derives identity (physical
+project-directory basename + effective `.env DOMAIN`), persists
+`.env DEPLOYMENT_NAME`, and reconciles the per-deployment host backup timer;
+`bootstrap.sh` owns stable env files/data/selection state and never derives
+identity or installs timers. Auxiliary scripts consume the cached identity.
+Backup schedule/retention/space policy lives in the shared project `.env`
+(`BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`, `BACKUP_MAX_BYTES`) for both Compose
+and K3s; validation is owned by `scripts/lib/backup-config.sh` and the shared
+`env.sh` parser, with details in [Backup & Restore](backup-restore.md).
 
 ## Quick Start
 
@@ -40,8 +50,10 @@ ${EDITOR:-vi} .env    # set DOMAIN and TUNNEL_TOKEN
 ./deploy.sh
 ```
 
-`DOMAIN` plus the directory basename determine the deployment name; see
-[Deployment identity](deployment-identity.md).
+`DOMAIN` plus the physical directory basename determine the deployment name; see
+[Deployment identity](deployment-identity.md). Keep the project basename or
+`DOMAIN` different from the primary deployment: identity intentionally aliases
+two directories with the same basename and domain (no full-path encoding).
 
 ---
 
@@ -93,9 +105,12 @@ chmod 600 .env .env.app .env.seed .env.media .env.auth .env.speech .env.message
 sed -i '/^DEPLOYMENT_NAME=/d' .env
 ```
 
-> **Critical:** delete `DEPLOYMENT_NAME` before running anything. `down.sh` and
-> `docker compose` read it from `.env`; with the primary's value, `./down.sh` or
-> `docker compose down` in the new directory would tear down the **primary**.
+> **Critical:** delete or update `DEPLOYMENT_NAME` before running auxiliary
+> commands. Compose `deploy.sh` recomputes and overwrites it, but `down.sh`,
+> `backup.sh`, `restore.sh`, and `docker compose` consume the cached value; with
+> the primary's value, `./down.sh` or `docker compose down` in the new directory
+> would tear down the **primary**. Shell overrides (`DOMAIN`/`DEPLOYMENT_NAME`)
+> are per-invocation operator responsibility with no stale-export detection.
 
 Edit `.env`:
 
@@ -104,11 +119,12 @@ DOMAIN=<the second public hostname>
 TUNNEL_TOKEN=<the second tunnel token>
 ```
 
-Use real values. `DOMAIN` must be non-empty for `deploy.sh` to derive the
-deployment identity; invalid domain or tunnel token values are reported by the
-consuming process (Caddy/app/message/speech or cloudflared), and deploy's health
-wait reports a failed stack. Placeholder strings are not special-cased by the
-scripts.
+Use real values. `DOMAIN` must be non-empty for `deploy.sh` (and K3s lifecycle
+scripts) to derive the deployment identity; there is no other script-side
+domain format validation, and invalid domain or tunnel token values are reported
+by the consuming process (Caddy/Helm/app/message/speech or cloudflared).
+Canonical spelling is one lowercase hostname with no scheme, path, or trailing
+slash. Placeholder strings are not special-cased by the scripts.
 
 Edit the service files only if the two deployments need different behavior. The
 variable names and defaults live in the `.env*.example` templates; see
@@ -180,17 +196,23 @@ See [Deployment strategy](deployment-strategy.md) for the image lineage.
 ./deploy.sh
 ```
 
-Bootstrap creates `./data/{postgres,media,auth-keys}`, generates missing secrets/DSNs, builds
-the base images under `IMAGE_REGISTRY`, and links the infrastructure templates;
-see [Setup and bootstrap](../README.md#3-setup-and-bootstrap) for the details and
-for `--copy` versus symlinks.
+Bootstrap validates the Compose root/selection, creates host data directories,
+generates missing env files/secrets/DSNs for selected services, renders the
+bounded `.state/compose` selection files, builds base images under
+`IMAGE_REGISTRY`, and links infrastructure templates; see
+[Setup and bootstrap](../README.md#3-setup-and-bootstrap) for details and
+`--copy` versus symlinks.
 
 If bootstrap warns that it could not `chown` the data directories to `1000:1000`,
-run the `sudo chown -R 1000:1000 ...` command it prints.
+run the `sudo chown -R ...` command it prints.
 
-`deploy.sh` builds the service images, starts this deployment, and waits for
-health; see the [deploy script walkthrough](deploy-script.md). The deployment
-name and its derivation are in [Deployment identity](deployment-identity.md).
+`deploy.sh` validates `.state/compose`, derives and persists
+`DEPLOYMENT_NAME`, builds active service images, always runs the standardized
+seed stage, starts this deployment, waits for health, and reconciles this
+deployment's host backup timer last. Selection or stable env/secret changes
+require rerunning bootstrap before deploy. The deployment name and its
+derivation are in [Deployment identity](deployment-identity.md); the deploy
+stages are in the [deploy script walkthrough](deploy-script.md).
 
 ---
 
@@ -207,8 +229,9 @@ grep '^DEPLOYMENT_NAME=' .env
 Expected:
 
 - Two Compose projects with distinct names.
-- Seven containers per deployment, each labelled with its own deployment name.
-- Six networks total (three per deployment: `_frontend`, `_backend`, `_egress`).
+- Active long-running containers per deployment (all-optional starter has seven;
+  core-only has core services only), each labelled with its own deployment name.
+- Three networks per deployment (`_frontend`, `_backend`, `_egress`).
 - Distinct `DEPLOYMENT_NAME` values.
 
 - **Two deployments are separate trust domains:** verify the distinct
@@ -259,8 +282,12 @@ cd ~/src/my-app-dup
 docker compose ls
 ```
 
-`down.sh` stops only this deployment's project; `data/`, `.env*`, and `backups/`
-are untouched.
+`down.sh` stops only this deployment's project using the cached
+`DEPLOYMENT_NAME`; `data/`, `.env*`, `backups/`, and the installed per-deployment
+host backup timer (`web-deploy-backup-<deployment>.{service,timer}`) are
+untouched. Disable scheduled backups with `BACKUP_PERIOD=off` in `.env` and
+rerun deploy retainer reconciliation (or `systemctl disable --now` the unit);
+backup timer behavior is owned by [Backup & Restore](backup-restore.md).
 
 Remove the worktree after stopping the deployment:
 
@@ -296,8 +323,8 @@ A clone is removed by deleting its directory.
 | **Redirect loop** | Do not edit the Caddyfile's `http://{$DOMAIN}`; it must stay HTTP behind the tunnel. |
 | **Tunnel inactive** | `docker compose logs tunnel`; verify `TUNNEL_TOKEN` matches the second tunnel. |
 | **Both domains serve the same site** | Both tunnels use the same token, or DNS points at the wrong tunnel. Each deployment needs its own token and hostname. |
-| **`down.sh` stops the wrong deployment** | A stale `DEPLOYMENT_NAME` copied from the primary's `.env`. Delete it and rerun. |
-| **Name collision** | Same directory basename and same `DOMAIN` in two directories. Change one. |
+| **`down.sh` stops the wrong deployment** | A stale `DEPLOYMENT_NAME` copied from the primary's `.env`. Delete it (or rerun this deployment's `deploy.sh`) and rerun. |
+| **Identity collision/alias** | Same physical directory basename and same `DOMAIN` in two directories intentionally alias to the same identity (no full-path encoding). Give one a distinct basename or `DOMAIN`. |
 | **Base image not found** | `IMAGE_REGISTRY` was set after bootstrap. Set it in `.env` and rerun `bootstrap.sh`. |
 | **Port conflicts** | None expected: the template publishes no host ports; each Caddy binds `:80` inside its own network. |
 | **Host load** | `docker stats --no-stream`; the media service is the heavy one. |
@@ -307,7 +334,9 @@ A clone is removed by deleting its directory.
 
 ## Related
 
-- [Deployment identity](deployment-identity.md) — naming, assumptions, namespacing
+- [Deployment identity](deployment-identity.md) — naming, assumptions, aliasing, namespacing, identity-change lifecycle
+- [Backup & Restore](backup-restore.md) — shared `.env` policy, host timer controls, restore/drill rules
+- [Lifecycle Scripts](lifecycle-scripts.md) — bootstrap/deploy ownership split and shared parser contract
 - [Cloudflare setup](cloudflare-setup.md) — tunnel creation and routing
 - [Deployment strategy](deployment-strategy.md) — image lineage and configuration
   injection

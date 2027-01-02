@@ -1,71 +1,69 @@
 #!/usr/bin/env bash
 #
-# scripts/k3s-bootstrap.sh
+# scripts/k3s/bootstrap.sh
 #
-# Initial K3s fleet configuration/assets and the required preflight checks.
-# There is no separate preflight script: storage/export, UID, fsync, NTP,
-# registry reachability, key-host permissions, and role metadata are verified
-# here before a rollout. Checks run from every declared node through short-lived
-# probe Pods and fail closed with a named action.
+# Sole owner of stable K3s deployment state: env-file initialization (same
+# contract as Compose), canonical declaration validation, identity persistence,
+# namespace/PV/deployment-dir/key-lock guards, active-key runtime Secrets,
+# initdb-owner ConfigMap, preflight probe checks, and the bootstrap-state stamp.
+# Deploy owns runtime artifacts (images/digests/PGO/initdb Job/Helm/timer).
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/logging.sh"
+source "${SUBMODULE_DIR}/scripts/lib/logging.sh"
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/project-root.sh"
+source "${SUBMODULE_DIR}/scripts/lib/project-root.sh"
 # shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/env.sh"
+source "${SUBMODULE_DIR}/scripts/lib/env.sh"
 # shellcheck source=lib/env-init.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/env-init.sh"
+source "${SUBMODULE_DIR}/scripts/lib/env-init.sh"
+# shellcheck source=lib/catalog.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/catalog.sh"
+# shellcheck source=lib/deployment-name.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/deployment-name.sh"
 # shellcheck source=lib/k3s-config.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-config.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-config.sh"
 # shellcheck source=lib/k3s-runtime.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-runtime.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-runtime.sh"
 # shellcheck source=lib/k3s-idempotency.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-idempotency.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-idempotency.sh"
 # shellcheck source=lib/k3s-ops.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-ops.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-ops.sh"
 # shellcheck source=lib/k3s-readiness.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-readiness.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-readiness.sh"
 # shellcheck source=lib/backup-config.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/backup-config.sh"
-# shellcheck source=lib/host-timer.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/host-timer.sh"
-# shellcheck source=lib/docker.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/docker.sh"
-# shellcheck source=lib/base-images.sh
-# shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/base-images.sh"
+source "${SUBMODULE_DIR}/scripts/lib/backup-config.sh"
 
 usage() {
     cat <<'EOF'
-Usage: k3s-bootstrap.sh [--values FILE] [--force]
+Usage: k3s/bootstrap.sh [--values FILE]
 
-Prepares the K3s fleet namespace, non-secret configuration, runtime Secrets,
-role->host metadata, builds the toolkit base images in dependency order, and
-verifies storage/registry/NTP/key-host prerequisites. --force rebuilds
-existing toolkit base images.
+Initializes the shared deployment env-file contract, validates the canonical
+K3s declaration, derives and persists DEPLOYMENT_NAME, and converges stable
+K3s state: namespace/identity markers, derived cluster-scoped backup/media PVs,
+active deployment dirs/auth-key lock, active-key Secrets/ConfigMaps, and the
+bootstrap-state stamp. Verifies storage/registry/NTP/key-host prerequisites.
+Does not build images, deploy workloads, or install timers.
 EOF
 }
 
 VALUES_ARG=""
-FORCE_OVERWRITE=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --values)
@@ -73,101 +71,76 @@ while [[ $# -gt 0 ]]; do
             VALUES_ARG="$2"
             shift
             ;;
-        --force)
-            # Consumed by build_image_if_needed in lib/docker.sh.
-            # shellcheck disable=SC2034
-            FORCE_OVERWRITE=true
-            ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $1" ;;
     esac
     shift
 done
 
-k3s_runtime_init "$VALUES_ARG"
+# Phase 1: resolve project/values without identity, validate canonical
+# declaration/selection/seed parity, then env-init active files/secrets.
+k3s_runtime_pre_env_init "$VALUES_ARG"
+k3s_validate_lifecycle_declaration "$VALUES_FILE" "$PROJECT_DIR" "$SUBMODULE_DIR" "$CATALOG" ||
+    fail "K3s declaration validation failed."
+mapfile -t SELECTED_OPTIONAL < <(k3s_composition_services "$VALUES_FILE")
+init_deployment_env_files "${SUBMODULE_DIR}" "${PROJECT_DIR}" "${SELECTED_OPTIONAL[@]}" ||
+    fail "Deployment env-file initialization failed."
+load_env "$ENV_FILE"
+
+# Phase 2: identity/runtime derivation from reloaded .env (requires non-empty
+# DOMAIN before any cluster mutation or image build). Bootstrap persists the
+# derived DEPLOYMENT_NAME cache; other scripts recompute read-only.
+K3S_RUNTIME_PREINIT=true k3s_runtime_init "$VALUES_FILE"
+persist_env_value "$ENV_FILE" DEPLOYMENT_NAME "$DEPLOYMENT_NAME"
+
 k3s_ops_require_values
 k3s_ops_require_cluster_tools
 require_host "K3s bootstrap"
-require_docker
-
-# Provision the same deployment env-file contract as Compose bootstrap. The
-# operator must provision identical .env* values on hosts that run lifecycle
-# commands; bootstrap creates missing files/secrets on the operator host.
-init_deployment_env_files "${SUBMODULE_DIR}" "${PROJECT_DIR}"
-load_env "${PROJECT_DIR}/.env"
-
-K3S_IMAGE_REGISTRY="$(k3s_image_registry "$VALUES_FILE")"
-[[ -n "$K3S_IMAGE_REGISTRY" ]] || K3S_IMAGE_REGISTRY="${REGISTRY_HOST}:5000/web-deploy"
-K3S_IMAGE_REGISTRY="${K3S_IMAGE_REGISTRY%/}"
-info "Building toolkit base images in dependency order (registry: ${K3S_IMAGE_REGISTRY})..."
-build_toolkit_base_images "${SUBMODULE_DIR}" "${K3S_IMAGE_REGISTRY}"
 
 KUBECTL=("$KUBECTL_BIN")
 "${KUBECTL[@]}" version --client >/dev/null 2>&1 || fail "kubectl is not usable (${KUBECTL_BIN})."
 
-k3s_backup_config_init "$VALUES_FILE" || fail "Invalid fleet backup configuration in ${VALUES_FILE}."
-if [[ -n "$MEDIA_HOST" && -n "$BACKUP_HOST" && "$MEDIA_HOST" == "$BACKUP_HOST" ]]; then
-    fail "nfs-media-export and nfs-backup-export must resolve to distinct hosts (both resolved to '${MEDIA_HOST}')."
-fi
-if [[ -z "$REGISTRY_HOST" || -z "$AUTH_KEY_HOST" || -z "$BACKUP_TIMER_HOST" ]]; then
-    fail "exportHosts/hostRoles must resolve registry, authKeys, and backupTimer hosts."
-fi
+# Namespace ensure is the first cluster-touching/mutating step.
+k3s_ops_ensure_namespace || fail "Namespace ${NAMESPACE} guard failed."
 
-# Values must provide required image/secret names and hosts.
-for key in media backup registry authKeys backupTimer; do
-    [[ -n "$(k3s_export_host "$VALUES_FILE" "$key")" ]] || {
-        host="$(k3s_host_with_role "$VALUES_FILE" "$(case "$key" in
-            media) echo nfs-media-export;;
-            backup) echo nfs-backup-export;;
-            registry) echo oci-registry-host;;
-            authKeys) echo auth-key-host;;
-            backupTimer) echo backup-timer-host;;
-        esac)" || true)"
-        [[ -n "$host" ]] || fail "exportHosts.${key} / hostRoles for ${key} is missing in ${VALUES_FILE}."
-    }
-done
-[[ -n "$MEDIA_EXPORT_DIR" && "$MEDIA_EXPORT_DIR" == /* ]] || fail "hostPaths.mediaExport must be absolute."
-[[ -n "$BACKUP_EXPORT_DIR" && "$BACKUP_EXPORT_DIR" == /* ]] || fail "hostPaths.backupExport must be absolute."
-[[ -n "$REGISTRY_DATA_DIR" && "$REGISTRY_DATA_DIR" == /* ]] || fail "hostPaths.registryData must be absolute."
-[[ -n "$HOST_AUTH_KEY_DIR" && "$HOST_AUTH_KEY_DIR" == /* ]] || fail "hostPaths.authKeys must be absolute."
-
-# Nodes must be registered and Ready before any storage/registry probe runs.
 k3s_readiness_check_declared_nodes "$VALUES_FILE" "$KUBECTL_BIN" ||
     fail "K3s node readiness barrier failed; register/repair all declared nodes before bootstrap."
 declared_hosts="$(k3s_hosts "$VALUES_FILE")" || fail "Invalid hostRoles in ${VALUES_FILE}."
 
-# Check local key-host directory permissions when running on the key host.
+probe_image="${K3S_PROBE_IMAGE:-}"
+if [[ ! "$probe_image" =~ @sha256:[0-9a-f]{64}$ ]]; then
+    fail "K3S_PROBE_IMAGE must be a digest-pinned image reference (for example registry.example/probe@sha256:...); unpinned external images are not allowed in bootstrap probe Pods. The image must include sh, bash, timeout, stat, date, sync, touch, and rm."
+fi
+export K3S_PROBE_IMAGE="$probe_image"
+
+# Ensure active deployment directories/auth-key lock and cluster-scoped PVs.
+k3s_ops_ensure_deployment_dirs || fail "Could not ensure active deployment directories/auth-key lock."
+k3s_ops_ensure_pv backup || fail "Could not ensure backup PV."
+if [[ "${MEDIA_SELECTED:-false}" == true ]]; then
+    k3s_ops_ensure_pv media || fail "Could not ensure media PV."
+fi
+
+# Local key-host directory permissions when running on the key host.
 if [[ "$LOCAL_HOSTNAME" == "$AUTH_KEY_HOST" ]]; then
-    [[ -d "$HOST_AUTH_KEY_DIR" ]] || fail "Host auth key directory is missing on ${AUTH_KEY_HOST}: ${HOST_AUTH_KEY_DIR}. Run k3s-setup-host.sh on that host."
+    [[ -d "$HOST_AUTH_KEY_DIR" ]] || fail "Host auth key directory is missing on ${AUTH_KEY_HOST}: ${HOST_AUTH_KEY_DIR}. Run k3s/setup-host.sh then k3s/bootstrap.sh on that host."
     [[ "$(stat -c '%a' "$HOST_AUTH_KEY_DIR")" == "700" ]] ||
         fail "Host auth key directory ${HOST_AUTH_KEY_DIR} must be mode 0700."
     [[ "$(stat -c '%u:%g' "$HOST_AUTH_KEY_DIR")" == "${KEY_UID}:${KEY_GID}" ]] ||
         fail "Host auth key directory ${HOST_AUTH_KEY_DIR} must be owned by ${KEY_UID}:${KEY_GID}."
+    [[ -f "${HOST_AUTH_KEY_DIR}/.key-ops.lock" && ! -L "${HOST_AUTH_KEY_DIR}/.key-ops.lock" ]] ||
+        fail "Host auth key lock ${HOST_AUTH_KEY_DIR}/.key-ops.lock is missing."
     while IFS= read -r key_file; do
         [[ -n "$key_file" ]] || continue
         [[ ! -L "$key_file" ]] || fail "Auth key file must not be a symlink: ${key_file}"
         [[ "$(stat -c '%a' "$key_file")" == "600" ]] ||
             fail "Auth key file ${key_file} must be mode 0600."
-    done < <(find "$HOST_AUTH_KEY_DIR" -maxdepth 1 -type f -print 2>/dev/null || true)
+    done < <(find "$HOST_AUTH_KEY_DIR" -maxdepth 1 -type f ! -name '.key-ops.lock' -print 2>/dev/null || true)
 fi
-
-# Apply namespace and non-key runtime secrets.
-"${KUBECTL[@]}" get namespace "$NAMESPACE" >/dev/null 2>&1 ||
-    "${KUBECTL[@]}" create namespace "$NAMESPACE" >/dev/null
-postgres_service="postgres-primary.${NAMESPACE}.svc.cluster.local"
-dsn_for() { printf 'postgres://%s:%s@%s:5432/%s?sslmode=verify-full&sslrootcert=/etc/pgo-ca/ca.crt' "$1" "$2" "$postgres_service" "$3"; }
-
-k3s_apply_secret_from_values() {
-    local name="$1" file="$2"
-    k3s_ops_apply_secret_if_changed "$name" "$file" ||
-        fail "Could not apply Secret ${name}."
-}
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/k3s-bootstrap.XXXXXX")"
 umask 077
 run_probe_pods=()
 media_markers_pending=false
-probe_image=""
 
 cleanup_media_run_markers() {
     [[ "$media_markers_pending" == true ]] || return 0
@@ -256,88 +229,88 @@ trap cleanup_bootstrap EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+########################################
+# Active-key stable Secrets and ConfigMaps
+########################################
+postgres_service="postgres-primary.${NAMESPACE}.svc.cluster.local"
+dsn_for() { printf 'postgres://%s:%s@%s:5432/%s?sslmode=verify-full&sslrootcert=/etc/pgo-ca/ca.crt' "$1" "$2" "$postgres_service" "$3"; }
+
+k3s_apply_secret_from_values() {
+    local name="$1" file="$2"
+    k3s_ops_apply_secret_if_changed "$name" "$file" ||
+        fail "Could not apply Secret ${name}."
+}
+
 {
     printf 'POSTGRES_USER=%s\n' "${POSTGRES_USER:-postgres}"
     printf 'POSTGRES_PASSWORD=%s\n' "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD missing}"
-    printf 'AUTH_DB_PASSWORD=%s\n' "${AUTH_DB_PASSWORD:?AUTH_DB_PASSWORD missing}"
-    printf 'MEDIA_DB_PASSWORD=%s\n' "${MEDIA_DB_PASSWORD:?MEDIA_DB_PASSWORD missing}"
-    printf 'MESSAGE_DB_PASSWORD=%s\n' "${MESSAGE_DB_PASSWORD:?MESSAGE_DB_PASSWORD missing}"
-    printf 'SPEECH_DB_PASSWORD=%s\n' "${SPEECH_DB_PASSWORD:?SPEECH_DB_PASSWORD missing}"
-    printf 'APP_DB_PASSWORD=%s\n' "${APP_DB_PASSWORD:?APP_DB_PASSWORD missing}"
-    printf 'AUTH_DATABASE_URL=%s\n' "$(dsn_for auth_app "$AUTH_DB_PASSWORD" auth)"
-    printf 'MEDIA_DATABASE_URL=%s\n' "$(dsn_for media_app "$MEDIA_DB_PASSWORD" media)"
-    printf 'MESSAGE_DATABASE_URL=%s\n' "$(dsn_for message_app "$MESSAGE_DB_PASSWORD" message)"
-    printf 'SPEECH_DATABASE_URL=%s\n' "$(dsn_for speech_app "$SPEECH_DB_PASSWORD" speech)"
-    printf 'APP_DATABASE_URL=%s\n' "$(dsn_for app_app "$APP_DB_PASSWORD" app)"
+    while IFS=: read -r role db password_env url_env; do
+        [[ -n "$role" ]] || continue
+        password="${!password_env:-}"
+        [[ -n "$password" ]] || fail "${password_env} is required for active DB role ${role} (run k3s/bootstrap.sh env-init or set it in .env)."
+        printf '%s=%s\n' "$password_env" "$password"
+        printf '%s=%s\n' "$url_env" "$(dsn_for "$role" "$password" "$db")"
+    done < <(catalog_db_role_specs "$CATALOG" "${SELECTED_OPTIONAL[@]}")
 } >"${work}/db-secret.env"
 k3s_apply_secret_from_values app-db-credentials "${work}/db-secret.env"
-# The chart default names reference postgres-app-secrets; keep both aliases in
-# sync with the single generated source.
 cp "${work}/db-secret.env" "${work}/postgres-app-secrets.env"
 k3s_apply_secret_from_values postgres-app-secrets "${work}/postgres-app-secrets.env"
 
-if [[ -n "${MESSAGE_CURSOR_KEY:-}" ]]; then
-    message_cursor_key="$MESSAGE_CURSOR_KEY"
-else
-    message_cursor_key="$(env_value "${PROJECT_DIR}/.env.message" MESSAGE_CURSOR_KEY)" ||
-        fail "MESSAGE_CURSOR_KEY is required in ${PROJECT_DIR}/.env.message."
+message_cursor_key=""
+if printf '%s\n' "${SELECTED_OPTIONAL[@]:-}" | grep -Fxq message; then
+    message_cursor_key="${MESSAGE_CURSOR_KEY:-}"
+    if [[ -z "$message_cursor_key" ]]; then
+        message_cursor_key="$(env_value "${PROJECT_DIR}/.env.message" MESSAGE_CURSOR_KEY)" ||
+            fail "MESSAGE_CURSOR_KEY is required in ${PROJECT_DIR}/.env.message."
+    fi
 fi
 {
     printf 'AUTH_API_TOKEN=%s\n' "${AUTH_API_TOKEN:?AUTH_API_TOKEN missing in .env}"
-    printf 'MEDIA_API_TOKEN=%s\n' "${MEDIA_API_TOKEN:?MEDIA_API_TOKEN missing in .env}"
-    printf 'MESSAGE_API_TOKEN=%s\n' "${MESSAGE_API_TOKEN:?MESSAGE_API_TOKEN missing in .env}"
-    printf 'SPEECH_API_TOKEN=%s\n' "${SPEECH_API_TOKEN:?SPEECH_API_TOKEN missing in .env}"
-    printf 'MESSAGE_CURSOR_KEY=%s\n' "$message_cursor_key"
+    for svc in "${SELECTED_OPTIONAL[@]}"; do
+        [[ -n "$svc" ]] || continue
+        token_key="${svc^^}_API_TOKEN"
+        token_val="${!token_key:-}"
+        [[ -n "$token_val" ]] || fail "${token_key} is required for selected service ${svc} in .env."
+        printf '%s=%s\n' "$token_key" "$token_val"
+    done
+    if printf '%s\n' "${SELECTED_OPTIONAL[@]:-}" | grep -Fxq message; then
+        printf 'MESSAGE_CURSOR_KEY=%s\n' "$message_cursor_key"
+    fi
 } >"${work}/tokens.env"
 k3s_apply_secret_from_values platform-service-tokens "${work}/tokens.env"
 
-{
-    printf 'MESSAGE_CONTENT_KEY=%s\n' "${MESSAGE_CONTENT_KEY:?MESSAGE_CONTENT_KEY missing in .env}"
-} >"${work}/runtime.env"
+: >"${work}/runtime.env"
+if printf '%s\n' "${SELECTED_OPTIONAL[@]:-}" | grep -Fxq message; then
+    printf 'MESSAGE_CONTENT_KEY=%s\n' "${MESSAGE_CONTENT_KEY:?MESSAGE_CONTENT_KEY missing in .env}" >"${work}/runtime.env"
+fi
 k3s_apply_secret_from_values app-runtime-secrets "${work}/runtime.env"
 
 [[ -n "${TUNNEL_TOKEN:-}" ]] || fail "TUNNEL_TOKEN is required in .env for the tunnel release."
-{
-    printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN"
-    printf 'MESSAGE_CURSOR_KEY=%s\n' "$message_cursor_key"
-} >"${work}/tunnel.env"
+printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" >"${work}/tunnel.env"
 k3s_apply_secret_from_values tunnel-secrets "${work}/tunnel.env"
 
-# Seed-only Secret (from parent .env.seed when present, otherwise empty).
-if [[ -f "${PROJECT_DIR}/.env.seed" ]]; then
-    k3s_apply_secret_from_values app-seed-secrets "${PROJECT_DIR}/.env.seed"
-else
-    : >"${work}/seed.env"
-    k3s_apply_secret_from_values app-seed-secrets "${work}/seed.env"
-fi
+# Operator-owned seed secret: apply .env.seed values as-is (never pruned or
+# sanitized by scripts); .env.seed is always created by env-init.
+k3s_apply_secret_from_values app-seed-secrets "${PROJECT_DIR}/.env.seed"
 
-# initdb ConfigMap is owned by docker/initdb/01-provision.sh.
-k3s_ops_apply_configmap_from_file initdb-owner 01-provision.sh \
-    "${SUBMODULE_DIR}/docker/initdb/01-provision.sh" ||
+# initdb-owner ConfigMap with the provisioning script and bootstrap-owned
+# active roles file (strict role:database:passwordEnv lines).
+python3 "${SUBMODULE_DIR}/scripts/lib/compose_state.py" emit-initdb "$PROJECT_DIR" "$SUBMODULE_DIR" "${work}/initdb.roles" ||
+    fail "Could not render active initdb roles file."
+k3s_ops_apply_configmap_files initdb-owner \
+    "01-provision.sh=${SUBMODULE_DIR}/docker/initdb/01-provision.sh" \
+    "initdb.roles=${work}/initdb.roles" ||
     fail "Could not apply initdb-owner ConfigMap."
-
-# Static NFS StorageClasses and pinned backup repository PV on the distinct
-# backup export host. PGO creates/binds its own repo PVC using pinned names.
-"${KUBECTL[@]}" apply -f "${SUBMODULE_DIR}/deploy/k3s/storageclasses.yaml" >/dev/null
-backup_pv="${K3S_BACKUP_PV:-backup-nfs-pv}"
-k3s_render_template "${SUBMODULE_DIR}/deploy/k3s/postgres/pgbackrest-repo.yaml" "${work}/pgbackrest-repo.yaml" \
-    "BACKUP_NFS_SERVER=${BACKUP_HOST}" \
-    "BACKUP_NFS_PATH=${BACKUP_EXPORT_DIR}" \
-    "BACKUP_NFS_PV=${backup_pv}" \
-    "BACKUP_PVC=postgres-repo1"
-"${KUBECTL[@]}" -n "$NAMESPACE" apply -f "${work}/pgbackrest-repo.yaml" >/dev/null
 
 # Storage/export/fsync/UID/NTP/registry checks run from every declared node
 # through one-shot probe Pods that have no service-account token.
-probe_image="${K3S_PROBE_IMAGE:-}"
-if [[ ! "$probe_image" =~ @sha256:[0-9a-f]{64}$ ]]; then
-    fail "K3S_PROBE_IMAGE must be a digest-pinned image reference (for example registry.example/probe@sha256:...); unpinned external images are not allowed in bootstrap probe Pods. The image must include sh, bash, timeout, stat, date, sync, touch, and rm."
-fi
 probe_run_id="$(printf '%s-%s-%s' "$(date +%s)" "$$" "${RANDOM:-0}")"
 media_probe_hosts=()
-while IFS= read -r host; do
-    [[ -n "$host" ]] && media_probe_hosts+=("$host")
-done <<<"$declared_hosts"
+if [[ "${MEDIA_SELECTED:-false}" == true ]]; then
+    while IFS= read -r host; do
+        [[ -n "$host" ]] && media_probe_hosts+=("$host")
+    done <<<"$declared_hosts"
+fi
 
 probe_node() {
     local node="$1" role="$2"
@@ -431,15 +404,19 @@ echo NODE_EPOCH=\$(date +%s)"
             probe_uid="$KEY_UID"
             probe_gid="$KEY_GID"
             check_script="set -eu
-test -d /probe || exit 1
-mode=\$(stat -c '%a' /probe)
-test \"\$mode\" = '700' || { echo \"key dir mode \$mode != 700\"; exit 1; }
-owner=\$(stat -c '%u:%g' /probe)
-test \"\$owner\" = '${KEY_UID}:${KEY_GID}' || { echo \"key dir owner \$owner mismatch\"; exit 1; }
+root=/probe/${K3S_RESOURCE_NAME}
+test -d \"\$root\" || { echo 'missing deployment key dir'; exit 1; }
+test ! -L \"\$root\"
+test \"\$(stat -c '%a' \"\$root\")\" = '700' || { echo 'key dir mode mismatch'; exit 1; }
+test \"\$(stat -c '%u:%g' \"\$root\")\" = '${KEY_UID}:${KEY_GID}' || { echo 'key dir owner mismatch'; exit 1; }
+test -f \"\$root/.key-ops.lock\" || { echo 'missing key-ops lock'; exit 1; }
+test ! -L \"\$root/.key-ops.lock\"
+test \"\$(stat -c '%a' \"\$root/.key-ops.lock\")\" = '600' || { echo 'key-ops lock mode mismatch'; exit 1; }
+test \"\$(stat -c '%u:%g' \"\$root/.key-ops.lock\")\" = '${KEY_UID}:${KEY_GID}' || { echo 'key-ops lock owner mismatch'; exit 1; }
 echo NODE_EPOCH=\$(date +%s)"
             mount_yaml="    - name: probe
       hostPath:
-        path: ${HOST_AUTH_KEY_DIR}
+        path: ${HOST_AUTH_KEY_ROOT}
         type: Directory
 "
             ;;
@@ -500,7 +477,7 @@ YAML
     if [[ "$phase" != "Succeeded" ]]; then
         "${KUBECTL[@]}" -n "$NAMESPACE" logs "$pod" >&2 2>/dev/null || true
         "${KUBECTL[@]}" -n "$NAMESPACE" delete pod "$pod" --ignore-not-found >/dev/null 2>&1 || true
-        fail "Node probe (${role}) failed on ${node}. Repair the export/registry/key-host prerequisite and rerun k3s-bootstrap.sh."
+        fail "Node probe (${role}) failed on ${node}. Repair the export/registry/key-host prerequisite and rerun k3s/bootstrap.sh."
     fi
     node_epoch="$("${KUBECTL[@]}" -n "$NAMESPACE" logs "$pod" 2>/dev/null | sed -nE 's/^NODE_EPOCH=([0-9]+).*/\1/p' | head -n1)"
     "${KUBECTL[@]}" -n "$NAMESPACE" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -511,36 +488,36 @@ YAML
     fi
 }
 
-# Publish/cross-read media probe files on all declared nodes concurrently so
-# each pod waits for every peer's token file; cleanup then runs on each
-# owner node before backup/registry/key probes complete bootstrap.
-media_probe_failed=0
-media_probe_pids=()
-media_markers_pending=true
-for host in "${media_probe_hosts[@]}"; do
-    probe_node "$host" media >"${work}/media-probe-${host}.log" 2>&1 &
-    media_probe_pids+=("$!")
-done
-for index in "${!media_probe_pids[@]}"; do
-    pid="${media_probe_pids[$index]}"
-    host="${media_probe_hosts[$index]}"
-    if ! wait "$pid"; then
-        media_probe_failed=1
-        cat "${work}/media-probe-${host}.log" >&2 || true
-    fi
-done
-if (( media_probe_failed != 0 )); then
+if [[ "${MEDIA_SELECTED:-false}" == true ]]; then
+    media_probe_failed=0
+    media_probe_pids=()
+    media_markers_pending=true
     for host in "${media_probe_hosts[@]}"; do
-        probe_node "$host" media-cleanup >/dev/null 2>&1 ||
-            warn "Could not clean media probe markers on ${host}; stale cleanup runs on the next bootstrap."
+        probe_node "$host" media >"${work}/media-probe-${host}.log" 2>&1 &
+        media_probe_pids+=("$!")
+    done
+    for index in "${!media_probe_pids[@]}"; do
+        pid="${media_probe_pids[$index]}"
+        host="${media_probe_hosts[$index]}"
+        if ! wait "$pid"; then
+            media_probe_failed=1
+            cat "${work}/media-probe-${host}.log" >&2 || true
+        fi
+    done
+    if (( media_probe_failed != 0 )); then
+        for host in "${media_probe_hosts[@]}"; do
+            probe_node "$host" media-cleanup >/dev/null 2>&1 ||
+                warn "Could not clean media probe markers on ${host}; stale cleanup runs on the next bootstrap."
+        done
+        media_markers_pending=false
+        fail "Multi-node media probe failed; repair the shared export/visibility prerequisite and rerun k3s/bootstrap.sh."
+    fi
+    for host in "${media_probe_hosts[@]}"; do
+        probe_node "$host" media-cleanup
     done
     media_markers_pending=false
-    fail "Multi-node media probe failed; repair the shared export/visibility prerequisite and rerun k3s-bootstrap.sh."
 fi
-for host in "${media_probe_hosts[@]}"; do
-    probe_node "$host" media-cleanup
-done
-media_markers_pending=false
+
 while IFS= read -r host; do
     [[ -n "$host" ]] || continue
     probe_node "$host" backup
@@ -558,18 +535,13 @@ if ! "${KUBECTL[@]}" get crd postgresclusters.postgres-operator.crunchydata.com 
     fail "Crunchy Postgres Operator (PGO) CRD is not installed. Install the approved pinned PGO/pgBackRest release before bootstrap/deploy."
 fi
 
-if [[ "$LOCAL_HOSTNAME" == "$BACKUP_TIMER_HOST" ]]; then
-    deployment_name="${DEPLOYMENT_NAME:-$(basename "$PROJECT_DIR")}"
-    DEPLOYMENT_NAME="$deployment_name" install_host_backup_timer "web-deploy-k3s-backup" "${SUBMODULE_DIR}/scripts/k3s-backup.sh" ||
-        fail "Could not install/verify the K3s host backup timer on ${BACKUP_TIMER_HOST}."
-else
-    info "Host backup timer is installed/verified when k3s-deploy.sh runs on ${BACKUP_TIMER_HOST} (current host ${LOCAL_HOSTNAME})."
-fi
-
-# Write generated fleet role metadata (non-secret) only after node/key/probe,
-# PGO, and timer checks have passed so failed checks leave no metadata mutation.
+# Write generated fleet role metadata (non-secret), then the bootstrap-state
+# stamp last after every stable object/dir/PV succeeded.
 k3s_ops_write_role_metadata || fail "Could not write fleet role metadata."
 success "Role metadata converged: $(k3s_ops_role_metadata_path)"
 
-success "K3s bootstrap checks passed; namespace ${NAMESPACE} and fleet assets are ready."
-info "Next: build/push images and run k3s-deploy.sh on ${BACKUP_TIMER_HOST}; provision keys on ${AUTH_KEY_HOST} via k3s-auth-keys-provision.sh before auth starts."
+k3s_ops_write_bootstrap_state || fail "Could not write bootstrap-state stamp."
+success "Bootstrap state converged: web-deploy-bootstrap-state"
+
+success "K3s bootstrap complete; namespace ${NAMESPACE} and stable deployment state are ready."
+info "Next: build/push images and run k3s/deploy.sh on ${BACKUP_TIMER_HOST}; provision keys on ${AUTH_KEY_HOST} via k3s/auth-keys-provision.sh before auth starts."

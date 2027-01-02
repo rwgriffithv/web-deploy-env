@@ -2,7 +2,7 @@
 #
 # scripts/lib/k3s-auth-key-script.sh
 #
-# K3s auth-key operation workflow shared by k3s-auth-keys-*.sh. This script
+# K3s auth-key operation workflow shared by k3s/auth-keys-*.sh. This script
 # runs on the declared auth-key-host with local access to HOST_AUTH_KEY_DIR and
 # admin kubectl. Key mutations run only through the deterministic one-shot Job
 # rendered from deploy/k3s/jobs/auth-keys-job.yaml.tmpl; the service image
@@ -16,10 +16,15 @@ k3s_auth_key_script_init() {
     k3s_ops_require_cluster_tools
     require_host "K3s auth key operation"
 
+    # Auth is core: verify bootstrap-owned namespace/PV/stamp/dirs/lock state
+    # read-only before any key operation (never create or repair).
+    k3s_ops_verify_bootstrap_prereqs ||
+        fail "Bootstrap prerequisites are missing or stale; run k3s/bootstrap.sh before key operations."
+
     local meta
     meta="$(k3s_ops_role_metadata_path)"
     [[ -f "$meta" ]] ||
-        fail "Fleet role metadata ${meta} is missing. Run k3s-bootstrap.sh before key operations."
+        fail "Fleet role metadata ${meta} is missing. Run k3s/bootstrap.sh before key operations."
     local configured_host
     configured_host="$(sed -nE 's/.*"authKeys"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$meta" | head -n1)"
     [[ -n "$configured_host" ]] || configured_host="$AUTH_KEY_HOST"
@@ -29,7 +34,7 @@ k3s_auth_key_script_init() {
         fail "Role metadata auth-key-host (${configured_host}) disagrees with values authKeys (${AUTH_KEY_HOST})."
 
     [[ -n "${HOST_AUTH_KEY_DIR:-}" && -d "$HOST_AUTH_KEY_DIR" ]] ||
-        fail "Host auth key directory missing on ${LOCAL_HOSTNAME}: ${HOST_AUTH_KEY_DIR:-<unset>}. Run k3s-setup-host.sh on this host."
+        fail "Host auth key directory missing on ${LOCAL_HOSTNAME}: ${HOST_AUTH_KEY_DIR:-<unset>}. Run k3s/setup-host.sh on this host."
     [[ "$(stat -c '%a' "$HOST_AUTH_KEY_DIR")" == "700" ]] ||
         fail "Host auth key directory ${HOST_AUTH_KEY_DIR} must be mode 0700."
     [[ "$(stat -c '%u:%g' "$HOST_AUTH_KEY_DIR")" == "${KEY_UID}:${KEY_GID}" ]] ||
@@ -44,10 +49,7 @@ k3s_auth_key_script_init() {
         esac
     done < <(find "$HOST_AUTH_KEY_DIR" -maxdepth 1 -mindepth 1 -print)
 
-    BACKUP_DIR="${BACKUP_DIR:-./backups}"
-    if [[ -z "${DEPLOYMENT_NAME:-}" ]]; then
-        DEPLOYMENT_NAME="$(basename "$PROJECT_DIR")"
-    fi
+    BACKUP_DIR="${BACKUP_DIR:-${PROJECT_DIR}/backups}"
     export DEPLOYMENT_NAME BACKUP_DIR
 }
 
@@ -125,15 +127,16 @@ k3s_auth_key_start_auth() {
 
 k3s_auth_key_run_job() {
     local command="$1" operation_id="$2" kind="$3"
-    local job manifest auth_ref tolerations public_origin
+    local job manifest auth_ref tolerations public_origin_yaml
     job="$(k3s_auth_key_job_name "$operation_id" "$kind")"
     # shellcheck disable=SC2153
     manifest="${STATE_DIR}/k3s/jobs/${job}.yaml"
     mkdir -p "$(dirname "$manifest")"
-    auth_ref="$(k3s_ops_image_ref auth)" || fail "Resolve/build the auth image digest before running key operations (k3s-deploy.sh)."
+    auth_ref="$(k3s_ops_image_ref auth)" || fail "Resolve/build the auth image digest before running key operations (k3s/deploy.sh)."
     tolerations="$(k3s_ops_tolerations_json)"
-    public_origin="$(k3s_value "$VALUES_FILE" publicOrigin)"
-    [[ -n "$public_origin" ]] || public_origin="https://${DOMAIN:-invalid}"
+    [[ -n "${PUBLIC_ORIGIN:-}" ]] || fail "PUBLIC_ORIGIN is missing; it is derived from non-empty .env DOMAIN."
+    public_origin_yaml="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$PUBLIC_ORIGIN")" ||
+        fail "Could not serialize PUBLIC_ORIGIN for the auth-keys Job."
 
     if "${KUBECTL_BIN}" -n "$NAMESPACE" get job "$job" >/dev/null 2>&1; then
         local existing_op existing_kind
@@ -154,7 +157,7 @@ k3s_auth_key_run_job() {
             "TOLERATIONS_JSON=${tolerations}" \
             "AUTH_IMAGE_DIGEST=${auth_ref}" \
             "DB_SECRET=postgres-app-secrets" \
-            "PUBLIC_ORIGIN=${public_origin}" \
+            "PUBLIC_ORIGIN_YAML=${public_origin_yaml}" \
             "HOST_AUTH_KEY_DIR=${HOST_AUTH_KEY_DIR}" \
             "KEY_UID=${KEY_UID:-1000}" \
             "KEY_GID=${KEY_GID:-1000}" \
@@ -289,10 +292,9 @@ k3s_auth_key_package_secret_once() {
 }
 
 k3s_auth_key_verify_jwks() {
-    local required_kid="${1:-}" public_origin url body
-    public_origin="$(k3s_value "$VALUES_FILE" publicOrigin)"
-    [[ -n "$public_origin" ]] || fail "values publicOrigin is required to verify JWKS."
-    url="${public_origin%/}/.well-known/jwks.json"
+    local required_kid="${1:-}" url body
+    [[ -n "${PUBLIC_ORIGIN:-}" ]] || fail "PUBLIC_ORIGIN is required to verify JWKS."
+    url="${PUBLIC_ORIGIN%/}/.well-known/jwks.json"
     command -v curl >/dev/null 2>&1 || {
         info "curl unavailable; verify JWKS manually at ${url}"
         return 0
@@ -341,7 +343,7 @@ k3s_auth_key_capture_archive_once() {
     manifest="${STATE_DIR}/k3s/jobs/${job}.yaml"
     mkdir -p "${STATE_DIR}/k3s/jobs"
     command="set -eu; umask 077; exec 9</keys/.key-ops.lock; flock -x 9; test -f /keys/keys.json; test ! -e /keys/pending-operation.json; test ! -L /keys/keys.json; before=\$(sha256sum /keys/keys.json | cut -d' ' -f1); kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | sed -E 's/.*\"([^\"]+)\"\$/\\1/' | sort -u); test -n \"\$kids\"; rm -rf /work/keys; mkdir -p /work/keys '${remote_root}/artifacts/keys'; cp -p /keys/keys.json /work/keys/keys.json; for kid in \$kids; do test -f \"/keys/\$kid.pem\"; test ! -L \"/keys/\$kid.pem\"; cp -p \"/keys/\$kid.pem\" \"/work/keys/\$kid.pem\"; done; after=\$(sha256sum /keys/keys.json | cut -d' ' -f1); test \"\$before\" = \"\$after\"; test ! -e /keys/pending-operation.json; out='${remote_root}/${archive_rel}'; tmp=\"\$out.tmp.\$\$\"; tar -C /work/keys -czf \"\$tmp\" .; mv -f \"\$tmp\" \"\$out\"; sha=\$(sha256sum \"\$out\" | cut -d' ' -f1); size=\$(stat -c '%s' \"\$out\"); echo ARTIFACT_SHA=\$sha; echo ARTIFACT_SIZE=\$size; active_kids=\$(grep -oE '\"kid\"[[:space:]]*:[[:space:]]*\"[^\"]+\"|\"status\"[[:space:]]*:[[:space:]]*\"[^\"]+\"' /keys/keys.json | awk -F'\"' '/^\"kid\"/{k=\$4} /\"status\"/{if (\$4==\"active\" || \$4==\"retiring\") print k}' | sort -u | paste -sd, -); echo KEY_KIDS=\$active_kids"
-    k3s_ops_render_helper_common "key-backup-job.yaml.tmpl" "$manifest" "$job" "$AUTH_KEY_HOST" "$command" \
+    k3s_ops_render_helper_common "key-backup-job.yaml.tmpl" "$manifest" "$job" "$AUTH_KEY_HOST" "$command" "backup_only" \
         "KEY_DIR=${HOST_AUTH_KEY_DIR}" \
         "KEY_DIR_TYPE=Directory" >/dev/null ||
         fail "Could not render auth key operation archive helper Job."
@@ -379,7 +381,7 @@ k3s_auth_key_capture_archive_once() {
     meta_job="$(k3s_ops_job_name "key-op-catalog")"
     meta_manifest="${STATE_DIR}/k3s/jobs/${meta_job}.yaml"
     meta_command="set -eu; umask 077; mkdir -p ${remote_root}/catalog/entries; cp /metadata/entry.json ${remote_root}/catalog/entries/${operation_id}.json.tmp; mv ${remote_root}/catalog/entries/${operation_id}.json.tmp ${remote_root}/catalog/entries/${operation_id}.json; sync ${remote_root}/catalog/entries/${operation_id}.json; echo CATALOG_WRITTEN=1"
-    k3s_ops_render_helper_common "metadata-job.yaml.tmpl" "$meta_manifest" "$meta_job" "$helper_node" "$meta_command" \
+    k3s_ops_render_helper_common "metadata-job.yaml.tmpl" "$meta_manifest" "$meta_job" "$helper_node" "$meta_command" "backup_only" \
         "METADATA_CONFIGMAP=${cfgmap}" >/dev/null ||
         { rm -f "$entry_file"; "${KUBECTL_BIN}" -n "$NAMESPACE" delete configmap "$cfgmap" --ignore-not-found >/dev/null 2>&1 || true; fail "Could not render key catalog helper Job."; }
     if ! k3s_ops_run_job_manifest "$meta_job" "$meta_manifest" 600; then

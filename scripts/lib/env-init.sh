@@ -276,58 +276,68 @@ ensure_deployment_env_db_dsn() {
 init_deployment_env_files() {
     local submodule_dir="${1:?init_deployment_env_files: submodule dir required}"
     local project_dir="${2:?init_deployment_env_files: project dir required}"
+    shift 2
+    local -a selected=("$@")
+    local catalog="${submodule_dir}/deploy/service-catalog.json"
     local examples="${submodule_dir}/deploy/compose"
-    local env_file="${project_dir}/.env"
-    local app_env_file="${project_dir}/.env.app"
-    local seed_env_file="${project_dir}/.env.seed"
-    local parent_app_example="${project_dir}/.env.example"
-    local parent_seed_example="${project_dir}/.env.seed.example"
-    local media_env_file="${project_dir}/.env.media"
-    local auth_env_file="${project_dir}/.env.auth"
-    local speech_env_file="${project_dir}/.env.speech"
-    local message_env_file="${project_dir}/.env.message"
-    local var
+    local lib_dir="${submodule_dir}/scripts/lib"
+    # Load the shared parser and catalog query API; this function owns the
+    # selection-plan execution for both Compose and K3s bootstrap.
+    # shellcheck disable=SC1091
+    source "${lib_dir}/env.sh"
+    # shellcheck disable=SC1091
+    source "${lib_dir}/catalog.sh"
 
-    init_env_file_from_example "${examples}/.env.example" "$env_file"
-    if [[ -f "$parent_app_example" ]]; then
-        init_env_file_from_examples "$app_env_file" "${examples}/.env.app.example" "$parent_app_example"
-    else
-        init_env_file_from_example "${examples}/.env.app.example" "$app_env_file"
-    fi
-    if [[ -f "$parent_seed_example" ]]; then
-        init_env_file_from_example "$parent_seed_example" "$seed_env_file"
-    else
-        init_env_file_from_example "${examples}/.env.seed.example" "$seed_env_file"
-    fi
-    init_env_file_from_example "${examples}/.env.media.example" "$media_env_file"
-    init_env_file_from_example "${examples}/.env.auth.example" "$auth_env_file"
-    init_env_file_from_example "${examples}/.env.speech.example" "$speech_env_file"
-    init_env_file_from_example "${examples}/.env.message.example" "$message_env_file"
-
-    ensure_env_secret "$env_file" POSTGRES_PASSWORD
-    ensure_env_secret "$env_file" AUTH_DB_PASSWORD
-    ensure_env_secret "$env_file" MEDIA_DB_PASSWORD
-    ensure_env_secret "$env_file" MESSAGE_DB_PASSWORD
-    ensure_env_secret "$env_file" SPEECH_DB_PASSWORD
-    ensure_env_secret "$env_file" APP_DB_PASSWORD
-
-    ensure_deployment_env_db_dsn "$env_file" AUTH_DATABASE_URL auth_app auth AUTH_DB_PASSWORD
-    ensure_deployment_env_db_dsn "$env_file" MEDIA_DATABASE_URL media_app media MEDIA_DB_PASSWORD
-    ensure_deployment_env_db_dsn "$env_file" MESSAGE_DATABASE_URL message_app message MESSAGE_DB_PASSWORD
-    ensure_deployment_env_db_dsn "$env_file" SPEECH_DATABASE_URL speech_app speech SPEECH_DB_PASSWORD
-    ensure_deployment_env_db_dsn "$env_file" APP_DATABASE_URL app_app app APP_DB_PASSWORD
-
-    ensure_env_secret "$env_file" MEDIA_API_TOKEN
-    ensure_env_secret "$env_file" AUTH_API_TOKEN
-    ensure_env_secret "$env_file" SPEECH_API_TOKEN
-    ensure_env_secret "$env_file" MESSAGE_API_TOKEN
-    ensure_env_secret "$env_file" MESSAGE_CONTENT_KEY
-    ensure_env_secret "$message_env_file" MESSAGE_CURSOR_KEY
-
-    for var in DOMAIN TUNNEL_TOKEN; do
-        # Use the same parser as the services: `VAR= # comment` is unset.
-        if ! env_value "$env_file" "$var" >/dev/null 2>&1; then
-            warn "${var} is not set in .env (required before deploying/backing up)."
+    local entry file example parent_example project_example
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        file="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["file"])' "$entry")"
+        example="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["example"])' "$entry")"
+        parent_example="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("parentExample",""))' "$entry")"
+        local parent_mode
+        parent_mode="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("parentExampleMode","append"))' "$entry")"
+        project_example=""
+        if [[ -n "$parent_example" && -f "${project_dir}/${parent_example}" ]]; then
+            project_example="${project_dir}/${parent_example}"
         fi
-    done
+        if [[ -n "$project_example" && "$parent_mode" == "replace" ]]; then
+            init_env_file_from_example "$project_example" "${project_dir}/${file}"
+        elif [[ -n "$project_example" ]]; then
+            init_env_file_from_examples "${project_dir}/${file}" "${examples}/${example}" "$project_example"
+        else
+            init_env_file_from_example "${examples}/${example}" "${project_dir}/${file}"
+        fi
+    done < <(catalog_env_files "$catalog" "${selected[@]}")
+
+    local kind key kind_file
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        kind="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("kind",""))' "$entry")"
+        file="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["file"])' "$entry")"
+        key="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["key"])' "$entry")"
+        kind_file="${project_dir}/${file}"
+        case "$kind" in
+            secret)
+                ensure_env_secret "$kind_file" "$key"
+                ;;
+            dsn)
+                local role database password_key
+                role="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["role"])' "$entry")"
+                database="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["database"])' "$entry")"
+                password_key="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["passwordKey"])' "$entry")"
+                ensure_deployment_env_db_dsn "$kind_file" "$key" "$role" "$database" "$password_key"
+                ;;
+            *)
+                fail "Unsupported env generation kind '${kind}' in catalog plan."
+                ;;
+        esac
+    done < <(catalog_env_generations "$catalog" "${selected[@]}")
+
+    local warn_key
+    while IFS= read -r warn_key; do
+        [[ -n "$warn_key" ]] || continue
+        if ! env_value "${project_dir}/.env" "$warn_key" >/dev/null 2>&1; then
+            warn "${warn_key} is not set in .env (required before deploying/backing up)."
+        fi
+    done < <(catalog_get "$catalog" "env.operatorWarnings")
 }

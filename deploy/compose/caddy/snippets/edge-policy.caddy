@@ -1,7 +1,7 @@
 # deploy/compose/caddy/snippets/edge-policy.caddy
 #
 # Shared Caddy edge policy owner. Imported by deploy/compose/Caddyfile and
-# verified by scripts/check-caddy-policy.sh and scripts/check-deploy-parity.sh.
+# verified by scripts/checks/caddy-policy.sh; dual-mode parity is verified by scripts/checks/k3s-parity.sh.
 # Remote-dev keeps a byte-equal local derived copy plus its own form-local
 # header block for intentional differences (CSP/Referrer-Policy).
 #

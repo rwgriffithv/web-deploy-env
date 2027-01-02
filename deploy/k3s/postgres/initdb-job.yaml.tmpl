@@ -46,32 +46,9 @@ spec:
               value: verify-full
             - name: PGSSLROOTCERT
               value: /etc/pgo-ca/ca.crt
-            - name: AUTH_DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: "__INITDB_SECRET__"
-                  key: AUTH_DB_PASSWORD
-            - name: MEDIA_DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: "__INITDB_SECRET__"
-                  key: MEDIA_DB_PASSWORD
-            - name: MESSAGE_DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: "__INITDB_SECRET__"
-                  key: MESSAGE_DB_PASSWORD
-            - name: SPEECH_DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: "__INITDB_SECRET__"
-                  key: SPEECH_DB_PASSWORD
-            - name: APP_DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: "__INITDB_SECRET__"
-                  key: APP_DB_PASSWORD
-          securityContext:
+            - name: INITDB_ROLES_FILE
+              value: /initdb/initdb.roles
+__INITDB_ROLE_ENV_YAML__          securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:

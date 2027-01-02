@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/k3s-fleet.sh
+# scripts/k3s/fleet.sh
 #
 # Full-lifecycle K3s fleet commander. Defaults to a local-validation-only
 # dry-run plan; pass --execute to take the local flock, run read-only phase
@@ -16,23 +16,26 @@ fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
 # shellcheck disable=SC2034
-SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+SUBMODULE_DIR="$(cd -- "${SCRIPT_DIR}/../.." && pwd -P)"
 
 # shellcheck source=lib/logging.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/logging.sh"
+source "${SUBMODULE_DIR}/scripts/lib/logging.sh"
 # shellcheck source=lib/project-root.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/project-root.sh"
+source "${SUBMODULE_DIR}/scripts/lib/project-root.sh"
 # shellcheck source=lib/env.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/env.sh"
+source "${SUBMODULE_DIR}/scripts/lib/env.sh"
 # shellcheck source=lib/k3s-config.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-config.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-config.sh"
+# shellcheck source=lib/k3s-runtime.sh
+# shellcheck disable=SC1091
+source "${SUBMODULE_DIR}/scripts/lib/k3s-runtime.sh"
 # shellcheck source=lib/k3s-fleet.sh
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/lib/k3s-fleet.sh"
+source "${SUBMODULE_DIR}/scripts/lib/k3s-fleet.sh"
 
 # Capture the inherited shell confirmation before any env/profile resolution.
 # It is never accepted from the profile, CLI, or .env, and never logged.
@@ -40,7 +43,7 @@ INHERITED_RESET_SCHEMAS_CONFIRM="${RESET_SCHEMAS_CONFIRM:-}"
 
 usage() {
     cat <<'EOF'
-Usage: k3s-fleet.sh [options]
+Usage: k3s/fleet.sh [options]
 
 Full-lifecycle K3s fleet commander. Dry-run is the default and is LOCAL
 VALIDATION ONLY — NOT PREFLIGHT: it prints the ordered plan and exits 0
@@ -59,7 +62,7 @@ Actions (--stage STAGE, default all):
   auth-keys-prune             maintenance-window prune on auth-key-host
   auth-keys-emergency-rotate  maintenance-window emergency rotate on auth-key-host
   deploy                      rollout on backup-timer-host/admin (supports --skip-build)
-  schema-reset                guarded schema reset via k3s-deploy.sh on admin
+  schema-reset                guarded schema reset via k3s/deploy.sh on admin
   backup                      online backup on admin (supports --backup-dry-run)
   down                        stop workload releases on admin (data retained)
   restore                     guarded offline restore on admin (no drill)
@@ -370,18 +373,20 @@ if [[ "$PROJECT_DIR" == "$SUBMODULE_DIR" || "$PROJECT_DIR" == "$SUBMODULE_DIR"/*
 fi
 [[ -d "$PROJECT_DIR" ]] || fail "k3s-fleet: local project directory not found: ${PROJECT_DIR}"
 PROJECT_DIR="$(cd -- "$PROJECT_DIR" && pwd -P)"
+# shellcheck disable=SC2034 # consumed by lib/k3s-fleet.sh resolver fallback
+LOCAL_PROJECT_DIR="$PROJECT_DIR"
 
-LOCAL_VALUES_FILE=""
+# Shared canonical resolver: canonical <project>/k3s-values.yaml declaration is
+# required even with an explicit shell/CLI content override.
+VALUES_FORWARD=""
 if [[ -n "$VALUES_ARG" ]]; then
-    if [[ "$VALUES_ARG" == /* ]]; then
-        LOCAL_VALUES_FILE="$VALUES_ARG"
-        VALUES_FORWARD="$VALUES_ARG"
-    else
-        LOCAL_VALUES_FILE="${PROJECT_DIR}/${VALUES_ARG}"
-        VALUES_FORWARD="$VALUES_ARG"
-    fi
+    LOCAL_VALUES_FILE="$(k3s_resolve_values_path "$PROJECT_DIR" "$VALUES_ARG")" || exit 1
+    VALUES_FORWARD="$VALUES_ARG"
+elif [[ -n "${K3S_VALUES_FILE:-}" ]]; then
+    LOCAL_VALUES_FILE="$(k3s_resolve_values_path "$PROJECT_DIR")" || exit 1
+    VALUES_FORWARD="$K3S_VALUES_FILE"
 else
-    LOCAL_VALUES_FILE="${SUBMODULE_DIR}/deploy/k3s/values/starter-values.yaml"
+    LOCAL_VALUES_FILE="$(k3s_resolve_values_path "$PROJECT_DIR")" || exit 1
     if [[ "$LOCAL_VALUES_FILE" == "${PROJECT_DIR}/"* ]]; then
         VALUES_FORWARD="${LOCAL_VALUES_FILE#"${PROJECT_DIR}/"}"
     else
@@ -398,10 +403,14 @@ DECLARED_HOSTS_TEXT="$(k3s_hosts "$LOCAL_VALUES_FILE")" ||
     fail "k3s-fleet: invalid hostRoles in ${LOCAL_VALUES_FILE}."
 mapfile -t DECLARED_HOSTS <<<"$DECLARED_HOSTS_TEXT"
 (( ${#DECLARED_HOSTS[@]} > 0 )) || fail "k3s-fleet: hostRoles map is empty in ${LOCAL_VALUES_FILE}."
+k3s_validate_values_shape "$LOCAL_VALUES_FILE" "$(k3s_catalog_path)" ||
+    fail "k3s-fleet: values shape/selection in ${LOCAL_VALUES_FILE} is invalid."
+k3s_validate_lifecycle_declaration "$LOCAL_VALUES_FILE" "$PROJECT_DIR" "$SUBMODULE_DIR" "$(k3s_catalog_path)" ||
+    fail "k3s-fleet: K3s declaration validation failed."
 k3s_validate_role_topology "$LOCAL_VALUES_FILE" ||
     fail "k3s-fleet: invalid host-role topology in ${LOCAL_VALUES_FILE}."
+# shellcheck disable=SC2034 # exported into delegated stage environment below
 REQUIRED_SERVICES="$(k3s_composition_services "$LOCAL_VALUES_FILE" | LC_ALL=C sort | paste -sd, -)"
-[[ -n "$REQUIRED_SERVICES" ]] || fail "k3s-fleet: values composition.services is empty."
 
 declare -A K3S_FLEET_HOST_IDS=()
 declare -A __SEEN_HOST_IDS=()
@@ -414,7 +423,7 @@ for host in "${DECLARED_HOSTS[@]}"; do
     K3S_FLEET_HOST_IDS["$host"]="$normalized_id"
 done
 
-# shellcheck disable=SC2034 # resolved by lib/k3s-fleet.sh resolver functions
+# shellcheck disable=SC2034 # resolved by lib/k3s/fleet.sh resolver functions
 declare -A CLI_HOST_VALUE=()
 if (( ${#CLI_HOST_PENDING[@]} > 0 )); then
     while IFS= read -r pending_key; do
@@ -423,7 +432,7 @@ if (( ${#CLI_HOST_PENDING[@]} > 0 )); then
         pending_field="${pending_key#*|}"
         k3s_fleet_declared_host "$pending_host" ||
             fail "k3s-fleet: per-host CLI override references undeclared host '${pending_host}'."
-        # shellcheck disable=SC2034 # read by lib/k3s-fleet.sh resolver functions
+        # shellcheck disable=SC2034 # read by lib/k3s/fleet.sh resolver functions
         CLI_HOST_VALUE["${pending_host}|${pending_field}"]="${CLI_HOST_PENDING[$pending_key]}"
     done < <(printf '%s\n' "${!CLI_HOST_PENDING[@]}" | LC_ALL=C sort)
 fi
@@ -557,15 +566,15 @@ add_step() {
 
 stage_script_basename() {
     case "$1" in
-        setup-host) printf 'k3s-setup-host.sh' ;;
-        bootstrap) printf 'k3s-bootstrap.sh' ;;
+        setup-host) printf 'k3s/setup-host.sh' ;;
+        bootstrap) printf 'k3s/bootstrap.sh' ;;
         auth-keys-provision|auth-keys-rotate|auth-keys-prune|auth-keys-emergency-rotate)
-            printf 'k3s-%s.sh' "$1"
+            printf 'k3s/%s.sh' "$1"
             ;;
-        deploy|schema-reset) printf 'k3s-deploy.sh' ;;
-        backup) printf 'k3s-backup.sh' ;;
-        down) printf 'k3s-down.sh' ;;
-        restore) printf 'k3s-restore.sh' ;;
+        deploy|schema-reset) printf 'k3s/deploy.sh' ;;
+        backup) printf 'k3s/backup.sh' ;;
+        down) printf 'k3s/down.sh' ;;
+        restore) printf 'k3s/restore.sh' ;;
         *) printf '' ;;
     esac
 }
@@ -749,14 +758,14 @@ side_effect_summary() {
         setup-host) printf 'converges K3s install and local roles (no-op if healthy; partial/drift repaired)' ;;
         token-fetch) printf 'fetches cluster token from first control plane into shell memory' ;;
         readiness) printf 'waits for all declared nodes registered and Ready=True' ;;
-        bootstrap) printf 'converges namespace/config, Secrets/ConfigMaps, role metadata, bases, probes, timers' ;;
+        bootstrap) printf 'converges namespace/config, Secrets/ConfigMaps, role metadata, stable deployment state, bases, probes' ;;
         auth-keys-provision) printf 'provisions keys if absent; no-op and Secret heal when already valid; no key copy' ;;
         auth-keys-rotate) printf 'maintenance window: rotates signing key via pinned Job; stops/restarts auth' ;;
         auth-keys-prune) printf 'maintenance window: prunes retired keys via pinned Job' ;;
         auth-keys-emergency-rotate) printf 'maintenance window: emergency key rotation via pinned Job' ;;
-        deploy) printf 'builds images unless --skip-build, rolls out PGO/platform/app/seed/timer' ;;
+        deploy) printf 'builds images unless --skip-build, rolls out PGO/platform/app/seed, then reconciles the host backup timer' ;;
         schema-reset) printf 'destructive database drop/initdb for selected services under guard' ;;
-        backup) printf 'creates a new online backup set (DB/media/registry/key archive)' ;;
+        backup) printf 'creates a new online backup set (DB/media/key archive)' ;;
         down) printf 'uninstalls workload releases; data retained' ;;
         restore) printf 'offline data-only restore; leaves deployment down' ;;
         *) printf 'unknown action' ;;

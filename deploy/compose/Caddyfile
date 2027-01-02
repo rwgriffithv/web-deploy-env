@@ -44,7 +44,7 @@ http://{$DOMAIN} {
 	# Per-service route snippets are owned in deploy/compose/caddy/services/
 	# and imported in deterministic order. Parents selecting a subset provide
 	# their own Caddyfile with only the selected snippets (or compose one from
-	# the same shared owners); deploy/k3s-deploy.sh filters these imports to
+	# the same shared owners); deploy/k3s/deploy.sh filters these imports to
 	# the selected composition.
 	import /etc/caddy/services/media.caddy
 	import /etc/caddy/services/auth.caddy
