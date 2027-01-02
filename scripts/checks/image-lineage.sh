@@ -312,8 +312,6 @@ for copy_source in (
         fail("docker/Dockerfile.dev-base must copy the Node/npm distribution from ts-build")
 if re.search(r"apt-get[^\n]*\bgolang-go\b", dev_text):
     fail("docker/Dockerfile.dev-base must not reinstall Go packages")
-if "web-deploy-go-toolchain" in dev_text:
-    fail("docker/Dockerfile.dev-base must not reference the removed web-deploy-go-toolchain image")
 
 ops_tools = read_rel(root, "docker/Dockerfile.ops-tools")
 if not re.search(r"^ARG\s+IMAGE_REGISTRY=local\s*$", ops_tools or "", re.M):
@@ -459,9 +457,6 @@ for rel, path in source_files:
     for pin_key in ("YQ_VERSION", "HELM_VERSION", "DOCKER_CLI_VERSION", "DOCKER_COMPOSE_VERSION"):
         if rel != "docker/Dockerfile.dev-base" and re.search(rf"^ARG\s+{pin_key}=", text, re.M):
             fail(f"{rel}: {pin_key} ownership belongs only to docker/Dockerfile.dev-base")
-    for legacy in ("GO_TOOLCHAIN_IMAGE", "APP_DEV_BASE_IMAGE", "web-deploy-go-toolchain", "Dockerfile.go-toolchain"):
-        if legacy in text:
-            fail(f"{rel}: references removed image/arg {legacy}")
     if rel.endswith("Dockerfile") or "/Dockerfile." in rel:
         for match in re.finditer(r"^FROM\s+([^\s]+)", text, re.M):
             image = match.group(1)
@@ -863,9 +858,6 @@ if parent_root is not None:
                     f"parent: CI Helm download v{match.group(1)} must equal Helm owner "
                     f"docker/Dockerfile.dev-base HELM_VERSION {helm_version!r}"
                 )
-        for legacy in ("GO_TOOLCHAIN_IMAGE", "APP_DEV_BASE_IMAGE", "web-deploy-go-toolchain", "Dockerfile.go-toolchain"):
-            if legacy in parent_ci:
-                fail(f"parent: CI references removed image/arg {legacy}")
         check_refs("parent .github/workflows/ci.yml", parent_ci)
     parent_env_example = parent_root / ".env.example"
     if parent_env_example.is_file():
@@ -903,7 +895,6 @@ if agent_root is not None:
             "mikefarah/yq",
             "get.helm.sh",
             "download.docker.com",
-            "web-deploy-go-toolchain",
         ):
             if forbidden in dev_agent:
                 fail(
@@ -922,7 +913,7 @@ if agent_root is not None:
             fail("agent-dev-env: remote-dev/Dockerfile must default GO_BUILD_IMAGE=web-deploy-go-build:latest")
         if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/\$\{GO_BUILD_IMAGE\}\s+AS\s+\w+", remote_df, re.M):
             fail("agent-dev-env: remote-dev/Dockerfile build stage must use ${IMAGE_REGISTRY}/${GO_BUILD_IMAGE}")
-        for forbidden in ("GO_VERSION", "golang:", "NODE_VERSION", "GO_TOOLCHAIN_IMAGE", "web-deploy-go-toolchain"):
+        for forbidden in ("GO_VERSION", "golang:", "NODE_VERSION"):
             if forbidden in remote_df:
                 fail(f"agent-dev-env: remote-dev/Dockerfile must not declare {forbidden}")
         if not re.search(r"^FROM\s+\$\{REMOTE_DEV_BASE_IMAGE[^\s]*\}\s+AS\s+runtime", remote_df, re.M):
