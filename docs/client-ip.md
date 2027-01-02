@@ -15,7 +15,7 @@ browser
       ├─ /speech/* → speech:${SPEECH_PORT} (edge-facing, backend network)
       ├─ /auth/*    → 404         (backend-only; no public route)
       ├─ /message/* → 404         (backend-only; no public route)
-      └─ app routes → app:${APP_SERVER_PORT} (parent Caddyfile.app policy)
+      └─ app routes → app:${APP_SERVER_PORT} (consumer Caddyfile.app policy)
                        └─ X-Client-IP ─→ auth:${AUTH_PORT}  (backend-only)
 ```
 
@@ -46,7 +46,7 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 
 ## Edge (Caddy)
 
-`deploy/compose/Caddyfile` (and the parent-owned `Caddyfile.app` mounted at
+`deploy/compose/Caddyfile` (and the consumer-owned `Caddyfile.app` mounted at
 `/etc/caddy/Caddyfile.app` and imported by it):
 
 - preserves `CF-Connecting-IP` for the app (via the shared `(app_proxy)`
@@ -62,7 +62,7 @@ A missing `Origin` is allowed for server-to-server callers; a foreign or `null` 
 
 | Service | Exposure | Resolution (source) | Consequence |
 |---|---|---|---|
-| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only for identity, validates it as an IP, and asserts it as `X-Client-IP` on auth session login (`POST /sessions`), verification token confirmation (`POST /admin/account-tokens/confirm`), and self-service display-name updates (`PATCH /me`) through its client-IP helper; reads `X-Forwarded-Host`/`Host` only for the same-origin CSRF check; private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
+| **app** | edge-facing, no published host port | reads `CF-Connecting-IP` only for identity, validates it as an IP, and asserts it as `X-Client-IP` through its client-IP helper on auth session login and other browser-proxied flows with per-IP limits; reads `X-Forwarded-Host`/`Host` only for the same-origin CSRF check; private-peer trust is supplied by the Caddy-only network boundary, not a socket check | never reads `X-Forwarded-For` or `X-Client-IP` |
 | **auth** | backend-only | `X-Client-IP`, then `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, each validated (`services/auth-server/internal/httpapi/server.go` `clientIP`) | per-IP buckets are per real client on the calls that assert the IP; audit metadata records that asserted IP (the container address otherwise) |
 | **media** | edge-facing | `CF-Connecting-IP`, then socket; forwarded headers only from a private peer, validated (`services/media-server/internal/ratelimit/ratelimit.go` `ClientIP`) | never trusts `X-Client-IP`; internal API calls from the app share the app container's bucket, so the app's per-user grant limit is the meaningful per-user control |
 | **speech** | edge-facing | `CF-Connecting-IP`, then socket; forwarded header only from a private peer, validated (`services/speech-server/internal/httpapi/client_ip.go` `ClientIP`) | edge per-IP flood buckets for client assets, recognition, and synthesis keyed by class plus resolved IP; never trusts `X-Client-IP` or `X-Forwarded-For`; capability/session identity remains the authorization authority (`services/speech-server/internal/httpapi/synthesis_limits.go`, `services/speech-server/internal/session`) |
@@ -83,10 +83,10 @@ The principled minimum set today:
 | Auth endpoint | Forward? | Why |
 |---|---|---|
 | `POST /sessions` (login) | **Always** | Always browser-originated; limits password guessing per source. |
-| `POST /admin/account-tokens/confirm` | **When an app proxies it for a browser** | Per-IP token-confirmation limit; the starter's `/verify` flow proxies it. |
-| `PATCH /me` | **When an app proxies it for a browser** | Per-IP account-mutation limit; the starter's display-name form proxies it. |
-| `POST /password-reset/confirm` | **When an app proxies it for a browser** | Per-IP token-confirmation limit; not exercised by the starter. |
-| `POST /change-password` | **When an app proxies it for a browser** | Per-IP password-change limit; not exercised by the starter. |
+| `POST /admin/account-tokens/confirm` | **When an app proxies it for a browser** | Per-IP token-confirmation limit; forward when a consuming app's browser verification flow proxies it. |
+| `PATCH /me` | **When an app proxies it for a browser** | Per-IP account-mutation limit; forward when a consuming app's browser profile or display-name form proxies it. |
+| `POST /password-reset/confirm` | **When an app proxies it for a browser** | Per-IP token-confirmation limit; required only when a consuming app proxies a browser reset-confirmation flow. |
+| `POST /change-password` | **When an app proxies it for a browser** | Per-IP password-change limit; required only when a consuming app proxies a browser password-change flow. |
 
 Not required:
 
@@ -94,13 +94,13 @@ Not required:
 - management/admin calls with the service token that act on another account — the end-user IP is not the caller's identity, except browser-proxied token confirmation listed above;
 - `POST /capabilities` and introspection — service-client or session bearer credentials; mint limits are per client/purpose.
 
-This table is the requirement set, not a description of the starter: the starter forwards the client IP for login, verification confirmation, and display-name updates; it does not proxy password-reset confirmation or change-password. The auth server records the asserted IP in audit metadata when present; other calls audit the calling container's address.
+This table is the requirement set for consuming apps: an app BFF that proxies these browser flows should forward the client IP for browser-originated login, verification confirmation, profile/display-name updates, and any other proxied endpoint with a per-IP limit; it does not need to forward it for auth endpoints it does not proxy. The auth server records the asserted IP in audit metadata when present; other calls audit the calling container's address.
 
 ## Operationally
 
 - Bans in the auth service are **account-level** (`banned_until` on an identity), not IP-level. Any app that adds an IP-based block list must key it on the IP resolved here, never on a raw header.
 - Local development has no Cloudflare edge: no `CF-Connecting-IP` arrives, so auth buckets on the dev machine's address. Outside the deployed trust boundary, a local proxy may set forwarded headers; the services still only honor them from a private peer.
-- The resolution is pinned by unit tests in all four client-IP consumers: the parent app's client-IP trust-boundary test (`TestResolveClientIPTrustBoundary`), `services/auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `services/media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`), and `services/speech-server/internal/httpapi/client_ip_test.go` (`TestClientIP`).
+- Service-side resolution is pinned by unit tests: `services/auth-server/internal/httpapi/server_test.go` (`TestClientIP`), `services/media-server/internal/ratelimit/ratelimit_test.go` (`TestClientIP`), and `services/speech-server/internal/httpapi/client_ip_test.go` (`TestClientIP`). A consuming app that proxies browser flows should pin its own client-IP trust boundary with tests in its repository.
 
 ## Related
 

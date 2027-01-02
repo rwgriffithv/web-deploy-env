@@ -18,8 +18,9 @@ The current design is session-rooted and asymmetric:
 - A fresh PostgreSQL logical database self-initializes its current schema with
   `CREATE ... IF NOT EXISTS` under a startup advisory lock. Signing keys are
   **not** self-initialized by serving replicas: the one-shot `keys` CLI
-  provisions them before auth starts and serving replicas only read them. There
-  is no in-app migration or legacy-shape compatibility.
+  provisions them before auth starts and serving replicas only read them. Auth
+  reads only its current schema and configuration shape; there is no in-app
+  migration.
 
 ## Quick start
 
@@ -650,10 +651,10 @@ POST            /admin/maintenance/gc
 GET             /admin/keys
 ```
 
-Key mutation endpoints (`POST /admin/keys/rotate` and
-`POST /admin/keys/emergency-rotate`) were **retired** by A5. Serving replicas
-have read-only keys and never mutate them; all key mutation runs through the
-offline deployment scripts and the auth image's `keys` CLI subcommands.
+Key operations run through the one-shot auth-keys vehicle and the deployment
+scripts, not HTTP endpoints. Serving replicas have read-only keys and never
+mutate them; all key mutation runs through the offline deployment scripts and
+the auth image's `keys` CLI subcommands.
 
 `/admin/events` lists the audit log; metadata never contains passwords, raw
 tokens, or secret values. `/admin/stats` returns counters, user/session/client/
@@ -784,10 +785,9 @@ capture time from DB time, artifact path/checksum/size, and backup window
 linkage in an immutable catalog entry. The archive is stored outside the auth
 DB as sensitive backup data: restrictive host/NFS permissions and operator-
 managed encrypted off-site copies are the protection boundary, and backup
-repository access is accepted as equivalent to signing-key access. There is no
-`age` wrapper, recipient, or restore identity; old `.tar.gz.age` archives are
-unsupported by this release. Restore requires the matching current-shape key
-archive and DB pair; a corrupt archive, unexpected file, or missing KID fails
+repository access is accepted as equivalent to signing-key access. Restore
+accepts only the current-shape plaintext key archive and matching DB pair; a
+corrupt archive, unexpected file, missing KID, or other archive format fails
 before workloads start. Restoring to time `T` reverts rotations/revocations
 after `T`; re-run emergency rotation when policy requires it. Backups taken
 before an emergency rotation retain prior private keys until archive
@@ -813,8 +813,8 @@ directory.
 
 Reset is the operator procedure for breaking auth contract or data changes;
 it is destructive: auth identities, sessions, capability contracts, and app
-rows keyed by the old `sub` values are lost. There is no in-app migration,
-no compatibility read, and no dual schema.
+rows keyed by old `sub` values are lost. Auth reads only the current schema and
+configuration shape; there is no in-app migration.
 
 1. Back up the deployment (`./backup.sh`), including the auth DB and
    plaintext sensitive key archive, if anything must be preserved outside this

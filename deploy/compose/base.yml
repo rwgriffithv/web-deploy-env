@@ -159,7 +159,8 @@ services:
       <<: *deployment-labels
       com.web-deploy-env.role: "caddy"
     # No host ports: the Cloudflare Tunnel reaches caddy:80 over the compose
-    # network. Local development uses `npm run dev` instead.
+    # network. Local development runs the consuming app's dev server outside
+    # the Dockerized edge.
     environment:
       - DOMAIN=${DOMAIN}
       - APP_SERVER_PORT=${APP_SERVER_PORT:-3000}

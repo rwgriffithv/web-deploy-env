@@ -10,9 +10,9 @@ per-service decision and does not restate those rules.
 | Service | Browser client | Reason |
 |---|---|---|
 | speech | Yes | The browser must speak the stateful `speech.v1` protocol: a binary WebSocket, framed Opus over HTTP streaming, WebCodecs, and an AudioWorklet. No maintained ecosystem client covers it, and every consumer would otherwise reimplement capture, playback, reconnect, and capability handling. |
-| media | No | Browser delivery is native `<img>`, `<video>`, and `<audio>` against manifest URLs and capability URLs. Resumable uploads use the app-owned first-party chunk uploader over the documented create/chunk/status/complete/delete API; capability minting belongs to the app BFF; the management API is backend-only. |
-| auth | No | Auth is a backend-only identity service. Browsers never call it: the app's BFF owns the session cookie, login, logout, and capability minting. Server consumers use the Go client in `go-authkit`. |
-| message | No | Message is a backend-only JSON API for inbox/outbox, opaque envelopes, durable groups/threads, notification preferences, and admin settings. It holds no content key, has no browser-native protocol to own, and the parent app owns the browser E2EE/managed codecs; the parent app provides `/messages` and `/admin/messages` and calls the service server-side with short-lived capabilities or the service token. |
+| media | No | Browser delivery is native `<img>`, `<video>`, and `<audio>` against manifest URLs and capability URLs. Resumable uploads use a consuming app's first-party chunk uploader over the documented create/chunk/status/complete/delete API; capability minting belongs to the consuming app's BFF; the management API is backend-only. |
+| auth | No | Auth is a backend-only identity service. Browsers never call it: the consuming app's BFF owns the session cookie, login, logout, and capability minting. Server consumers use the Go client in `go-authkit`. |
+| message | No | Message is a backend-only JSON API for inbox/outbox, opaque envelopes, durable groups/threads, notification preferences, and admin settings. It holds no content key, has no browser-native protocol to own, and a consuming app owns the browser E2EE/managed codecs and its browser routes/UI; it calls the service server-side with short-lived capabilities or the service token. |
 
 The speech client is embedded in the speech binary and served same-origin from
 `/speech/client/v1/`. Its source, caching contract, and codec policy are in
@@ -31,7 +31,7 @@ wire protocol, with no maintained library to use instead?**
 - If the need is a REST call, use the HTTP contract.
 - If it is media playback, use the native media element.
 - If it is a standard protocol, use the official client; for the media
-  chunk upload contract the parent app owns the first-party uploader because
+  chunk upload contract a consuming app owns the first-party uploader because
   no external client implements the capability-binding and async-finish
   contract.
 - If it is application UI - routing, components, or domain state - build it in

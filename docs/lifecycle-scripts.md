@@ -34,8 +34,8 @@ Action-name layout:
 - `scripts/lib/`: function-only shared libraries and Python helpers.
 - `scripts/tests/`: shell regression/fixture tests.
 
-There are no legacy wrappers or symlinks for moved scripts and no lifecycle
-`--check` flags.
+Scripts are invoked at their current paths with no wrapper or symlink
+indirection and no lifecycle `--check` flags.
 
 ## Bootstrap vs deploy ownership
 
@@ -74,7 +74,7 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `deployment-name.sh` | Single shared identity/origin/projection/collision owner for Compose and K3s (physical basename + `.env DOMAIN`; `PUBLIC_ORIGIN=https://${DOMAIN}`; NUL-delimited identity digest; DNS-1123 `K3S_RESOURCE_NAME` projection) |
 | `catalog.sh` | Sole sourceable catalog validation/metadata query API (`deploy/service-catalog.json`): selection closure, active services/DBs/roles/images/routes/jobs, env-init plan, storage/data-dir expectations, listener budget, K3s role/topology metadata, helper modes |
 | `compose_state.py` | Compose root parser (`include:` block mapping), bounded `.state/compose` renderer/validator (`selection.yml`, filtered shared `Caddyfile`, `initdb.roles`, `stamp.json` last), toolkit-copy predicate, and the single shared filtered-Caddyfile renderer used by Compose bootstrap and K3s deploy |
-| `state.sh` / `state_helper.py` | Atomic mode-600 JSON reset records/restore reports/target markers/queries; strict K3s/Compose manifest schema validator (exact per-form top-level allowlist, canonical sorted active DB inventory, release-only `writingRelease`, key archive always, conditional media fields/artifacts, exact active `imageDigests` keys, unknown/removed/inapplicable rejection, no deployment/domain/path binding) |
+| `state.sh` / `state_helper.py` | Atomic mode-600 JSON reset records/restore reports/target markers/queries; strict K3s/Compose manifest schema validator (exact per-form top-level allowlist, canonical sorted active DB inventory, release-only `writingRelease`, key archive always, conditional media fields/artifacts, exact active `imageDigests` keys, unknown/inapplicable rejection, no deployment/domain/path binding) |
 | `backup-config.sh` | Single `.env` backup-policy parser/validator for both modes: systemd `EnvironmentFile` intersection grammar (plain `KEY=value`, no export/quotes/escapes/inline comments/continuation), defaults/bounds, period/retention/max-bytes normalization |
 | `backup-state.sh` | Shared pre/post-capture free-space formula, newest-set/live estimate, catalog-derived DB selection, and restore-report helpers |
 | `lifecycle-lock.sh` | Shared per-deployment lock (`lifecycle-<key>.lock`, mode 600) serializing deploy, schema reset, backup, and restore |
@@ -82,8 +82,8 @@ Function-only libraries live in `web-deploy-env/scripts/lib/`; callers keep
 | `health.sh` | Compose health wait (`ps --all`) |
 | `project-root.sh` | Project-root resolution from invocation path |
 | `data-dir.sh` | Host data-directory validation |
-| `services.sh` | Compose service-set projection and legacy helpers used by backup/config checks |
-| `k3s-config.sh` | Mandatory pinned-`yq` strict documented-YAML-subset parser/validator and catalog-derived queries; rejects removed top-level K3s values-file `publicOrigin`/`backup`; shared lightweight K3s lifecycle declaration validator (canonical declaration, shape/strict subset, optional selection/seed parity vs Compose root; no Docker/Helm) |
+| `services.sh` | Compose service-set projection and host data-service lookup helpers used by lifecycle scripts |
+| `k3s-config.sh` | Mandatory pinned-`yq` strict documented-YAML-subset parser/validator and catalog-derived queries; rejects unsupported top-level K3s values-file `publicOrigin`/`backup`; shared lightweight K3s lifecycle declaration validator (canonical declaration, shape/strict subset, optional selection/seed parity vs Compose root; no Docker/Helm) |
 | `k3s-runtime.sh` | Shared K3s runtime setup: canonical `<project>/k3s-values.yaml` resolver, `.env` load, shape/selection/backup validation, identity/origin recomputation, role/path/export/UID exports, host normalization; top-level K3s shell origin concatenation forbidden outside owner pair |
 | `k3s-ops.sh` | Shared K3s helpers: exact b64/dry-run Secret/ConfigMap compare/apply/prune, bootstrap-state stamp write/verify, namespace/PV marker ensure/verify, pinned helper/probe Pod rendering and verification, initdb owner ConfigMap roles renderer, helper `with_media`/`backup_only` mount contract, image digest/repo prefix resolution, preflight prerequisite gate |
 | `k3s-readiness.sh` / `k3s-idempotency.sh` | Declared-node registered/Ready checks and waits; generic file compare/atomic replacement helpers |
@@ -181,11 +181,11 @@ Restore (`restore.sh`/`k3s/restore.sh`) is strictly offline data-only
 replacement; its preconditions, explicit-backup requirement, lock/marker/report
 schema, manifest/catalog validation, artifact placement, report-only reconcile,
 same-mode-only boundary, and no-start/no-deploy/no-seed contract are owned by
-[`docs/backup-restore.md`](backup-restore.md). K3s restore removed `--namespace`
-and selects data placement through the target deployment; `--drill` requires a
-separate deployment project directory, explicit canonical live project context
-(`K3S_LIVE_PROJECT_DIR` + `K3S_LIVE_VALUES_FILE` with live `.env DOMAIN`), and a
-drill target with no active backup timer.
+[`docs/backup-restore.md`](backup-restore.md). K3s restore selects data
+placement through the target deployment and has no namespace override; `--drill`
+requires a separate deployment project directory, explicit canonical live
+project context (`K3S_LIVE_PROJECT_DIR` + `K3S_LIVE_VALUES_FILE` with live `.env
+DOMAIN`), and a drill target with no active backup timer.
 
 ### Copy vs. symlink
 
@@ -227,7 +227,7 @@ The K3s values file uses a strict documented YAML subset and mandatory `yq`
 (version owner: `docker/Dockerfile.dev-base`, inherited by the devcontainer;
 no awk fallback). A repo-owned
 python3 lexical pre-scan rejects duplicate keys and anchors/aliases/merge
-keys/tags before `yq`. Removed top-level K3s values-file `publicOrigin` and
+keys/tags before `yq`. Unsupported top-level K3s values-file `publicOrigin` and
 `backup` keys are rejected by `k3s_validate_values_shape` with actionable
 errors naming `.env DOMAIN` and `.env BACKUP_*`; they are never read as
 fallbacks. K3s lifecycle scripts call `k3s_validate_lifecycle_declaration`

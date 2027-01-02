@@ -87,8 +87,7 @@ Individual build bases can be overridden independently via `.env`.
 **registry-relative names**; `IMAGE_REGISTRY` is always prefixed by the
 Dockerfile. A parent needing a different Go toolchain overrides
 `GO_BUILD_IMAGE` with its own registry-relative build image or owns its
-Dockerfile and pins; the previous Go toolchain image and argument names have
-no compatibility aliases. `CADDY_IMAGE` is a full image reference whose
+Dockerfile and pins. `CADDY_IMAGE` is a full image reference whose
 default is owned by `deploy/service-catalog.json`.
 The example file owns the available names and their defaults:
 
@@ -147,7 +146,7 @@ deploy/compose/ docker-compose.yml, services/*.yml fragments, Caddyfile,
                 caddy/services/*.caddy snippets, .env*.example
 deploy/k3s/     charts/{platform,app}, jobs/, postgres/, values/
 deploy/host/    host systemd backup oneshot/timer templates
-templates/      parent app image templates (Dockerfile.vite-go, Dockerfile.ts, .dockerignore)
+templates/      consuming app image templates (Dockerfile.vite-go, Dockerfile.ts, .dockerignore)
 scripts/        standard lifecycle + k3s/ + auth-keys-* + checks/ + lib/ + tests/
 docs/           authoritative contracts and runbooks
 ```

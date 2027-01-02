@@ -1,7 +1,7 @@
 # App Service Contract
 
 This document is the single owner of the interface between `web-deploy-env`
-(the deployment toolkit) and a parent application. The toolkit owns the
+(the deployment toolkit) and a consuming application. The toolkit owns the
 Compose topology, shared edge security, shared backend services, and the
 pinned base images; the parent owns its Dockerfile selection, app layout, and
 application route policy.
@@ -44,7 +44,7 @@ are:
 | `APP_SERVER_PORT` | Listening port passed to `app`/`caddy`; Caddy proxies to `app:${APP_SERVER_PORT}`. No `PORT`/`APP_PORT` aliases exist. |
 | `TS_BUILD_IMAGE` | Registry-relative TypeScript/Node build-stage base (`web-deploy-ts-build:latest` by default), prefixed by `IMAGE_REGISTRY`; parent Dockerfiles consume it for build-only dependencies on top of `web-deploy-ts-base`. |
 | `APP_PROD_BASE_IMAGE` | Registry-relative `prod` runtime base. Compose's default targets the Go runtime base, so a Node/Next parent using `templates/Dockerfile.ts` must override it to the TypeScript base documented in [`deploy/compose/.env.example`](../deploy/compose/.env.example). |
-| `GO_BUILD_IMAGE` | Registry-relative Go build image (`web-deploy-go-build:latest` by default), prefixed by `IMAGE_REGISTRY` in Go build stages. It owns `GO_VERSION` and shared C/cgo build dependencies on top of `web-deploy-go-base`. A parent needing a different Go toolchain overrides this with its own registry-relative build image or owns its Dockerfile/base and pins. There is no compatibility alias for the removed toolchain image. |
+| `GO_BUILD_IMAGE` | Registry-relative Go build image (`web-deploy-go-build:latest` by default), prefixed by `IMAGE_REGISTRY` in Go build stages. It owns `GO_VERSION` and shared C/cgo build dependencies on top of `web-deploy-go-base`. A parent needing a different Go toolchain overrides this with its own registry-relative build image or owns its Dockerfile/base and pins. |
 | `CADDY_IMAGE` | Full Caddy base image reference passed to the caddy build; its default is owned by `deploy/service-catalog.json`. |
 
 Service URL keys follow `agent-dev-env/rules/env.md`: a required

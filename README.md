@@ -39,7 +39,7 @@ deployments on one host.
 
 ### Service Architecture
 
-Core long-running services (`postgres`, `app`, `auth`, `caddy`, `tunnel`) plus the standardized one-shot `seed` job, with optional `media`, `message`, and `speech` services selected by the parent composition. The starter root selects all optional services (seven long-running app/edge services plus `postgres` and `seed`); an empty optional selection is core-only. Services connect over three isolated networks:
+Core long-running services (`postgres`, `app`, `auth`, `caddy`, `tunnel`) plus the standardized one-shot `seed` job, with optional `media`, `message`, and `speech` services selected by the parent composition. The toolkit starter composition selects all optional services (seven long-running app/edge services plus `postgres` and `seed`); an empty optional selection is core-only. Services connect over three isolated networks:
 
 ```
                     Cloudflare Edge
@@ -130,9 +130,9 @@ speech, or message directory. `bootstrap.sh` creates these paths and enforces
 `1000:1000` ownership/modes for PostgreSQL data (mode `0700`), media, and auth
 keys. Compose runs PostgreSQL as `1000:1000` through the official image's
 supported arbitrary-`--user` mode so the bind-mounted data directory remains
-host-user-owned and removable with ordinary user permissions; old data
-directories owned by the container UID (`999`) are unsupported and must be
-removed before rerunning bootstrap. The non-root service containers use process
+host-user-owned and removable with ordinary user permissions. PostgreSQL data
+directories must be owned by `1000:1000`; bootstrap requires and enforces this
+ownership. The non-root service containers use process
 umask `007` for media scratch paths. Services reach each
 other over the backend network only (message alone also joins the SMTP `egress`
 network).
@@ -141,7 +141,7 @@ Every long-running service also has container memory/CPU caps through the standa
 
 ### Data Initialization (Three Tiers)
 
-Every service — auth, media, speech, message, and the parent app alike — initializes its data in the same three layers:
+Every service — auth, media, speech, message, and the consuming app alike — initializes its data in the same three layers:
 
 | Tier | Owner | What happens |
 |---|---|---|
@@ -235,7 +235,7 @@ The template `Caddyfile` (at project root, symlinked from `deploy/compose/Caddyf
 | X-Frame-Options | `DENY` |
 | Referrer-Policy | `strict-origin-when-cross-origin` |
 | Permissions-Policy | `camera=(), microphone=(self), geolocation=()` |
-| CSP | See `deploy/compose/Caddyfile` (allows required Google Fonts/image/media sources used by starter apps; tighten per app) |
+| CSP | See `deploy/compose/Caddyfile` (allows required Google Fonts/image/media sources used by consumer apps; tighten per app) |
 
 ### Client IP Forwarding
 
@@ -291,7 +291,7 @@ jobs, is in [Deploy Script](docs/deploy-script.md#7-health-check).
 | Component | Purpose |
 | --- | --- |
 | **Configuration** | Host setup/bootstrap, PostgreSQL DB/role provisioning, Compose default deployment, and opt-in K3s fleet (`docs/k3s-fleet.md`). |
-| **Templates** | Stack-neutral `deploy/compose/Caddyfile` + route snippets, `deploy/compose/docker-compose.yml` + service fragments, parent app Dockerfile catalog (`templates/Dockerfile.ts`, `templates/Dockerfile.vite-go`, `docker/Dockerfile.go-service`), and `.dockerignore`. See [App Service Contract](docs/app-service-contract.md). |
+| **Templates** | Stack-neutral `deploy/compose/Caddyfile` + route snippets, `deploy/compose/docker-compose.yml` + service fragments, consuming-app Dockerfile catalog (`templates/Dockerfile.ts`, `templates/Dockerfile.vite-go`, `docker/Dockerfile.go-service`), and `.dockerignore`. See [App Service Contract](docs/app-service-contract.md). |
 | **Media service** | Shared media file server (`services/media-server/`): token-named content storage, image/video/audio derivatives with durable workers and manifest API, PostgreSQL-coordinated chunk uploads, capability-gated private reads. |
 | **Auth service** | Shared identity server (`services/auth-server/`): accounts, password login, sessions, access/capability JWTs, JWKS, revocation, reset/verification tokens, audit log. Apps own roles/permissions. |
 | **Auth library** | Shared Go backend library (`services/go-authkit/`): JWT/JWKS primitives, capability schemas, purpose contracts, and a bounded auth API client for services consuming `auth-server`. Service protection limits are owned by each service's PostgreSQL store. |
@@ -352,7 +352,8 @@ There is no auth-key archive encryption recipient or restore identity
 configuration. The auth signing-key archive is plaintext sensitive backup data
 protected like the other archives by restrictive host/NFS permissions and
 encrypted off-site copies; backup repository access is accepted as equivalent
-to signing-key access. Old `.tar.gz.age` archives are unsupported.
+to signing-key access. Only the current plaintext key-archive format is
+supported.
 
 Application variables belong in `.env.app`; the parent project's `.env.example` documents them. Seed-only values belong in `.env.seed`; the parent project's `.env.seed.example` documents them. The app service never loads `.env.seed`, so the long-running process does not receive first-admin credentials. Do not repeat a key in both files: the seed job loads `.env.app` first and `.env.seed` second.
 
@@ -535,7 +536,7 @@ docker compose down -v
 The app image implements the stack-neutral contract: `/app/start`,
 `/app/healthcheck`, and `/app/seed`. The runtime toolchain inside the image
 depends on the parent-selected Dockerfile template (for example the Vue/Vite
-starter's `prod` image is a Go runtime with no Node.js, while the Node template
+template's `prod` image is a Go runtime with no Node.js, while the Node template
 ships Node.js). Use `docker compose exec` or `docker compose run --rm` with the
 image's own tools:
 
@@ -612,11 +613,11 @@ tool pins.
 - **External deployed images:** `deploy/service-catalog.json` owns `postgres`,
   `cloudflared`, and the Caddy base reference; Compose, Helm, templates, and
   remote-dev keep explicit derived literals checked against it.
-- **Parent derived declarations:** parent `.nvmrc`, package `engines.node`,
-  `server/go.mod`, and CI Node/Go pins are checked copies of the toolkit owners
-  by the parent toolchain check; a parent needing different versions owns its
-  Dockerfile/base and pins (including registry-relative `TS_BUILD_IMAGE`/
-  `GO_BUILD_IMAGE`).
+- **Parent derived declarations:** a consuming project may derive its `.nvmrc`,
+  package `engines.node`, `server/go.mod`, and CI Node/Go pins from these toolkit
+  owners and verify them with its own toolchain check; a consuming project
+  needing different versions owns its Dockerfile/base and pins (including
+  registry-relative `TS_BUILD_IMAGE`/`GO_BUILD_IMAGE`).
 
 Locally built bases (`web-deploy-ts-base`, `web-deploy-go-base`,
 `web-deploy-ts-build`, `web-deploy-go-build`, `web-deploy-dev-base`) are
@@ -629,7 +630,7 @@ run.
 
 | Owner / class | Authoritative owner(s) | Derived declarations / checks | Agent audit / operator verification |
 |---|---|---|---|
-| Node/TypeScript toolchain | `docker/Dockerfile.ts-base` (`NODE_VERSION`); `Dockerfile.ts-build` (build-only dependencies) | App/template build stages consume `TS_BUILD_IMAGE`; `Dockerfile.dev-base` copies Node from ts-build; CI images verify the baked Node runtime; parent `.nvmrc`/`package.json`/CI are checked derived declarations | Run `npm run check:node` and parent checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
+| Node/TypeScript toolchain | `docker/Dockerfile.ts-base` (`NODE_VERSION`); `Dockerfile.ts-build` (build-only dependencies) | App/template build stages consume `TS_BUILD_IMAGE`; `Dockerfile.dev-base` copies Node from ts-build; CI images verify the baked Node runtime; a consuming project may check its `.nvmrc`/`package.json`/CI as derived declarations | Run the consuming project's Node/toolchain checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
 | Go toolchain | `docker/Dockerfile.go-build` (`GO_VERSION`, internal Go toolchain stage) | `Dockerfile.dev-base` inherits go-build; `Dockerfile.go-service`, app templates, service builders, and remote-dev consume `GO_BUILD_IMAGE`; CI pins its Go version from the owner | Run `gofmt -l .` plus `go vet`, `staticcheck`, `go test -race`, and `go build` per module with `GOWORK=off` (speech with its documented tags); operator rebuilds `web-deploy-go-build` and dependent images and runs host checks. |
 | Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files | Local `go-authkit` replace in each service `go.mod`; no committed workspace (see below) | Audit with `GOWORK=off go list -m -u all` and `govulncheck ./...` where available per module; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
 | Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian runtime owner); `docker/Dockerfile.ts-base`; `docker/Dockerfile.ts-build`; `docker/Dockerfile.go-build`; `docker/Dockerfile.dev-base` (dev/test tooling and local runtime libraries); `docker/Dockerfile.ops-tools`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (`TS_BUILD_IMAGE`, `GO_BUILD_IMAGE`, `APP_PROD_BASE_IMAGE`, `CADDY_IMAGE`); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | `docs/deployment-strategy.md` (lineage catalog); `docs/app-service-contract.md`; `scripts/checks/image-lineage.sh`; CI `images` job builds in lineage order and verifies Node/Go/Debian versions | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract; keep dev-deployment tooling out of production builders and images. |
@@ -658,7 +659,7 @@ directory.
 - `services/speech-server/` changes ↔ `docs/speech-server.md` and the speech env vars in `deploy/compose/.env.speech.example` / `deploy/compose/.env.example`
 - `services/message-server/` changes ↔ `docs/message-server.md` and the message env vars in `deploy/compose/.env.message.example` / `deploy/compose/.env.example`
 - `services/auth-server/` changes ↔ `docs/auth-server.md` and the auth env vars in `deploy/compose/.env.auth.example` / `deploy/compose/.env.example`
-- New/changed runtime behavior or protection behavior ↔ `docs/` runbooks, [`docs/service-protection.md`](docs/service-protection.md), and the parent app's maintenance notes
+- New/changed runtime behavior or protection behavior ↔ `docs/` runbooks, [`docs/service-protection.md`](docs/service-protection.md), and the consuming project's maintenance notes
 
 Run `shellcheck -x` on `scripts/` and the other shell scripts (CI enforces this) and `./deploy.sh` on a host before committing template changes.
 

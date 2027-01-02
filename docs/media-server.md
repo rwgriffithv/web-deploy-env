@@ -20,7 +20,7 @@ The current schema includes `assets.search_name` and the `tags`/`reference_tags`
 tables. Mixed-version operation is unsupported: deploy the service and every
 consuming app together as one coordinated current-shape cutover.
 
-The media service is shared by parent projects. Consumers with runtime response
+The media service is shared by consumer projects. Consumers with runtime response
 guards require `ref.tags` on references and use the current tag/reference
 contract: `POST /tags` is idempotent get-or-create with `200` existing/`201`
 new, and both reference tag writes accept ID-only `tagIds`. Mixed-version
@@ -60,8 +60,8 @@ The management API is only reachable from other containers on the `backend` netw
 
 Uploads use one first-party, offset-addressed chunk protocol for both capability
 (browser/app-issued) and internal service-principal callers; see
-[Uploads](#uploads-offset-addressed-chunk-protocol). The old Tus endpoint and
-`POST /media/api/v1/media` streaming route are removed, with no dual protocol.
+[Uploads](#uploads-offset-addressed-chunk-protocol). No Tus endpoint or
+alternate streaming route exists; only this protocol is served.
 The JSON create body carries `length`, `filename`, `visibility`, and optional
 `kind`; all validation and state live in the upload service and PostgreSQL.
 
@@ -88,7 +88,7 @@ apps. Run separate deployments (separate auth, data, and edge) for that. See
 [Deployment Identity](deployment-identity.md).
 
 **Browser client:** none shipped by this service. Playback uses native media
-elements and uploads use the parent app's first-party chunk uploader built on
+elements and uploads use a consuming app's first-party chunk uploader built on
 `fetch`/XHR and WebCrypto SHA-256; see [Browser Client Assets](client-assets.md).
 
 ## Architecture
@@ -101,7 +101,7 @@ Caddy
   /media/private/*  -> media:${MEDIA_PORT}   (capability-gated reads)
   /media/uploads*   -> media:${MEDIA_PORT}   (first-party chunk upload protocol)
   /media/api/*      -> 404         (internal only)
-  app routes        -> app:${APP_SERVER_PORT} (parent Caddyfile.app policy)
+  app routes        -> app:${APP_SERVER_PORT} (consumer Caddyfile.app policy)
 ```
 
 Port defaults are owned by [`deploy/compose/.env.example`](../deploy/compose/.env.example).
@@ -571,7 +571,7 @@ and per-principal advisory locks and counts only `active` (unexpired) and
   `Retry-After: 1`).
 
 Terminal rows stop counting immediately; lapsed active rows stop counting even
-before the sweep transitions them. The same protocol is used by the parent Go
+before the sweep transitions them. The same protocol is used by a consuming Go
 app server for service uploads; it sends `Authorization: Bearer
 <MEDIA_API_TOKEN>` and a caller-supplied `Idempotency-Key`.
 
@@ -641,10 +641,9 @@ The fixed-shape `MediaManifest` contains:
 - Documents have none of those branch fields and remain original downloads.
 
 All expected derivative entries are present even when rows are missing or lazy
-image files are not yet materialized. The Go response structs, the parent app
-server's media contract, and the parent application's client-safe manifest
-guards (used by feature API modules for rendering and status polling) validate
-every field, enum, nullable value, and status.
+image files are not yet materialized. The Go response structs validate every
+field, enum, nullable value, and status; consumers with runtime response guards
+should validate the same fields for rendering and status polling.
 
 ### Tags and reference search
 
@@ -887,7 +886,7 @@ credential failures to `401 capability_invalid`, `401 capability_expired`, or
 4. **Choose visibility at ingest.** Upload public media for anything every visitor may see and private media for user-owned or restricted content. Visibility belongs to the asset and is enforced on the public read; the private route is capability-gated.
 5. **Serve public media by URL, private media by capability.** Public URLs are immutable and cacheable; private responses are `no-store`, so mint a short-lived capability just in time and share one grant per page/scope.
 6. **Do not proxy media bytes through your app** unless you need per-request authorization. Capabilities keep large transfers out of your application server.
-7. **Use the chunk upload protocol for uploads that may exceed the edge limit.** Ask auth for a `media_upload` capability with the byte cap, visibility, and optional kind, then let the client create a session, send `Content-Length`-bounded SHA-256 chunks at the server-advertised chunk size, complete, and poll `finishing` with bounded backoff. The parent app's first-party uploader implements create/chunk/status/complete/delete, resume, abort, and error mapping; there is no Tus client dependency.
+7. **Use the chunk upload protocol for uploads that may exceed the edge limit.** Ask auth for a `media_upload` capability with the byte cap, visibility, and optional kind, then let the client create a session, send `Content-Length`-bounded SHA-256 chunks at the server-advertised chunk size, complete, and poll `finishing` with bounded backoff. A consuming browser app should implement create/chunk/status/complete/delete, resume, abort, and error mapping in a first-party uploader; there is no Tus client dependency.
 8. **Reference assets explicitly.** Persist an `asset_refs` key for every place the asset is used, with your own ownership/ACL fields in the opaque payload if useful. An upload without a reference is unpublished and expires. Replacing a reference is atomic; removing the last reference starts retention instead of deleting bytes immediately.
 9. **Fetch manifests server-side and validate them.** Use `GET /media/api/v1/manifests/:id` or the bounded batch endpoint, map the plan to `<picture>`, `<video>`, `<audio>`, or download UI, and pass private URL-builder callbacks that share one capability. Do not call the media management API from browser components.
 10. **Handle backpressure explicitly.** Upload `429 rate_limited` (request limiter, per-principal session caps, or byte bucket), `503 storage_unavailable`/`lock_busy`/`auth_unavailable`, `507 storage_full`, `409` state/offset conflicts, `422 chunk_hash_mismatch`/ingest reasons, and `413 length_exceeds_limit` are expected states; show a clear error and respect `Retry-After` on 429/503/507 rather than crashing the request. A `failed` upload requires a new session; resume from `GET` status for active sessions.
@@ -953,7 +952,7 @@ Browser delivery notes:
 
 Rate limiting keys on the client IP resolved as documented in [client-ip.md](client-ip.md); this service is edge-facing and never trusts `X-Client-IP`. Internal management calls from the app therefore share the app container's bucket, which is why the per-user capability-request limit in the app remains the meaningful per-user control (see Recommended integration). Tag and reference-tag endpoints share the `api` bucket; an exhausted bucket returns the existing `429 rate_limited` contract with `Cache-Control: no-store` and `Retry-After` and performs no tag/reference writes.
 
-Tag/request bounds are code-owned: 64-rune tag names, raw and post-fold 128-code-point search queries, 32 distinct tags per reference, list `limit` 1–200, offset 0–`MaxInt32`, and the existing upload limits. There is no per-namespace tag quota. Full filename/tag substring scans (`instr`) and shared API-bucket traffic are accepted starter-scale trade-offs; web apps bound/debounce searches and expose bounded pagination rather than assuming ranked search. Routine successful requests, health/readiness probes, and expected client/domain validation or rate-limit failures emit no access/server-failure log entries. Tag names, filename/tag search text, and query strings are user content and are never logged as content; error logs carry only method/path (no query string), identifiers, counts, and status codes.
+Tag/request bounds are code-owned: 64-rune tag names, raw and post-fold 128-code-point search queries, 32 distinct tags per reference, list `limit` 1–200, offset 0–`MaxInt32`, and the existing upload limits. There is no per-namespace tag quota. Full filename/tag substring scans (`instr`) and shared API-bucket traffic are accepted small-deployment-scale trade-offs; web apps bound/debounce searches and expose bounded pagination rather than assuming ranked search. Routine successful requests, health/readiness probes, and expected client/domain validation or rate-limit failures emit no access/server-failure log entries. Tag names, filename/tag search text, and query strings are user content and are never logged as content; error logs carry only method/path (no query string), identifiers, counts, and status codes.
 
 ### Protection route classes and response contract
 
@@ -1003,7 +1002,7 @@ documented cache headers. Success and refusal responses never emit
   unavailability responses do not carry `Retry-After`.
 
 Tune against a load test representative of your deployment (recommended for
-parent projects) and watch `GET /media/api/v1/stats`. The toolkit does not ship
+consumer projects) and watch `GET /media/api/v1/stats`. The toolkit does not ship
 a load-test script.
 
 ## Security model
@@ -1027,14 +1026,14 @@ modern image policy).
 
 ## Host verification
 
-Run on the operator/CI host after a coordinated cutover with no concurrent writes from another version: deploy the updated `web-deploy-env` submodule and parent app together (wrapper apps update runtime request/response shapes and guards together; mixed versions are unsupported).
+Run on the operator/CI host after a coordinated cutover with no concurrent writes from another version: deploy the updated `web-deploy-env` submodule and consuming apps together (consumer clients and guards update runtime request/response shapes together; mixed versions are unsupported). Consumer-owned admin UI and E2E verification belongs in the consuming project's own docs.
 
-1. **Current-shape reset / stop-all upload cutover:** stop app/capability issuance first (wait for app replicas zero), verify media has no active upload requests/replicas, then stop media; run the guarded reset for the `media` logical database (`deploy.sh --reset-schemas media` / `k3s/deploy.sh --reset-schemas media`), clear old/current scratch (`tmp/`), and for a blob-shape change clear the durable `data/` tree (destructive: wipes references, tags, and blobs). Start current media then current app together; there is no mixed protocol/schema. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh PostgreSQL schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), `reference_tags`, `upload_sessions`/`upload_leases`/`upload_chunks`/`upload_byte_rates`/`pending_publications`, and `derivatives.published_path`/`staged_path` with live claim columns; verify the tag tables start empty, startup mount/rename/fsync/skew probes pass, and `GET /media/uploads` with `OPTIONS`/`PATCH` returns `405` with `Allow`. No migration/backfill/legacy detection or dual protocol runs.
-2. **Tags:** through the admin UI/app-server API (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding reuse (`straße`/`STRASSE` returns the same tag with `200`, stable id/name/timestamps), stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, rename conflicts still `409 tag_name_conflict`, stable error codes, and that literal punctuation such as commas, semicolons, and colons are accepted in tag create/rename. Verify reference writes use ID-only `tagIds` (`PUT /refs` absent preserves, `[]` clears, array replaces; `PUT .../tags` requires `tagIds` and rejects missing/null/non-array; invalid/cross-namespace IDs → `invalid_tag_id`; >32 distinct → `too_many_tags`); verify failed writes roll back atomically and reference routes never create tags.
+1. **Current-shape reset / stop-all upload cutover:** stop app/capability issuance first (wait for app replicas zero), verify media has no active upload requests/replicas, then stop media; run the guarded reset for the `media` logical database (`deploy.sh --reset-schemas media` / `k3s/deploy.sh --reset-schemas media`), clear old/current scratch (`tmp/`), and for a blob-shape change clear the durable `data/` tree (destructive: wipes references, tags, and blobs). Start current media then current app together; there is no mixed protocol/schema. Verify containers healthy, `/healthz` returns `{"status":"ok"}`, the fresh PostgreSQL schema includes `assets.search_name`, `tags` (64-lowercase-hex id check, `(namespace, normalized_name)` uniqueness), `reference_tags`, `upload_sessions`/`upload_leases`/`upload_chunks`/`upload_byte_rates`/`pending_publications`, and `derivatives.published_path`/`staged_path` with live claim columns; verify the tag tables start empty, startup mount/rename/fsync/skew probes pass, and `GET /media/uploads` with `OPTIONS`/`PATCH` returns `405` with `Allow`. Only the current-shape schema and protocol run; no migration, backfill, or dual protocol.
+2. **Tags:** through a consuming app BFF/admin API or direct service API in a non-production environment (never with the service token in a browser), create/get/rename/delete tags; verify normalization, full-folding reuse (`straße`/`STRASSE` returns the same tag with `200`, stable id/name/timestamps), stable ids, unified shapes/`referenceCount`, `GET /tags/:id`, idempotent delete-missing, rename conflicts still `409 tag_name_conflict`, stable error codes, and that literal punctuation such as commas, semicolons, and colons are accepted in tag create/rename. Verify reference writes use ID-only `tagIds` (`PUT /refs` absent preserves, `[]` clears, array replaces; `PUT .../tags` requires `tagIds` and rejects missing/null/non-array; invalid/cross-namespace IDs → `invalid_tag_id`; >32 distinct → `too_many_tags`); verify failed writes roll back atomically and reference routes never create tags.
 3. **Reference search/filter:** tag a `library:` reference; search by folded/NFC filename (`assets.search_name`) and tag; filter by visibility and repeated `kind`; paginate with totals; verify display `originalName` is unchanged, strict malformed/repeated-parameter errors, present-empty rules, deterministic order, namespace-wide counts, and literal `instr` behavior for `%`, `_`, and `\`.
-4. **Uploads/picker:** upload public/private backgrounds and both library tabs through app flows; verify both asset insert paths derive `search_name`, strict same-visibility browse/upload, app-owned target reference writes clear tags (`tagIds: []`), picker uploads apply optional freeform `tagIds` to the new library entry while the target reference remains untagged, tag draft clears on success and remains on error, target selection/replacement, idempotent finalize/reconciliation with exact tag IDs (including timeout readback), rollback/cleanup/orphan behavior, Public/Private tab isolation, and no cross-visibility exposure.
+4. **Uploads/picker:** exercise upload and picker/reference flows through a consuming app or the service API: verify both asset insert paths derive `search_name`, strict same-visibility browse/upload, app-owned target reference writes clear tags (`tagIds: []`), picker/reference uploads apply optional freeform `tagIds` to the new library entry while the target reference remains untagged, idempotent finalize/reconciliation with exact tag IDs (including timeout readback), rollback/cleanup/orphan behavior, visibility isolation, and no cross-visibility exposure. Consumer-owned UI state and E2E flows are verified in the consuming project's own tests and docs.
 5. **Liveness:** delete a tag membership, delete a tag, and delete a library reference; verify references/assets/liveness follow reference rules only, tag-only replacements leave reference/asset timestamps unchanged, other references keep assets live, and retention/GC behavior is unchanged.
-6. **Privacy and exposure:** trigger success, expected validation failure, and forced failure; verify captured/operational logs contain no tag names, search text, or query strings, no service token reaches browser responses, no new public route exists (`/media/api/*` remains hidden; only existing media routes are exposed), and new app-server upload/finalize handlers enforce admin, same-origin, and bounded inputs.
+6. **Privacy and exposure:** trigger success, expected validation failure, and forced failure; verify captured/operational logs contain no tag names, search text, or query strings, no service token reaches browser responses, no new public route exists (`/media/api/*` remains hidden; only existing media routes are exposed), and consumer BFF upload/finalize handlers enforce admin, same-origin, and bounded inputs.
 7. **Backup/restore:** verify online backup takes a media hold, includes the current-shape PostgreSQL dump/base and `data/` only (never scratch `tmp/`), reconcile reports clean after same-shape offline restore, and drift requires operator sign-off. Verify restore is offline data-only (deployment stays down, no service start/redeploy/seed), clears restored scratch, and fails closed on any missing/drifted file. Exercise `backup-hold` expiry/multi-hold/timeout, `reconcile --report` size/hash/missing/orphan detection, and the A13a no-start contract.
 
 ## Development
@@ -1052,4 +1051,4 @@ TEST_DATABASE_URL=postgres://... GOWORK=off go test -race ./...  # full store/HT
 
 The image pipeline needs libvips headers at build time (`pkg-config --modversion vips`) and the libvips shared library plus the libheif AV1 encoder plugin (`libheif-plugin-aomenc`) at runtime for AVIF output. Video and audio need `ffmpeg` and `ffprobe` on `PATH` (Debian 13 ffmpeg 7.1.6 provides the required encoders/muxers/filters); the media runtime image installs them, and the shared development base includes them so local `GOWORK=off go test -race ./...` runs the real transcode integration tests. When tools are absent, affected ingest/transforms return typed `503 *_pipeline_unavailable` errors and the corresponding worker class stays disabled.
 
-Before tuning limits, parent projects should run a load test that matches their expected concurrency and file sizes. This repository does not ship a load-test script; the service's counters and `GET /media/api/v1/stats` are the observability inputs.
+Before tuning limits, consumer projects should run a load test that matches their expected concurrency and file sizes. This repository does not ship a load-test script; the service's counters and `GET /media/api/v1/stats` are the observability inputs.

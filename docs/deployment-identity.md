@@ -60,10 +60,10 @@ consuming service configuration.
   same issuer for auth/message/speech) through Compose interpolation.
 - K3s derives `PUBLIC_ORIGIN` with `deployment_public_origin` and
   `k3s-runtime.sh` exports it once for auth-key scripts, Helm runtime override
-  serialization, and deploy. Top-level K3s values-file `publicOrigin` is removed
-  and rejected. The Helm chart requires the generated runtime override
-  `values.publicOrigin`; a missing chart value fails render naturally with no
-  chart-side or script-side fallback.
+  serialization, and deploy. Top-level K3s values-file `publicOrigin` is not
+  part of the current schema and is rejected. The Helm chart requires the
+  generated runtime override `values.publicOrigin`; a missing chart value fails
+  render naturally with no chart-side or script-side fallback.
 - `checks/k3s-parity.sh` verifies Compose interpolation and the shared shell
   helper agree for K3s-declared projects, and rejects stray K3s shell origin
   concatenation outside the two owner files.
@@ -147,7 +147,7 @@ K3s (`k3s-runtime.sh` projection):
 K3s bootstrap refuses to adopt an existing namespace or derived PV whose
 `web-deploy-env/deployment` label or `web-deploy-env/identity-digest`
 annotation is missing or differs from the current identity. This protects
-against an unrelated unmarked/legacy object or a different deployment that
+against an unrelated unmarked or foreign object or a different deployment that
 projects to the same resource name. Namespace creation is the first
 cluster-mutating bootstrap step; PV and directory guards follow before any
 workload or image mutation. Recovery is an operator action: inspect the

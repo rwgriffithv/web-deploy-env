@@ -30,9 +30,9 @@ cross-mode restore is unsupported.
 - **Same-shape disaster recovery only.** A returned database is bootable only
   by the release that wrote its current shape. After a breaking schema change,
   earlier PITR/full points require redeploying the matching old release as
-  disaster recovery, not upgrading it with the new release. Old SQLite and
-  `.tar.gz.age` auth-key archives are unsupported; no legacy-shape detection or
-  migration branch exists.
+  disaster recovery, not upgrading it with the new release. Restore accepts only
+  current-shape manifests and auth-key archives and fails closed on any other
+  shape.
 - **No cloud storage dependency.** The primary backup repository is the local
   filesystem/NFS export owned by the deployment infrastructure (Compose
   `BACKUP_DIR`; K3s backup NFS export at `hostPaths.backupExport` with
@@ -62,8 +62,8 @@ the project `.env` (`BACKUP_PERIOD`, `BACKUP_RETENTION_DAYS`,
 `BACKUP_MAX_BYTES`, and `BACKUP_DIR` for Compose/backup host output);
 authoritative template comments are in
 [`deploy/compose/.env.example`](../deploy/compose/.env.example). K3s values
-files no longer carry a `backup` block and top-level `backup`/`publicOrigin`
-keys are rejected. Validation and defaults are owned by
+files carry no `backup` block; top-level `backup`/`publicOrigin` keys are
+rejected. Validation and defaults are owned by
 [`scripts/lib/backup-config.sh`](../scripts/lib/backup-config.sh), which
 enforces the plain systemd `EnvironmentFile` intersection grammar for
 `BACKUP_*` lines: plain `KEY=value`, value `[A-Za-z0-9]+` or empty, no leading
@@ -118,8 +118,8 @@ rerun deploy (or disable the unit) to remove it.
 
 Both Compose `backup.sh` and K3s `k3s/backup.sh` call the same
 `scripts/lib/backup-state.sh` helper before and after capture; the K3s helper
-Job only reports free bytes and durable media size. `K3S_BACKUP_MIN_FREE_BYTES`
-was removed (there is one 1 GiB reserve owner).
+Job only reports free bytes and durable media size. The single 1 GiB reserve is
+owned by `scripts/lib/backup-state.sh`.
 
 - `estimated_new_set_bytes` is the newest complete backup set size when one
   exists (manifest artifact sizes plus referenced key-archive/catalog and
@@ -140,15 +140,14 @@ was removed (there is one 1 GiB reserve owner).
 Every full backup writes one immutable manifest atomically last under
 `manifests/<backupId>.json`. Manifests are current-shape only. Validation
 (`scripts/lib/state_helper.py`) enforces an exact per-form top-level field
-allowlist and rejects unknown or removed fields (including `registryCapture`
-and deployment-binding fields) before restore mutation. `serviceInventory` and
+allowlist and rejects unknown fields (including deployment-binding fields)
+before restore mutation. `serviceInventory` and
 `schemaInventory` must be non-empty, canonical sorted, unique, equal, and match
 the canonical active database-owning inventory for the selected optional
 services (`auth` + `app` + selected optional DB services). There is no
 incremental/subset service capture: backups capture exactly the active set, and
 restore requires the target deployment's selection to equal manifest
-`serviceInventory`. Pre-fix duplicate-manifest or registry-bearing backups fail
-closed with no compatibility reader.
+`serviceInventory`. Duplicate-manifest or unknown-shape backups fail closed.
 
 Common manifest fields:
 
@@ -182,8 +181,8 @@ also writes a key-operation catalog entry (`keyArchiveId`, `operationId`,
 `kind`, `captureTime` from DB time, KIDs, artifact path/checksum/size,
 `backupWindowId` linkage) even outside a full backup. The full backup manifest
 references the latest key archive entry at/just before capture. Catalog entries
-and manifests from the old `age`-encrypted archive shape (`.tar.gz.age`,
-`ageRecipientFingerprint`) are unsupported by the current release.
+and manifests are accepted only in the current shape; unknown fields or archive
+formats fail validation.
 
 Backup writes an in-progress state file before touching data. A rerun that
 finds an incomplete backup (no manifest) discards partial artifacts, releases
@@ -352,8 +351,8 @@ The scripts are minimal precondition + lock/marker + replacement steps:
    K3s selects the newest key catalog entry at/before the restore target time
    and verifies archive structure/KIDs in a pinned helper Job; the same helper
    verifies target placement before any destructive step. Corrupt archive/missing
-   KID/unexpected file fails closed. Old `.tar.gz.age` archive sets are
-   rejected as unsupported.
+   KID/unexpected file fails closed; only current-shape key archive sets are
+   accepted.
 8. Confirm the selected manifest (Compose `--yes` or interactive `y/N`; K3s
    `--yes` or interactive `y/N`), then write the mode-600 restore report in
    progress under the documented state root and write/verify the target
@@ -461,7 +460,8 @@ workloads; a second values file in the same project directory cannot produce a
 distinct identity (identity comes from physical project directory basename +
 `.env DOMAIN`). Drill provisioning must leave the target with no active backup
 timer (for example `.env BACKUP_PERIOD=off`); `--drill` never installs or
-removes timers. Removed `--namespace` and `K3S_NAMESPACE` are not accepted.
+removes timers. K3s restore selects the target namespace from the target
+deployment; no namespace override flag or environment input is accepted.
 
 Drills require explicit host-local live context:
 
@@ -488,8 +488,8 @@ pairing (corrupt archive, unexpected file, or missing KID fails before target
 writes), selected-service restore (including core-only with media omitted),
 coherent joint restore `T <= media capture` when media is active, report-only
 reconcile recorded without gating, failed/interrupted rerun under marker, and
-that the deployment remains down and old-shape/registry-bearing/duplicate-
-manifest backups are rejected.
+that the deployment remains down and backups outside the current manifest shape
+or duplicate-manifest backups are rejected.
 
 ## Per-service RPO/RTO targets
 
@@ -551,7 +551,7 @@ the latest successful base and within the media capture point.
 
 - Copy completed backups off-site encrypted. Restrict backup repository and
   NFS access as signing-key access; the auth-key archive is plaintext sensitive
-  data and old `.tar.gz.age` backups are unsupported by this release.
+  data and only current-shape key archives are supported by this release.
 - `BACKUP_PERIOD=off` removes the per-deployment host timer on the next deploy
   and (K3s) disables PGO WAL archiving through the guarded deploy path;
   existing artifacts/WAL stay until manually pruned.

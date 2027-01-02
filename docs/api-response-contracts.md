@@ -4,12 +4,11 @@
 - **Status:** Active.
 - **Scope:** `services/auth-server/internal/httpapi`, `services/media-server/internal/httpapi`,
   and `services/message-server/internal/httpapi`.
-- **Consumers:** the parent app server's typed clients and contract guards
-  (auth, media, speech, and message), plus the parent application's browser-safe
-  response guards for feature API modules and media manifests that validate
-  derived app-server payloads for every endpoint the browser app calls, plus any
-  backend caller of the management APIs. Endpoints with no app consumer remain
-  unguarded; the guards are not a generic JSON-schema engine.
+- **Consumers:** any consuming app server/BFF typed client and contract guard
+  (auth, media, speech, and message), a browser/SPA client's response guards for
+  derived app-server payloads it calls, and any backend caller of the management
+  APIs. Endpoints with no consumer remain unguarded; the guards are not a
+  generic JSON-schema engine.
 
 ## Context
 
@@ -252,7 +251,8 @@ Outbox detail pagination/summaries:
   deliveries ascending `seq ASC`); there is no per-message ordering mode.
   Cursors are sealed AES-256-GCM envelopes (HKDF-SHA256 key from
   `MESSAGE_CURSOR_KEY`, 12-byte random nonce, AAD bound to route plus message
-  id for outbox routes, 2048-byte service bound; parent bound 1024 characters)
+  id for outbox routes, 2048-byte service bound; consuming apps may enforce a
+  tighter bound such as 1024 characters)
   wrapping strict `{v:1, route, ...}` JSON. The outbox delivery route
   (`outbox_deliveries`) payload is `{route, messageId, seq}` with `seq > 0`.
   Malformed, unsealed, tampered, wrong-route, wrong-message, or
@@ -328,39 +328,38 @@ guard; do not add a silent map literal.
 - `storageStats` keeps its historical names despite reading inverted: `media`
   is the referenced-asset count and `assets` is the total asset-row count.
 
-### Client adherence
+### Consumer architecture guidance
 
-The parent app server consumes these envelopes through its typed service
-clients using bounded Go HTTP clients and typed contract guards. The seed
-contract guard requires contract revision 3, the `message` audience, valid
-purpose shape, and
-unique purpose names; it additionally requires the five purpose names
-(`message_box`, `message_send`, `message_notifications`,
-`message_group_manage`, and `message_moderation`), including owned-only
-`message_group_manage.scope` and `message_moderation.action` (`status`/
-`acknowledge`), and drift-checks each stored definition against the service's
-published contract.
-Browser-facing feature API modules guard the derived `/api/*` app-server
-responses at the boundary, including fields the UI does not render yet, and
-unwrap to a leaf only where the public function intentionally returns one. The
-parent application's client-safe media manifest guards validate `MediaManifest`
-single/batch responses (common fields, branch presence
-by kind, format/variant order, container MIME, nullable sizes and dimensions,
-enum statuses) for rendering and status polling; media feature guards validate
-reference `tags` (required array of `{id,name}`, never null/optional), tag
-CRUD/list shapes (`id`, `namespace`, `name`, `referenceCount`, timestamps),
-reference-list filter serialization, settings definitions/variants, stats
-derivative counters, and error codes. Tag/reference contract changes are
-breaking: update every runtime-guard consumer together with the media service;
-mixed versions are unsupported. Message feature APIs validate message
-list/detail/send/address/preferences/groups/members/threads/participants/
-conversation/outbox-pagination/admin-fanout/admin-email/settings/stats/GC
-run+status/audience/moderation envelopes and display-allowlist rows through view models, with distinct
-immediate/group-snapshot/selected-subset/staged-audience operations and
-presence/absence checks for `fanout`; the response normalizers validate the
-five-purpose version-3 capability contract and expose typed view models. Add a
-field to the Go service struct and this record first, then extend the
-corresponding parent app-server client and SPA guard together.
+Consumers should separate browser/SPA code from backend services with an app
+server or BFF boundary. The server owns service tokens, sessions/cookies,
+capability minting, and typed service clients using bounded Go HTTP clients and
+contract guards; the browser/SPA validates every derived app-server response at
+the boundary, including fields the UI does not render yet, maps it to typed view
+models, and unwraps to a leaf only where the public function intentionally
+returns one. Feature API modules and browser-safe normalizers should guard every
+endpoint the app calls rather than only rendered fields; endpoints with no
+client remain unguarded.
+
+Capability and seed/deploy checks should validate the service-published
+contract, including required revision/audience/purpose shapes and drift-checking
+stored definitions against the service contract (for example message contract
+revision 3, the `message` audience, the five purpose names `message_box`,
+`message_send`, `message_notifications`, `message_group_manage`, and
+`message_moderation`, owned-only scope, and `status`/`acknowledge` moderation
+actions). Browser-safe guards should cover media manifests (common fields,
+branch presence by kind, format/variant order, container MIME, nullable
+sizes/dimensions, enum statuses) and tag/reference, settings, stats, and error
+shapes; message guards should cover list/detail/send/address/preferences/groups/
+members/threads/participants/conversation/outbox pagination/admin/email/stats/GC/
+audience/moderation envelopes, preserve distinct immediate/group-snapshot/
+selected-subset/staged-audience operations, and check `fanout` presence/absence.
+These are recommended consumer structures, not mandatory service implementation
+details.
+
+Tag/reference and other response-contract changes are breaking: update every
+runtime-guard consumer together with the service; mixed versions are
+unsupported. Add a field to the Go service struct and this record first, then
+update the consuming app-server clients and browser/SPA guards together.
 
 ## Protection responses
 
@@ -393,9 +392,9 @@ contains:
 exercise the real handlers and store. When changing a response:
 
 1. Update the struct in `responses.go`.
-2. Update any parent app-server client and SPA guard that depends on the
-   changed fields. The runtime guards model the whole envelope for every
-   endpoint the app calls, including fields the UI does not render yet;
+2. Update every consuming app-server client and browser/SPA guard that depends
+   on the changed fields. Runtime guards should model the whole envelope for
+   every endpoint the app calls, including fields the UI does not render yet;
    endpoints with no client remain unguarded.
 3. Update the unit and HTTP contract tests together.
 4. Run `gofmt -l .`, `GOWORK=off go vet ./...`, `GOWORK=off staticcheck ./...`,

@@ -27,12 +27,13 @@ timers. There is no cloud storage, S3/R2, NAS appliance, or disk partitioning.
 - **Strict documented YAML subset:** `scripts/lib/k3s-config.sh` pre-scans with
   a repo-owned python3 lexical check rejecting duplicate keys and anchors/aliases/
   merge keys/tags before invoking `yq`, then validates shape and catalog facts.
-- **Removed/current-shape fields:** top-level values-file `publicOrigin` and
-  `backup` are removed and rejected with actionable errors naming `.env DOMAIN`
-  and `.env BACKUP_*`. `PUBLIC_ORIGIN=https://${DOMAIN}` is derived from the
-  shared project `.env DOMAIN`; backup period/retention/max-bytes come from
-  shared `.env` `BACKUP_PERIOD`/`BACKUP_RETENTION_DAYS`/`BACKUP_MAX_BYTES`
-  validated by `scripts/lib/backup-config.sh`. There is no values fallback.
+- **Current-shape values fields:** top-level values-file `publicOrigin` and
+  `backup` are not part of the current schema and are rejected with actionable
+  errors naming `.env DOMAIN` and `.env BACKUP_*`. `PUBLIC_ORIGIN=https://${DOMAIN}`
+  is derived from the shared project `.env DOMAIN`; backup
+  period/retention/max-bytes come from shared `.env`
+  `BACKUP_PERIOD`/`BACKUP_RETENTION_DAYS`/`BACKUP_MAX_BYTES` validated by
+  `scripts/lib/backup-config.sh`. There is no values fallback.
 
 ## Host roles and declared topology
 
@@ -221,9 +222,9 @@ passwords, DSNs, `DEPLOYMENT_NAME`/`PUBLIC_ORIGIN`, `.env` `DOMAIN`,
 `BACKUP_*` policy values, `K3S_TOKEN`, `RESET_SCHEMAS_CONFIRM`, `KUBECONFIG`,
 `.env`/live paths, resolved host names, `K3S_VALUES_FILE`, drill-only
 `K3S_LIVE_PROJECT_DIR`/`K3S_LIVE_VALUES_FILE`, etc.) are excluded or rejected
-and are never forwarded. Removed `K3S_BACKUP_PV`/PVC/media override keys are not
-allowlisted. Drill live context must be set in the invoking shell on the
-target host, not in the profile.
+and are never forwarded. Backup PV/PVC/media override keys are not part of the
+fleet profile or stage allowlist. Drill live context must be set in the invoking
+shell on the target host, not in the profile.
 
 Dry-run is the default (and `--execute` is required for any network or stage
 mutation). Dry-run is **local validation only, not preflight**: it validates
@@ -409,8 +410,8 @@ confirmation; there is no migration or compatibility path.
   maintenance-window one-shot Jobs pinned to the key host with no
   service-account token; wrappers are `scripts/k3s/auth-keys-*.sh` (scripts run
   only on that host, verify hostname/run state/sentinel, and package/verify the
-  Secret once). HTTP rotate endpoints are retired. See
-  [auth-server.md](auth-server.md).
+  Secret once). All key mutation runs through offline deployment scripts, not
+  HTTP endpoints. See [auth-server.md](auth-server.md).
 
 ## Backups, retention, and restore
 
@@ -422,9 +423,9 @@ base backup and DB-time capture point -> copy durable media `data/` through a
 `with_media` helper Job when selected (omitted otherwise) -> capture the
 plaintext sensitive auth key archive (auth is core, always) -> verify artifact
 checksums -> atomically write catalog entries and manifest last -> release hold
--> apply retention/space policy. No registry archive/read-only maintenance
-exists, and manifests reject old registry-bearing fields. A crash leaves an
-in-progress state file; the next run discards partial artifacts without a
+-> apply retention/space policy. No registry archive or read-only maintenance
+is captured, and manifests validate the current data-only schema. A crash leaves
+an in-progress state file; the next run discards partial artifacts without a
 manifest. See [Backup & Restore](backup-restore.md) for the shared manifest
 schema, artifact matrix, retention/space formula, and placement rules.
 
@@ -439,8 +440,8 @@ manifests (mismatch retains safely). Off-cluster copies of the
 database/media/key exports are operator-managed and must be encrypted outside
 these paths. All archives, including the plaintext auth-key archive, are
 protected at rest by restrictive host/NFS permissions; backup repository access
-equals signing-key access (accepted risk). Old `.tar.gz.age` key archives are
-unsupported by this release. Host timer units (`web-deploy-k3s-backup-
+equals signing-key access (accepted risk). Only current-shape plaintext key
+archives are supported. Host timer units (`web-deploy-k3s-backup-
 <K3S_RESOURCE_NAME>.{service,timer}`) own `systemctl` lifecycle and stale
 last-success checks; only `k3s/deploy.sh` on the timer host reconciles them
 last.
@@ -455,8 +456,8 @@ PostgreSQL via offline PGO pgBackRest + bootstrap initdb roles, durable media
 `data/` only when selected (`tmp/` recreated empty, never restored), and auth
 keys under lock+marker, records report-only reconciliation, and leaves the
 deployment down. `--target-time` requires `--accept-drift` for `T > capture`.
-`--namespace` and live `K3S_NAMESPACE` are removed; the target namespace derives
-from the target project directory + `.env DOMAIN`.
+Restore has no namespace override input; the target namespace derives from the
+target project directory + `.env DOMAIN`.
 
 `--drill` requires a **separate deployment project directory** (own values
 file, namespace, stopped workloads, and no active backup timer — for example
@@ -562,10 +563,9 @@ target marker alongside the target identity (`backupId`, `target`,
 `targetTime`, `startedAt`, `acceptDrift`). Resume with changed values fails
 closed with a named marker error instead of mixing options; resume with
 identical flags continues and preserves preflight before mutation. Completed
-restore rerun is a fresh explicit restore. Old-shape markers (including ones
-with a removed `ageIdentitySecret` field) and old `.tar.gz.age` key archives are
-not migrated or compatibility-read; resolve the interrupted target under the
-old shape before upgrading.
+restore rerun is a fresh explicit restore. Restore accepts only the current
+marker shape and current key archive format and fails closed before mutation on
+any other shape.
 
 ## Multi-deployment, outage, and security model
 
@@ -587,19 +587,17 @@ backups until restored; loss of a control-plane host preserves quorum with
 three control planes; loss of an export host blocks/hangs dependent I/O until
 that host returns (explicit availability dependency, no automatic failover).
 
-## Compatibility notes and verification
+## Current-shape configuration notes and verification
 
-Current-shape breaking updates are recorded here with no migration/compat
-machinery: values-file `publicOrigin`/`backup` blocks and fixed
-`K3S_BACKUP_PV`/PVC overrides are removed; canonical `k3s-values.yaml`
-declaration is required; `deployment-identity` projection derives per-deployment
-namespaces/PVs/dirs/repos/timers; `--namespace`/`K3S_NAMESPACE` are removed;
-manifests are data-only and reject registry-bearing/identity-bearing shapes;
-drill requires separate project directory plus live context env vars; `yq` is
-mandatory and its version is owned by `docker/Dockerfile.dev-base`.
-Compose env ownership places generic `DATABASE_MAX_*`/connection-timing and
-`MEDIA_UPLOAD_*` bounds in service-owned `.env.<service>` templates, while K3s
-charts still inject values/chart defaults for those keys;
+Current configuration shape: canonical `<project-root>/k3s-values.yaml` is
+required; `deployment-identity` projection derives per-deployment namespaces/PVs/
+dirs/repos/timers; manifests are data-only with a closed current schema; drill
+requires a separate project directory plus live context env vars; `yq` is
+mandatory and its version is owned by `docker/Dockerfile.dev-base`. Values-file
+`publicOrigin`/`backup` blocks and backup PV/PVC/media override keys are not part
+of the current schema. Compose env ownership places generic `DATABASE_MAX_*`/
+connection-timing and `MEDIA_UPLOAD_*` bounds in service-owned `.env.<service>`
+templates, while K3s charts still inject values/chart defaults for those keys;
 `starter-values.yaml` remains the K3s sizing owner.
 
 Verification: `scripts/tests/` owns local regression suites including

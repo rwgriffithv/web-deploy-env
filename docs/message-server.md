@@ -27,7 +27,7 @@ chosen explicitly by the caller on every send; the service only enforces the
 outer shape, the protection enum, and route derivation/matching. The consuming application
 owns the user/admin UI and the canonical browser/server codec. The service
 owns normalization, block-list validation/matching, block enforcement, and
-messaging-scoped bans; the parent BFF extracts bounded transient
+messaging-scoped bans; the consuming app BFF extracts bounded transient
 `moderationText` for app-readable capability sends and never sends it for
 E2EE. Moderation never depends on the content key, and E2EE envelopes are
 never scanned.
@@ -71,20 +71,22 @@ bounds live in that service template, not forwarded from `.env`) and has no
 persistent filesystem directory or `MESSAGE_DATA_DIR`/`MESSAGE_DB_PATH` path.
 
 The message service initializes its current schema itself at startup (current
-schema DDL with `IF NOT EXISTS`). There is no migration or legacy-shape
-detection; schema details are listed below. In the current shape
-`email_jobs.to_address` and `email_jobs.verification_url` are both nullable,
-the `moderation_*` tables use the block-list/manual-warning shape, `groups` has
-no `kind` column (direct groups are identified by the reserved `label='direct'`),
-and the capability contract is revision 3 with five purposes. Existing databases with an older schema or contract shape are unsupported and
-require the destructive guarded reset (`deploy.sh --reset-schemas message` or
-`k3s/deploy.sh --reset-schemas message`) and re-seed described under
+schema DDL with `IF NOT EXISTS`). The service reads only the current schema
+shape; no migration runs. In the current shape `email_jobs.to_address` and
+`email_jobs.verification_url` are both nullable, the `moderation_*` tables use
+the block-list/manual-warning shape, `groups` has no `kind` column (direct
+groups are identified by the reserved `label='direct'`), and the capability
+contract is revision 3 with five purposes. `message` databases must be
+initialized in the current shape or reset through the destructive guarded reset
+(`deploy.sh --reset-schemas message` or `k3s/deploy.sh --reset-schemas message`)
+and re-seed described under
 [Reset and deletion limitations](#reset-and-deletion-limitations).
 
 At startup the service initializes its current PostgreSQL schema under an
 advisory lock. It has no persistent filesystem state; media/auth/speech/app
-files live in their owning services. No permission migration or SQLite path is
-performed in application code ([`README.md`](../README.md) owns runtime policy).
+files live in their owning services. No application-code data migration runs at
+startup; schema changes use the guarded reset path
+([`README.md`](../README.md) owns runtime policy).
 
 Tables:
 
@@ -336,9 +338,9 @@ and reject E2EE with `400 content_protection_unsupported`. Every group/thread
 send must match its group's or derived thread's protection, else
 `409 content_protection_mismatch`. Protection is immutable.
 
-The parent app's codec owns the structured payload inside the opaque envelope
+A consuming app's codec owns the structured payload inside the opaque envelope
 and uses canonical wire names `kind`, `subject`, `body`, optional `data`,
-`actionUrl`, and `sourceRef`; fixed Preset A structured bounds are a parent-codec concern
+`actionUrl`, and `sourceRef`; fixed Preset A structured bounds are a consumer-codec concern
 (canonical JSON payload ≤65,536 bytes, subject 1–200 UTF-8 bytes, body
 1–16,384 bytes, canonical `data` object ≤16,384 bytes, absolute http(s)
 `actionUrl` ≤2,048 bytes, `sourceRef` 1–128 bytes, optionals absent never null,
@@ -668,17 +670,17 @@ only by changing the key, which invalidates all outstanding cursors as
 
 ## App-owned crypto rows and GC orphans
 
-The parent app owns `message_crypto_identities`, `message_crypto_backups`,
+The consuming app owns `message_crypto_identities`, `message_crypto_backups`,
 `message_crypto_group_wraps`, and `message_prepared_sends`; the message service
 never reads or writes those tables and its GC does not cascade across the
-service/app boundary. E2EE conversation deletion is parent-owned: after the
-message service soft-deletes the group, the parent synchronously deletes all
+service/app boundary. E2EE conversation deletion is consumer-owned: after the
+message service soft-deletes the group, the consuming app synchronously deletes all
 `message_crypto_group_wraps` rows for that group. Deleted E2EE history is
 intentionally and permanently unrecoverable; the service emits no per-group
 purge signal and its bounded group hard-purge stage only removes eligible
 empty soft-deleted groups. Non-E2EE deleted groups retain readable history in
-the parent. Auth/message resets remove all `auth_sub`-keyed app rows as part of
-the reset procedure. Prepared-send cache rows are cleaned by the parent-owned
+the consuming app. Auth/message resets remove all `auth_sub`-keyed app rows as part of
+the reset procedure. Prepared-send cache rows are cleaned by the consumer-owned
 bounded maintenance loop (`PurgeExpiredPreparedSendsBatch`) past their 31-day
 TTL plus 60-day post-expiry grace; the message service GC never touches them
 and admin GC triggers only message-service GC.
@@ -764,42 +766,43 @@ Run on a host with the updated submodule and deployment files:
    `PUBLIC_ORIGIN`, optional SMTP settings (moderation adds no secret or
    Compose topology; `.env.message` seeds `MESSAGE_RATE_LIMIT_MODERATION_WRITE`
    and `MESSAGE_MODERATION_HISTORY_RETENTION_DAYS`), and **no**
-   `MESSAGE_CONTENT_KEY`;
-   `npm run config:check` must pass and Compose must forward
+   `MESSAGE_CONTENT_KEY`; run the consuming project's config check or verify the
+   env/Compose forwarding contract directly, and confirm Compose forwards
    `MESSAGE_CONTENT_KEY` only to the app service (use a redacted presence check,
    never print raw Compose config).
 2. Build/test Go in both `message-server` and `auth-server`: `gofmt -w`,
    `GOWORK=off go vet ./...`, `GOWORK=off staticcheck ./...` (must pass clean),
    `GOWORK=off go test ./...`, and `GOWORK=off go build ./...`.
 3. Stop the deployment; reset the `message`/`auth` logical databases and
-   media/app state only as required by the reset above; reset the app DB or
-   delete all `auth_sub`-keyed app rows; redeploy matching images and run the
-   seed; verify the
+   media/app state only as required by the reset above; reset the consuming app
+   DB or delete all `auth_sub`-keyed app rows; redeploy matching images and run
+   the seed; verify the
    auth capability purposes (contract revision 3 with five purposes) and the
    message contract registration, `/healthz` OK, and the current message schema
    (initialized with `IF NOT EXISTS`, including the `moderation_*` tables,
-   `gc_run_state`, `groups` without `kind`, and the current settings definitions linked above). If upgrading app data
-   without resetting `site_config`, explicitly re-save the message label
-   catalog (malformed stored catalogs fail validation and fall back to
-   defaults with an admin warning until re-saved).
+   `gc_run_state`, `groups` without `kind`, and the current settings definitions linked above). If `site_config` is preserved across a reset,
+   explicitly re-save the message label catalog (malformed stored catalogs fail
+   validation and fall back to defaults with an admin warning until re-saved).
 4. Reinitialize first account/roles and create non-admin test users A/B through
-   the app/admin flow; each user establishes their own E2EE identity+backup.
-   Open `/admin/messages`: verify the structured **Group labels** and **Thread
-   labels** row editors (no JSON catalog textarea), save normalized rows plus
-   the non-admin member cap atomically (malformed stored catalogs show the
-   malformed-catalog warning and defaults until explicitly re-saved), and
-   confirm the saved `site_config.message_labels` shape has no `kind`. Run the E2E/UI checks in the parent docs: setup/restore/encrypt/decrypt,
-   managed/plaintext flows, admin read-only all-group visibility and opaque E2EE,
-   sender-only failed-fanout retry (service-token rows worker-only), metadata-only
-   notification SMTP with recipient preferences/mutes/self exclusion, P19
-   first-reply threads/flat replies/board group, broadcast composer/auto-runner,
-   cursor pagination recovery, the admin single block-word list (save, CAS
-   conflict, invalid list), app-readable block on plaintext/managed rejecting
-   before persistence with no warning/event created, E2EE unscanned behavior,
-   manual warning banner/acknowledgement/revoke, manual warning/ban/unban with
-   self-action guards, banned-user read-only access and blocked mutations, the
-   moderation directory (username search/filter/sort/pagination and
-   auth-unavailable fallback), and P20/P21 limitations.
+   the consuming app/admin flow; each user establishes their own E2EE
+   identity+backup. Verify the service contract together with a consuming app:
+   structured **Group labels** and **Thread labels** row editors (no JSON
+   catalog textarea), atomic normalized-row and non-admin member-cap saves,
+   malformed-catalog warning/default fallback, and saved
+   `site_config.message_labels` shape without `kind`; setup/restore/encrypt/
+   decrypt, managed/plaintext flows, admin read-only all-group visibility and
+   opaque E2EE, sender-only failed-fanout retry (service-token rows
+   worker-only), metadata-only notification SMTP with recipient preferences/
+   mutes/self exclusion, first-reply threads/flat replies/board group,
+   broadcast composer/auto-runner, cursor pagination recovery, the admin single
+   block-word list (save, CAS conflict, invalid list), app-readable block on
+   plaintext/managed rejecting before persistence with no warning/event
+   created, E2EE unscanned behavior, manual warning banner/acknowledgement/
+   revoke, manual warning/ban/unban with self-action guards, banned-user
+   read-only access and blocked mutations, the moderation directory (username
+   search/filter/sort/pagination and auth-unavailable fallback), and P20/P21
+   limitations. Consumer-owned UI and E2E verification belongs in the consuming
+   project's own tests and docs.
 5. Inspect PostgreSQL read-only (`psql`): envelope/protection bounds; moderation current-shape
    tables and constraints (lexicon revision/terms as strings with no action
    column, manual warning acknowledgement/revocation states with no
@@ -818,9 +821,9 @@ Run on a host with the updated submodule and deployment files:
    flows, unique test plaintext/`actionUrl` must not appear in message DB/email
    payloads; logs must not contain content, lexicon terms, or moderation
    context; never claim plaintext mode is secret.
-6. Verify rollback only as a paired service+parent image/commit restore with
-   the same destructive data reset and `auth_sub`-keyed app-row cleanup; restore
-   only same-shape backups into the current binaries.
+6. Verify rollback only as a paired service+consumer app image/commit restore
+   with the same destructive data reset and `auth_sub`-keyed app-row cleanup;
+   restore only same-shape backups into the current binaries.
 7. Record failures as deployment blockers. Logs must contain no secrets,
    content, recovery codes, group keys, raw auth subjects from E2EE/wraps, or
    recipient mute lists.
