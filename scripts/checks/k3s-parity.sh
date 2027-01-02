@@ -69,6 +69,9 @@ source "${ROOT}/scripts/lib/catalog.sh"
 # shellcheck source=../lib/k3s-config.sh
 # shellcheck disable=SC1091
 source "${ROOT}/scripts/lib/k3s-config.sh"
+# shellcheck source=../lib/k3s-runtime.sh
+# shellcheck disable=SC1091
+source "${ROOT}/scripts/lib/k3s-runtime.sh"
 
 if [[ ! -e "${PROJECT_DIR}/k3s-values.yaml" && ! -L "${PROJECT_DIR}/k3s-values.yaml" ]]; then
     die "canonical K3s declaration ${PROJECT_DIR}/k3s-values.yaml is missing; K3s parity applies only to K3s-declared projects"
@@ -141,10 +144,10 @@ helm lint "${platform_lint[@]}" >/dev/null || die "helm lint failed for platform
 helm "${platform_args[@]}" >"${work}/platform.yaml" || die "helm template failed for platform chart"
 helm lint "${app_lint[@]}" >/dev/null || die "helm lint failed for app chart"
 helm "${app_args[@]}" >"${work}/app.yaml" || die "helm template failed for app chart"
-yq -o=json ea '.' "${work}/platform.yaml" >"${work}/platform.json" || die "failed to convert platform render to JSON"
-yq -o=json ea '.' "${work}/app.yaml" >"${work}/app.json" || die "failed to convert app render to JSON"
+yq -o=json ea '[.]' "${work}/platform.yaml" >"${work}/platform.json" || die "failed to convert platform render to JSON"
+yq -o=json ea '[.]' "${work}/app.yaml" >"${work}/app.json" || die "failed to convert app render to JSON"
 
-python3 - "$ROOT" "$PROJECT_DIR" "$CATALOG" "$VALUES_FILE" "${work}/platform.json" "${work}/app.json" "${work}/Caddyfile" "${work}/runtime-values.yaml" "$PUBLIC_ORIGIN" "$K3S_RESOURCE_NAME" "${SELECTED[@]}" <<'PY'
+python3 - "$ROOT" "$PROJECT_DIR" "$CATALOG" "${work}/platform.json" "${work}/app.json" "${work}/Caddyfile" "$PUBLIC_ORIGIN" "$K3S_RESOURCE_NAME" "${SELECTED[@]}" <<'PY'
 import json
 import re
 import sys
@@ -154,13 +157,12 @@ from urllib.parse import urlsplit
 root = Path(sys.argv[1])
 project = Path(sys.argv[2])
 catalog = json.loads(Path(sys.argv[3]).read_text())
-values_file = Path(sys.argv[4])
-platform_raw = json.loads(Path(sys.argv[5]).read_text())
-app_raw = json.loads(Path(sys.argv[6]).read_text())
-caddyfile = Path(sys.argv[7]).read_text()
-public_origin = sys.argv[8]
-resource_name = sys.argv[9]
-selected = sorted(sys.argv[10:])
+platform_raw = json.loads(Path(sys.argv[4]).read_text())
+app_raw = json.loads(Path(sys.argv[5]).read_text())
+caddyfile = Path(sys.argv[6]).read_text()
+public_origin = sys.argv[7]
+resource_name = sys.argv[8]
+selected = sorted(sys.argv[9:])
 services = catalog.get("services") or {}
 edge = catalog.get("edgePolicy") or {}
 database = catalog.get("database") or {}
@@ -208,17 +210,6 @@ def env_map(container_doc):
             fail(f"duplicate Helm container env key: {name}")
         out[name] = item
     return out
-
-
-def duration_seconds(value):
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(s|m|h)", str(value).strip())
-    if not m:
-        return None
-    return float(m.group(1)) * {"s": 1.0, "m": 60.0, "h": 3600.0}[m.group(2)]
 
 
 # Selection parity and topology.

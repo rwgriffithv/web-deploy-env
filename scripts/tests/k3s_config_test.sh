@@ -256,7 +256,7 @@ assert_fails "fewer than three control planes" "At least three k3s-control-plane
     k3s_validate_role_topology "$fewer_controls"
 
 missing_backup="${tmp_dir}/missing-backup.yaml"
-sed 's/    - nfs-backup-export/    - k3s-agent/' "$values" >"$missing_backup"
+sed '/^    - nfs-backup-export$/d' "$values" >"$missing_backup"
 assert_fails "missing nfs-backup-export" "Missing required singleton role nfs-backup-export" \
     k3s_validate_role_topology "$missing_backup"
 
@@ -268,6 +268,10 @@ text = Path(sys.argv[1]).read_text()
 text = text.replace(
     "    - nfs-backup-export\n    - backup-timer-host",
     "    - nfs-backup-export\n    - backup-timer-host\n    - nfs-media-export",
+)
+text = text.replace(
+    "  node-c:\n    - k3s-control-plane\n    - nfs-media-export\n",
+    "  node-c:\n    - k3s-control-plane\n",
 )
 Path(sys.argv[2]).write_text(text)
 PY

@@ -304,11 +304,11 @@ k3s_validate_values_shape() {
     }
     has_backup="$(yq -r 'has("backup")' "$file" 2>/dev/null)" || return 1
     if [[ "$has_public" == "true" ]]; then
-        printf 'k3s-config: top-level K3s values-file publicOrigin is removed; set DOMAIN in the project .env (PUBLIC_ORIGIN is derived from DOMAIN by deployment-name.sh).\n' >&2
+        printf 'k3s-config: top-level K3s values-file publicOrigin is removed; set DOMAIN in the project .env (the shared .env DOMAIN input; PUBLIC_ORIGIN is derived from DOMAIN by deployment-name.sh).\n' >&2
         return 1
     fi
     if [[ "$has_backup" == "true" ]]; then
-        printf 'k3s-config: top-level K3s values-file backup block is removed; set BACKUP_PERIOD, BACKUP_RETENTION_DAYS, and BACKUP_MAX_BYTES in the project .env.\n' >&2
+        printf 'k3s-config: top-level K3s values-file backup block is removed; set BACKUP_PERIOD, BACKUP_RETENTION_DAYS, and BACKUP_MAX_BYTES in the project .env (the shared .env BACKUP_* policy).\n' >&2
         return 1
     fi
 

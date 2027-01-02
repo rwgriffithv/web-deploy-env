@@ -158,6 +158,6 @@ expect_failure "Caddy edge policy stops stripping XFF" "Compose caddy must mount
 expect_failure "Caddy route snippet port drift" "must proxy auth to auth:.*AUTH_PORT:8082" m_caddy_route_snippet_port
 expect_failure "missing standardized seed fragment" "include path does not exist: .*seed.yml" m_missing_seed_file
 expect_failure "duplicate init SQL copy" "init SQL must have one owner docker/initdb/01-provision.sh" m_duplicate_initdb
-expect_failure "forbidden consumer :? guard" "uses a forbidden consumer :\\? guard" m_consumer_guard
+expect_failure "forbidden consumer :? guard" "selection.yml must not use Compose :\\? consumer guards|uses a forbidden consumer :\\? guard" m_consumer_guard
 
 printf 'Compose check tests passed\n'

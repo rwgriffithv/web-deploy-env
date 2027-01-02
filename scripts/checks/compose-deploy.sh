@@ -129,12 +129,18 @@ def duration_seconds(value):
         return None
     if isinstance(value, (int, float)):
         return float(value) / 1e9 if value > 10000 else float(value)
-    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)", str(value).strip())
-    if not m:
-        m = re.fullmatch(r"([0-9]+)", str(value).strip())
-        return float(m.group(1)) if m else None
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9]+", text):
+        return float(text)
     factor = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
-    return float(m.group(1)) * factor[m.group(2)]
+    total = 0.0
+    pos = 0
+    for match in re.finditer(r"([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)", text):
+        if match.start() != pos:
+            return None
+        total += float(match.group(1)) * factor[match.group(2)]
+        pos = match.end()
+    return total if pos == len(text) and pos > 0 else None
 
 
 # --- Catalog/current-contract structural checks ----------------------------
@@ -186,6 +192,12 @@ for name in sorted(active):
         if services.get(dep, {}).get("class") == "one_shot":
             fail(f"dependency closure violation: {name} depends on one-shot {dep}")
 
+env_file_examples = {
+    item.get("file"): item.get("example")
+    for item in ((catalog.get("env") or {}).get("files") or [])
+    if isinstance(item, dict) and item.get("file")
+}
+
 # Catalog basic field validity and port/uniqueness.
 ports = {}
 for name, info in sorted(services.items()):
@@ -213,8 +225,12 @@ for name, info in sorted(services.items()):
             if key not in wiring:
                 fail(f"catalog.services.{name}.env.composeKeys references unwired key: {key}")
         for env_file in env_spec.get("composeFiles") or []:
-            if not (root / "deploy/compose" / env_file).is_file():
-                fail(f"catalog.services.{name}: missing compose env file {env_file}")
+            if env_file not in env_file_examples:
+                fail(f"catalog.services.{name}: compose env file {env_file} is not declared in catalog.env.files")
+                continue
+            example = env_file_examples[env_file]
+            if example and not (root / "deploy/compose" / example).is_file():
+                fail(f"catalog.services.{name}: missing compose env template {example}")
     for dep in info.get("dependsOn") or []:
         if dep not in services:
             fail(f"catalog.services.{name} depends on unknown service {dep}")

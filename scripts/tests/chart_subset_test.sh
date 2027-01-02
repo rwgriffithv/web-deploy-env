@@ -41,7 +41,7 @@ helm lint "${ROOT}/deploy/k3s/charts/platform" -f "$starter" -f "$subset" \
 helm template platform "${ROOT}/deploy/k3s/charts/platform" -f "$starter" -f "$subset" \
     --set "publicOrigin=${origin}" --set media.pvName=media-pv-subset >"${tmp}/platform.yaml" ||
     fail_test "platform chart render failed for the subset fixture"
-yq -o=json ea '.' "${tmp}/platform.yaml" >"${tmp}/platform.json" ||
+yq -o=json ea '[.]' "${tmp}/platform.yaml" >"${tmp}/platform.json" ||
     fail_test "unable to convert subset platform render to JSON"
 
 app_args=(
@@ -57,7 +57,7 @@ helm lint "${app_args[@]}" >/dev/null ||
     fail_test "app chart lint failed for the subset fixture"
 helm template app "${app_args[@]}" >"${tmp}/app.yaml" ||
     fail_test "app chart render failed for the subset fixture"
-yq -o=json ea '.' "${tmp}/app.yaml" >"${tmp}/app.json" ||
+yq -o=json ea '[.]' "${tmp}/app.yaml" >"${tmp}/app.json" ||
     fail_test "unable to convert subset app render to JSON"
 
 helm lint "${ROOT}/deploy/k3s/charts/platform" -f "$core" \
@@ -66,7 +66,7 @@ helm lint "${ROOT}/deploy/k3s/charts/platform" -f "$core" \
 helm template platform "${ROOT}/deploy/k3s/charts/platform" -f "$core" \
     --set "publicOrigin=${origin}" >"${tmp}/core-platform.yaml" ||
     fail_test "platform chart render failed for the core-only fixture"
-yq -o=json ea '.' "${tmp}/core-platform.yaml" >"${tmp}/core-platform.json" ||
+yq -o=json ea '[.]' "${tmp}/core-platform.yaml" >"${tmp}/core-platform.json" ||
     fail_test "unable to convert core-only platform render to JSON"
 
 core_app_args=(
@@ -81,7 +81,7 @@ helm lint "${core_app_args[@]}" >/dev/null ||
     fail_test "app chart lint failed for the core-only fixture"
 helm template app "${core_app_args[@]}" >"${tmp}/core-app.yaml" ||
     fail_test "app chart render failed for the core-only fixture"
-yq -o=json ea '.' "${tmp}/core-app.yaml" >"${tmp}/core-app.json" ||
+yq -o=json ea '[.]' "${tmp}/core-app.yaml" >"${tmp}/core-app.json" ||
     fail_test "unable to convert core-only app render to JSON"
 
 python3 - "${tmp}/platform.json" "${tmp}/app.json" "${tmp}/core-platform.json" "${tmp}/core-app.json" \

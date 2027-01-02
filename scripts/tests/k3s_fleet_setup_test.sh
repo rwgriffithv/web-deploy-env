@@ -125,7 +125,7 @@ for key in $K3S_FLEET_EXCLUDED_ENV; do
     fi
 done
 if grep -Fq 'K3S_FLEET_ADMIN_HOST' "$TEMPLATE" || grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/k3s/fleet.sh" ||
-    grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/lib/k3s/fleet.sh"; then
+    grep -Fq 'K3S_FLEET_ADMIN_HOST' "${ROOT}/scripts/lib/k3s-fleet.sh"; then
     fail_test "fleet must not define an admin-host override key"
 fi
 
@@ -443,7 +443,8 @@ reset_records() {
 make_fleet_layout() {
     local dir="$1" wde_name="${2:-web-deploy-env}"
     local stage
-    mkdir -p "${dir}/${wde_name}/scripts/lib" "${dir}/${wde_name}/deploy/k3s/values" \
+    mkdir -p "${dir}/${wde_name}/scripts/lib" "${dir}/${wde_name}/scripts/k3s" \
+        "${dir}/${wde_name}/deploy/k3s/values" \
         "${dir}/${wde_name}/deploy/k3s/charts/app/templates" "${dir}/backups"
     cp "${ROOT}/scripts/k3s/fleet.sh" "${dir}/${wde_name}/scripts/k3s/fleet.sh"
     cp -a "${ROOT}/scripts/lib/." "${dir}/${wde_name}/scripts/lib/"
@@ -463,7 +464,7 @@ make_fleet_layout() {
         cat >"${dir}/${wde_name}/scripts/${stage}" <<'FAKESTAGE'
 #!/usr/bin/env bash
 set -euo pipefail
-script="$(basename "$0")"
+script="k3s/$(basename "$0")"
 host="${K3S_HOSTNAME:-${FAKE_REMOTE_HOST:-unset}}"
 printf 'STAGE\t%s\t%s\t%s\n' "$script" "$host" "$PWD" >>"${FAKE_STAGE_LOG:?}"
 for arg in "$@"; do

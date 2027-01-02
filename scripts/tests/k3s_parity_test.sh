@@ -215,7 +215,7 @@ expect_failure "selection drift between Compose and K3s" "composition.services d
 expect_failure "Compose root missing standardized seed include" "missing required core include: .*services/seed.yml" m_compose_seed_omitted
 expect_failure "public-origin helper mismatch" "public-origin derivation mismatch" m_public_origin_helper_mismatch
 expect_failure "stray K3s shell origin concatenation" "concatenates a K3s origin from DOMAIN" m_stray_origin_concat
-expect_failure "Helm liveness changed to httpGet" "auth livenessProbe must be TCP" m_helm_liveness_http
+expect_failure "Helm liveness changed to httpGet" "auth Helm livenessProbe must be TCP" m_helm_liveness_http
 expect_failure "Helm PDB blocks drain" "auth PDB minAvailable must be max\\(0, replicas-1\\)" m_helm_pdb_blocks_drain
 expect_failure "Helm auth env drift" "auth Helm env missing catalog keys: \\['AUTH_PORT'\\]" m_helm_env_drift
 expect_failure "Helm zero image digest placeholder" "image is not digest-pinned" m_digest_placeholder_zero
