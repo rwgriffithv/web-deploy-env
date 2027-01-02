@@ -9,19 +9,27 @@
 ARG IMAGE_REGISTRY=local
 
 FROM ${IMAGE_REGISTRY}/web-deploy-go-build:latest AS build
+# The build base runs as non-root developer, so the build directories and
+# copied sources must stay developer-owned for Go module metadata writes.
+USER root
+RUN install -d -m 0755 -o developer -g developer \
+    /src \
+    /src/services \
+    /src/services/go-authkit \
+    /src/services/media-server
+USER developer
 WORKDIR /src
 # The service consumes the shared auth library through a relative replace.
 # Copy only module metadata first so dependency downloads stay cached.
-COPY services/go-authkit/go.mod ./services/go-authkit/
-COPY services/media-server/go.mod services/media-server/go.sum ./services/media-server/
+COPY --chown=developer:developer services/go-authkit/go.mod ./services/go-authkit/
+COPY --chown=developer:developer services/media-server/go.mod services/media-server/go.sum ./services/media-server/
 WORKDIR /src/services/media-server
 RUN GOWORK=off go mod download
 WORKDIR /src
-COPY services/go-authkit ./services/go-authkit
-COPY services/media-server ./services/media-server
+COPY --chown=developer:developer services/go-authkit ./services/go-authkit
+COPY --chown=developer:developer services/media-server ./services/media-server
 WORKDIR /src/services/media-server
-# The build base runs as the non-root developer user, so the artifact goes to
-# /tmp (writable) instead of a root-owned output directory.
+# The non-root developer user writes build artifacts to /tmp.
 RUN GOWORK=off CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /tmp/server ./cmd/server
 
 FROM ${IMAGE_REGISTRY}/web-deploy-go-base:latest AS prod

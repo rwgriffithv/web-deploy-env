@@ -404,6 +404,22 @@ def stage_text(text, stage_name):
     return match.group(1) if match else ""
 
 
+def check_developer_go_build_stage(label, text, stage_name):
+    stage = stage_text(text, stage_name)
+    if not stage:
+        fail(f"{label} missing {stage_name} stage")
+    if not re.search(r"^USER\s+developer\s*$", stage, re.M):
+        fail(f"{label} {stage_name} stage must run as the non-root developer user")
+    if not re.search(r"^RUN\s+install\s+-d[^\n]*-o developer -g developer", stage, re.M):
+        fail(f"{label} {stage_name} stage must create developer-owned build directories")
+    for line in stage.splitlines():
+        if re.match(r"^COPY\s+", line) and "--chown=developer:developer" not in line:
+            fail(f"{label} {stage_name} stage source COPY must use --chown=developer:developer")
+
+
+check_developer_go_build_stage("templates/Dockerfile.vite-go", vite_go or "", "server-build")
+check_developer_go_build_stage("docker/Dockerfile.go-service", go_service or "", "build")
+
 for rel in ("services/media-server/Dockerfile", "services/speech-server/Dockerfile"):
     service_text = read_rel(root, rel)
     if not re.search(r"^FROM\s+\$\{IMAGE_REGISTRY\}/web-deploy-go-build:latest\s+AS\s+\w+", service_text or "", re.M):
@@ -415,6 +431,7 @@ for rel in ("services/media-server/Dockerfile", "services/speech-server/Dockerfi
     builder_name = "builder" if "AS builder" in (service_text or "") else "build"
     if "apt-get" in stage_text(service_text or "", builder_name):
         fail(f"{rel} builder must rely on the shared go-build base instead of apt-get")
+    check_developer_go_build_stage(rel, service_text or "", builder_name)
 
 # --- Global forbidden literals / registry-relative toolchain refs -----------
 source_roots = [
@@ -918,6 +935,7 @@ if agent_root is not None:
                 fail(f"agent-dev-env: remote-dev/Dockerfile must not declare {forbidden}")
         if not re.search(r"^FROM\s+\$\{REMOTE_DEV_BASE_IMAGE[^\s]*\}\s+AS\s+runtime", remote_df, re.M):
             fail("agent-dev-env: remote-dev/Dockerfile runtime stage must inherit the agent image")
+        check_developer_go_build_stage("agent-dev-env/remote-dev/Dockerfile", remote_df, "build")
     remote_compose_path = agent_root / "remote-dev" / "docker-compose.yml"
     if remote_compose_path.is_file():
         remote_compose = remote_compose_path.read_text()

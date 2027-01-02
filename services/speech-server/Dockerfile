@@ -13,6 +13,9 @@ FROM ${IMAGE_REGISTRY}/web-deploy-go-build:latest AS builder
 USER root
 RUN install -d -m 0755 -o developer -g developer \
     /src \
+    /src/services \
+    /src/services/go-authkit \
+    /src/services/speech-server \
     /src/out \
     /src/out/lib \
     /src/out/models
@@ -20,8 +23,8 @@ USER developer
 
 WORKDIR /src
 
-COPY services/go-authkit ./services/go-authkit
-COPY services/speech-server ./services/speech-server
+COPY --chown=developer:developer services/go-authkit ./services/go-authkit
+COPY --chown=developer:developer services/speech-server ./services/speech-server
 
 WORKDIR /src/services/speech-server
 

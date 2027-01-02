@@ -50,11 +50,16 @@ FROM ${CADDY_IMAGE} AS caddy
 COPY --from=web-build /app/dist /srv/app
 
 # Static Go binary build. No Node runtime is present in the final images.
+# The Go build base runs as non-root developer, so the build directory and
+# copied sources must stay developer-owned for Go module metadata writes.
 FROM ${IMAGE_REGISTRY}/${GO_BUILD_IMAGE} AS server-build
+USER root
+RUN install -d -m 0755 -o developer -g developer /src
+USER developer
 WORKDIR /src
-COPY server/go.mod server/go.sum ./
+COPY --chown=developer:developer server/go.mod server/go.sum ./
 RUN GOWORK=off go mod download
-COPY server/ ./
+COPY --chown=developer:developer server/ ./
 RUN GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
     -o /tmp/app-server ./cmd/app-server
 

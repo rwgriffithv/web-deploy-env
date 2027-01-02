@@ -199,6 +199,11 @@ ARG IMAGE_REGISTRY=local
 ARG GO_BUILD_IMAGE=web-deploy-go-build:latest
 ARG REMOTE_DEV_BASE_IMAGE=local/agent-dev-env:latest
 FROM ${IMAGE_REGISTRY}/${GO_BUILD_IMAGE} AS build
+USER root
+RUN install -d -m 0755 -o developer -g developer /src
+USER developer
+WORKDIR /src
+COPY --chown=developer:developer go.mod go.sum ./
 FROM ${REMOTE_DEV_BASE_IMAGE} AS runtime
 USER developer
 DOCKER
@@ -387,6 +392,41 @@ replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.vite-go" \
     'ARG TS_BUILD_IMAGE=web-deploy-ts-build:latest' \
     'ARG TS_BUILD_IMAGE=web-deploy-dev-base:latest'
 assert_check_fails "template dev-base build base" "must not consume the development base"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.vite-go" \
+    'COPY --chown=developer:developer server/go.mod server/go.sum ./' \
+    'COPY server/go.mod server/go.sum ./'
+assert_check_fails "template Go build COPY ownership" \
+    "templates/Dockerfile.vite-go server-build stage source COPY must use --chown=developer:developer"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.vite-go" \
+    'RUN install -d -m 0755 -o developer -g developer /src' \
+    'RUN mkdir -p /src'
+assert_check_fails "template Go build directory ownership" \
+    "templates/Dockerfile.vite-go server-build stage must create developer-owned build directories"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/docker/Dockerfile.go-service" \
+    'COPY --chown=developer:developer services/go-authkit ./services/go-authkit' \
+    'COPY services/go-authkit ./services/go-authkit'
+assert_check_fails "go-service Go build COPY ownership" \
+    "docker/Dockerfile.go-service build stage source COPY must use --chown=developer:developer"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/services/media-server/Dockerfile" \
+    'COPY --chown=developer:developer services/media-server ./services/media-server' \
+    'COPY services/media-server ./services/media-server'
+assert_check_fails "media Go build COPY ownership" \
+    "services/media-server/Dockerfile build stage source COPY must use --chown=developer:developer"
+
+prepare_case
+replace_once "${work_dir}/web-deploy-env/services/speech-server/Dockerfile" \
+    'COPY --chown=developer:developer services/speech-server ./services/speech-server' \
+    'COPY services/speech-server ./services/speech-server'
+assert_check_fails "speech Go build COPY ownership" \
+    "services/speech-server/Dockerfile builder stage source COPY must use --chown=developer:developer"
 
 prepare_case
 replace_once "${work_dir}/web-deploy-env/templates/Dockerfile.ts" \
@@ -635,6 +675,13 @@ replace_once "${work_dir}/agent/remote-dev/Dockerfile" \
     'FROM ${REMOTE_DEV_BASE_IMAGE} AS runtime' \
     'FROM local/other:latest AS runtime'
 assert_check_fails "remote-dev runtime inheritance" "runtime stage must inherit the agent image"
+
+prepare_case
+replace_once "${work_dir}/agent/remote-dev/Dockerfile" \
+    'COPY --chown=developer:developer go.mod go.sum ./' \
+    'COPY go.mod go.sum ./'
+assert_check_fails "remote-dev Go build COPY ownership" \
+    "agent-dev-env/remote-dev/Dockerfile build stage source COPY must use --chown=developer:developer"
 
 prepare_case
 replace_once "${work_dir}/agent/remote-dev/docker-compose.yml" \
