@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/checks/caddy-policy.sh
+# scripts/validators/caddy-policy.sh
 #
 # Source-level Caddy edge-policy check derived from
 # deploy/service-catalog.json edgePolicy. Asserts the shared edge-policy snippet

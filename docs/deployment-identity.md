@@ -64,7 +64,7 @@ consuming service configuration.
   part of the current schema and is rejected. The Helm chart requires the
   generated runtime override `values.publicOrigin`; a missing chart value fails
   render naturally with no chart-side or script-side fallback.
-- `checks/k3s-parity.sh` verifies Compose interpolation and the shared shell
+- `validators/k3s-parity.sh` verifies Compose interpolation and the shared shell
   helper agree for K3s-declared projects, and rejects stray K3s shell origin
   concatenation outside the two owner files.
 

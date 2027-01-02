@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/checks/image-lineage.sh
+# scripts/validators/image-lineage.sh
 #
 # Single lineage/derived-declaration checker for toolkit image owners:
 # - Node runtime owner: docker/Dockerfile.ts-base (NODE_VERSION)
@@ -433,7 +433,7 @@ for base in source_roots:
         if not path.is_file():
             continue
         rel = path.relative_to(root).as_posix()
-        if rel.startswith(("scripts/tests/", "scripts/checks/")):
+        if rel.startswith(("scripts/tests/", "scripts/validators/")):
             continue
         if path.suffix not in {".sh", ".yml", ".yaml", ".tmpl", ".example", ".env"} and not path.name.startswith(
             ("Dockerfile", ".env")

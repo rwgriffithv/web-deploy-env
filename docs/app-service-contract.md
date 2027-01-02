@@ -67,7 +67,7 @@ PostgreSQL 17 server/client and pinned Helm/yq/Docker CLI+Compose tooling;
 always development-only). `deploy/service-catalog.json` owns external/base
 references (`postgres`, `cloudflared`, and the Caddy base); templates, Compose,
 Helm, and remote-dev keep checked derived literals. There is no central
-`versions.json`; `scripts/checks/image-lineage.sh` verifies owners,
+`versions.json`; `scripts/validators/image-lineage.sh` verifies owners,
 lineage/copy stages, derived literals, build order, and CI tool pins. The only
 `prod` runtime bases are `web-deploy-ts-base` (Node) and `web-deploy-go-base`
 (Go); production builders never consume dev-base, and

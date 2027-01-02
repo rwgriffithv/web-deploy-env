@@ -216,7 +216,7 @@ parent-project/
     ├── docker/             # Runtime bases, service Dockerfiles, initdb, ops-tools
     ├── services/           # auth, media, message, speech, go-authkit
     ├── templates/          # Parent app Dockerfile templates/.dockerignore
-    ├── scripts/            # Standard lifecycle + k3s/ + auth-keys-* + checks/ + lib/ + tests/
+    ├── scripts/            # Standard lifecycle + k3s/ + auth-keys-* + validators/ + lib/ + tests/
     └── docs/               # Architecture, contracts, runbooks (incl. k3s-fleet.md)
 ```
 
@@ -477,11 +477,11 @@ local-validation-only dry-run. Its gitignored project-root profile is
 `.env.k3s-fleet`, with the authoritative tracked template
 [`deploy/k3s/.env.k3s-fleet.example`](deploy/k3s/.env.k3s-fleet.example).
 See [docs/k3s-fleet.md](docs/k3s-fleet.md) for commander usage, safety guards,
-and the single published bounded idempotency contract. Checks are split:
-`scripts/checks/compose-deploy.sh` is the mandatory Compose baseline,
-`scripts/checks/k3s-parity.sh` is the full K3s render parity gate (only for
-K3s-declared projects), and `scripts/checks/deploy-contract.sh` dispatches
-both; `scripts/checks/caddy-policy.sh` and `scripts/checks/image-lineage.sh`
+and the single published bounded idempotency contract. Validators are split:
+`scripts/validators/compose-deploy.sh` is the mandatory Compose baseline,
+`scripts/validators/k3s-parity.sh` is the full K3s render parity gate (only for
+K3s-declared projects), and `scripts/validators/deploy-contract.sh` dispatches
+both; `scripts/validators/caddy-policy.sh` and `scripts/validators/image-lineage.sh`
 own edge-policy and image/tool lineage invariants.
 
 ## Deployment Checklist
@@ -590,7 +590,7 @@ The shared audit and update workflow is owned by
 Image lineage follows `docs/deployment-strategy.md`: each toolchain version has
 one owner at the Dockerfile/image that builds it, and external upstream images
 have one owner in `deploy/service-catalog.json`. There is no central
-`versions.json`; `scripts/checks/image-lineage.sh` (with source-mutation coverage
+`versions.json`; `scripts/validators/image-lineage.sh` (with source-mutation coverage
 in `scripts/tests/image_lineage_test.sh`) verifies the owners, inheritance/copy
 stages, registry-relative toolkit refs, derived literals, build order, and CI
 tool pins.
@@ -633,9 +633,9 @@ run.
 | Node/TypeScript toolchain | `docker/Dockerfile.ts-base` (`NODE_VERSION`); `Dockerfile.ts-build` (build-only dependencies) | App/template build stages consume `TS_BUILD_IMAGE`; `Dockerfile.dev-base` copies Node from ts-build; CI images verify the baked Node runtime; a consuming project may check its `.nvmrc`/`package.json`/CI as derived declarations | Run the consuming project's Node/toolchain checks in the devcontainer; operator rebuilds bases with `./web-deploy-env/scripts/bootstrap.sh --force` on the host and runs the deploy smoke. |
 | Go toolchain | `docker/Dockerfile.go-build` (`GO_VERSION`, internal Go toolchain stage) | `Dockerfile.dev-base` inherits go-build; `Dockerfile.go-service`, app templates, service builders, and remote-dev consume `GO_BUILD_IMAGE`; CI pins its Go version from the owner | Run `gofmt -l .` plus `go vet`, `staticcheck`, `go test -race`, and `go build` per module with `GOWORK=off` (speech with its documented tags); operator rebuilds `web-deploy-go-build` and dependent images and runs host checks. |
 | Go module dependencies | Service and `go-authkit` `go.mod`/`go.sum` files | Local `go-authkit` replace in each service `go.mod`; no committed workspace (see below) | Audit with `GOWORK=off go list -m -u all` and `govulncheck ./...` where available per module; run the Go checks per module in the devcontainer. Move shared versions and `go-authkit` consumers together. |
-| Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian runtime owner); `docker/Dockerfile.ts-base`; `docker/Dockerfile.ts-build`; `docker/Dockerfile.go-build`; `docker/Dockerfile.dev-base` (dev/test tooling and local runtime libraries); `docker/Dockerfile.ops-tools`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (`TS_BUILD_IMAGE`, `GO_BUILD_IMAGE`, `APP_PROD_BASE_IMAGE`, `CADDY_IMAGE`); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | `docs/deployment-strategy.md` (lineage catalog); `docs/app-service-contract.md`; `scripts/checks/image-lineage.sh`; CI `images` job builds in lineage order and verifies Node/Go/Debian versions | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract; keep dev-deployment tooling out of production builders and images. |
-| External deployed images | `deploy/service-catalog.json` (`postgres`, `cloudflared`, Caddy base) | Compose/Helm/templates/remote-dev derived literals; `scripts/checks/image-lineage.sh` verifies derived refs | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. |
-| CI tools and actions | `.github/workflows/ci.yml` action tags, workflow `GO_VERSION`, `staticcheck`, and Helm/yq install pins (versions owned by `docker/Dockerfile.go-build` and `docker/Dockerfile.dev-base`) | `scripts/checks/image-lineage.sh` rejects floating installer/latest fetches and checks duplicated tool versions | Run the workflow's local equivalents (Go/shell/ShellCheck and config-only Compose/K3s checks) in the devcontainer; remote CI runs after operator push. |
+| Runtime/base images and native system packages | `docker/Dockerfile.go-base` (dated Debian runtime owner); `docker/Dockerfile.ts-base`; `docker/Dockerfile.ts-build`; `docker/Dockerfile.go-build`; `docker/Dockerfile.dev-base` (dev/test tooling and local runtime libraries); `docker/Dockerfile.ops-tools`; `templates/Dockerfile.ts` and `templates/Dockerfile.vite-go` (`TS_BUILD_IMAGE`, `GO_BUILD_IMAGE`, `APP_PROD_BASE_IMAGE`, `CADDY_IMAGE`); `services/media-server/Dockerfile`; `services/speech-server/Dockerfile` | `docs/deployment-strategy.md` (lineage catalog); `docs/app-service-contract.md`; `scripts/validators/image-lineage.sh`; CI `images` job builds in lineage order and verifies Node/Go/Debian versions | Run config/shell/Go/media/speech tests in the devcontainer; operator/CI builds the Docker images (`images` job) and operator runs host base rebuilds and deploy smoke. Keep the trixie lineage and UID contract; keep dev-deployment tooling out of production builders and images. |
+| External deployed images | `deploy/service-catalog.json` (`postgres`, `cloudflared`, Caddy base) | Compose/Helm/templates/remote-dev derived literals; `scripts/validators/image-lineage.sh` verifies derived refs | Run Compose/shell tests in the devcontainer; operator on the host re-caches with `./web-deploy-env/scripts/setup-host.sh --force`, deploys with `./deploy.sh`, and verifies Caddy/Cloudflare edge behavior. |
+| CI tools and actions | `.github/workflows/ci.yml` action tags, workflow `GO_VERSION`, `staticcheck`, and Helm/yq install pins (versions owned by `docker/Dockerfile.go-build` and `docker/Dockerfile.dev-base`) | `scripts/validators/image-lineage.sh` rejects floating installer/latest fetches and checks duplicated tool versions | Run the workflow's local equivalents (Go/shell/ShellCheck and config-only Compose/K3s checks) in the devcontainer; remote CI runs after operator push. |
 | External data artifacts (speech models) | `services/speech-server/models.lock`; `services/speech-server/models/NOTICE-*` | `docs/speech-server.md`; Compose speech resource profile | **Report-only** in the dependency workflow: investigate and report candidates only; never edit here. An actual update requires a separate `design-change` with quality, checksum, license/NOTICE, resource-profile, and host voice evaluation. |
 | Unpinned system packages | Runtime/base Dockerfiles (for example media/speech apt packages) and Debian bases | CI `images` job | Report as base-image refresh items only; do not add version pins. Verify via operator/CI image builds and host deploy smoke. |
 
@@ -693,7 +693,7 @@ This separation ensures that when you learn a "better way" to deploy (e.g., addi
 * **`docs/service-logging.md`**: Deployment wiring and concrete event names for the shared backend logging standards (service env files, remote-dev forwarding, retention, and HTTP/domain events).
 * **`docs/client-assets.md`**: Which services ship browser JavaScript, the per-service decision, and the test for adding another.
 * **`docs/deployment-strategy.md`**: Architectural lineage and template injection strategy.
-* **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes/layout, bootstrap vs deploy ownership, library layering, env initialization, checks, and copy-vs-symlink.
+* **`docs/lifecycle-scripts.md`**: Shared lifecycle contract: script shapes/layout, bootstrap vs deploy ownership, library layering, env initialization, validators/tests, and copy-vs-symlink.
 * **`docs/deployment-identity.md`**: Deployment name derivation, one-deployment/one-trust-domain boundary, `.env` persistence, namespacing, assumptions, and direct Compose commands.
 * **`docs/host-multi-deployment.md`**: Step-by-step procedure for running a second deployment on the same host (checkout, env, registry, tunnel, isolation checks, teardown).
 * **`docs/api-response-contracts.md`**: Typed response envelopes shared by the Go services, the AST guard against map literals, and the storage-stat naming note.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Real-render source-mutation tests for scripts/checks/compose-deploy.sh and
-# scripts/checks/caddy-policy.sh. Builds a parent-like deployment root with
+# Real-render source-mutation tests for scripts/validators/compose-deploy.sh and
+# scripts/validators/caddy-policy.sh. Builds a parent-like deployment root with
 # real Compose include files and env stand-ins, renders the real Compose model
 # with Docker Compose, and mutates current source files one at a time. The
 # check is K3s-unaware: no Helm, yq, or k3s-values.yaml is used.
@@ -69,7 +69,7 @@ ENV
 
 run_compose_check() {
     local tree="$1"
-    bash "${tree}/web-deploy-env/scripts/checks/compose-deploy.sh" \
+    bash "${tree}/web-deploy-env/scripts/validators/compose-deploy.sh" \
         --root "${tree}/web-deploy-env" --project-dir "$tree"
 }
 

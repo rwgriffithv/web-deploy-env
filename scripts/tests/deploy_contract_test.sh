@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Tests for scripts/checks/deploy-contract.sh: canonical declaration dispatch
+# Tests for scripts/validators/deploy-contract.sh: canonical declaration dispatch
 # (Compose baseline always, K3s parity only when <project>/k3s-values.yaml is
 # present as a regular file or symlink), error propagation, and a real
 # Compose-only fixture that must pass without Helm/yq or K3s values.
@@ -18,22 +18,22 @@ fail_test() {
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# --- Orchestrator dispatch with stub check scripts (no tool prerequisites) --
+# --- Orchestrator dispatch with stub validators (no tool prerequisites) --
 stub_root="$tmp/stub-root"
-mkdir -p "$stub_root/scripts/checks"
-cp "$ROOT/scripts/checks/deploy-contract.sh" "$stub_root/scripts/checks/deploy-contract.sh"
-cat >"$stub_root/scripts/checks/compose-deploy.sh" <<'STUB'
+mkdir -p "$stub_root/scripts/validators"
+cp "$ROOT/scripts/validators/deploy-contract.sh" "$stub_root/scripts/validators/deploy-contract.sh"
+cat >"$stub_root/scripts/validators/compose-deploy.sh" <<'STUB'
 #!/usr/bin/env bash
 printf 'compose %s\n' "$*" >>"${STUB_LOG:?}"
 exit "${STUB_COMPOSE_STATUS:-0}"
 STUB
-cat >"$stub_root/scripts/checks/k3s-parity.sh" <<'STUB'
+cat >"$stub_root/scripts/validators/k3s-parity.sh" <<'STUB'
 #!/usr/bin/env bash
 printf 'k3s %s\n' "$*" >>"${STUB_LOG:?}"
 exit "${STUB_K3S_STATUS:-0}"
 STUB
-chmod +x "$stub_root/scripts/checks/"*.sh
-contract="$stub_root/scripts/checks/deploy-contract.sh"
+chmod +x "$stub_root/scripts/validators/"*.sh
+contract="$stub_root/scripts/validators/deploy-contract.sh"
 
 project="$tmp/project"
 mkdir -p "$project"
@@ -137,7 +137,7 @@ EOF
     chmod +x "${fake_bin}/${tool}"
 done
 
-if ! PATH="${fake_bin}:$PATH" bash "$fixture_root/scripts/checks/deploy-contract.sh" \
+if ! PATH="${fake_bin}:$PATH" bash "$fixture_root/scripts/validators/deploy-contract.sh" \
     --root "$fixture_root" --project-dir "$fixture" >"$tmp/real.out" 2>"$tmp/real.err"; then
     cat "$tmp/real.err" >&2
     fail_test "real Compose-only fixture failed deploy-contract"
@@ -148,7 +148,7 @@ grep -Fq 'Compose-only; no canonical k3s-values.yaml declaration' "$tmp/real.out
     fail_test "Compose-only fixture invoked K3s tooling: $(cat "$marker")"
 
 set +e
-PATH="${fake_bin}:$PATH" bash "$fixture_root/scripts/checks/k3s-parity.sh" \
+PATH="${fake_bin}:$PATH" bash "$fixture_root/scripts/validators/k3s-parity.sh" \
     --root "$fixture_root" --project-dir "$fixture" >"$tmp/k3s.out" 2>"$tmp/k3s.err"
 status=$?
 set -e

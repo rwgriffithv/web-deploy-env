@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/checks/deploy-contract.sh
+# scripts/validators/deploy-contract.sh
 #
 # Thin project/CI deployment-contract orchestrator: always runs the mandatory
 # Compose baseline check, and runs K3s parity only when the project declares
@@ -36,9 +36,9 @@ done
 ROOT="$(cd -- "$ROOT" && pwd)"
 PROJECT_DIR="$(cd -- "$PROJECT_DIR" && pwd)"
 
-bash "${ROOT}/scripts/checks/compose-deploy.sh" --root "$ROOT" --project-dir "$PROJECT_DIR"
+bash "${ROOT}/scripts/validators/compose-deploy.sh" --root "$ROOT" --project-dir "$PROJECT_DIR"
 if [[ -e "${PROJECT_DIR}/k3s-values.yaml" || -L "${PROJECT_DIR}/k3s-values.yaml" ]]; then
-    bash "${ROOT}/scripts/checks/k3s-parity.sh" --root "$ROOT" --project-dir "$PROJECT_DIR"
+    bash "${ROOT}/scripts/validators/k3s-parity.sh" --root "$ROOT" --project-dir "$PROJECT_DIR"
 else
     printf 'deploy-contract: OK (Compose-only; no canonical k3s-values.yaml declaration)\n'
 fi

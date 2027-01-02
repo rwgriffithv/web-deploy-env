@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Real-render source-mutation tests for scripts/checks/k3s-parity.sh.
+# Real-render source-mutation tests for scripts/validators/k3s-parity.sh.
 # Builds a dual-mode parent-like deployment root (canonical k3s-values.yaml,
 # real Compose include files, Compose/Caddy/env stand-ins), renders Compose and
 # both Helm charts with real tools, and mutates current sources/templates one
@@ -71,7 +71,7 @@ ENV
 
 run_parity() {
     local tree="$1"
-    bash "${tree}/web-deploy-env/scripts/checks/k3s-parity.sh" \
+    bash "${tree}/web-deploy-env/scripts/validators/k3s-parity.sh" \
         --root "${tree}/web-deploy-env" --project-dir "$tree"
 }
 

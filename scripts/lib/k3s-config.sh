@@ -363,7 +363,7 @@ k3s_validate_values_shape() {
 # k3s/bootstrap.sh and k3s/deploy.sh before any mutation; requires only python3
 # and mandatory yq (no Docker/Helm) and verifies canonical declaration, strict
 # values shape/selection, and optional-selection/seed parity with the Compose
-# root. Template/chart drift is owned by full checks/k3s-parity.sh.
+# root. Template/chart drift is owned by full validators/k3s-parity.sh.
 k3s_validate_lifecycle_declaration() {
     local values="${1:?k3s_validate_lifecycle_declaration: values file required}"
     local project="${2:?k3s_validate_lifecycle_declaration: project dir required}"

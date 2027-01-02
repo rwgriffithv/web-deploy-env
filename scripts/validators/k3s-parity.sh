@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/checks/k3s-parity.sh
+# scripts/validators/k3s-parity.sh
 #
 # Mandatory full real-render K3s parity gate for projects that declare K3s
 # support via the canonical <project-root>/k3s-values.yaml. Reuses the Compose
@@ -87,7 +87,7 @@ done
 docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required"
 
 # Reuse the Compose baseline real render/validation gate.
-bash "${ROOT}/scripts/checks/compose-deploy.sh" --root "$ROOT" --project-dir "$PROJECT_DIR" \
+bash "${ROOT}/scripts/validators/compose-deploy.sh" --root "$ROOT" --project-dir "$PROJECT_DIR" \
     --compose-file "$COMPOSE_FILE" --env-file "$ENV_FILE" || die "Compose baseline check failed"
 
 # Shared lightweight declaration validator: shape/strict subset/selection/seed parity.

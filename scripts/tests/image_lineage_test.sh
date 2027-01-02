@@ -17,7 +17,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
-CHECKER="${ROOT}/scripts/checks/image-lineage.sh"
+CHECKER="${ROOT}/scripts/validators/image-lineage.sh"
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT

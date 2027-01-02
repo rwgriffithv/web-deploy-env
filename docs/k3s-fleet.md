@@ -13,7 +13,7 @@ timers. There is no cloud storage, S3/R2, NAS appliance, or disk partitioning.
 
 - **Canonical declaration:** every K3s project has
   `<project-root>/k3s-values.yaml` (file or symlink). Lifecycle scripts and
-  `scripts/checks/k3s-parity.sh` use the shared resolver
+  `scripts/validators/k3s-parity.sh` use the shared resolver
   `scripts/lib/k3s-runtime.sh:k3s_resolve_values_path`; an explicit
   `--values FILE` or shell `K3S_VALUES_FILE` may select alternate content but
   the canonical declaration must still exist. `K3S_VALUES_FILE` is
@@ -126,7 +126,7 @@ keys, including optional rotation keys when non-empty (see
 catalog/selection/env drift requires `k3s/bootstrap.sh` then `k3s/deploy.sh`;
 missing/stale/mismatched state fails closed.
 
-## Compose/K3s selection parity and checks
+## Compose/K3s selection parity and validators
 
 Optional services (`media`, `message`, `speech`) may be omitted, including an
 empty selection (core-only: `auth`, `app`, `seed`, `caddy`, `tunnel`,
@@ -142,20 +142,21 @@ service-enabled env flags or generated chart specs.
   shape/subset, optional selection/seed parity against the Compose root; no
   Docker/Helm). `k3s/bootstrap.sh`, `k3s/deploy.sh`, `k3s/restore.sh`, and
   `k3s/fleet.sh` call it directly before mutation.
-- `scripts/checks/compose-deploy.sh` is the mandatory Compose baseline gate
+- `scripts/validators/compose-deploy.sh` is the mandatory Compose baseline gate
   (Docker Compose + python3; no Helm/yq).
-- `scripts/checks/k3s-parity.sh` is the full real-render K3s gate (Docker
+- `scripts/validators/k3s-parity.sh` is the full real-render K3s gate (Docker
   Compose, Helm, mandatory `yq`, python3) and runs only when the
   canonical `k3s-values.yaml` declaration exists. It validates selected-set
   parity, direct service-ID chart rendering, DNS/port, mounts, probes/grace,
   env/URL/issuer contracts, connection budget, initdb/Caddy/backup contracts.
-- `scripts/checks/deploy-contract.sh` always runs Compose baseline and
+- `scripts/validators/deploy-contract.sh` always runs Compose baseline and
   conditionally runs K3s parity.
-- `scripts/checks/caddy-policy.sh` and `scripts/checks/image-lineage.sh` own
+- `scripts/validators/caddy-policy.sh` and `scripts/validators/image-lineage.sh` own
   current-state edge-policy and image/tool lineage invariants (including the
   single yq owner/inheritance and CI pin checks).
-- Checks are current-state-only and never scan the repository, docs, tests, or
-  history for obsolete identifiers/old references.
+- Validators are current-state-only and never scan the repository, docs, tests,
+  or history for obsolete identifiers/old references; regression suites for
+  scripts, libraries, and validators live in `scripts/tests/`.
 
 ## Fleet commander (optional full-lifecycle orchestration)
 

@@ -24,15 +24,18 @@ optional mode declared solely by canonical `<project-root>/k3s-values.yaml`.
 
 Action-name layout:
 
-- `scripts/checks/`: standalone check scripts (`compose-deploy.sh`,
-  `k3s-parity.sh`, `deploy-contract.sh`, `caddy-policy.sh`,
-  `image-lineage.sh`).
+- `scripts/validators/`: standalone current-state validators
+  (`compose-deploy.sh`, `k3s-parity.sh`, `deploy-contract.sh`,
+  `caddy-policy.sh`, `image-lineage.sh`). They validate current projects,
+  renders, files, and structural contracts and may be invoked by CI or
+  operators.
 - `scripts/k3s/`: K3s lifecycle and auth-key stage scripts.
 - project-root symlinked scripts: Compose/shared lifecycle entrypoints
   (`deploy.sh`, `down.sh`, `backup.sh`, `restore.sh`, `auth-keys-*.sh`) plus
   setup/bootstrap invoked from the toolkit path.
 - `scripts/lib/`: function-only shared libraries and Python helpers.
-- `scripts/tests/`: shell regression/fixture tests.
+- `scripts/tests/`: shell regression/fixture tests for scripts, libraries, and
+  validators; they may invoke validators, but validators never invoke tests.
 
 Scripts are invoked at their current paths with no wrapper or symlink
 indirection and no lifecycle `--check` flags.
@@ -200,25 +203,26 @@ bootstrap symlinks a default template only when no root Dockerfile exists and
 never overwrites an existing symlink or regular file. `Caddyfile.app` is
 parent-owned and never managed.
 
-### Check contract and K3s prerequisites
+### Validator contract and K3s prerequisites
 
-Committed check scripts live in `scripts/checks/` and are current-state-only:
+Standalone validators live in `scripts/validators/` and are current-state-only:
 they validate current inputs, real renders, required current files, and current
-structural contracts. They must never search the repository, docs, comments,
-tests, or history for old/removed/vestigial references and must not maintain
-obsolete-identifier deny-lists (per `agent-dev-env/rules/migration.md`).
-Post-change stale-reference documentation audits are one-off uncommitted
-verification, not repository scripts, package entries, or CI gates.
+structural contracts. They are not regression tests (those live in
+`scripts/tests/`) and must never search the repository, docs, comments, tests,
+or history for old/removed/vestigial references or maintain obsolete-identifier
+deny-lists (per `agent-dev-env/rules/migration.md`). Post-change stale-reference
+documentation audits are one-off uncommitted verification, not repository
+scripts, package entries, or CI gates.
 
-- `scripts/checks/compose-deploy.sh`: mandatory Compose baseline; requires
+- `scripts/validators/compose-deploy.sh`: mandatory Compose baseline; requires
   Docker Compose + python3 only; no Helm/yq/K3s values.
-- `scripts/checks/k3s-parity.sh`: full real-render K3s parity; requires
+- `scripts/validators/k3s-parity.sh`: full real-render K3s parity; requires
   Docker Compose config support, Helm, `yq`, python3; only for K3s-declared
   projects. Config-only checks require the Compose plugin (not a daemon); the
   development base installs the pinned Helm/yq/Docker CLI/Compose tools.
-- `scripts/checks/deploy-contract.sh`: always runs Compose baseline; runs K3s
+- `scripts/validators/deploy-contract.sh`: always runs Compose baseline; runs K3s
   parity iff canonical `<project-root>/k3s-values.yaml` exists.
-- `scripts/checks/caddy-policy.sh` and `scripts/checks/image-lineage.sh`:
+- `scripts/validators/caddy-policy.sh` and `scripts/validators/image-lineage.sh`:
   current-state edge-policy and image/tool lineage invariants (including the
   single `ARG YQ_VERSION` owner in `docker/Dockerfile.dev-base` and devcontainer
   inheritance).
@@ -243,13 +247,13 @@ paths); Step 2 fails on a missing/non-executable stage. `--deploy-only` skips
 runs deploy-only K3s stages without `agent-dev-env`. `./setup.sh --k3s --fleet
 ...` pre-scans raw argv and execs the WDE commander after rejecting
 `--check`/`--deploy-only` and requiring an already-present executable checkout.
-Parent CI invokes `scripts/checks/deploy-contract.sh` plus direct check
-entries/tests.
+Parent CI invokes `scripts/validators/deploy-contract.sh` plus direct validator
+entries and regression tests.
 
 ## Blueprint
 
 - `web-deploy-env/scripts/{setup-host,bootstrap,deploy,down,backup,restore}.sh`
-- `web-deploy-env/scripts/k3s/*.sh` and `web-deploy-env/scripts/checks/*.sh`
+- `web-deploy-env/scripts/k3s/*.sh` and `web-deploy-env/scripts/validators/*.sh`
 - `web-deploy-env/scripts/lib/*.sh` and `scripts/lib/{compose_state,state_helper}.py`
 - `web-deploy-env/scripts/tests/*.sh`
 - `web-deploy-env/deploy/k3s/.env.k3s-fleet.example`
@@ -277,8 +281,8 @@ entries/tests.
       lifecycle lock, state record with partial failure status, and pre-reset
       backup abort.
 - [x] K3s lifecycle uses per-deployment names/paths/timers, canonical
-      declaration, mandatory `yq`, helper Jobs with no SA token, and no
-      stale-reference check scripts.
+      declaration, mandatory `yq`, helper Jobs with no SA token, and validators
+      never scan for stale references or obsolete identifiers.
 - [x] `k3s/fleet.sh` is thin ordered delegation with strict SSH/local transport,
       local-validation dry-run by default, explicit `--execute`, and published
       contracts in [`k3s-fleet.md`](k3s-fleet.md).

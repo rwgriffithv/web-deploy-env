@@ -4,7 +4,7 @@
 # by parent-owned framework subset compositions. The including root project
 # directory owns .env files, host paths, processor-selected Caddyfile, and
 # parent-owned Caddyfile.app. Service/port/health/grace facts are owned by
-# deploy/service-catalog.json and verified by scripts/checks/compose-deploy.sh.
+# deploy/service-catalog.json and verified by scripts/validators/compose-deploy.sh.
 
 x-logging: &default-logging
   driver: "json-file"

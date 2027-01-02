@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# scripts/checks/compose-deploy.sh
+# scripts/validators/compose-deploy.sh
 #
 # Mandatory Compose deployment baseline check. Validates the current project
 # Compose root selection/closure against deploy/service-catalog.json, renders
@@ -62,7 +62,7 @@ docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required"
 [[ -f "${PROJECT_DIR}/Caddyfile.app" ]] || die "missing parent-owned ${PROJECT_DIR}/Caddyfile.app"
 
 # Shared edge-policy source check (no Docker/Helm required for this part).
-bash "${ROOT}/scripts/checks/caddy-policy.sh" --root "$ROOT" >/dev/null || die "Caddy edge-policy check failed"
+bash "${ROOT}/scripts/validators/caddy-policy.sh" --root "$ROOT" >/dev/null || die "Caddy edge-policy check failed"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/compose-deploy.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
